@@ -321,19 +321,19 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
     const parsed = parseCommand(json);
     if (!parsed.ok) return sendJson(res, 400, { error: parsed.error });
 
-    // "alfred" means the same as no botId, and the key is dropped, so nothing downstream sees it. A message for another bot goes
-    // to the handler with the bot's id when the store has the bot; 404 when it does not. Tasks of bots come later, and without a
-    // bot store neither command can be served: both answer 503.
+    // "alfred" means the same as no botId, and the key is dropped, so nothing downstream sees it. A message or a task for another bot
+    // goes on with the bot's id when the store has the bot; 404 when it does not, and without a bot store neither can be served: 503.
     let { command } = parsed;
     let forBot: string | undefined;
     if (command.type === "message.send" || command.type === "task.create") {
       const { botId, ...rest } = command;
       if (botId !== undefined && botId !== DEFAULT_BOT_ID) {
-        if (!bots || command.type === "task.create") return sendJson(res, 503, { error: "bots are not available" });
+        if (!bots) return sendJson(res, 503, { error: "bots are not available" });
         if (!bots.get(botId)) return sendJson(res, 404, { error: `no bot ${botId}` });
         forBot = botId;
       }
-      command = rest as typeof command;
+      // A task of a bot keeps its botId down to the store; everything else drops it.
+      command = (forBot && command.type === "task.create" ? { ...rest, botId: forBot } : rest) as typeof command;
     }
     if (command.type === "run.stop") {
       if (await handler.stopRun(command.runId)) return sendJson(res, 202, { stopped: true });

@@ -1546,7 +1546,7 @@ test("a command for a bot other than Alfred gets 503, and never reaches the hand
   assert.deepEqual(tasks.created, [], "the task store was not called");
 });
 
-test("a message for a bot the store has goes to the handler with the bot's id; an unknown bot is 404; task.create for a bot is still 503", async (t) => {
+test("a message for a bot the store has goes to the handler with the bot's id; an unknown bot is 404", async (t) => {
   const tasks = stubTasks();
   const { socket, handler } = await start(t, { tasks, bots: { get: (id: string) => (id === "x" ? { id } : undefined) } as never });
   const sent = await post(socket, fixture("commands", "message-send-bot.json"));
@@ -1557,11 +1557,27 @@ test("a message for a bot the store has goes to the handler with the bot's id; a
   assert.equal(unknown.status, 404);
   assert.deepEqual(unknown.json(), { error: "no bot nope" });
   assert.equal(handler.submitted.length, 1, "an unknown bot's message did not reach the handler");
-
-  const created = await post(socket, fixture("commands", "task-create-bot.json"));
-  assert.equal(created.status, 503);
-  assert.deepEqual(created.json(), { error: "bots are not available" });
   assert.deepEqual(tasks.created, [], "the task store was not called");
+});
+
+test("task.create for a bot the store has reaches the task store with the bot's id; an unknown bot is 404; without a bot store 503", async (t) => {
+  const tasks = stubTasks();
+  const { socket } = await start(t, { tasks, bots: { get: (id: string) => (id === "x" ? { id } : undefined) } as never });
+  const created = await post(socket, fixture("commands", "task-create-bot.json"));
+  assert.equal(created.status, 201);
+  assert.deepEqual(tasks.created, [parsedCommand("task-create-bot.json")], "the store gets the command with the bot's id");
+  assert.equal(tasks.created[0]?.botId, "x");
+
+  const unknown = await post(socket, { ...JSON.parse(fixture("commands", "task-create-bot.json")), botId: "nope" });
+  assert.equal(unknown.status, 404);
+  assert.deepEqual(unknown.json(), { error: "no bot nope" });
+  assert.equal(tasks.created.length, 1, "an unknown bot's task was not created");
+
+  const without = await start(t, { tasks });
+  const refused = await post(without.socket, fixture("commands", "task-create-bot.json"));
+  assert.equal(refused.status, 503);
+  assert.deepEqual(refused.json(), { error: "bots are not available" });
+  assert.equal(tasks.created.length, 1, "the task store was not called");
 });
 
 test("a message for a bot without a bot store stays 503, and one for Alfred carries no botId even with a store", async (t) => {

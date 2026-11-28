@@ -150,7 +150,7 @@ export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: Ab
     "List the owner's scheduled tasks: id, title, status, schedule, next run, model, per-run cap and the first line of the brief. Times are in the owner's time zone, which the list names.",
     {},
     async () => {
-      const tasks = store.list();
+      const tasks = store.list().filter((t) => t.botId === undefined);
       const header = `Time zone: ${ownerZone()}. ${tasks.length ? `${tasks.length} task${tasks.length === 1 ? "" : "s"}:` : "No tasks."}`;
       const lines = tasks.map(
         (t) =>
@@ -204,7 +204,8 @@ export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: Ab
     },
     async ({ taskId, ...given }, extra) => {
       const current = store.get(taskId);
-      if (!current) return fail(`There is no task ${taskId}, so nothing changed. task_list shows the ids.`);
+      // A bot's task is not Alfred's to see or change.
+      if (!current || current.botId !== undefined) return fail(`There is no task ${taskId}, so nothing changed. task_list shows the ids.`);
       if (Object.values(given).every((value) => value === undefined)) return fail("Name at least one field to change.");
       const changes = realChanges(current, given);
       if (Object.keys(changes).length === 0) return ok(`Task ${taskId} already has those values, so nothing changed.`);

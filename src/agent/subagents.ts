@@ -74,6 +74,8 @@ export const PROTECTED_PATHS: ReadOnlyPaths = { dirs: ["memory", SKILLS_DIR], na
 export function writeScope(run: { botId?: string; unattended?: boolean }): WriteScope {
   if (run.botId !== undefined) {
     const home = botHome(run.botId);
+    // An unattended run of a bot: its home and .trash/ only, with memory/, skills/ and every ALFRED.md (its own too) read-only.
+    if (run.unattended) return { allow: [home, TRASH_DIR], readOnly: { dirs: ["memory", SKILLS_DIR], names: [RULES_FILE] } };
     return { allow: [home, "memory", TRASH_DIR], readOnly: { dirs: [SKILLS_DIR], names: [RULES_FILE] }, except: [home] };
   }
   const protectedPaths = run.unattended ? PROTECTED_PATHS : { dirs: [], names: [] };

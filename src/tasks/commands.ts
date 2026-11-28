@@ -23,8 +23,8 @@ function answer(change: () => TaskReply): TaskReply {
 
 export function taskCommands(store: TaskStore, runner: TaskRunner): TaskCommands {
   return {
-    create: ({ title, brief, schedule, model, budgetUsd }) =>
-      answer(() => ({ ok: true, task: store.create({ title, brief, schedule, model, budgetUsd }, "manual") })),
+    create: ({ botId, title, brief, schedule, model, budgetUsd }) =>
+      answer(() => ({ ok: true, task: store.create({ botId, title, brief, schedule, model, budgetUsd }, "manual") })),
     update: ({ taskId, title, brief, schedule, model, budgetUsd, status }) =>
       answer(() => {
         const task = store.update(taskId, { title, brief, schedule, model, budgetUsd, status });

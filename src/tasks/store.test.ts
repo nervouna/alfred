@@ -260,3 +260,24 @@ test("a listener is told after the change is saved and logged, may stop listenin
   store.update(task.id, { status: "paused" });
   assert.equal(seen.length, 3);
 });
+
+test("a bot's task stores its botId in the file, the event and every later change; Alfred's tasks store none, and \"alfred\" is not a bot", () => {
+  const { file, events, store } = open();
+  const mine = store.create({ botId: "tax", title: "税务提醒", brief: "Check the filing dates", schedule: morning }, "manual");
+  const alfred = store.create({ title: "晨报", brief: "Summarize overnight news", schedule: morning }, "manual");
+
+  assert.equal(mine.botId, "tax");
+  assert.equal(Object.hasOwn(alfred, "botId"), false);
+  const onDisk = TaskListSchema.parse(JSON.parse(fs.readFileSync(file, "utf8"))).tasks;
+  assert.equal(onDisk.find((t) => t.id === mine.id)?.botId, "tax");
+  assert.equal(Object.hasOwn(onDisk.find((t) => t.id === alfred.id) ?? {}, "botId"), false);
+  const emitted = events.readSince(0).flatMap((e) => (e.type === "task.updated" ? [e.data] : []));
+  assert.equal(emitted.find((t) => t.id === mine.id)?.botId, "tax");
+  assert.equal(Object.hasOwn(emitted.find((t) => t.id === alfred.id) ?? {}, "botId"), false);
+
+  const paused = store.update(mine.id, { status: "paused", title: "新标题" });
+  assert.equal(paused?.botId, "tax", "a change never moves the task to another bot");
+  assert.equal(store.get(mine.id)?.botId, "tax");
+  assert.equal(store.recordRun(mine.id, "k7m2qa", new Date())?.botId, "tax");
+  assert.equal(new TaskStore({ file, events, now }).get(mine.id)?.botId, "tax", "it replays from the file");
+});

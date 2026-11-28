@@ -110,7 +110,7 @@ export function alfredToolDefinitions(
       let document: DeliveredDocument | undefined;
       if (documents) {
         try {
-          document = await deliverDocument(documents, { path: relPath(real), abs: real, size: stat.size, runId: run?.id, taskId: run?.record.taskId });
+          document = await deliverDocument(documents, { path: relPath(real), abs: real, size: stat.size, runId: run?.id, taskId: run?.record.taskId, botId: run?.record.botId });
         } catch (err) {
           log.warn(`registering ${relPath(real)} as a document failed, delivering it without one: ${describeError(err)}`);
         }

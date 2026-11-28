@@ -247,6 +247,8 @@ interface QueuedRevisionRun {
   title: string;
   /** The task the document belongs to, if any. */
   taskId?: string;
+  /** The bot the document belongs to, if any: the revision runs as that bot. */
+  botId?: string;
   model: ModelKey;
   budgetUsd: number;
   /** The batch, in the owner's order. */
@@ -525,8 +527,8 @@ export function buildPrompt(
 }
 
 /** The newest file in the task's report directory, as a workspace path; undefined when the task has written none. */
-export function previousReport(taskId: string): string | undefined {
-  const dir = path.posix.join("reports", "tasks", taskId);
+export function previousReport(taskId: string, home?: string): string | undefined {
+  const dir = path.posix.join(home ?? "", "reports", "tasks", taskId);
   let newest: { name: string; mtimeMs: number } | undefined;
   try {
     for (const entry of fs.readdirSync(path.join(WORKSPACE_DIR, dir), { withFileTypes: true })) {
@@ -544,12 +546,12 @@ export function previousReport(taskId: string): string | undefined {
  * The first message of a run of a task: what the run is and when it was due, that the owner is not watching, where
  * the report goes and which one came last, then the task's brief.
  */
-export function taskPrompt(task: Pick<Task, "id" | "title" | "brief">, scheduledAt: Date, previous: string | undefined): string {
+export function taskPrompt(task: Pick<Task, "id" | "title" | "brief">, scheduledAt: Date, previous: string | undefined, home?: string): string {
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const due = `${scheduledAt.toLocaleDateString("en-US", { weekday: "long" })} ${localStamp(scheduledAt)} (${zone})`;
   return [
-    `[Alfred] This is a scheduled run of the task ${JSON.stringify(task.title)} (task id ${task.id}), due ${due}. The owner is not watching: ask no questions, make reasonable assumptions and state them in your report. You may read memory/, skills/ and the ALFRED.md rules files but not change them, and background subagents are not available.`,
-    `Write the report under reports/tasks/${task.id}/ (one file per run, named by its date), deliver it to the owner with the deliver tool, and end with a short summary as your final reply. ${previous ? `The previous report is ${previous}.` : "There is no previous report."}`,
+    `[Alfred] This is a scheduled run of the task ${JSON.stringify(task.title)} (task id ${task.id}), due ${due}. The owner is not watching: ask no questions, make reasonable assumptions and state them in your report. You may read memory/, skills/ and the ALFRED.md rules files but not change them${home ? ` (you write only ${home}/ and .trash/)` : ""}, and background subagents are not available.`,
+    `Write the report under ${home ? `${home}/` : ""}reports/tasks/${task.id}/ (one file per run, named by its date), deliver it to the owner with the deliver tool, and end with a short summary as your final reply. ${previous ? `The previous report is ${previous}.` : "There is no previous report."}`,
     `Task brief:\n${task.brief}`,
   ].join("\n\n");
 }
@@ -662,7 +664,8 @@ export function agentOptions(params: {
   // spend_query is the chat's: it needs the owner to ask (like the task tools), and no unattended run has one.
   const spendQuery = Boolean(params.ask) && !unattended && !bot;
   return {
-    model: MODELS[bot?.model ?? params.model],
+    // A bot's chat has the bot's model; its task or revision run has the task's or the revision's, which `params.model` already is.
+    model: MODELS[unattended ? params.model : (bot?.model ?? params.model)],
     cwd: WORKSPACE_DIR,
     env: agentEnv(),
     settingSources: [],
@@ -674,7 +677,7 @@ export function agentOptions(params: {
       questions: Boolean(params.ask),
       tasks: Boolean(taskTools),
       media: media.main,
-      ...(bot ? { bot: { id: bot.id, name: bot.name, description: bot.description, instructions: bot.instructions }, botRules: rules.loadHome(botHome(bot.id)) } : {}),
+      ...(bot ? { bot: { id: bot.id, name: bot.name, description: bot.description, instructions: bot.instructions }, botRules: rules.loadHome(botHome(bot.id)), unattended: Boolean(unattended) } : {}),
     }),
     tools,
     allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...offer.allowedTools],
@@ -1521,6 +1524,15 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       log.info(`task ${task.id} is ${task.status}: dropping its queued run due ${item.scheduledAt.toISOString()}`);
       return;
     }
+    // A bot's task runs as the bot as it is now. Without the bot it does not start, and the owner hears of it in Alfred's chat.
+    const bot = task.botId ? bots?.get(task.botId) : undefined;
+    if (task.botId && !bot) {
+      log.warn(`task ${task.id} belongs to bot ${task.botId}, which no longer exists: not running it`);
+      await outbound()
+        .text(`任务「${task.title}」属于助手 ${task.botId}，它已经不存在，这次不运行。`)
+        .catch(() => {});
+      return;
+    }
     const cap = capReached(owner);
     if (cap) {
       log.warn(`${cap === "month" ? "monthly" : "daily"} spend cap reached (${capText(owner, cap)}); not running task ${task.id}`);
@@ -1533,18 +1545,19 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       }
       // An occurrence skipped for the month's cap would say so every time it fell due: only the owner's own run now is told.
       if (cap === "day" || !item.scheduled) {
-        await outbound(undefined, task.id)
+        await outbound(undefined, task.id, bot?.id)
           .text(`任务「${task.title}」该运行了，但${capText(owner, cap)}，这次不运行。`)
           .catch(() => {});
       }
       return;
     }
 
-    const recorder = new RunRecorder({ kind: "task", title: task.title, model: MODELS[task.model], taskId: task.id, events });
-    const out = outbound(recorder.id, task.id);
+    const recorder = new RunRecorder({ kind: "task", title: task.title, model: MODELS[task.model], ...(bot ? { botId: bot.id } : {}), taskId: task.id, events });
+    const out = outbound(recorder.id, task.id, bot?.id);
     /** The files the run sent, for the chat's note of the delivery. */
     const sent: string[] = [];
-    const prompt = taskPrompt(task, item.scheduledAt, previousReport(task.id));
+    const home = bot ? botHome(bot.id) : undefined;
+    const prompt = taskPrompt(task, item.scheduledAt, previousReport(task.id, home), home);
     const run: Run = {
       out: {
         channel: out.channel,
@@ -1567,14 +1580,17 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       stopped: false,
       shutdown: false,
       task: { id: task.id, model: task.model, budgetUsd: task.budgetUsd },
+      bot,
     };
+    // A bot's home is made when its first run starts.
+    if (bot) ensureBotHome(WORKSPACE_DIR, bot.id);
     try {
       tasks.recordRun(task.id, recorder.id, new Date(recorder.record.startedAt));
     } catch (err) {
       log.error(`recording run ${recorder.id} on task ${task.id} failed: ${describeError(err)}`);
     }
 
-    log.info(`task run start run=${recorder.id} task=${task.id} model=${task.model} budget=${usd(task.budgetUsd)} due=${item.scheduledAt.toISOString()}`);
+    log.info(`task run start run=${recorder.id} task=${task.id}${bot ? ` bot=${bot.id}` : ""} model=${task.model} budget=${usd(task.budgetUsd)} due=${item.scheduledAt.toISOString()}`);
     const { status, failure, reply } = await runUnattended(run, {
       label: `task=${task.id}`,
       budgetUsd: task.budgetUsd,
@@ -1586,7 +1602,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     recorder.finish(status, failure);
     try {
       if (run.shutdown) store.update(owner, { lostRuns: [...(store.get(owner).lostRuns ?? []), { id: recorder.id, title: recorder.record.title }] });
-      // The chat hears of what was delivered on the owner's next message.
+      // The chat of the task's bot (Alfred's, for Alfred's tasks) hears of what was delivered on the owner's next message to it.
       if (reply !== undefined) {
         const delivery: TaskDelivery = {
           taskId: task.id,
@@ -1596,7 +1612,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
           summary: firstLine(reply, DELIVERY_SUMMARY_CHARS),
           files: sent,
         };
-        store.update(owner, { taskDeliveries: [...(store.get(owner).taskDeliveries ?? []), delivery].slice(-MAX_DELIVERY_NOTES) });
+        const chat = chatKey(bot?.id);
+        store.update(chat, { taskDeliveries: [...(store.get(chat).taskDeliveries ?? []), delivery].slice(-MAX_DELIVERY_NOTES) });
       }
     } catch (err) {
       log.error(`saving the state after task run ${recorder.id} failed: ${describeError(err)}`);
@@ -1614,7 +1631,14 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
    * after its changes are committed as the document's revised version. It never throws.
    */
   async function runRevisionRun(item: QueuedRevisionRun): Promise<void> {
-    const { recorder, documentId, title, taskId, model, budgetUsd } = item;
+    const { recorder, documentId, title, taskId, botId, model, budgetUsd } = item;
+    // A document of a bot is revised by that bot as it is now; without the bot the revision ends failed and the annotations go back.
+    const bot = botId ? bots?.get(botId) : undefined;
+    if (botId && !bot) {
+      log.warn(`revision ${recorder.id}: bot ${botId} of document ${documentId} no longer exists`);
+      await endRevision(item, { status: "failed", failure: `助手 ${botId} 已经不存在，这次不运行。` });
+      return;
+    }
     const cap = capReached(owner);
     if (cap) {
       log.warn(`${cap === "month" ? "monthly" : "daily"} spend cap reached (${capText(owner, cap)}); not running revision ${recorder.id}`);
@@ -1625,7 +1649,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     const document = documents?.store.get(documentId);
     const prompt = revisionPrompt({ id: documentId, path: document?.path ?? "", title, kind: document?.kind ?? "other" }, item.version, item.annotations);
     const run: Run = {
-      out: outbound(recorder.id, taskId),
+      out: outbound(recorder.id, taskId, bot?.id),
       abort: new AbortController(),
       input: new TaskInput(WORKBENCH_ON ? `${runIdNote(recorder.id)}\n\n${prompt}` : prompt),
       startedAt: Date.parse(recorder.record.startedAt),
@@ -1638,7 +1662,9 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       stopped: false,
       shutdown: false,
       revision: { documentId, model, budgetUsd },
+      bot,
     };
+    if (bot) ensureBotHome(WORKSPACE_DIR, bot.id);
     log.info(`revision run start run=${recorder.id} document=${documentId} model=${model} budget=${usd(budgetUsd)} annotations=${item.annotations.length}`);
     const end = await runUnattended(run, {
       label: `document=${documentId}`,
@@ -1659,7 +1685,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
    * turn. It never throws.
    */
   async function endRevision(item: QueuedRevisionRun, end: Pick<SideEnd, "status" | "failure" | "reply">): Promise<void> {
-    const { recorder, documentId, title, taskId } = item;
+    const { recorder, documentId, title, taskId, botId } = item;
     const outcome = end.status === "done" ? "done" : end.status === "stopped" ? "stopped" : "failed";
     try {
       documents?.store.finishRevision(recorder.id, outcome);
@@ -1681,10 +1707,10 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     const document = documents?.store.get(documentId);
     const text = revisionMessage({ title, status: outcome, failure: end.failure, answered, returned, reply: end.reply });
     const files = document ? [{ path: document.path, kind: outboundKind(document.path), documentId, version: document.version }] : [];
-    await outbound(recorder.id, taskId)
+    await outbound(recorder.id, taskId, botId)
       .text(text, files)
       .catch((err) => log.error(`message of revision run ${recorder.id} failed: ${describeError(err)}`));
-    // The chat hears of it on the owner's next message.
+    // The chat of the document's bot (Alfred's, for Alfred's documents) hears of it on the owner's next message to it.
     try {
       const note: RevisionDelivery = {
         documentId,
@@ -1697,7 +1723,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
         returned,
         summary: firstLine(outcome === "done" ? (end.reply ?? "") : (end.failure ?? ""), DELIVERY_SUMMARY_CHARS),
       };
-      store.update(owner, { revisionDeliveries: [...(store.get(owner).revisionDeliveries ?? []), note].slice(-MAX_DELIVERY_NOTES) });
+      const chat = chatKey(botId);
+      store.update(chat, { revisionDeliveries: [...(store.get(chat).revisionDeliveries ?? []), note].slice(-MAX_DELIVERY_NOTES) });
     } catch (err) {
       log.error(`saving the state after revision run ${recorder.id} failed: ${describeError(err)}`);
     }
@@ -1783,12 +1810,13 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
         title: `修订「${document.title}」`,
         model: MODELS[model],
         documentId: document.id,
+        ...(document.botId === undefined ? {} : { botId: document.botId }),
         ...(document.taskId === undefined ? {} : { taskId: document.taskId }),
         queued: true,
         events,
       });
       log.info(`revision run ${runId} queued for document ${document.id}: ${annotations.length} annotation(s), model=${model} budget=${usd(budgetUsd)}`);
-      enqueueSideRun({ kind: "revision", recorder, documentId: document.id, title: document.title, taskId: document.taskId, model, budgetUsd, annotations, version: command.version });
+      enqueueSideRun({ kind: "revision", recorder, documentId: document.id, title: document.title, taskId: document.taskId, botId: document.botId, model, budgetUsd, annotations, version: command.version });
     } catch (err) {
       // A batch no run will answer must not stay submitted.
       documents.store.finishRevision(runId, "failed");
@@ -2147,7 +2175,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
 
     // The owner wrote, so say once which runs a restart cut short. The note answers this message: it goes out
     // once the message is recorded, so the log shows the message before it.
-    // That note, and the task and revision deliveries below, are Alfred's: a bot's chat leaves them for the owner's next message to Alfred.
+    // The note of a lost run is Alfred's: a bot's chat leaves it for the owner's next message to Alfred.
     const lostRuns = bot ? undefined : store.get(owner).lostRuns;
     const sendNote = async (): Promise<void> => {
       if (!lostRuns?.length) return;
@@ -2188,8 +2216,9 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
 
     const runs = runIdCandidates(trimmed).flatMap((id) => findRun(id) ?? []);
     // The task runs delivered and the revision runs ended since the owner last wrote ride with this message, once.
-    const { taskDeliveries: deliveries = [], revisionDeliveries: revisions = [] } = bot ? {} : store.get(owner);
-    if (deliveries.length || revisions.length) store.update(owner, { taskDeliveries: undefined, revisionDeliveries: undefined });
+    // The notes of the chat's own bot (Alfred's tasks and documents for Alfred's chat), each chat folding only its own.
+    const { taskDeliveries: deliveries = [], revisionDeliveries: revisions = [] } = store.get(userId);
+    if (deliveries.length || revisions.length) store.update(userId, { taskDeliveries: undefined, revisionDeliveries: undefined });
     const prompt = buildPrompt(trimmed, { attachments: rt.attachments.splice(0), runs, deliveries, revisions });
     const live = rt.run;
     if (live?.input.push(prompt)) {

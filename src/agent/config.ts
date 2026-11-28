@@ -491,10 +491,10 @@ ${bot.instructions}
 }
 
 /** The Workspace section of a bot's prompt: where its files go and where it may write. */
-function botWorkspace(bot: PromptBot): string {
+function botWorkspace(bot: PromptBot, unattended = false): string {
   const home = botHome(bot.id);
   return `# Workspace
-Your working directory is the workspace, and nothing outside it is accessible. Your home is ${home}/: files you keep go there, reports in ${home}/reports/ and notes in ${home}/notes/. You may write only your home, memory/ and .trash/ (move a file there to delete it); the rest of the workspace, other bots' homes included, you may read but not change. When a tool takes an output path (an image, a PDF, saved media), name one under ${home}/. Files the user sends are saved under inbox/<date>/ at the workspace root; when a message lists attached files, read them with the Read tool, which handles images and PDFs. Long-term memory lives in memory/ and is the same for every assistant (see Long-term memory below). Where everything else goes is set by the workspace rules below.`;
+Your working directory is the workspace, and nothing outside it is accessible. Your home is ${home}/: files you keep go there, reports in ${home}/reports/ and notes in ${home}/notes/. ${unattended ? "You may write only your home and .trash/ in this run (move a file there to delete it); memory/ and every ALFRED.md, yours included, are read-only here" : "You may write only your home, memory/ and .trash/ (move a file there to delete it)"}; the rest of the workspace, other bots' homes included, you may read but not change. When a tool takes an output path (an image, a PDF, saved media), name one under ${home}/. Files the user sends are saved under inbox/<date>/ at the workspace root; when a message lists attached files, read them with the Read tool, which handles images and PDFs. Long-term memory lives in memory/ and is the same for every assistant (see Long-term memory below). Where everything else goes is set by the workspace rules below.`;
 }
 
 /** Per-task inputs to the system prompt beyond the date. */
@@ -513,6 +513,8 @@ export interface PromptContext {
   tasks?: boolean;
   /** The bot this run is the chat of, which then stands in for Alfred in the prompt. Without it the prompt is Alfred's. */
   bot?: PromptBot;
+  /** The run is unattended (a bot's task or revision): with a bot, its write scope is narrower than its chat's. */
+  unattended?: boolean;
   /** The bot's own `bots/<id>/ALFRED.md`, which follows the root file; undefined when it has none. */
   botRules?: RulesFile;
   /** Whether the workbench section is included; default WORKBENCH_ON. */
@@ -551,7 +553,7 @@ export function systemPrompt(now: Date, context: PromptContext = {}): string {
     ? `You are ${bot.name}, one of the owner's assistants in the Alfred app. They talk to you through the app on their phone and see only your final reply, never your tool calls.\n\n${botSection(bot)}`
     : "You are Alfred, a personal research assistant for one person. They talk to you through the app on their phone and see only your final reply, never your tool calls.";
   const workspace = bot
-    ? botWorkspace(bot)
+    ? botWorkspace(bot, context.unattended)
     : `# Workspace
 Your working directory is the workspace, and nothing outside it is accessible. Files the user sends are saved under inbox/<date>/; when a message lists attached files, read them with the Read tool, which handles images and PDFs. Long-term memory lives in memory/ (see Long-term memory below). The folder bots/ belongs to the owner's other assistants: you may read it but not change it. Where everything else goes is set by the workspace rules below.`;
   const core = `${opening}

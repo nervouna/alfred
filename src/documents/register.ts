@@ -21,6 +21,8 @@ export interface DeliveredFile {
   size: number;
   runId?: string;
   taskId?: string;
+  /** The bot whose run delivers the file. */
+  botId?: string;
 }
 
 /** The title a file gives its document: the one in its content for Markdown and HTML (which are the only files read), else its name. */
@@ -43,7 +45,7 @@ export async function deliverDocument(documents: Documents, file: DeliveredFile)
   const title = fileTitle(file.path, file.abs);
   const commit = await versions.commit(`Deliver ${file.path}${file.runId ? ` (run ${file.runId})` : ""}`, { paths: [file.path], force: [file.path] });
   const version = commit?.version ?? (await unchangedVersion(documents, file.path));
-  const document = store.deliver({ path: file.path, version, runId: file.runId, taskId: file.taskId, title, kind: documentKind(file.path) });
+  const document = store.deliver({ path: file.path, version, runId: file.runId, taskId: file.taskId, botId: file.botId, title, kind: documentKind(file.path) });
   return { documentId: document.id, version };
 }
 

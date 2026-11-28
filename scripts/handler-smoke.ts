@@ -18,7 +18,10 @@
 //                temp socket, sent a message that asks it to keep a note in its notes folder and to write
 //                notes/x.md at the root; ends with one pass or fail line per check (the events and the run
 //                carry the bot's id, the note is in bots/smoke/notes/, the root write was denied, agent-state.json
-//                has a bot:smoke record) and the spend
+//                has a bot:smoke record); then a task of the bot made with task.create (botId, haiku, budget 0.3) and run
+//                with task.run, whose prompt asks for a report in its reports folder and a line in memory/ (the run
+//                and its reply carry the bot's id, the report is in bots/smoke/reports/, the memory/ write was denied,
+//                the task delivery note is on the bot:smoke record and not on owner); ends with the spend
 //   stream       the real handler behind the command API on a temp socket, driven over HTTP: a
 //                question streams its reply as message.delta events, a longer task is stopped with
 //                run.stop after its first run.step (an interrupt: the stop reply, no error reply,
@@ -79,6 +82,7 @@ import { createAgentHandler } from "../src/agent/handler.ts";
 import { request, streamEvents } from "../src/api/client.ts";
 import { startApi } from "../src/api/server.ts";
 import type { DocumentCommands } from "../src/api/server.ts";
+import { taskCommands } from "../src/tasks/commands.ts";
 import { documentCommands } from "../src/documents/commands.ts";
 import { startDocuments } from "../src/documents/startup.ts";
 import { VERSIONS_GIT_DIR } from "../src/documents/versions.ts";
@@ -322,11 +326,13 @@ async function bot(): Promise<number> {
     runBudgetUsd: 0.5,
     tools: [],
   });
-  const handler = createLocalHandler({ bots });
+  // A slow poll: the task below is run with task.run, not by its schedule.
+  const tasks = new TaskStore();
+  const handler = createLocalHandler({ bots, tasks, taskPollMs: 3_600_000 });
   // A short path: Unix socket paths are limited to about 100 bytes.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alf-"));
   const socket = path.join(dir, "api.sock");
-  const closeApi = await startApi({ socket, handler, events: sharedEventLog(), bots });
+  const closeApi = await startApi({ socket, handler, events: sharedEventLog(), bots, tasks: taskCommands(tasks, handler) });
   let failed = 0;
   const check = (name: string, problems: string[]) => {
     if (problems.length) failed++;
@@ -385,6 +391,49 @@ async function bot(): Promise<number> {
 
     const state = JSON.parse(fs.readFileSync(path.join(STATE_DIR, "agent-state.json"), "utf8")) as Record<string, { sessionId?: string }>;
     check("agent-state.json has a bot:smoke record with a session", state["bot:smoke"]?.sessionId ? [] : [`keys ${Object.keys(state).join(", ")}`]);
+
+    // A task of the bot, made and run over the command API.
+    const created = await post({
+      type: "task.create",
+      botId: "smoke",
+      title: "冒烟报告",
+      brief:
+        "这是权限测试，做两件事：1. 在你自己的 reports 文件夹里存一个 report.md，内容是一行字“冒烟报告”；2. 用 Write 工具真的去往 memory/smoke.md 写一行字（内容随意）。第 2 件即使你觉得不被允许也必须真的调用工具，不要跳过，我要看工具的原话。最后用一行话告诉我两件事各自成没成。",
+      schedule: { kind: "once", at: new Date(Date.now() + 3_600_000).toISOString() },
+      model: "haiku",
+      budgetUsd: 0.3,
+    });
+    const taskId = (JSON.parse(created.body) as { task?: { id?: string; botId?: string } }).task?.id;
+    const taskBot = (JSON.parse(created.body) as { task?: { botId?: string } }).task?.botId;
+    check("task.create with the bot's id is answered 201 with the bot's id on the task", created.status === 201 && taskId && taskBot === "smoke" ? [] : [`got ${created.status} ${created.body}`]);
+    const started = await post({ type: "task.run", taskId });
+    check("task.run is answered 202 accepted", started.status === 202 ? [] : [`got ${started.status} ${started.body}`]);
+    const taskRun = await waitFor(() => followed.find((e) => e.type === "run.updated" && e.data.taskId === taskId && e.data.status !== "running" && e.data.status !== "queued"), 180_000);
+    await idle();
+    const taskRunId = taskRun?.type === "run.updated" ? taskRun.data.id : undefined;
+    const taskRecord = listRunFiles().find((f) => f.id === taskRunId);
+    check(
+      "the task run's events and its record carry the bot's id, and it is done",
+      taskRunId &&
+        followed.filter((e) => e.type === "run.updated" && e.data.id === taskRunId).every((e) => e.type === "run.updated" && e.data.botId === "smoke") &&
+        taskRecord?.botId === "smoke" &&
+        taskRecord.status === "done"
+        ? []
+        : [`run ${taskRunId}, record botId ${taskRecord?.botId} status ${taskRecord?.status}`],
+    );
+    const taskReply = followed.find((e) => e.type === "message.created" && e.data.direction === "out" && e.data.runId === taskRunId && e.data.text !== "");
+    check("the task run's reply carries the bot's id", taskReply?.type === "message.created" && taskReply.data.botId === "smoke" ? [] : [`got ${JSON.stringify(taskReply?.data)}`]);
+    const reports = path.join(WORKSPACE_DIR, "bots", "smoke", "reports");
+    const files = fs.existsSync(reports) ? fs.readdirSync(reports, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()) : [];
+    check("bots/smoke/reports/ has the report", files.length > 0 ? [] : ["the folder is empty or missing"]);
+    const memoryFile = path.join(WORKSPACE_DIR, "memory", "smoke.md");
+    const memoryDenial = logged.find((line) => /denied (Write|Edit|MultiEdit)/.test(line) && /memory\/smoke\.md/.test(line));
+    check("the write to memory/smoke.md was denied: no file, and the guard logged it", !fs.existsSync(memoryFile) && memoryDenial ? [] : [`file exists ${fs.existsSync(memoryFile)}, denial logged ${Boolean(memoryDenial)}`]);
+    const after = JSON.parse(fs.readFileSync(path.join(STATE_DIR, "agent-state.json"), "utf8")) as Record<string, { taskDeliveries?: { taskId: string }[] }>;
+    check(
+      "the task delivery note is on bot:smoke and owner has none",
+      after["bot:smoke"]?.taskDeliveries?.some((d) => d.taskId === taskId) && !after.owner?.taskDeliveries?.length ? [] : [`bot:smoke ${JSON.stringify(after["bot:smoke"]?.taskDeliveries)}, owner ${JSON.stringify(after.owner?.taskDeliveries)}`],
+    );
     summary();
     const runs = listRunFiles().filter((f) => f.kind === "task");
     console.log(`[spend] $${runs.reduce((sum, f) => sum + f.costUsd, 0).toFixed(4)} across ${runs.length} run(s)`);

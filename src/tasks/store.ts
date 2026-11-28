@@ -31,6 +31,8 @@ export interface TaskStoreOptions {
 }
 
 export interface TaskInput {
+  /** The bot the task belongs to; Alfred's tasks have none, and "alfred" is never stored. */
+  botId?: string;
   title: string;
   brief: string;
   schedule: Schedule;
@@ -95,6 +97,7 @@ export class TaskStore {
     return this.save(
       {
         id,
+        ...(input.botId ? { botId: input.botId } : {}),
         title: input.title,
         brief: input.brief,
         origin,
