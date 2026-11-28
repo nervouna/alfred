@@ -133,23 +133,34 @@ function segmentsUnder(rel: string[], prefix: string): boolean {
   return parts.length <= rel.length && parts.every((part, i) => rel[i]?.toLowerCase() === part.toLowerCase());
 }
 
+/** Why a scope refuses a write to a workspace-relative path (its segments, and the path as a string), or undefined when it lets it. */
+function scopeRefusal(rel: string[], relPath: string, scope: WriteScope): "outside" | "read-only" | undefined {
+  if (scope.allow && !scope.allow.some((prefix) => segmentsUnder(rel, prefix))) return "outside";
+  if (scope.except?.some((prefix) => segmentsUnder(rel, prefix))) return undefined;
+  const dirs = (scope.readOnly?.dirs ?? []).map((dir) => dir.toLowerCase());
+  const names = (scope.readOnly?.names ?? []).map((name) => name.toLowerCase());
+  const top = rel[0]?.toLowerCase();
+  return (top && dirs.includes(top)) || names.includes(path.basename(relPath).toLowerCase()) ? "read-only" : undefined;
+}
+
+/** Whether a write scope lets a run write the workspace-relative path `rel`, spelled with `path.sep`. */
+export function scopeAllowsWrite(rel: string, scope: WriteScope): boolean {
+  return scopeRefusal(rel.split(path.sep).filter(Boolean), rel, scope) === undefined;
+}
+
 /** What a write scope refuses in a tool call: the path as the call spelled it and the reason; undefined when the call writes only where the scope lets it. */
 export function scopeViolation(root: string, toolName: string, input: Record<string, unknown>, scope: WriteScope): { path: string; reason: string } | undefined {
   const rootReal = fs.realpathSync(root);
-  const dirs = (scope.readOnly?.dirs ?? []).map((dir) => dir.toLowerCase());
-  const names = (scope.readOnly?.names ?? []).map((name) => name.toLowerCase());
   for (const p of writtenPaths(toolName, input)) {
     const real = resolveInside(root, p);
     if (!real) continue; // The workspace check refuses paths outside the workspace.
     const relPath = path.relative(rootReal, real);
-    const rel = relPath ? relPath.split(path.sep) : [];
-    if (scope.allow && !scope.allow.some((prefix) => segmentsUnder(rel, prefix))) {
-      const where = scope.allow.map((prefix) => `${prefix}/`).join(", ");
+    const refusal = scopeRefusal(relPath ? relPath.split(path.sep) : [], relPath, scope);
+    if (refusal === "outside") {
+      const where = (scope.allow ?? []).map((prefix) => `${prefix}/`).join(", ");
       return { path: p, reason: `${p} is outside where this run may write: only ${where} may be changed, the rest of the workspace may be read. Say in your final message what should change instead.` };
     }
-    if (scope.except?.some((prefix) => segmentsUnder(rel, prefix))) continue;
-    const top = rel[0]?.toLowerCase();
-    if ((top && dirs.includes(top)) || names.includes(path.basename(relPath).toLowerCase())) {
+    if (refusal === "read-only") {
       const places = [...(scope.readOnly?.dirs ?? []).map((dir) => `${dir}/`), ...(scope.readOnly?.names ?? []).map((name) => `${name} files`)];
       return { path: p, reason: `${p} is read-only in this run: ${places.join(", ")} may be read but not changed. Say in your final message what should change instead.` };
     }

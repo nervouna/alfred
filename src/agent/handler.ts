@@ -91,6 +91,7 @@ import {
   AGENT_SETTINGS,
   BUILTIN_TOOLS,
   MAX_BACKGROUND_RUNS,
+  MAX_LIVE_RUNS,
   MAX_TURNS,
   MODELS,
   WORKBENCH_ON,
@@ -217,6 +218,10 @@ interface Run {
   stopped: boolean;
   /** Stopped because Alfred is shutting down: the run and its subagents are lost, not stopped. */
   shutdown: boolean;
+  /** Set while a chat run waits for a slot (see waitForSlot): when it began to wait. */
+  queuedSince?: number;
+  /** The run holds one of the MAX_LIVE_RUNS slots, which its end gives back. */
+  slot?: boolean;
   /** The bot whose chat this run is; Alfred's runs have none. */
   bot?: Bot;
   /** The names in the bot's `tools` that no tool matches were logged for this run. */
@@ -851,6 +856,12 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
   /** The run beside the chat in progress. One runs at a time, whatever the chat is doing. */
   let sideRun: Run | undefined;
   let pumping = false;
+  /** Runs holding a slot: a chat run from its admission to the end of its query, a side run while the lane runs it. */
+  let liveRuns = 0;
+  /** Chat runs waiting for a slot, the one that has waited longest first. */
+  const waiting: { run: Run; grant: () => void }[] = [];
+  /** Wakes the side lane, which waits for a slot before it takes its next item. */
+  let wakeSide: (() => void) | undefined;
   /** The generation of ideas in progress; it has no lane, so it is not one of the side runs. */
   let ideasRun: { recorder: RunRecorder; abort: AbortController; shutdown: boolean } | undefined;
   /** Set once a shutdown has begun: nothing new starts. */
@@ -1232,6 +1243,48 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     return true;
   }
 
+  /**
+   * Gives a slot back, and hands it on: to the chat run that has waited longest, and when none waits, the side lane
+   * is woken to take its next item.
+   */
+  function releaseSlot(): void {
+    liveRuns--;
+    while (liveRuns < MAX_LIVE_RUNS) {
+      const next = waiting.shift();
+      if (!next) break;
+      liveRuns++;
+      next.grant();
+    }
+    if (liveRuns < MAX_LIVE_RUNS) wakeSide?.();
+  }
+
+  /**
+   * The admission of a chat run that found MAX_LIVE_RUNS runs live: waits, in line behind those that came first, for a
+   * slot, which releaseSlot hands over with the count already raised. Resolves to false when the run was ended meanwhile
+   * (a stop, a shutdown), without a slot; it may also resolve to true for a run that was stopped as it was admitted.
+   */
+  function waitForSlot(run: Run): Promise<boolean> {
+    return new Promise((resolve) => {
+      const entry = {
+        run,
+        grant: () => {
+          run.slot = true;
+          resolve(true);
+        },
+      };
+      waiting.push(entry);
+      log.info(`run waiting run=${run.recorder.id} live=${liveRuns}`);
+      const leave = () => {
+        const at = waiting.indexOf(entry);
+        if (at < 0) return;
+        waiting.splice(at, 1);
+        resolve(false);
+      };
+      if (run.abort.signal.aborted) leave();
+      else run.abort.signal.addEventListener("abort", leave, { once: true });
+    });
+  }
+
   async function runAgent(userId: string, start: Start, bot?: Bot): Promise<void> {
     const { prompt } = start;
     const rt = runtime(userId);
@@ -1245,7 +1298,9 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
         .catch(() => {});
       return;
     }
-    const recorder = new RunRecorder({ kind: "task", title: runTitle(prompt), model: MODELS[bot?.model ?? store.get(userId).model], ...(bot ? { botId: bot.id } : {}), events });
+    // A run that finds every slot taken is recorded queued, and starts when waitForSlot admits it.
+    const waits = liveRuns >= MAX_LIVE_RUNS;
+    const recorder = new RunRecorder({ kind: "task", title: runTitle(prompt), model: MODELS[bot?.model ?? store.get(userId).model], ...(bot ? { botId: bot.id } : {}), queued: waits, events });
     start.recordInbound?.(recorder.id);
     const background: BackgroundRuns = new BackgroundRuns({
       parentRunId: recorder.id,
@@ -1283,8 +1338,12 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     let status: Exclude<RunStatus, "running" | "queued"> = "done";
     let failure: string | undefined;
     rt.run = run;
-    // Live until the run's end: an owner's save of ALFRED.md meanwhile is folded into this snapshot.
-    const rulesWatch = watchRules(WORKSPACE_DIR);
+    if (waits) run.queuedSince = run.startedAt;
+    else {
+      liveRuns++;
+      run.slot = true;
+    }
+    let rulesWatch: RulesWatch | undefined;
     startTurn(run);
 
     let replies = 0;
@@ -1321,6 +1380,23 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     };
 
     try {
+      if (waits) {
+        const admitted = await waitForSlot(run);
+        if (!admitted || run.stopped) {
+          // Stopped or shut down while it waited: it never started.
+          log.info(`agent run ${recorder.id} ended while waiting for a slot`);
+          status = "stopped";
+          return;
+        }
+        log.info(`run admitted run=${recorder.id} waited=${humanAge(Date.now() - (run.queuedSince ?? Date.now()))}`);
+        run.queuedSince = undefined;
+        run.startedAt = Date.now();
+        run.turnStartedAt = run.startedAt;
+        recorder.start();
+      }
+      // Live until the run's end: an owner's save of ALFRED.md meanwhile is folded into this snapshot, and only
+      // what the run may write is named in its notice. Taken once the run has its slot, so a wait is not part of it.
+      rulesWatch = watchRules(WORKSPACE_DIR, writeScope({ botId: bot?.id, unattended: false }));
       // A bot's home is made when its first run starts.
       if (bot) ensureBotHome(WORKSPACE_DIR, bot.id);
       let before = store.get(userId);
@@ -1367,6 +1443,11 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       await run.out.text(`执行出错：${describeError(err)}${note}`).catch(() => {});
     } finally {
       run.input.close();
+      // The query is over: its slot goes to the next run waiting, or to the side lane.
+      if (run.slot) {
+        run.slot = false;
+        releaseSlot();
+      }
       // A question still open when the run ends can never be answered: it is cancelled before the run is recorded as ended.
       cancelQuestions(rt);
       clearTimeout(run.interruptTimer);
@@ -1408,8 +1489,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
         log.error(`saving the lost runs failed: ${describeError(err)}`);
       }
       // Also after a stop or an error: the run may have changed rules before it ended.
-      if (!run.shutdown) await notifyRuleChanges(run.out, rulesWatch);
-      rulesWatch.close();
+      if (!run.shutdown && rulesWatch) await notifyRuleChanges(run.out, rulesWatch);
+      rulesWatch?.close();
       endTurn(run);
       rt.run = undefined;
       // Last, so that no reply and no notice waits for it.
@@ -1735,10 +1816,24 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     if (pumping) return;
     pumping = true;
     try {
-      for (let item = sideQueue.shift(); item && !closing; item = sideQueue.shift()) {
+      while (sideQueue.length && !closing) {
+        // The lane takes its next item only when a slot is free; a chat run that waits has the slot first (releaseSlot).
+        if (liveRuns >= MAX_LIVE_RUNS) {
+          await new Promise<void>((resolve) => {
+            wakeSide = resolve;
+          });
+          wakeSide = undefined;
+          continue;
+        }
+        const item = sideQueue.shift();
+        if (!item) break;
+        liveRuns++;
         const run = (item.kind === "task" ? runTaskRun(item) : runRevisionRun(item)).catch((err) => log.error(`side run failed: ${describeError(err)}`));
         inFlight.add(run);
-        await run.finally(() => inFlight.delete(run));
+        await run.finally(() => {
+          inFlight.delete(run);
+          releaseSlot();
+        });
       }
     } finally {
       pumping = false;
@@ -2125,7 +2220,11 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
         lines.push(
           `累计花费：${usd(spend.totalCostUsd)}，今天 ${usd(spentToday(spend))} / 上限 ${usd(dailyBudget())}，本月 ${usd(spentMonth(spend))} / 上限 ${usd(monthlyBudget())}`,
           `本月外部花费（估算，不计入上限）：${usd(externalMonth())}`,
-          rt.run ? `运行：${rt.run.recorder.id}，进行中 ${humanAge(now - rt.run.startedAt)}，${runSummary(rt.run, now)}` : "运行：空闲",
+          !rt.run
+            ? "运行：空闲"
+            : rt.run.queuedSince !== undefined
+              ? `运行：${rt.run.recorder.id}，排队中，已等待 ${humanAge(now - rt.run.queuedSince)}（现有 ${liveRuns} 个运行在进行，最多同时 ${MAX_LIVE_RUNS} 个）`
+              : `运行：${rt.run.recorder.id}，进行中 ${humanAge(now - rt.run.startedAt)}，${runSummary(rt.run, now)}`,
         );
         for (const b of rt.run?.background.running ?? []) {
           lines.push(`后台运行 ${b.recorder.id}：${b.role}「${b.description}」${humanAge(now - b.startedAt)}`);
@@ -2134,15 +2233,19 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
         if (rt.run?.input.followUps) lines.push(`追加消息：${rt.run.input.followUps} 条待 Alfred 处理`);
         if (rt.queue.length) lines.push(`排队：${rt.queue.length} 条`);
         if (rt.attachments.length) lines.push(`待处理附件：${rt.attachments.join("、")}`);
-        if (sideRun && !bot) {
+        // Each chat lists the runs beside it that are its own: Alfred's, or the bot's, by the bot of the task or document.
+        const mine = (botId: string | undefined): boolean => botId === bot?.id;
+        if (sideRun && mine(sideRun.bot?.id)) {
           const { recorder } = sideRun;
           const what = sideRun.revision ? `修订运行 ${recorder.id}：${recorder.record.title}` : `定时任务运行 ${recorder.id}「${recorder.record.title}」`;
           lines.push(`${what}，进行中 ${humanAge(now - sideRun.startedAt)}，${runSummary(sideRun, now)}`);
         }
-        const queuedTasks = sideQueue.filter((item) => item.kind === "task").length;
-        if (queuedTasks && !bot) lines.push(`排队的定时任务运行：${queuedTasks} 个`);
-        if (sideQueue.length > queuedTasks && !bot) lines.push(`排队的修订运行：${sideQueue.length - queuedTasks} 个`);
-        for (const t of bot ? [] : (tasks?.list() ?? [])) {
+        const queuedSide = sideQueue.filter((item) => mine(item.kind === "task" ? tasks?.get(item.taskId)?.botId : item.botId));
+        const queuedTasks = queuedSide.filter((item) => item.kind === "task").length;
+        if (queuedTasks) lines.push(`排队的定时任务运行：${queuedTasks} 个`);
+        if (queuedSide.length > queuedTasks) lines.push(`排队的修订运行：${queuedSide.length - queuedTasks} 个`);
+        for (const t of tasks?.list() ?? []) {
+          if (!mine(t.botId)) continue;
           if (t.status === "active" && t.nextRunAt) lines.push(`定时任务 ${t.id}「${t.title}」：下次 ${localStamp(new Date(t.nextRunAt))}`);
         }
         if (WORKBENCH_URL) lines.push(`工作台：${WORKBENCH_URL}`);
@@ -2248,6 +2351,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     closing = true;
     clearInterval(pollTimer);
     stopListening?.();
+    // The side lane, if it waits for a slot, ends its wait: nothing new starts.
+    wakeSide?.();
     // A queued task run is simply dropped. A queued revision run is lost, and its batch goes back to the owner as failed.
     for (const item of sideQueue.splice(0)) {
       if (item.kind !== "revision") continue;
