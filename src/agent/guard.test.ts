@@ -140,3 +140,31 @@ test("a symlink out of a bot's home does not let it write elsewhere", () => {
   fs.symlinkSync(path.join(root, "notes"), path.join(root, "bots", "tax", "link"));
   denied(writeScope({ botId: "tax" }), [["Write", { file_path: "bots/tax/link/a.md" }]], /outside where this run may write/);
 });
+
+test("a bot's unattended run writes only its home and .trash/; memory/, skills/ and every ALFRED.md, its own included, are read-only", () => {
+  const scope = writeScope({ botId: "tax", unattended: true });
+  allowed(scope, [
+    ["Write", { file_path: "bots/tax/reports/tasks/abc123/2026-11-29.md" }],
+    ["Write", { file_path: path.join(root, "bots", "tax", "notes", "a.md") }],
+    ["mcp__alfred__move_file", { from: "bots/tax/notes/a.md", to: ".trash/a.md" }],
+    ["mcp__alfred__render_pdf", { source: "bots/tax/reports/r.md" }],
+    ["Read", { file_path: "memory/user.md" }],
+    ["Read", { file_path: "notes/a.md" }],
+  ]);
+  denied(
+    scope,
+    [
+      ["Write", { file_path: "memory/user.md" }],
+      ["Edit", { file_path: "memory/notes/a.md" }],
+      ["Write", { file_path: "skills/weekly/SKILL.md" }],
+      ["Write", { file_path: "notes/x.md" }],
+      ["Write", { file_path: "reports/r.md" }],
+      ["Write", { file_path: "ALFRED.md" }],
+      ["Write", { file_path: "bots/tax/ALFRED.md" }],
+      ["Edit", { file_path: "bots/tax/notes/ALFRED.md" }],
+      ["Write", { file_path: "bots/other/notes/a.md" }],
+    ],
+    /read-only|outside where this run may write/,
+  );
+  denied(scope, [["Write", { file_path: "memory/user.md" }]], /only bots\/tax\/, \.trash\/ may be changed/);
+});

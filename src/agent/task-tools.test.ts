@@ -413,3 +413,19 @@ test("task_list names the zone and gives every task with its id, status, schedul
   for (const word of ["已结束的", "done", "每 12 小时"]) assert.ok(lineOf(c).includes(word), `${word} in ${lineOf(c)}`);
   assert.equal(s.asked.length, 0, "listing asks nothing");
 });
+
+test("a bot's task is not Alfred's tools' to list or change: task_list leaves it out and task_update says there is no such task", async () => {
+  const s = setup();
+  const mine = existing(s);
+  const bots = existing(s, { botId: "tax", title: "税务提醒" });
+
+  const listed = textOf(await s.call("task_list", {}));
+  assert.ok(listed.includes(mine.id), "Alfred's task is listed");
+  assert.ok(!listed.includes(bots.id) && !listed.includes("税务提醒"), "the bot's task is not");
+
+  const result = await s.call("task_update", { taskId: bots.id, status: "paused" });
+  assert.equal(result.isError, true);
+  assert.match(textOf(result), new RegExp(`There is no task ${bots.id}`));
+  assert.equal(s.store.get(bots.id)?.status, "active", "nothing changed");
+  assert.equal(s.asked.length, 0, "the owner was not asked");
+});

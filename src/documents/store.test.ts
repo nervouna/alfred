@@ -726,3 +726,22 @@ test("readDocumentFile: a missing file is empty, and a file that is not a docume
     );
   }
 });
+
+test("a delivery by a bot's run makes a document of that bot; Alfred's delivery makes one with none, and a later delivery keeps the document's bot", () => {
+  const { events, store } = open();
+  const mine = store.deliver({ path: "bots/tax/reports/r.md", version: commit(1), at: START, runId: RUN_A, botId: "tax", title: "报告", kind: "markdown" });
+  const alfred = essay(store);
+
+  assert.equal(mine.botId, "tax");
+  assert.equal(Object.hasOwn(alfred, "botId"), false);
+  assert.equal(DocumentSchema.parse(mine).botId, "tax");
+  const emitted = events.readSince(0).flatMap((e) => (e.type === "document.updated" ? [e.data] : []));
+  assert.equal(emitted.find((d) => d.id === mine.id)?.botId, "tax", "on document.updated");
+  assert.equal(Object.hasOwn(emitted.find((d) => d.id === alfred.id) ?? {}, "botId"), false);
+
+  const again = store.deliver({ path: "bots/tax/reports/r.md", version: commit(2), at: START, runId: RUN_B, title: "报告二", kind: "markdown" });
+  assert.equal(again.botId, "tax", "a later delivery without a bot keeps it");
+  const other = store.deliver({ path: "bots/tax/reports/r.md", version: commit(3), at: START, runId: RUN_B, botId: "other", title: "报告二", kind: "markdown" });
+  assert.equal(other.botId, "tax", "a later delivery never moves it");
+  assert.equal(store.get(mine.id)?.botId, "tax");
+});

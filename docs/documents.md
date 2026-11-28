@@ -21,6 +21,8 @@ Deleting is `move_file` into `.trash/`. A document is trashed when its path is u
 
 ## Revision
 
+A document belongs to the bot whose run delivered it (`Document.botId`; a document Alfred made, and every one stored before, has none) and keeps that bot on later deliveries of the same path. Its revision runs as that bot ([agent](agent.md#bots)): the bot's prompt and tools, the revision's own model and budget, write scope limited to its home and `.trash/`, its note on the bot's chat. If the bot is gone the revision ends `failed` and the annotations go back to the owner.
+
 The owner annotates a version on a passage (Markdown and text only) or the whole document, up to 50 at once (`document.revise`).
 
 - **Accepting.** `reviseDocument` refuses the batch, and records nothing, when the daily cap is reached or Alfred is shutting down, and for the store's reasons: no such document, a version that is not current, a batch already queued or running, a passage on a non-text document. The run id is drawn first and the run's record is created only once the store has taken the batch, so a refusal leaves no run behind.

@@ -169,6 +169,8 @@ export interface DeliverInput {
   at?: Date;
   runId?: string;
   taskId?: string;
+  /** The bot whose run delivers it; a new document belongs to it, and a document keeps its bot. */
+  botId?: string;
   title: string;
   kind: DocumentKind;
 }
@@ -282,7 +284,7 @@ export class DocumentStore {
    * not the current one, and the title and task it was delivered with. Returns the document. An event only when
    * something changed.
    */
-  deliver({ path: workspacePath, version, at = this.now(), runId, taskId, title, kind }: DeliverInput): Document {
+  deliver({ path: workspacePath, version, at = this.now(), runId, taskId, botId, title, kind }: DeliverInput): Document {
     const stamp = at.toISOString();
     const entry = this.entries.find((other) => other.document.path === workspacePath);
     if (!entry) {
@@ -290,6 +292,7 @@ export class DocumentStore {
       const id = newRunId((candidate) => this.entries.some((other) => other.document.id === candidate));
       const document = DocumentSchema.parse({
         id,
+        ...(botId === undefined ? {} : { botId }),
         path: workspacePath,
         title,
         kind,

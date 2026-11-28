@@ -41,11 +41,13 @@ A bot is a role the owner defined in the bot store (`src/bots/store.ts`, `bots.j
   | Alfred, chat | everything but `bots/` | `bots/` |
   | Alfred, task or revision | as the chat, minus the next column | `bots/`, `memory/`, `skills/`, every `ALFRED.md` |
   | a bot, chat | its home, `memory/`, `.trash/` | everything else; `skills/` and every `ALFRED.md` outside its home stay unwritable |
+  | a bot, task or revision (unattended) | its home, `.trash/` | everything else; `memory/`, `skills/` and every `ALFRED.md`, its own included |
 
   A bot's own `bots/<id>/ALFRED.md` is writable on the owner's explicit request, like any rules file. Reads stay open across the workspace. A bot's subagents are also kept from `memory/`, `skills/` and every `ALFRED.md`, as Alfred's are.
 - **Memory.** `memory/` is one set of facts about the owner, shared by every bot: any bot's chat may write it under the usual rules, and the scan reads every transcript under the root's key. What a bot learns about its own job goes in its home's `notes/`.
 - **Events.** Every message, `run.updated`, `message.delta`, `question.asked` and `question.answered` of a bot's chat carries its `botId`, and so does its run record (`GET /api/runs`), its background subagents' runs included. Alfred's carry none, so the log replays as it did.
-- **Not yet.** Tasks and revision runs of bots, a limit on concurrent runs across chats, and bot proposals.
+- **Tasks and revisions of bots.** A task made with a `botId` belongs to that bot for good (`task.update` never moves it), and so does a document a bot's run delivers. Their runs go through the same side-run lane as Alfred's, one at a time, but run as the bot looked up in the bot store at that moment: its system prompt (which for an unattended run says it may write only its home and `.trash/`) and tools, `cwd` at the root, no kept session, with the task's own model and budget (the revision's, for a revision). A task's report goes under `bots/<id>/reports/tasks/<task id>/`. Their records, messages and `run.updated` carry the `botId`. Spend counts on the `owner` record and its caps, as every run's does. Their delivery notes (`TaskDelivery`, `RevisionDelivery`) are kept on the bot's `bot:<id>` record and folded into that bot's chat on its next message; Alfred's chat no longer sees them. A run lost at a shutdown is noted on `owner`. When the bot is gone, a task run does not start (one line in Alfred's chat, the occurrence dropped) and a revision ends `failed` with the annotations returned. Alfred's task tools list, change and run only Alfred's tasks; a bot's chat has no task tools.
+- **Not yet.** A limit on concurrent runs across chats, the notice of watch rules to other chats, and bot proposals.
 
 ## Workspace rules (`ALFRED.md`)
 
