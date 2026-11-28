@@ -25,6 +25,11 @@ export function isModelKey(value: string): value is ModelKey {
 export const MAX_TURNS = 60;
 /** Background subagents that may run at once; more are queued until a slot frees. */
 export const MAX_BACKGROUND_RUNS = 2;
+/**
+ * Runs live at once on the host, across every chat (Alfred's and each bot's) and the side lane; a run past it waits, queued.
+ * Provisional until the final number of #240 (from 2026-12-04): its interim result found 3 safe under the 2 GiB container limit.
+ */
+export const MAX_LIVE_RUNS = 3;
 
 type Env = Record<string, string | undefined>;
 

@@ -22,7 +22,7 @@ import type { RulesCommands, RulesReply } from "../api/server.ts";
 import { TRASH_DIR } from "../documents/trash.ts";
 import type { Versions } from "../documents/versions.ts";
 import { describeError, log } from "../log.ts";
-import { resolveInside } from "./guard.ts";
+import { resolveInside, scopeAllowsWrite, type WriteScope } from "./guard.ts";
 import { writeFileAtomic } from "./memory.ts";
 import { SKILLS_DIR } from "./skills.ts";
 
@@ -382,10 +382,14 @@ export function snapshotRules(root: string): Map<string, string> {
   return out;
 }
 
-/** Notice for rules files and skill files a run created, changed or removed; undefined when none changed. */
-export function rulesChangeNotice(before: Map<string, string>, after: Map<string, string>): string | undefined {
+/**
+ * Notice for rules files and skill files a run created, changed or removed; undefined when none changed. With a write
+ * scope, only the files the scope lets the run write are named: what another chat changed meanwhile is not the run's.
+ */
+export function rulesChangeNotice(before: ReadonlyMap<string, string>, after: ReadonlyMap<string, string>, scope?: WriteScope): string | undefined {
   const lines: string[] = [];
   for (const rel of [...new Set([...before.keys(), ...after.keys()])].sort()) {
+    if (scope && !scopeAllowsWrite(rel, scope)) continue;
     const prev = before.get(rel);
     const next = after.get(rel);
     if (prev === undefined) lines.push(`已新建 ${rel}`);
@@ -409,8 +413,11 @@ export class RulesWatch {
   /** The real path of the workspace root the run works in. */
   readonly rootReal: string;
   private readonly snapshot: Map<string, string>;
+  /** Where the run may write: the notice names only the files under it. Without one, every file counts. */
+  private readonly scope?: WriteScope;
 
-  constructor(root: string) {
+  constructor(root: string, scope?: WriteScope) {
+    this.scope = scope;
     this.snapshot = snapshotRules(root);
     try {
       this.rootReal = realRoot(root);
@@ -432,7 +439,7 @@ export class RulesWatch {
 
   /** The notice for the rules and skills the run changed, undefined when none; it ends the watch. */
   notice(): string | undefined {
-    const notice = rulesChangeNotice(this.snapshot, snapshotRules(this.rootReal));
+    const notice = rulesChangeNotice(this.snapshot, snapshotRules(this.rootReal), this.scope);
     this.close();
     return notice;
   }
@@ -444,8 +451,8 @@ export class RulesWatch {
 }
 
 /** Snapshot `root`'s rules and skills for a run that is starting, and watch the owner's saves while it is live. */
-export function watchRules(root: string): RulesWatch {
-  return new RulesWatch(root);
+export function watchRules(root: string, scope?: WriteScope): RulesWatch {
+  return new RulesWatch(root, scope);
 }
 
 /** The state of the root ALFRED.md for the app's edits. */
