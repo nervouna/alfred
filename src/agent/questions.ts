@@ -22,8 +22,12 @@ export const SUBAGENT_QUESTION_DENIAL =
 /** How long the hook may wait for the owner: a week, which is no limit in practice (the SDK's default would cut a question off). */
 export const QUESTION_HOOK_TIMEOUT_SECONDS = 7 * 24 * 3600;
 
-/** How a question ends: with the owner's answers by question text, or cancelled by a stop. */
-export type QuestionOutcome = { answers: Record<string, string> } | { cancelled: true };
+/**
+ * How a question ends: with the owner's answers by question text, or cancelled by a stop. `via` records how the answers
+ * came: "tap" for question.answer (the app sends the option the owner tapped), "typed" for a chat message that answered
+ * as free text. Only a tap may confirm a change (askToConfirm); the event log does not record it.
+ */
+export type QuestionOutcome = { answers: Record<string, string>; via: "tap" | "typed" } | { cancelled: true };
 
 /** Holds a question until the owner answers it or it is cancelled; `signal` aborts when the tool call is interrupted. */
 export type AskOwner = (questions: Question[], signal: AbortSignal) => Promise<QuestionOutcome>;

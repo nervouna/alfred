@@ -90,7 +90,7 @@ async function decide(ask: (q: Question[], signal: AbortSignal) => Promise<Quest
 test("the hook allows the call with the answers added to the tool's input, and waits for longer than a day", async () => {
   assert.ok((questionHook(async () => ({ cancelled: true })).timeout ?? 0) > 86_400, "a question waits as long as the owner takes");
   const seen: Question[][] = [];
-  const out = await decide(async (questions) => (seen.push(questions), { answers: { [FORMAT.question]: "长文章" } }), preToolUse());
+  const out = await decide(async (questions) => (seen.push(questions), { answers: { [FORMAT.question]: "长文章" }, via: "tap" }), preToolUse());
   assert.deepEqual(seen, [[FORMAT]]);
   assert.deepEqual(out, {
     hookEventName: "PreToolUse",

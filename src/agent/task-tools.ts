@@ -132,8 +132,11 @@ export async function askToConfirm(ask: AskOwner, signal: AbortSignal | undefine
   const outcome = await ask([question], anySignal(signal, callSignal(extra)) ?? new AbortController().signal);
   if ("cancelled" in outcome) return fail(`The question was cancelled (the run was stopped or ended), so ${unchanged}.`);
   const answer = outcome.answers[question.question];
-  if (answer === CONFIRM) return undefined;
-  if (answer === DECLINE) return ok(`The owner declined (${DECLINE}), so ${unchanged}.`);
+  // Only a tap confirms or declines: a typed message that reads 确认 may be meant for the conversation, and the card is the one place the owner sees what will be written.
+  if (outcome.via === "tap") {
+    if (answer === CONFIRM) return undefined;
+    if (answer === DECLINE) return ok(`The owner declined (${DECLINE}), so ${unchanged}.`);
+  }
   return ok(`The owner did not tap ${CONFIRM}, so ${unchanged}. They wrote this instead: ${JSON.stringify(answer ?? "")}`);
 }
 
