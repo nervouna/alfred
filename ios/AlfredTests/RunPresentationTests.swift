@@ -86,6 +86,22 @@ final class RunPresentationTests: XCTestCase {
         XCTAssertEqual(RunPresentation.merged(loaded: loaded, timeline: Timeline()).map(\.id), ["a", "b"])
     }
 
+    // MARK: Quiet runs
+
+    func testAQuietRunHasItsNote() throws {
+        XCTAssertEqual(RunPresentation.quietNote(try TestData.run("r", status: "done", quietNote: "没有变化。")), "没有变化。")
+    }
+
+    func testARunWithoutANoteIsNotQuiet() throws {
+        XCTAssertNil(RunPresentation.quietNote(try TestData.run("r", status: "done")))
+        XCTAssertNil(RunPresentation.quietNote(try TestData.run("r", status: "done", quietNote: "")))
+        XCTAssertNil(RunPresentation.quietNote(try TestData.run("r", status: "done", quietNote: " \n\t ")))
+    }
+
+    func testAFailedRunWithANoteIsNotQuiet() throws {
+        XCTAssertNil(RunPresentation.quietNote(try TestData.run("r", status: "failed", quietNote: "没有变化。")))
+    }
+
     func testOnlyUnfinishedRunsCanBeStopped() throws {
         XCTAssertTrue(RunPresentation.canStop(try TestData.run("r", status: "running")))
         XCTAssertFalse(RunPresentation.canStop(try TestData.run("r", status: "queued")))

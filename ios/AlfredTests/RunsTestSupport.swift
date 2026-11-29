@@ -14,7 +14,8 @@ enum TestData {
         endedAt: String? = nil,
         cost: Double = 0.0123,
         files: [String] = [],
-        error: String? = nil
+        error: String? = nil,
+        quietNote: String? = nil
     ) throws -> Run {
         var object: [String: Any] = [
             "id": id, "kind": kind, "title": title, "status": status, "startedAt": startedAt, "costUsd": cost,
@@ -24,6 +25,7 @@ enum TestData {
         object["model"] = model
         object["endedAt"] = endedAt
         object["error"] = error
+        object["quietNote"] = quietNote
         return try JSONDecoder().decode(Run.self, from: JSONSerialization.data(withJSONObject: object))
     }
 

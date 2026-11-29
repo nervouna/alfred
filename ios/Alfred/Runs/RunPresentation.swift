@@ -60,6 +60,15 @@ enum RunPresentation {
         status == .done || status == .stopped || status == .failed || status == .lost
     }
 
+    /// The note a quiet run left for the owner: a run that ended `done` with a note that is not blank. A failed run with a
+    /// note is not quiet.
+    static func quietNote(_ run: Run) -> String? {
+        guard run.status == .done, let note = run.quietNote?.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty else {
+            return nil
+        }
+        return note
+    }
+
     /// Only a run that is running has a turn to interrupt.
     static func canStop(_ run: Run) -> Bool {
         run.status == .running
