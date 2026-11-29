@@ -159,6 +159,14 @@ test("the system prompt of a bot names the bot, gives its description and the ow
   assert.match(workspaceSection, /Your home is bots\/tax\/: files you keep go there, reports in bots\/tax\/reports\/ and notes in bots\/tax\/notes\//);
   assert.match(workspaceSection, /You may write only your home, memory\/ and \.trash\//);
   assert.doesNotMatch(workspaceSection, /belongs to the owner's other assistants/);
+  assert.match(workspaceSection, /deliver refuses a file outside bots\/tax\/, so copy it into bots\/tax\/ \(for example bots\/tax\/reports\/\) and deliver the copy\./);
+});
+
+test("Alfred's prompt has none of the bot's delivery sentence, and its workspace section is as it was", () => {
+  const prompt = systemPrompt(NOW);
+  assert.doesNotMatch(prompt, /deliver refuses a file outside/);
+  assert.doesNotMatch(prompt, /bots\/tax\//);
+  assert.match(prompt, /Files the user sends are saved under inbox\/<date>\/; when a message lists attached files/);
 });
 
 test("a bot's own ALFRED.md follows the root one in its prompt, cut at the same 8 KB; the memory index is the shared one", () => {

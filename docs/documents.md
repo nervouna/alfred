@@ -21,7 +21,7 @@ Deleting is `move_file` into `.trash/`. A document is trashed when its path is u
 
 ## Revision
 
-A document belongs to the bot whose run delivered it (`Document.botId`; a document Alfred made, and every one stored before, has none) and keeps that bot on later deliveries of the same path. Its revision runs as that bot ([agent](agent.md#bots)): the bot's prompt and tools, the revision's own model and budget, write scope limited to its home and `.trash/`, its note on the bot's chat. If the bot is gone the revision ends `failed` and the annotations go back to the owner.
+A document belongs to the bot whose run delivered it (`Document.botId`; a document Alfred made, and every one stored before, has none) and keeps that bot on later deliveries of the same path; a bot's run can deliver only a file in its own home, so the bot copies anything else there first. Its revision runs as that bot ([agent](agent.md#bots)): the bot's prompt and tools, the revision's own model and budget, write scope limited to its home and `.trash/`, its note on the bot's chat. If the bot is gone the revision ends `failed` and the annotations go back to the owner.
 
 The owner annotates a version on a passage (Markdown and text only) or the whole document, up to 50 at once (`document.revise`).
 
