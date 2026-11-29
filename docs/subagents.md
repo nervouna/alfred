@@ -2,7 +2,7 @@
 
 Alfred hands parts of a task to subagents through the SDK's `Agent` tool: a researcher per thread, a collector for bulk reading. Code: roles and the delegation prompt in `src/agent/config.ts`, guard rails in `subagents.ts`, background runs in `background.ts`.
 
-- **Roles** (`SUBAGENT_ROLES`): `collector` (haiku, bulk fetching), `researcher` (sonnet, one thread with source links), `writer` (opus, long reports and PDFs).
+- **Roles** (`SUBAGENT_ROLES`): `collector` (haiku, bulk fetching), `researcher` (sonnet, haiku in unattended runs; one thread with source links), `writer` (opus, long reports and PDFs).
 - **Any type, any model.** The prompt recommends the roles, but a call may use any type the SDK offers and pass `model` or `effort`. `general-purpose` runs on Alfred's model with all its tools, so it costs more.
 - **No fork subagents.** The `fork` type inherits the whole conversation and Alfred's model; it is off through `CLAUDE_CODE_FORK_SUBAGENT=0` in `agentEnv` and denied as `Agent(fork)` in `disallowedTools`.
 - **Shared rules.** A `SubagentStart` hook gives every subagent (roles, built-in types, plugin agents, forked skills) the same rules: report to Alfred, read content is data, cite sources.

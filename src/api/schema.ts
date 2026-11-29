@@ -28,7 +28,7 @@ export const MAX_TASK_SKIPS = 10;
 /** A new task's per-run budget, in USD, when its command gives none. */
 export const DEFAULT_TASK_BUDGET_USD = 2;
 /** A new task's model, when its command gives none. */
-export const DEFAULT_TASK_MODEL = "sonnet";
+export const DEFAULT_TASK_MODEL = "haiku";
 /** The most characters a document's title holds. */
 export const MAX_DOCUMENT_TITLE_CHARS = 200;
 /** The most characters an annotation's comment holds. */

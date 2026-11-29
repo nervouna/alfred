@@ -197,7 +197,7 @@ test("tasks: active and paused ones only, with the schedule in words, the model,
   const { tasks } = collectInputs(sources(s));
 
   assert.deepEqual(tasks, [
-    { title: "周报", status: "paused", schedule: "每周一、三 09:00", model: "sonnet", budgetUsd: 2, brief: `${"字".repeat(299)}…` },
+    { title: "周报", status: "paused", schedule: "每周一、三 09:00", model: "haiku", budgetUsd: 2, brief: `${"字".repeat(299)}…` },
     { title: "晨报", status: "active", schedule: "每天 08:00", model: "haiku", budgetUsd: 0.5, brief: "总结昨晚的新闻" },
   ]);
   assert.ok(active);

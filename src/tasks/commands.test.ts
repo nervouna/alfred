@@ -40,7 +40,7 @@ test("create makes a manual task with the store's defaults and answers it", asyn
 
   assert.ok(reply.ok);
   assert.equal(reply.task.origin, "manual");
-  assert.equal(reply.task.model, "sonnet");
+  assert.equal(reply.task.model, "haiku");
   assert.equal(reply.task.budgetUsd, 2);
   assert.equal(reply.task.nextRunAt, "2026-10-27T01:30:00.000Z");
   assert.deepEqual(store.list(), [reply.task]);
