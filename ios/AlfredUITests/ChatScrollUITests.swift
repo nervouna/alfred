@@ -83,7 +83,7 @@ final class ChatScrollUITests: XCTestCase {
         app.buttons["发送"].tap()
 
         let known = seen.messageIds.flatMap { ["message.in." + $0, "message.out." + $0] }
-        let reply = app.staticTexts.matching(NSPredicate(format: "identifier BEGINSWITH 'message.out.' AND NOT (identifier IN %@)", known)).firstMatch
+        let reply = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'message.out.' AND NOT (identifier IN %@)", known)).firstMatch
         XCTAssertTrue(reply.waitForExistence(timeout: patience), "no reply to the message sent\n\(app.debugDescription)")
         XCTAssertTrue(
             wait(timeout: patience) { reply.isHittable && reply.frame.maxY <= composer.frame.minY },
