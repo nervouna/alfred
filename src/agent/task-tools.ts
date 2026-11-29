@@ -22,8 +22,8 @@ import { anySignal, callSignal, fail, ok } from "./tools.ts";
 export const TASK_TOOL_NAMES = ["mcp__alfred__task_list", "mcp__alfred__task_create", "mcp__alfred__task_update"];
 
 /** The two answers of a confirmation; only the first changes anything. */
-const CONFIRM = "确认";
-const DECLINE = "不要";
+export const CONFIRM = "确认";
+export const DECLINE = "不要";
 /** How much of the old brief a change's confirmation shows: the new brief is shown in full. */
 const BRIEF_CHARS = 300;
 /** How much of a brief a listing shows: its first line, cut here. */
@@ -65,19 +65,19 @@ function nextRun(task: Task): string {
 }
 
 /** A sum in dollars with at least cents: $0.50, $2.00, $0.125. */
-function money(usd: number): string {
+export function money(usd: number): string {
   const decimals = String(usd).split(".")[1]?.length ?? 0;
   return `$${usd.toFixed(Math.min(Math.max(2, decimals), 6))}`;
 }
 
 /** The old brief of a change as the owner sees it: cut to BRIEF_CHARS characters, with how long it is when it was cut. */
-function cut(brief: string): string {
+export function cut(brief: string): string {
   const chars = Array.from(brief.trim());
   return chars.length > BRIEF_CHARS ? `${chars.slice(0, BRIEF_CHARS).join("")}…（共 ${chars.length} 字）` : chars.join("");
 }
 
 /** The confirmation: one single-select question with the two answers and the text that says what will happen. */
-function confirmation(header: "新任务" | "改任务", lines: string[]): Question {
+export function confirmation(header: "新任务" | "改任务" | "新 bot" | "改 bot", lines: string[]): Question {
   return {
     header,
     question: lines.join("\n"),
@@ -124,6 +124,19 @@ function needsTap(changes: TaskChanges): boolean {
   );
 }
 
+/**
+ * Asks the owner to confirm. Undefined when they did; otherwise what the agent is told, and nothing was changed.
+ * `signal` is the run's: a stop or the run's end cancels the question.
+ */
+export async function askToConfirm(ask: AskOwner, signal: AbortSignal | undefined, question: Question, extra: unknown, unchanged: string) {
+  const outcome = await ask([question], anySignal(signal, callSignal(extra)) ?? new AbortController().signal);
+  if ("cancelled" in outcome) return fail(`The question was cancelled (the run was stopped or ended), so ${unchanged}.`);
+  const answer = outcome.answers[question.question];
+  if (answer === CONFIRM) return undefined;
+  if (answer === DECLINE) return ok(`The owner declined (${DECLINE}), so ${unchanged}.`);
+  return ok(`The owner did not tap ${CONFIRM}, so ${unchanged}. They wrote this instead: ${JSON.stringify(answer ?? "")}`);
+}
+
 // The fields are the contract's (src/api/schema.ts), so a tool refuses what a task.create or task.update would.
 const createFields = TaskCreateSchema.shape;
 const { type: _type, ...updateFields } = TaskUpdateSchema.shape;
@@ -135,15 +148,7 @@ const { type: _type, ...updateFields } = TaskUpdateSchema.shape;
 export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: AbortSignal) {
   const scheduleHelp = `{kind: "daily", time: "HH:MM"}, {kind: "weekly", days: [1 to 7, Monday is 1, ascending], time: "HH:MM"}, {kind: "interval", hours: 1 to 168} or {kind: "once", at: an ISO time in UTC ending in Z}. A time of day is in the owner's time zone, ${ownerZone()}.`;
 
-  /** Asks the owner to confirm. Undefined when they did; otherwise what the agent is told, and nothing was changed. */
-  async function tapped(question: Question, extra: unknown, unchanged: string) {
-    const outcome = await ask([question], anySignal(signal, callSignal(extra)) ?? new AbortController().signal);
-    if ("cancelled" in outcome) return fail(`The question was cancelled (the run was stopped or ended), so ${unchanged}.`);
-    const answer = outcome.answers[question.question];
-    if (answer === CONFIRM) return undefined;
-    if (answer === DECLINE) return ok(`The owner declined (${DECLINE}), so ${unchanged}.`);
-    return ok(`The owner did not tap ${CONFIRM}, so ${unchanged}. They wrote this instead: ${JSON.stringify(answer ?? "")}`);
-  }
+  const tapped = (question: Question, extra: unknown, unchanged: string) => askToConfirm(ask, signal, question, extra, unchanged);
 
   const taskList = tool(
     "task_list",

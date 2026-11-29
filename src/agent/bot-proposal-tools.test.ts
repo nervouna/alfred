@@ -1,0 +1,300 @@
+// The agent's bot tools on a temp bot store and a fake owner: no model is called. A question the tools ask is answered
+// by a script, and a tool is called the way the SDK calls it, with its input and an `extra` argument.
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
+
+import { z } from "zod";
+
+import type { Question } from "../api/schema.ts";
+import type { QuestionOutcome } from "./questions.ts";
+
+// store.ts reads these at import time, so set them before loading the modules under test.
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "alfred-bot-proposals-")));
+Object.assign(process.env, {
+  ALFRED_WORKSPACE: path.join(tmp, "workspace"),
+  ALFRED_STATE_DIR: path.join(tmp, "state"),
+  ALFRED_ANTHROPIC_API_KEY: "sk-test",
+});
+after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+const { BOT_PROPOSAL_TOOL_NAMES, botProposalToolDefinitions } = await import("./bot-proposal-tools.ts");
+const { checkSubagentTool } = await import("./subagents.ts");
+const { botToolOffer } = await import("./bot-tools.ts");
+const { systemPrompt } = await import("./config.ts");
+const { agentOptions, prepareWorkspace } = await import("./handler.ts");
+const { appOutbound } = await import("../channels.ts");
+const { EventLog } = await import("../events.ts");
+const { BotStore } = await import("../bots/store.ts");
+
+let clock = new Date("2026-11-29T01:00:00Z");
+let stacks = 0;
+
+interface Result {
+  content: { type: string; text: string }[];
+  isError?: boolean;
+}
+
+/** What the fake owner does with the next question: taps an option, writes text, or the question is cancelled. */
+type Answer = { tap: string } | { write: string } | "cancel";
+
+/** A temp store, a log, and the bot tools with an owner who answers the questions in `answers`, in order. */
+function setup(answers: Answer[] = [], whileAsking?: (store: InstanceType<typeof BotStore>) => void) {
+  clock = new Date("2026-11-29T01:00:00Z");
+  const dir = path.join(tmp, `stack-${stacks++}`);
+  const events = new EventLog(path.join(dir, "events.jsonl"));
+  const store = new BotStore({ file: path.join(dir, "bots.json"), events, now: () => clock });
+  const asked: Question[] = [];
+  const script = [...answers];
+  const tools = botProposalToolDefinitions(store, async (questions): Promise<QuestionOutcome> => {
+    assert.equal(questions.length, 1, "one question at a time");
+    const question = questions[0];
+    assert.ok(question);
+    asked.push(question);
+    const answer = script.shift();
+    assert.ok(answer, `an unexpected question: ${question.question}`);
+    whileAsking?.(store);
+    if (answer === "cancel") return { cancelled: true };
+    return { answers: { [question.question]: "tap" in answer ? answer.tap : answer.write } };
+  });
+  const call = async (name: string, input: Record<string, unknown>, extra: unknown = {}) => {
+    const def = tools.find((t) => t.name === name);
+    assert.ok(def, name);
+    const parsed = z.object(def.inputSchema).parse(input);
+    return (await def.handler(parsed as never, extra)) as Result;
+  };
+  const updates = () => events.readSince(0).flatMap((e) => (e.type === "bot.updated" ? [e.data] : []));
+  return { store, tools, asked, call, updates };
+}
+
+const textOf = (result: Result) => result.content.map((c) => c.text).join("\n");
+
+const reader = {
+  id: "reader",
+  name: "读书助手",
+  description: "Summarizes the books the owner is reading",
+  instructions: "Line one of the instructions.\nLine two: keep every summary under 300 words.",
+  model: "haiku",
+  runBudgetUsd: 0.3,
+  tools: ["WebSearch", "WebFetch"],
+} as const;
+
+test("the name list says which tools there are, as the agent's server names them", () => {
+  const s = setup();
+  assert.deepEqual(BOT_PROPOSAL_TOOL_NAMES, ["mcp__alfred__bot_list", "mcp__alfred__bot_propose"]);
+  assert.deepEqual(
+    s.tools.map((t) => `mcp__alfred__${t.name}`),
+    BOT_PROPOSAL_TOOL_NAMES,
+  );
+});
+
+test("bot_propose creates a bot on 确认: one card, the bot written, one bot.updated", async () => {
+  const s = setup([{ tap: "确认" }]);
+  const result = await s.call("bot_propose", reader);
+  assert.ok(!result.isError, textOf(result));
+  assert.equal(s.asked.length, 1);
+  const [question] = s.asked;
+  assert.equal(question?.header, "新 bot");
+  assert.equal(question?.multiSelect, false);
+  assert.deepEqual(question?.options.map((o) => o.label), ["确认", "不要"]);
+  assert.deepEqual(s.store.get("reader")?.tools, ["WebSearch", "WebFetch"]);
+  assert.equal(s.store.get("reader")?.name, "读书助手");
+  assert.equal(s.updates().length, 1);
+  assert.equal(s.updates()[0]?.id, "reader");
+  assert.match(textOf(result), /Created bot reader/);
+});
+
+test("the card of a create holds every field, the instructions in full, and every tool", async () => {
+  const long = `${"很长的指令。".repeat(120)}\n最后一行。`;
+  const s = setup([{ tap: "不要" }]);
+  await s.call("bot_propose", { ...reader, instructions: long, tools: ["WebSearch", "Agent", "mcp__alfred__generate_image"] });
+  const text = s.asked[0]?.question ?? "";
+  for (const part of ["reader", "读书助手", reader.description, "haiku", "$0.30", "WebSearch", "Agent", "mcp__alfred__generate_image", long]) {
+    assert.ok(text.includes(part), part);
+  }
+  const none = setup([{ tap: "不要" }]);
+  await none.call("bot_propose", { ...reader, tools: [] });
+  assert.match(none.asked[0]?.question ?? "", /无额外工具/);
+});
+
+test("不要, a typed answer and a cancelled question create nothing, and the agent is told", async () => {
+  const s = setup([{ tap: "不要" }, { write: "改成 sonnet 吧" }, "cancel"]);
+  const declined = await s.call("bot_propose", reader);
+  assert.ok(!declined.isError);
+  assert.match(textOf(declined), /declined/);
+  const typed = await s.call("bot_propose", reader);
+  assert.match(textOf(typed), /did not tap/);
+  assert.ok(textOf(typed).includes(JSON.stringify("改成 sonnet 吧")));
+  const cancelled = await s.call("bot_propose", reader);
+  assert.ok(cancelled.isError);
+  assert.match(textOf(cancelled), /cancelled/);
+  assert.equal(s.store.list().length, 0);
+  assert.equal(s.updates().length, 0);
+});
+
+test("a change shows only the changed fields as old → new, and applies on 确认", async () => {
+  const s = setup([{ tap: "确认" }]);
+  s.store.create({ ...reader, tools: [...reader.tools] });
+  const before = s.updates().length;
+  clock = new Date("2026-11-29T02:00:00Z");
+  const result = await s.call("bot_propose", { id: "reader", description: "Reads and summarizes", model: "sonnet", tools: ["WebSearch"], name: reader.name });
+  assert.ok(!result.isError, textOf(result));
+  const [question] = s.asked;
+  assert.equal(question?.header, "改 bot");
+  const lines = (question?.question ?? "").split("\n");
+  assert.ok(lines.includes(`描述：${reader.description} → Reads and summarizes`), lines.join("|"));
+  assert.ok(lines.includes("模型：haiku → sonnet"));
+  assert.ok(lines.includes("工具：WebSearch、WebFetch → WebSearch"));
+  assert.ok(!lines.some((l) => l.startsWith("名称")), "an unchanged field is not listed");
+  assert.ok(!lines.some((l) => l.startsWith("指令")));
+  assert.equal(s.store.get("reader")?.model, "sonnet");
+  assert.equal(s.store.get("reader")?.instructions, reader.instructions);
+  assert.equal(s.updates().length, before + 1);
+});
+
+test("a change of the instructions cuts the old text and shows the new one in full", async () => {
+  const oldText = "旧".repeat(400);
+  const newText = "新".repeat(500);
+  const s = setup([{ tap: "不要" }]);
+  s.store.create({ ...reader, instructions: oldText, tools: [] });
+  await s.call("bot_propose", { id: "reader", instructions: newText });
+  const text = s.asked[0]?.question ?? "";
+  assert.ok(text.includes(newText));
+  assert.ok(!text.includes(oldText));
+  assert.match(text, /共 400 字/);
+});
+
+test("不要 on a change leaves the bot as it was", async () => {
+  const s = setup([{ tap: "不要" }]);
+  s.store.create({ ...reader, tools: [] });
+  const before = s.updates().length;
+  await s.call("bot_propose", { id: "reader", model: "opus" });
+  assert.equal(s.store.get("reader")?.model, "haiku");
+  assert.equal(s.updates().length, before);
+});
+
+test("a change whose fields all equal the bot's asks nothing and says nothing changed", async () => {
+  const s = setup();
+  s.store.create({ ...reader, tools: [...reader.tools] });
+  const result = await s.call("bot_propose", { id: "reader", name: reader.name, tools: [...reader.tools], runBudgetUsd: 0.3 });
+  assert.ok(!result.isError);
+  assert.match(textOf(result), /nothing changed/);
+  assert.equal(s.asked.length, 0);
+  const empty = await s.call("bot_propose", { id: "reader" });
+  assert.ok(empty.isError);
+  assert.equal(s.asked.length, 0);
+});
+
+test("what the schema or the tool vocabulary refuses is answered with a failure and no card", async () => {
+  const s = setup();
+  s.store.create({ ...reader, tools: [] });
+  const refused: [string, Record<string, unknown>, RegExp][] = [
+    ["a bad id", { ...reader, id: "Bad_Id" }, /id/],
+    ["the default bot's id", { ...reader, id: "alfred" }, /alfred/],
+    ["a create missing a field", { id: "other", name: "x", description: "y", model: "haiku", runBudgetUsd: 0.3, tools: [] }, /instructions/],
+    ["a model the schema refuses", { ...reader, id: "other", model: "gpt" }, /model/],
+    ["a budget the schema refuses", { ...reader, id: "other", runBudgetUsd: 0 }, /runBudgetUsd/],
+    ["a change the schema refuses", { id: "reader", description: "" }, /description/],
+    ["a tool nothing offers", { ...reader, id: "other", tools: ["WebSearch", "Bash"] }, /Bash/],
+    ["a change that names a tool nothing offers", { id: "reader", tools: ["mcp__alfred__bot_propose"] }, /mcp__alfred__bot_propose/],
+  ];
+  for (const [what, input, pattern] of refused) {
+    const result = await s.call("bot_propose", input);
+    assert.ok(result.isError, what);
+    assert.match(textOf(result), pattern, what);
+  }
+  assert.equal(s.asked.length, 0);
+  assert.equal(s.store.list().length, 1);
+});
+
+test("an id taken while the card was open, and a bot changed while it was open, write nothing", async () => {
+  const taken = setup([{ tap: "确认" }], (store) => {
+    if (!store.get("reader")) store.create({ ...reader, name: "别人的", tools: [] });
+  });
+  const created = await taken.call("bot_propose", reader);
+  assert.ok(created.isError);
+  assert.match(textOf(created), /appeared/);
+  assert.equal(taken.store.get("reader")?.name, "别人的");
+  assert.equal(taken.updates().length, 1);
+
+  let touched = false;
+  const moved = setup([{ tap: "确认" }], (store) => {
+    if (touched) return;
+    touched = true;
+    clock = new Date("2026-11-29T03:00:00Z");
+    store.update("reader", { description: "Changed meanwhile" });
+  });
+  moved.store.create({ ...reader, tools: [] });
+  const before = moved.updates().length;
+  const changed = await moved.call("bot_propose", { id: "reader", model: "opus" });
+  assert.ok(changed.isError);
+  assert.match(textOf(changed), /changed while/);
+  assert.equal(moved.store.get("reader")?.model, "haiku");
+  assert.equal(moved.updates().length, before + 1, "only the other change was written");
+});
+
+test("bot_list lists every bot with its fields and the first line of its instructions, and writes nothing", async () => {
+  const s = setup();
+  assert.match(textOf(await s.call("bot_list", {})), /No bots/);
+  s.store.create({ ...reader, tools: [...reader.tools] });
+  s.store.create({ ...reader, id: "second", name: "第二个", tools: [] });
+  const before = s.updates().length;
+  const text = textOf(await s.call("bot_list", {}));
+  assert.match(text, /2 bots/);
+  for (const part of ["reader", "读书助手", "haiku", "$0.30", "WebSearch, WebFetch", reader.description, "Line one of the instructions."]) assert.ok(text.includes(part), part);
+  assert.ok(!text.includes("Line two"));
+  assert.equal(s.updates().length, before);
+  assert.equal(s.asked.length, 0);
+});
+
+test("checkSubagentTool denies both tools, with a reason", () => {
+  for (const name of BOT_PROPOSAL_TOOL_NAMES) assert.match(checkSubagentTool(name) ?? "", /only Alfred proposes bots, with the owner's tap/, name);
+});
+
+test("a bot's tools cannot name the bot tools: botToolOffer ignores them", () => {
+  const offer = botToolOffer({ tools: [...BOT_PROPOSAL_TOOL_NAMES, "WebSearch"] }, []);
+  assert.deepEqual(offer.ignored, BOT_PROPOSAL_TOOL_NAMES);
+  assert.ok(!offer.alfred.some((n) => BOT_PROPOSAL_TOOL_NAMES.includes(n)));
+});
+
+function alfredTools(options: ReturnType<typeof agentOptions>): string[] {
+  const server = options.mcpServers?.alfred as unknown as { instance: { _registeredTools: Record<string, unknown> } };
+  return Object.keys(server.instance._registeredTools);
+}
+
+test("the bot tools are offered to Alfred's attended main chat with a bot store, and to no other run; the # Bots section goes with them", () => {
+  prepareWorkspace();
+  const bots = setup().store;
+  const ask = async () => ({ cancelled: true as const });
+  const names = BOT_PROPOSAL_TOOL_NAMES.map((n) => n.replace("mcp__alfred__", ""));
+  const botRecord = bots.create({ ...reader, tools: [] });
+
+  const chat = agentOptions({ out: appOutbound(), model: "sonnet", ask, bots });
+  for (const name of names) assert.ok(alfredTools(chat).includes(name), name);
+  for (const name of BOT_PROPOSAL_TOOL_NAMES) assert.ok(chat.allowedTools?.includes(name), name);
+  assert.match(String(chat.systemPrompt), /^# Bots$/m);
+
+  const others = {
+    "a run of a task": agentOptions({ out: appOutbound(), model: "sonnet", ask, bots, task: { budgetUsd: 1 } }),
+    "a revision run": agentOptions({ out: appOutbound(), model: "sonnet", ask, bots, revision: { budgetUsd: 1 } }),
+    "a bot's chat": agentOptions({ out: appOutbound(), model: "sonnet", ask, bots, bot: botRecord }),
+    "a handler without a bot store": agentOptions({ out: appOutbound(), model: "sonnet", ask }),
+    "a run that cannot ask": agentOptions({ out: appOutbound(), model: "sonnet", bots }),
+  };
+  for (const [what, options] of Object.entries(others)) {
+    for (const name of names) assert.ok(!alfredTools(options).includes(name), `${what}: ${name}`);
+    assert.ok(!options.allowedTools?.some((n) => n.includes("bot_")), what);
+    assert.doesNotMatch(String(options.systemPrompt), /^# Bots$/m, what);
+  }
+});
+
+test("the prompt without the bot tools is unchanged, and the section names the vocabulary", () => {
+  const now = new Date("2026-11-29T01:00:00Z");
+  assert.equal(systemPrompt(now, { botProposals: false }), systemPrompt(now));
+  const withTools = systemPrompt(now, { botProposals: true });
+  assert.match(withTools, /^# Bots$/m);
+  for (const part of ["WebSearch", "WebFetch", "Agent", "mcp__alfred__generate_image"]) assert.ok(withTools.includes(part), part);
+});
