@@ -17,6 +17,7 @@ import { PDF_SOURCE_EXTS, isRendererMissing, renderPdf } from "../pdf.ts";
 import { readRunLog } from "../runs.ts";
 import type { RunRecorder } from "../runs.ts";
 import { SPEND_GROUPS, formatSpendReport, querySpend, readExternalSpend, spendPeriod } from "../spend.ts";
+import { MAX_QUIET_NOTE_CHARS } from "../api/schema.ts";
 import { WORKSPACE_DIR } from "../store.ts";
 import { resolveInside } from "./guard.ts";
 import { ASPECT_RATIOS, MAX_IMAGES_PER_CALL, MAX_IMAGES_PER_TASK, createImageGenerator } from "./image.ts";
@@ -28,6 +29,8 @@ export const ALFRED_TOOL_NAMES = ["mcp__alfred__deliver", "mcp__alfred__move_fil
 export const MEDIA_TOOL_NAMES = ["mcp__alfred__save_media"];
 /** The tool only a chat run has: read-only, and denied to subagents (subagents.ts). */
 export const SPEND_TOOL_NAMES = ["mcp__alfred__spend_query"];
+/** The tool only the main agent of a task run has (subagents.ts denies it to subagents). */
+export const QUIET_TOOL_NAMES = ["mcp__alfred__end_quietly"];
 /** The tools only a revision run has, beside ALFRED_TOOL_NAMES. */
 export const REVISION_TOOL_NAMES = ["mcp__alfred__reply_annotation"];
 
@@ -81,6 +84,7 @@ export function alfredToolDefinitions(
   revision = false,
   chat = false,
   media: MediaToolOptions = {},
+  quiet = false,
 ) {
   const deliver = tool(
     "deliver",
@@ -116,6 +120,9 @@ export function alfredToolDefinitions(
       }
       if (!stat.isFile()) return fail(`${p} is not a file.`);
       if (stat.size > DELIVER_MAX_BYTES) return fail(`${p} is ${humanSize(stat.size)}, over the ${humanSize(DELIVER_MAX_BYTES)} limit.`);
+      // Quiet and delivery exclude each other: the run's recorder holds which came first (see RunRecorder.endQuietly).
+      const refusal = run?.beginDelivery();
+      if (refusal !== undefined) return fail(refusal);
       // The file becomes a document, or a new version of one. If that fails the file is still sent, without a document.
       let document: DeliveredDocument | undefined;
       if (documents) {
@@ -125,14 +132,18 @@ export function alfredToolDefinitions(
           log.warn(`registering ${relPath(real)} as a document failed, delivering it without one: ${describeError(err)}`);
         }
       }
+      let sent = false;
       try {
         const kind = await out.file(real, caption, document);
+        sent = true;
         log.info(`agent delivered ${relPath(real)} as ${kind}${document ? ` (document ${document.documentId}, version ${document.version.slice(0, 8)})` : ""}`);
         return ok(`Delivered ${path.basename(real)} (${humanSize(stat.size)}) to the user as ${kind}.`);
       } catch (err) {
         const error = describeError(err);
         log.warn(`sending ${relPath(real)} failed: ${error}`);
         return fail(`Sending failed: ${error}. The file stays in the workspace. Do not retry; say in your reply that it did not arrive and where it is.`);
+      } finally {
+        run?.deliveryEnded(sent);
       }
     },
   );
@@ -247,11 +258,31 @@ export function alfredToolDefinitions(
   );
 
   const tools: SdkMcpToolDefinition<any>[] = [deliver, moveFile, renderPdfTool];
+  if (quiet && run) tools.push(endQuietlyTool(run, signal));
   if (media.generateImage !== false) tools.push(generateImage);
   if (media.mediaOrigins?.length) tools.push(saveMediaTool);
   if (revision && documents && run) tools.push(replyAnnotationTool(documents, run, signal));
   if (chat) tools.push(spendQueryTool());
   return tools;
+}
+
+/** end_quietly: the task run has nothing worth the owner's attention. The state is the run's recorder's, which deliver reads too. */
+function endQuietlyTool(run: RunRecorder, signal?: AbortSignal) {
+  return tool(
+    "end_quietly",
+    `End this scheduled run quietly: use it instead of delivering when nothing is new or worth the owner's attention. Nothing is sent and the owner is not notified; the run is recorded with your note. Only for a run whose brief does not ask for a report every time. After it, deliver nothing and end with a short summary. It is refused once you have delivered a file, and deliver is refused after it. Calling it again replaces the note.`,
+    { note: z.string().describe(`Why nothing is reported, in one short line (1 to ${MAX_QUIET_NOTE_CHARS} characters), for example "价格未变"`) },
+    async ({ note }, extra) => {
+      if (anySignal(signal, callSignal(extra))?.aborted) return fail("The task was stopped.");
+      const text = note.trim();
+      const length = [...text].length;
+      if (length < 1 || length > MAX_QUIET_NOTE_CHARS) return fail(`The note must be 1 to ${MAX_QUIET_NOTE_CHARS} characters; it was ${length}. Give the reason in one short line.`);
+      const refused = run.endQuietly(text);
+      if (refused !== undefined) return fail(refused);
+      log.info(`run ${run.id} will end quietly: ${text}`);
+      return ok("Noted: this run ends quietly unless it fails, and nothing will be sent. Deliver nothing more and end with a short summary.");
+    },
+  );
 }
 
 /** spend_query: what Alfred spent, from its own records; read-only, and the two kinds of spend are never added together. */
@@ -312,7 +343,7 @@ function replyAnnotationTool({ store }: Documents, run: RunRecorder, signal?: Ab
  * Alfred's tools as the in-process MCP server the agent's query gets (see alfredToolDefinitions). `asking` are tools
  * that wait for the owner's answer to a question (the task tools): the server waits for them as long as a question
  * does, not for the SDK's default of about a day. `revision` is set for a revision run, and `chat` for a chat run, which also gets
- * spend_query (see alfredToolDefinitions).
+ * spend_query, and `quiet` for a task run, which also gets end_quietly (see alfredToolDefinitions).
  */
 export function createAlfredTools(
   out: Outbound,
@@ -323,11 +354,12 @@ export function createAlfredTools(
   revision = false,
   chat = false,
   media: MediaToolOptions = {},
+  quiet = false,
 ) {
   return createSdkMcpServer({
     name: "alfred",
     version: "0.1.0",
-    tools: [...alfredToolDefinitions(out, signal, run, documents, revision, chat, media), ...asking],
+    tools: [...alfredToolDefinitions(out, signal, run, documents, revision, chat, media, quiet), ...asking],
     alwaysLoad: true,
     ...(asking.length ? { timeout: QUESTION_HOOK_TIMEOUT_SECONDS * 1000 } : {}),
   });

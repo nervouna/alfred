@@ -136,7 +136,7 @@ import { SubagentTracker, agentFailureHook, subagentGuard, subagentRulesHook, un
 import type { AgentAdmission, LiveSubagent } from "./subagents.ts";
 import { TASK_TOOL_NAMES, taskToolDefinitions } from "./task-tools.ts";
 import { BOT_PROPOSAL_TOOL_NAMES, botProposalToolDefinitions } from "./bot-proposal-tools.ts";
-import { ALFRED_TOOL_NAMES, MEDIA_TOOL_NAMES, REVISION_TOOL_NAMES, SPEND_TOOL_NAMES, createAlfredTools } from "./tools.ts";
+import { ALFRED_TOOL_NAMES, MEDIA_TOOL_NAMES, QUIET_TOOL_NAMES, REVISION_TOOL_NAMES, SPEND_TOOL_NAMES, createAlfredTools } from "./tools.ts";
 
 const PRUNE_INTERVAL_MS = 24 * 3_600_000;
 /** On shutdown, how long running tasks get to stop and write their records. */
@@ -557,7 +557,7 @@ export function taskPrompt(task: Pick<Task, "id" | "title" | "brief">, scheduled
   const due = `${scheduledAt.toLocaleDateString("en-US", { weekday: "long" })} ${localStamp(scheduledAt)} (${zone})`;
   return [
     `[Alfred] This is a scheduled run of the task ${JSON.stringify(task.title)} (task id ${task.id}), due ${due}. The owner is not watching: ask no questions, make reasonable assumptions and state them in your report. You may read memory/, skills/ and the ALFRED.md rules files but not change them${home ? ` (you write only ${home}/ and .trash/)` : ""}, and background subagents are not available.`,
-    `Write the report under ${home ? `${home}/` : ""}reports/tasks/${task.id}/ (one file per run, named by its date), deliver it to the owner with the deliver tool, and end with a short summary as your final reply. ${previous ? `The previous report is ${previous}.` : "There is no previous report."}`,
+    `Write the report under ${home ? `${home}/` : ""}reports/tasks/${task.id}/ (one file per run, named by its date), deliver it to the owner with the deliver tool, and end with a short summary as your final reply. When nothing is new or worth the owner's attention you may instead call end_quietly with a short note and deliver nothing, but a report the brief asks for is always delivered. ${previous ? `The previous report is ${previous}.` : "There is no previous report."}`,
     `Task brief:\n${task.brief}`,
   ].join("\n\n");
 }
@@ -675,6 +675,8 @@ export function agentOptions(params: {
   const postToolUseFailure = [disclosure, ...(admission ? [agentFailureHook(admission)] : []), spend.postToolUseFailure];
   // spend_query is the chat's: it needs the owner to ask (like the task tools), and no unattended run has one.
   const spendQuery = Boolean(params.ask) && !unattended && !bot;
+  // end_quietly is the main agent of a task run's: not a chat's, a revision's or an ideas run's, and a subagent's call is denied (subagents.ts).
+  const quiet = Boolean(params.task && !params.revision && params.run);
   return {
     // A bot's chat has the bot's model; its task or revision run has the task's or the revision's, which `params.model` already is.
     model: MODELS[unattended ? params.model : (bot?.model ?? params.model)],
@@ -693,7 +695,7 @@ export function agentOptions(params: {
       ...(bot ? { bot: { id: bot.id, name: bot.name, description: bot.description, instructions: bot.instructions }, botRules: rules.loadHome(botHome(bot.id)), unattended: Boolean(unattended) } : {}),
     }),
     tools,
-    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...offer.allowedTools],
+    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...(quiet ? QUIET_TOOL_NAMES : []), ...offer.allowedTools],
     plugins: skillPlugins(),
     skills: "all",
     agents: subagents ? subagentDefinitions({ external: subagentExternalTools(external, Boolean(unattended)), generateImage, unattended: Boolean(unattended) }) : undefined,
@@ -702,7 +704,7 @@ export function agentOptions(params: {
     disallowedTools: ["Agent(fork)"],
     // Not a way to grant anything: the CLI enables AskUserQuestion only when a canUseTool is set (see questions.ts).
     canUseTool: params.ask ? denyPermissionPrompts : undefined,
-    mcpServers: { alfred: createAlfredTools(params.out, params.abortController?.signal, params.run, [...(taskTools ?? []), ...(botTools ?? [])], params.documents, replying, spendQuery, { mediaOrigins: media.main ? media.origins : [], generateImage }), ...offer.mcpServers },
+    mcpServers: { alfred: createAlfredTools(params.out, params.abortController?.signal, params.run, [...(taskTools ?? []), ...(botTools ?? [])], params.documents, replying, spendQuery, { mediaOrigins: media.main ? media.origins : [], generateImage }, quiet), ...offer.mcpServers },
     // A server's headers travel in the initialize request, never on the command line.
     mcpServersDelivery: "initialize",
     hooks: {
@@ -1706,15 +1708,21 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       label: `task=${task.id}`,
       budgetUsd: task.budgetUsd,
       lostReason: "Alfred 重启，任务中断",
-      onReply: (reply) => sendReply(run, reply, runFooter(recorder)),
+      // A run that called end_quietly says nothing when it ends done; a failure (below) is never quiet.
+      onReply: async (reply) => {
+        if (recorder.quietNote === undefined) await sendReply(run, reply, runFooter(recorder));
+      },
       onFailure: (failure) =>
         run.out.text(`任务「${task.title}」运行失败：${failure}`).catch((err) => log.error(`failure message failed run=${recorder.id}: ${describeError(err)}`)),
     });
     recorder.finish(status, failure);
+    // Quiet is the run's own record: done, and it called end_quietly (finish keeps the note only for a done run).
+    const quietNote = recorder.record.quietNote;
+    if (quietNote !== undefined) log.info(`task run done quiet run=${recorder.id} task=${task.id}: ${quietNote}`);
     try {
       if (run.shutdown) store.update(owner, { lostRuns: [...(store.get(owner).lostRuns ?? []), { id: recorder.id, title: recorder.record.title }] });
       // The chat of the task's bot (Alfred's, for Alfred's tasks) hears of what was delivered on the owner's next message to it.
-      if (reply !== undefined) {
+      if (reply !== undefined && quietNote === undefined) {
         const delivery: TaskDelivery = {
           taskId: task.id,
           title: task.title,

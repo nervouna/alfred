@@ -84,7 +84,7 @@ export const MAX_BOT_TOOL_NAME_CHARS = 128;
 const MAX_ANNOTATION_REPLY_CHARS = 4000;
 const MAX_TEXT_CHARS = 20_000;
 /** The most characters a quiet run's note holds. */
-const MAX_QUIET_NOTE_CHARS = 200;
+export const MAX_QUIET_NOTE_CHARS = 200;
 const MAX_ANSWER_CHARS = 2000;
 
 const IsoTimestampSchema = z.iso.datetime();

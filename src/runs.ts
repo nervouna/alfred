@@ -322,6 +322,11 @@ export class RunRecorder {
   private timer?: NodeJS.Timeout;
   private lastWrite = 0;
   private finished = false;
+  /** The note of end_quietly, kept until the run ends: it reaches the record only if the run ends done. Not part of the run's record. */
+  private quiet?: string;
+  /** Files the run has delivered, and deliveries under way: while either is not zero, end_quietly is refused. Not part of the run's record. */
+  private delivered = 0;
+  private delivering = 0;
   /** Paths the run moved files away from. They leave `files`, but the run's commit must still record the removal. Not part of the run's record. */
   private readonly movedAway = new Set<string>();
 
@@ -385,6 +390,37 @@ export class RunRecorder {
     return [...this.movedAway];
   }
 
+  /** The note the run ended quietly with so far (end_quietly), or undefined when it has not chosen to. */
+  get quietNote(): string | undefined {
+    return this.quiet;
+  }
+
+  /**
+   * deliver is about to send a file: undefined when it may, else why not (the run chose to end quietly). Pair it with
+   * `deliveryEnded`. Quiet and delivery exclude each other, whichever comes first.
+   */
+  beginDelivery(): string | undefined {
+    if (this.quiet !== undefined) return "This run chose to end quietly (end_quietly), so it delivers nothing. Do not deliver files; end with a short summary.";
+    this.delivering++;
+    return undefined;
+  }
+
+  /** The delivery `beginDelivery` allowed is over; `sent` says whether the file went out. */
+  deliveryEnded(sent: boolean): void {
+    this.delivering--;
+    if (sent) this.delivered++;
+  }
+
+  /**
+   * end_quietly: the run has nothing to tell the owner. Undefined when taken (a second call replaces the note), else
+   * why not (the run already delivered). The note reaches the record only if the run ends done (`finish`).
+   */
+  endQuietly(note: string): string | undefined {
+    if (this.delivered > 0 || this.delivering > 0) return "This run already delivered, so it cannot end quietly. End with your short summary.";
+    this.quiet = note;
+    return undefined;
+  }
+
   /** A tool call of the run. Besides the timeline, it is published as a live run.step event (never stored in the log). */
   step(tool: string, detail: string, agent?: string): void {
     const step: RunStep = { at: new Date().toISOString(), tool: toolName(tool), detail, ...(agent ? { agent } : {}) };
@@ -438,6 +474,8 @@ export class RunRecorder {
     this.file.status = status;
     this.file.endedAt = new Date().toISOString();
     if (error) this.file.error = error;
+    // Only a run that ends done is quiet: a failed, stopped or lost run is not, whatever it called.
+    if (status === "done" && this.quiet !== undefined) this.file.quietNote = this.quiet;
     this.memory.ended(this.id);
     this.write();
     appendRunLog(toRecord(this.file));
