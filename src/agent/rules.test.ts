@@ -25,7 +25,7 @@ import {
   saveRules,
   seedRules,
   snapshotRules,
-  touchedPaths,
+  touchedPaths as touchedPathsIn,
   watchRules,
 } from "./rules.ts";
 
@@ -42,6 +42,11 @@ function workspace(files: Record<string, string>): string {
     fs.writeFileSync(path.join(root, rel), content);
   }
   return root;
+}
+
+/** touchedPaths in the shared test directory, unless a workspace is given. */
+function touchedPaths(toolName: string, input: Record<string, unknown>, response?: unknown, root = tmp): string[] {
+  return touchedPathsIn(toolName, input, response, root);
 }
 
 function rels(files: { rel: string }[]): string[] {
@@ -229,11 +234,35 @@ test("save_media with an output discloses the rules of that path, and a failed c
 });
 
 test("generate_image discloses the rules of the files its response names", () => {
-  assert.deepEqual(touchedPaths("mcp__alfred__generate_image", { prompt: "p" }, "Generated images/2026-11-28/cat.jpg."), ["images/2026-11-28/cat.jpg"]);
+  const root = workspace({ "images/2026-11-28/cat.jpg": "x", "images/2026-11-28/cat_001.jpg": "x", "images/2026-11-28/cat_002.jpg": "x" });
+  assert.deepEqual(touchedPaths("mcp__alfred__generate_image", { prompt: "p" }, "Generated images/2026-11-28/cat.jpg.", root), ["images/2026-11-28/cat.jpg"]);
   assert.deepEqual(
-    touchedPaths("mcp__alfred__generate_image", { prompt: "p", n: 3 }, "Generated images/2026-11-28/cat_001.jpg, images/2026-11-28/cat_002.jpg. 1 of 3 images failed."),
+    touchedPaths("mcp__alfred__generate_image", { prompt: "p", n: 3 }, "Generated images/2026-11-28/cat_001.jpg, images/2026-11-28/cat_002.jpg. 1 of 3 images failed.", root),
     ["images/2026-11-28/cat_001.jpg", "images/2026-11-28/cat_002.jpg"],
   );
+});
+
+test("generate_image drops the fragments of its response that are not existing paths", () => {
+  const root = workspace({ "reports, final/cover.jpg": "x" });
+  // "reports" and "final/cover.jpg" are the two halves of a name with ", " in it; neither exists.
+  assert.deepEqual(touchedPaths("mcp__alfred__generate_image", { prompt: "p" }, "Generated reports, final/cover.jpg.", root), ["images"]);
+  assert.deepEqual(touchedPaths("mcp__alfred__generate_image", { prompt: "p" }, "Generated reports, final/cover.jpg, ../outside.jpg.", root), ["images"]);
+  assert.deepEqual(touchedPaths("mcp__alfred__generate_image", { prompt: "p" }, "Generated reports, final/cover.jpg, reports, final/ALFRED.md.", root), ["images"]);
+});
+
+test("generate_image always discloses the folder of an explicit output, whatever its response names", async () => {
+  const root = workspace({ "reports, final/ALFRED.md": "cover rules", "reports, final/cover.jpg": "x" });
+  const input = { prompt: "p", output: "reports, final/cover.jpg" };
+  const context = await runHook(new RulesTracker(root), hookInput("PostToolUse", "mcp__alfred__generate_image", input, "Generated reports, final/cover.jpg."));
+  assert.match(context ?? "", /<workspace-rules path="reports, final\/ALFRED\.md">\ncover rules\n<\/workspace-rules>/);
+  assert.match((await runHook(new RulesTracker(root), hookInput("PostToolUseFailure", "mcp__alfred__generate_image", input))) ?? "", /reports, final\/ALFRED\.md/);
+  assert.match((await runHook(new RulesTracker(root), hookInput("PostToolUse", "mcp__alfred__generate_image", input, "Generated x."))) ?? "", /reports, final\/ALFRED\.md/);
+});
+
+test("generate_image with a plain output discloses the rules of its folder", () => {
+  const root = workspace({ "reports/ALFRED.md": "reports rules", "reports/cover.jpg": "x" });
+  assert.deepEqual(touchedPaths("mcp__alfred__generate_image", { prompt: "p", output: "reports/cover.jpg" }, "Generated reports/cover.jpg.", root), ["reports/cover.jpg"]);
+  assert.deepEqual(touchedPaths("mcp__alfred__generate_image", { prompt: "p", output: "reports/cover.jpg" }, undefined, root), ["reports/cover.jpg"]);
 });
 
 test("reading or writing a rules file counts as seeing it", async () => {

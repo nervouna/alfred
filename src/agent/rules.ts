@@ -188,11 +188,18 @@ function generatedFiles(response: unknown): string[] {
   return names ? names.split(", ") : [];
 }
 
+/** Whether `p`, relative to the workspace `root`, is a path that exists now and lies inside the workspace. */
+function existsInside(root: string, p: string): boolean {
+  const real = resolveInside(root, p);
+  return real !== undefined && fs.existsSync(real);
+}
+
 /**
  * Paths a file tool call works in. Rules along these paths are disclosed after
- * the call. `response` is the tool's result, absent when the call failed.
+ * the call. `response` is the tool's result, absent when the call failed. Paths
+ * the result names are kept only when they exist in the workspace `root` now.
  */
-export function touchedPaths(toolName: string, input: Record<string, unknown>, response?: unknown): string[] {
+export function touchedPaths(toolName: string, input: Record<string, unknown>, response: unknown, root: string): string[] {
   let paths: (string | undefined)[];
   switch (toolName) {
     case "Read":
@@ -213,8 +220,10 @@ export function touchedPaths(toolName: string, input: Record<string, unknown>, r
       paths = [str(input.source), str(input.output)];
       break;
     case "mcp__alfred__generate_image": {
-      const files = generatedFiles(response);
-      paths = files.length ? files : [str(input.output) ?? "images"];
+      // An explicit output's folder always counts, whatever the result text says: a name with ", " splits in the text.
+      const output = str(input.output);
+      const named = generatedFiles(response).filter((f) => existsInside(root, f));
+      paths = [...new Set(output ? [output, ...named] : named.length ? named : ["images"])];
       break;
     }
     case "mcp__alfred__save_media":
@@ -229,7 +238,7 @@ export function touchedPaths(toolName: string, input: Record<string, unknown>, r
 /** Rules files the agent has seen in one run, by real path and version. */
 export class RulesTracker {
   private readonly seen = new Map<string, string>();
-  private readonly root: string;
+  readonly root: string;
 
   constructor(root: string) {
     this.root = root;
@@ -331,7 +340,7 @@ export function rulesDisclosure(tracker: RulesTracker): HookCallbackMatcher {
           tracker.recordToolUse(input.tool_name, toolInput);
           response = input.tool_response;
         }
-        const files = tracker.take(touchedPaths(input.tool_name, toolInput, response));
+        const files = tracker.take(touchedPaths(input.tool_name, toolInput, response, tracker.root));
         if (!files.length) return {};
         log.info(`disclosed ${files.map((f) => f.rel).join(", ")} after ${input.tool_name}`);
         return { hookSpecificOutput: { hookEventName: input.hook_event_name, additionalContext: disclosure(files) } };
