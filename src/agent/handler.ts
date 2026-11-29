@@ -135,6 +135,7 @@ import type { AgentUserState, RevisionDelivery, RunRef, TaskDelivery } from "./s
 import { SubagentTracker, agentFailureHook, subagentGuard, subagentRulesHook, unattendedAdmission, writeScope } from "./subagents.ts";
 import type { AgentAdmission, LiveSubagent } from "./subagents.ts";
 import { TASK_TOOL_NAMES, taskToolDefinitions } from "./task-tools.ts";
+import { BOT_PROPOSAL_TOOL_NAMES, botProposalToolDefinitions } from "./bot-proposal-tools.ts";
 import { ALFRED_TOOL_NAMES, MEDIA_TOOL_NAMES, REVISION_TOOL_NAMES, SPEND_TOOL_NAMES, createAlfredTools } from "./tools.ts";
 
 const PRUNE_INTERVAL_MS = 24 * 3_600_000;
@@ -612,6 +613,11 @@ export function agentOptions(params: {
    */
   tasks?: TaskStore;
   /**
+   * The owner's bots: with `ask`, to confirm, Alfred's chat is offered the bot tools (bot-proposal-tools.ts), on the same
+   * terms as the task tools: never an unattended run, never a bot's chat, never a run that could not ask the owner.
+   */
+  bots?: BotStore;
+  /**
    * Set for a run nobody watches, such as a scheduled task's, with its own budget in place of the runBudgetUsd setting. Its session
    * is not kept, so it can be neither resumed nor memory-scanned; memory/, skills/ and the ALFRED.md files are read-only
    * to it and to its subagents; and its background Agent calls are denied, whatever `admission` says.
@@ -656,6 +662,7 @@ export function agentOptions(params: {
   const admission = unattended ? unattendedAdmission : params.admission;
   // The task tools confirm with the owner through `ask`, and only the chat has an owner to ask: an unattended run never gets them.
   const taskTools = params.tasks && params.ask && !unattended && !bot ? taskToolDefinitions(params.tasks, params.ask, params.abortController?.signal) : undefined;
+  const botTools = params.bots && params.ask && !unattended && !bot ? botProposalToolDefinitions(params.bots, params.ask, params.abortController?.signal) : undefined;
   const offer = externalOffer(external, Boolean(unattended));
   // Media: save_media only for a run that is offered a media tool, and Alfred's own image tool only when no configured server offers one.
   const media = mediaOffer(external, Boolean(unattended));
@@ -681,11 +688,12 @@ export function agentOptions(params: {
       subagents,
       questions: Boolean(params.ask),
       tasks: Boolean(taskTools),
+      botProposals: Boolean(botTools),
       media: media.main,
       ...(bot ? { bot: { id: bot.id, name: bot.name, description: bot.description, instructions: bot.instructions }, botRules: rules.loadHome(botHome(bot.id)), unattended: Boolean(unattended) } : {}),
     }),
     tools,
-    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...offer.allowedTools],
+    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...offer.allowedTools],
     plugins: skillPlugins(),
     skills: "all",
     agents: subagents ? subagentDefinitions({ external: subagentExternalTools(external, Boolean(unattended)), generateImage }) : undefined,
@@ -694,7 +702,7 @@ export function agentOptions(params: {
     disallowedTools: ["Agent(fork)"],
     // Not a way to grant anything: the CLI enables AskUserQuestion only when a canUseTool is set (see questions.ts).
     canUseTool: params.ask ? denyPermissionPrompts : undefined,
-    mcpServers: { alfred: createAlfredTools(params.out, params.abortController?.signal, params.run, taskTools, params.documents, replying, spendQuery, { mediaOrigins: media.main ? media.origins : [], generateImage }), ...offer.mcpServers },
+    mcpServers: { alfred: createAlfredTools(params.out, params.abortController?.signal, params.run, [...(taskTools ?? []), ...(botTools ?? [])], params.documents, replying, spendQuery, { mediaOrigins: media.main ? media.origins : [], generateImage }), ...offer.mcpServers },
     // A server's headers travel in the initialize request, never on the command line.
     mcpServersDelivery: "initialize",
     hooks: {
@@ -1061,6 +1069,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       subagentRunId: (toolUseId) => run.background.runIdFor(toolUseId),
       ask: unattended ? undefined : (questions, signal) => askOwner(userId, run, questions, signal),
       tasks,
+      bots,
       task: run.task && { budgetUsd: run.task.budgetUsd },
       revision: run.revision && { budgetUsd: run.revision.budgetUsd },
       documents,
