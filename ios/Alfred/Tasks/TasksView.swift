@@ -13,7 +13,7 @@ struct TasksView: View {
     @State private var requested: TaskRoute?
 
     private var runs: [Run] {
-        RunPresentation.merged(loaded: loaded.runs, timeline: model.timeline)
+        RunPresentation.merged(loaded: loaded.runs, streamed: model.runs)
     }
 
     private var failure: String? {

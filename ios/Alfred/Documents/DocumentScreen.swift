@@ -137,12 +137,12 @@ struct DocumentScreen: View {
     }
 
     private var revisionBanner: AnnotationPresentation.RevisionBanner? {
-        AnnotationPresentation.revisionBanner(runs: RunPresentation.merged(loaded: detail?.runs ?? [], timeline: model.timeline), documentId: documentId)
+        AnnotationPresentation.revisionBanner(runs: RunPresentation.merged(loaded: detail?.runs ?? [], streamed: model.runs), documentId: documentId)
     }
 
     /// The revision runs of the document that are queued or running.
     private var liveRevisions: Set<String> {
-        Set(RunPresentation.merged(loaded: detail?.runs ?? [], timeline: model.timeline)
+        Set(RunPresentation.merged(loaded: detail?.runs ?? [], streamed: model.runs)
             .filter { $0.kind == .revision && $0.documentId == documentId && !RunPresentation.isEnded($0.status) }
             .map(\.id))
     }

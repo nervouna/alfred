@@ -52,6 +52,7 @@ env -u CLAUDE_CODE_ENTRYPOINT ALFRED_STATE_DIR="$S/state" ALFRED_WORKSPACE="$S/w
 - The dev key's file is named in the project memory, not in this public repo; if memory has none, ask the user. Read it in the command that starts the stack and never print it. A subagent does not inherit `ALFRED_ANTHROPIC_API_KEY`, so its brief must say this.
 - `CLAUDE_CODE_ENTRYPOINT`, which a Claude Code session passes down, makes the API refuse the key.
 - If another `app-dev` holds port 8787, pass `--port <n>`.
+- `--seed-bot` creates the bot `helper` (助手, haiku, budget $0.5) before Alfred starts and adds nothing to the chat: it combines with any seed, and a stack started again keeps its one `helper`.
 - Wait for the pairing (a `Monitor` until-loop on the log, not `sleep`), then take its JSON:
 
   ```bash

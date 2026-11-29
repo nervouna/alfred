@@ -10,7 +10,7 @@ struct RunDetailView: View {
     @State private var failure: String?
 
     private var run: Run? {
-        RunPresentation.latest(detail?.run, model.timeline.runs[runId])
+        RunPresentation.latest(detail?.run, model.runs[runId])
     }
 
     var body: some View {
@@ -68,7 +68,7 @@ struct RunDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await Task { await load() }.value }
         .task { await load() }
-        .onChange(of: model.timeline.runs[runId]?.status) {
+        .onChange(of: model.runs[runId]?.status) {
             Task { await load() }
         }
     }
@@ -99,7 +99,7 @@ struct RunDetailView: View {
                 NavigationLink {
                     RunDetailView(runId: parent)
                 } label: {
-                    Label("上级运行：\(model.timeline.runs[parent]?.title ?? parent)", systemImage: "arrow.turn.up.left")
+                    Label("上级运行：\(model.runs[parent]?.title ?? parent)", systemImage: "arrow.turn.up.left")
                 }
                 .accessibilityIdentifier("run.parent")
             }
