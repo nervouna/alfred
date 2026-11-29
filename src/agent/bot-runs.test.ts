@@ -376,3 +376,71 @@ test("a revision of Alfred's document runs as Alfred, with no bot in its prompt"
   assert.equal(t.lastRuns().find((r) => r.id === reply.body.runId)?.botId, undefined);
   await until("the note", () => Array.isArray(t.state().owner?.revisionDeliveries));
 });
+
+/** A bot of its own, `ledger`, for the runs that cannot make its home. */
+function addLedger(s: Stack): void {
+  s.bots.create({ ...TAX, id: "ledger", name: "记账助手", tools: [...TAX.tools] });
+}
+
+/** Makes the bot's reports folder a plain file, so its home cannot be made. */
+function blockReports(botId: string): void {
+  const home = path.join(workspace, "bots", botId);
+  fs.rmSync(home, { recursive: true, force: true });
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, "reports"), "not a folder");
+}
+
+test("a revision whose bot home cannot be made ends failed and returns its annotations, and a second revision of the document can start", async () => {
+  const s = await stack();
+  addLedger(s);
+  const document = await botDocument(s, "ledger");
+  const reports = path.join(workspace, "bots", "ledger", "reports");
+  fs.renameSync(reports, `${reports}-aside`);
+  fs.writeFileSync(reports, "not a folder");
+  const t = start(s);
+  const first = t.handler.reviseDocument(batch(document.id, document.version));
+  assert.ok(first.ok);
+  const runId = first.body.runId;
+  await until("the revision to end", () => t.lastRuns().find((r) => r.id === runId)?.status === "failed");
+
+  assert.equal(t.agent.queries.length, 0, "no query");
+  assert.match(t.lastRuns().find((r) => r.id === runId)?.error ?? "", /bots\/ledger\/reports cannot be made/);
+  assert.deepEqual(s.documents.store.annotations(document.id).map((a) => [a.state, a.returnReason]), [["returned", "failed"]]);
+  assert.equal(s.documents.store.revisionOf(document.id), undefined);
+  const said = t.messages().filter((m) => m.runId === runId);
+  assert.equal(said.length, 1);
+  assert.match(said[0]?.text ?? "", /失败/);
+
+  fs.rmSync(reports);
+  fs.renameSync(`${reports}-aside`, reports);
+  const second = t.handler.reviseDocument(batch(document.id, document.version));
+  assert.ok(second.ok, second.ok ? "" : second.error);
+  await until("the second revision to end", () => t.lastRuns().find((r) => r.id === second.body.runId)?.status === "done");
+  assert.equal(t.agent.queries.length, 1, "the second revision ran");
+});
+
+test("a bot's chat run whose home cannot be made ends failed, and the failure is told in the bot's chat", async () => {
+  const s = await stack();
+  addLedger(s);
+  blockReports("ledger");
+  const t = start(s);
+  await t.handler.submit({ text: "你好", files: [], botId: "ledger" });
+  await until("the run to fail", () => t.lastRuns().some((r) => r.botId === "ledger" && r.status === "failed"));
+
+  assert.equal(t.agent.queries.length, 0, "no query");
+  assert.ok(t.messages().some((m) => m.direction === "out" && m.botId === "ledger" && /执行出错：.*bots\/ledger\/reports cannot be made/.test(m.text)));
+});
+
+test("a bot's task run whose home cannot be made ends failed, and the failure is told in the bot's chat", async () => {
+  const s = await stack();
+  addLedger(s);
+  blockReports("ledger");
+  const task = s.tasks.create({ botId: "ledger", title: "记账提醒", ...dailyBrief }, "manual");
+  clock = new Date(T0.getTime() + 120_000);
+  const t = start(s);
+  await until("the run to fail", () => t.lastRuns().some((r) => r.taskId === task.id && r.status === "failed"));
+
+  assert.equal(t.agent.queries.length, 0, "no query");
+  assert.match(t.lastRuns().find((r) => r.taskId === task.id)?.error ?? "", /bots\/ledger\/reports cannot be made/);
+  assert.ok(t.messages().some((m) => m.botId === "ledger" && /运行失败：.*bots\/ledger\/reports cannot be made/.test(m.text)));
+});

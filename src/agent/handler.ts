@@ -1680,12 +1680,25 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       task: { id: task.id, model: task.model, budgetUsd: task.budgetUsd },
       bot,
     };
-    // A bot's home is made when its first run starts.
-    if (bot) ensureBotHome(WORKSPACE_DIR, bot.id);
+    // A bot's home is made when its first run starts. If it cannot be, the run ends failed and the bot's chat hears of it.
+    let homeFailure: string | undefined;
+    if (bot) {
+      try {
+        ensureBotHome(WORKSPACE_DIR, bot.id);
+      } catch (err) {
+        homeFailure = describeError(err);
+      }
+    }
     try {
       tasks.recordRun(task.id, recorder.id, new Date(recorder.record.startedAt));
     } catch (err) {
       log.error(`recording run ${recorder.id} on task ${task.id} failed: ${describeError(err)}`);
+    }
+    if (homeFailure !== undefined) {
+      log.error(`task run ${recorder.id} failed: ${homeFailure}`);
+      recorder.finish("failed", homeFailure);
+      await run.out.text(`任务「${task.title}」运行失败：${homeFailure}`).catch((err) => log.error(`failure message failed run=${recorder.id}: ${describeError(err)}`));
+      return;
     }
 
     log.info(`task run start run=${recorder.id} task=${task.id}${bot ? ` bot=${bot.id}` : ""} model=${task.model} budget=${usd(task.budgetUsd)} due=${item.scheduledAt.toISOString()}`);
@@ -1745,6 +1758,16 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     }
     recorder.start();
     const document = documents?.store.get(documentId);
+    // A bot's home is made before its revision runs. If it cannot be, the revision ends failed and its annotations go back.
+    if (bot) {
+      try {
+        ensureBotHome(WORKSPACE_DIR, bot.id);
+      } catch (err) {
+        log.error(`revision run ${recorder.id} failed: ${describeError(err)}`);
+        await endRevision(item, { status: "failed", failure: `助手 ${bot.id} 的目录不能创建，这次不运行：${describeError(err)}` });
+        return;
+      }
+    }
     const prompt = revisionPrompt({ id: documentId, path: document?.path ?? "", title, kind: document?.kind ?? "other" }, item.version, item.annotations);
     const run: Run = {
       out: outbound(recorder.id, taskId, bot?.id),
@@ -1762,7 +1785,6 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       revision: { documentId, model, budgetUsd },
       bot,
     };
-    if (bot) ensureBotHome(WORKSPACE_DIR, bot.id);
     log.info(`revision run start run=${recorder.id} document=${documentId} model=${model} budget=${usd(budgetUsd)} annotations=${item.annotations.length}`);
     const end = await runUnattended(run, {
       label: `document=${documentId}`,
