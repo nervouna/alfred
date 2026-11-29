@@ -56,7 +56,7 @@ function setup(...answers: Answer[]) {
     const answer = script.shift();
     assert.ok(answer, `an unexpected question: ${question.question}`);
     if (answer === "cancel") return { cancelled: true };
-    return { answers: { [question.question]: "tap" in answer ? answer.tap : answer.write } };
+    return { answers: { [question.question]: "tap" in answer ? answer.tap : answer.write }, via: "tap" in answer ? "tap" : "typed" };
   });
   /** Calls a tool the way the SDK does, with its input checked against the tool's own schema first. */
   const call = async (name: string, input: Record<string, unknown>, extra: unknown = {}) => {
@@ -158,10 +158,21 @@ test("task_create creates nothing on 不要, on free text or on a cancel, and sa
 });
 
 test("a free-text answer is not a confirmation, however much it sounds like one", async () => {
-  const s = setup({ write: "好的" }, { write: "确认。" });
-  await s.call("task_create", briefing);
-  await s.call("task_create", briefing);
+  const s = setup({ write: "好的" }, { write: "确认。" }, { write: "确认" });
+  const results = [await s.call("task_create", briefing), await s.call("task_create", briefing), await s.call("task_create", briefing)];
   assert.equal(s.store.list().length, 0);
+  assert.deepEqual(s.taskEvents(), [], "nothing was announced");
+  assert.ok(textOf(results[2] as Result).includes(JSON.stringify("确认")), "the exact word comes back as what the owner wrote");
+  assert.match(textOf(results[2] as Result), /did not tap/);
+});
+
+test("typing exactly 确认 changes no task either, while a tap on it still does", async () => {
+  const s = setup({ write: "确认" }, { tap: "确认" });
+  const task = existing(s);
+  await s.call("task_update", { taskId: task.id, model: "opus" });
+  assert.equal(s.store.get(task.id)?.model, task.model);
+  await s.call("task_update", { taskId: task.id, model: "opus" });
+  assert.equal(s.store.get(task.id)?.model, "opus");
 });
 
 test("the question shows a long brief in full: a new task's brief, and the new brief of a change", async () => {

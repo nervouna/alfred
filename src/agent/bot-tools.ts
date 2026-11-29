@@ -50,7 +50,8 @@ export function botToolOffer(bot: Pick<Bot, "tools">, configured: readonly Exter
       continue;
     }
     const full = serverOfFullName(configured, name);
-    if (full && full.server.name !== OWN_SERVER) {
+    // A tool the server does not offer matches nothing: keep() would drop it, so it is ignored here, where a proposal is refused.
+    if (full && full.server.name !== OWN_SERVER && full.server.tools.includes(full.tool)) {
       toolsOf.set(full.server.name, (toolsOf.get(full.server.name) ?? new Set()).add(full.tool));
       continue;
     }
