@@ -83,6 +83,8 @@ export const MAX_BOT_TOOLS = 64;
 export const MAX_BOT_TOOL_NAME_CHARS = 128;
 const MAX_ANNOTATION_REPLY_CHARS = 4000;
 const MAX_TEXT_CHARS = 20_000;
+/** The most characters a quiet run's note holds. */
+const MAX_QUIET_NOTE_CHARS = 200;
 const MAX_ANSWER_CHARS = 2000;
 
 const IsoTimestampSchema = z.iso.datetime();
@@ -181,6 +183,12 @@ export const RunSchema = z.object({
   costUsd: z.number(),
   files: z.array(z.object({ path: z.string(), tool: z.string() })),
   error: z.string().optional(),
+  /** Present only on a run that ended quietly: the run's one-line note for the owner. Absent means not quiet. */
+  quietNote: z
+    .string()
+    .min(1, "must not be empty")
+    .refine((note) => [...note].length <= MAX_QUIET_NOTE_CHARS, `must be at most ${MAX_QUIET_NOTE_CHARS} characters`)
+    .optional(),
 });
 
 /** One step of a run's timeline: a tool the run used, and what it was used on. */

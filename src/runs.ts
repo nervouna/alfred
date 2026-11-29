@@ -75,6 +75,8 @@ export interface RunRecord {
   modelCostUsd?: Record<string, number>;
   toolCalls: number;
   files: RunFileChange[];
+  /** Set only on a run that ended quietly: its one-line note for the owner. */
+  quietNote?: string;
   /** Failed sends recorded by an earlier version. Nothing writes it any more, but old records still carry it and still load. */
   undelivered?: Undelivered[];
   error?: string;
