@@ -25,6 +25,13 @@ struct RunDetailView: View {
                             .accessibilityIdentifier("run.error")
                     }
                 }
+                if let note = RunPresentation.quietNote(run) {
+                    Section("静默结束") {
+                        Text(note)
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("run.quietNote")
+                    }
+                }
                 if let documentId = run.documentId {
                     Section("文档") {
                         NavigationLink {

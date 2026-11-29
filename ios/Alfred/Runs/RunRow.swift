@@ -11,6 +11,13 @@ struct RunRow: View {
                 .lineLimit(2)
             HStack(spacing: 6) {
                 StatusBadge(status: run.status)
+                if RunPresentation.quietNote(run) != nil {
+                    Text("静默")
+                        .font(.caption2)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .overlay(Capsule().stroke(.secondary.opacity(0.6), lineWidth: 0.5))
+                }
                 if let label = RunPresentation.kindLabel(run.kind) {
                     Text(label)
                         .font(.caption2)
