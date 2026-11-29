@@ -63,18 +63,22 @@ function holds() {
     gates.set(marker, { promise, open });
     return { release: () => open() };
   };
-  const turn = async (prompt: string, options: Options): Promise<string> => {
+  /** The cost a turn whose prompt contains the marker reports, when it ends. */
+  const charge = (marker: string, costUsd: number) => charges.set(marker, costUsd);
+  const turn = async (prompt: string, options: Options): Promise<{ text: string; costUsd: number }> => {
     for (const [marker, gate] of gates) if (prompt.includes(marker)) await gate.promise;
     const write = writes.get([...writes.keys()].find((m) => prompt.includes(m)) ?? "");
     write?.(options);
-    return "好的";
+    const costUsd = [...charges].find(([marker]) => prompt.includes(marker))?.[1] ?? 0;
+    return { text: "好的", costUsd };
   };
+  const charges = new Map<string, number>();
   const writes = new Map<string, (options: Options) => void>();
-  return { hold, turn, writes };
+  return { hold, turn, writes, charge };
 }
 
 /** Stands in for the SDK's query(): answers every message of the input with one result, in a turn of its own. */
-function fakeAgent(turn: (prompt: string, options: Options) => Promise<string>) {
+function fakeAgent(turn: (prompt: string, options: Options) => Promise<{ text: string; costUsd: number }>) {
   const queries: Query[] = [];
   const runQuery = ((params: { prompt: AsyncIterable<SDKUserMessage>; options?: Options }) => {
     const options = params.options ?? {};
@@ -93,14 +97,14 @@ function fakeAgent(turn: (prompt: string, options: Options) => Promise<string>) 
         const prompt = String(message.message.content);
         record.prompts.push(prompt);
         push({ type: "system", subtype: "init", session_id: "sess-1" });
-        const result = await turn(prompt, options);
+        const reply = await turn(prompt, options);
         push({
           type: "result",
           subtype: "success",
           is_error: false,
-          result,
+          result: reply.text,
           num_turns: 1,
-          total_cost_usd: 0,
+          total_cost_usd: reply.costUsd,
           modelUsage: {},
           session_id: "sess-1",
           user_message_uuid: message.uuid,
@@ -386,4 +390,43 @@ test("the rules notice of Alfred's chat does not name a bot's ALFRED.md changed 
     fs.rmSync(botFile, { force: true });
     fs.rmSync(path.join(workspace, "skills", "limit-demo"), { recursive: true, force: true });
   }
+});
+
+test("a queued chat run whose cap is reached while it waits is not started, and the chat is told the cap", async () => {
+  const t = start();
+  // Alfred's run A1 spends the whole day's cap when it ends, while the law run L1 waits for its slot.
+  t.gate.charge("A1", 5);
+  const live = await saturate(t);
+  await t.send("L1 hello", { botId: "law" });
+  await until("the run to be queued", () => t.chatRun("L1")?.status === "queued");
+
+  live.a.release();
+  await until("the waiting run to end", () => t.chatRun("L1")?.status === "stopped");
+  await sleep(50);
+  assert.equal(t.started("L1"), undefined, "no query is made for the run");
+  assert.equal(t.agent.queries.length, 3);
+  assert.match(t.said("law").join("\n"), /今天的花费已到每日上限/);
+  assert.equal(t.chatRun("L1")?.status, "stopped");
+  assert.ok(t.runEvents(t.chatRun("L1")?.id ?? "").every((r) => r.status !== "done"));
+
+  live.t.release();
+  live.s.release();
+  await until("the live runs to end", () => t.lastRuns().filter((r) => r.status === "done").length === 3);
+});
+
+test("a queued chat run admitted under the cap still runs", async () => {
+  const t = start();
+  const live = await saturate(t);
+  const hold = t.gate.hold("L1");
+  await t.send("L1 hello", { botId: "law" });
+  await until("the run to be queued", () => t.chatRun("L1")?.status === "queued");
+
+  live.a.release();
+  await until("the run to start", () => t.started("L1") !== undefined);
+  assert.equal(t.chatRun("L1")?.status, "running");
+  assert.deepEqual(t.said("law").filter((text) => /花费已到/.test(text)), []);
+  hold.release();
+  live.t.release();
+  live.s.release();
+  await until("everything to end", () => t.lastRuns().every((r) => r.status === "done"));
 });
