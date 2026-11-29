@@ -570,6 +570,7 @@ test("a revision run is unattended: a session of its own that is not kept, no qu
   assert.equal(options.canUseTool, undefined);
   assert.doesNotMatch(String(options.systemPrompt), /AskUserQuestion/);
   assert.ok(options.allowedTools?.every((name) => !TASK_TOOL_NAMES.includes(name)), "a run of a document manages no tasks");
+  assert.ok(!options.allowedTools?.includes("mcp__alfred__end_quietly"), "a revision run always delivers: no end_quietly");
   assert.ok(registeredTools(options).every((name) => !name.startsWith("task_")));
 
   for (const [tool, input] of [

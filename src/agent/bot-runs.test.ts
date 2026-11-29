@@ -444,3 +444,22 @@ test("a bot's task run whose home cannot be made ends failed, and the failure is
   assert.match(t.lastRuns().find((r) => r.taskId === task.id)?.error ?? "", /bots\/ledger\/reports cannot be made/);
   assert.ok(t.messages().some((m) => m.botId === "ledger" && /运行失败：.*bots\/ledger\/reports cannot be made/.test(m.text)));
 });
+
+test("a bot's task run that ends quietly posts nothing in the bot's chat and leaves no delivery note, and records the note", async () => {
+  const s = await stack();
+  const task = s.tasks.create({ botId: "tax", title: "税务提醒", ...dailyBrief }, "manual");
+  clock = new Date(T0.getTime() + 120_000);
+  const t = start(s, async (_prompt, options) => {
+    assert.match(await callTool(options, "end_quietly", { note: "截止日未变" }), /Noted/);
+    return "没有变化。";
+  });
+  await until("the run to end", () => t.lastRuns().some((r) => r.taskId === task.id && r.status === "done"));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  const run = t.lastRuns().find((r) => r.taskId === task.id);
+  assert.equal(run?.botId, "tax");
+  assert.equal(run?.quietNote, "截止日未变");
+  assert.deepEqual(t.messages().filter((m) => m.runId === run?.id), [], "no message in the bot's chat");
+  assert.equal(t.state()["bot:tax"]?.taskDeliveries, undefined, "no delivery note");
+  assert.equal(t.state().owner?.taskDeliveries, undefined);
+});

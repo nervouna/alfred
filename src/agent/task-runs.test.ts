@@ -1385,3 +1385,144 @@ test("over the monthly cap a run now does not start either: no skip, and one mes
   assert.equal(out.length, 1);
   assert.match(out[0]?.text ?? "", /每月上限 \$200\.00（已花 \$250\.00）/);
 });
+
+// Quiet runs (#313): a task run that has nothing for the owner ends with end_quietly and says nothing.
+const END_QUIETLY = "mcp__alfred__end_quietly";
+
+/** A report file the fake run writes, as a real run would before delivering it. */
+function writeReport(taskId: string): string {
+  const report = `reports/tasks/${taskId}/2026-10-27.md`;
+  fs.mkdirSync(path.dirname(path.join(workspace, report)), { recursive: true });
+  fs.writeFileSync(path.join(workspace, report), "# 晨报\n");
+  return report;
+}
+
+test("a task run that ends quietly and done posts nothing, leaves no delivery note, and records the note", async () => {
+  const s = stack();
+  const task = oneTime(s, "晨报");
+  clock = minutesAfterStart(2);
+  const t = start(s, {
+    turn: async (_prompt, _signal, options) => {
+      assert.ok(options.allowedTools?.includes(END_QUIETLY), "the task run is offered end_quietly");
+      assert.match(await callTool(options, "end_quietly", { note: "价格未变" }), /Noted/);
+      return "没有变化。";
+    },
+  });
+  await until("the task run to end", () => t.finished(task.id));
+  await sleep(50);
+
+  const [run] = t.taskRuns(task.id);
+  assert.equal(run?.status, "done");
+  assert.equal(run?.quietNote, "价格未变");
+  assert.equal(readRunFile(run?.id ?? "")?.quietNote, "价格未变");
+  assert.deepEqual(t.messages().filter((m) => m.runId === run?.id), [], "no message of the run, so no push");
+  assert.equal(t.state().taskDeliveries, undefined, "no delivery note");
+  assert.match(t.agent.taskQueries[0]?.prompts[0] ?? "", /end_quietly/);
+});
+
+test("a second end_quietly replaces the note, and a note out of 1 to 200 characters is refused", async () => {
+  const s = stack();
+  const task = oneTime(s, "晨报");
+  clock = minutesAfterStart(2);
+  const refusals: string[] = [];
+  const t = start(s, {
+    turn: async (_prompt, _signal, options) => {
+      refusals.push(await callTool(options, "end_quietly", { note: "" }), await callTool(options, "end_quietly", { note: "字".repeat(201) }));
+      await callTool(options, "end_quietly", { note: "第一个" });
+      await callTool(options, "end_quietly", { note: "😀".repeat(200) });
+      return "没有变化。";
+    },
+  });
+  await until("the task run to end", () => t.finished(task.id));
+  assert.ok(refusals.every((r) => /1 to 200 characters/.test(r)), refusals.join("\n"));
+  assert.equal(t.taskRuns(task.id)[0]?.quietNote, "😀".repeat(200));
+});
+
+test("deliver and then end_quietly: the second is refused, and the reply goes out as today", async () => {
+  const s = stack();
+  const task = oneTime(s, "晨报");
+  clock = minutesAfterStart(2);
+  let refused = "";
+  const t = start(s, {
+    turn: async (_prompt, _signal, options) => {
+      assert.match(await callTool(options, "deliver", { path: writeReport(task.id) }), /Delivered/);
+      refused = await callTool(options, "end_quietly", { note: "价格未变" });
+      return "完成了。";
+    },
+  });
+  await until("the task run to end", () => t.finished(task.id));
+  await sleep(50);
+
+  assert.match(refused, /already delivered.*end with your short summary/i);
+  const [run] = t.taskRuns(task.id);
+  assert.equal(run?.quietNote, undefined);
+  const out = t.messages().filter((m) => m.direction === "out");
+  assert.deepEqual(
+    out.map((m) => m.text),
+    ["", "完成了。"],
+  );
+  assert.equal(out.flatMap((m) => m.files).length, 1);
+  assert.equal(Array.isArray(t.state().taskDeliveries), true, "the chat hears of it");
+});
+
+test("end_quietly and then deliver: the deliver is refused and no file event is written", async () => {
+  const s = stack();
+  const task = oneTime(s, "晨报");
+  clock = minutesAfterStart(2);
+  let refused = "";
+  const t = start(s, {
+    turn: async (_prompt, _signal, options) => {
+      await callTool(options, "end_quietly", { note: "价格未变" });
+      refused = await callTool(options, "deliver", { path: writeReport(task.id) });
+      return "没有变化。";
+    },
+  });
+  await until("the task run to end", () => t.finished(task.id));
+  await sleep(50);
+
+  assert.match(refused, /chose to end quietly/);
+  assert.deepEqual(t.app.files, [], "nothing was sent");
+  assert.deepEqual(t.messages().flatMap((m) => m.files), [], "no file in any message");
+  assert.equal(t.taskRuns(task.id)[0]?.quietNote, "价格未变");
+});
+
+test("end_quietly and then a budget-cap failure: the failure message goes out and the run is not quiet", async () => {
+  const s = stack();
+  const task = oneTime(s, "晨报", { budgetUsd: 0.5 });
+  clock = minutesAfterStart(2);
+  const t = start(s, {
+    turn: async (_prompt, _signal, options) => {
+      await callTool(options, "end_quietly", { note: "价格未变" });
+      return { subtype: "error_max_budget_usd", is_error: true, errors: [], total_cost_usd: 0.52 };
+    },
+  });
+  await until("the task run to end", () => t.finished(task.id));
+  await sleep(50);
+
+  const [run] = t.taskRuns(task.id);
+  assert.equal(run?.status, "failed");
+  assert.equal(run?.quietNote, undefined);
+  assert.equal(readRunFile(run?.id ?? "")?.quietNote, undefined);
+  const out = t.messages().filter((m) => m.direction === "out");
+  assert.equal(out.length, 1);
+  assert.match(out[0]?.text ?? "", /运行失败.*上限 \$0\.500/);
+});
+
+test("end_quietly is offered to a task run's main agent only: not to a chat run, and a subagent's call is denied", async () => {
+  const s = stack();
+  const task = oneTime(s, "晨报");
+  clock = minutesAfterStart(2);
+  const t = start(s);
+  await until("the task run to end", () => t.finished(task.id));
+  await t.send("你好");
+  await until("the chat query", () => t.agent.chatQueries.length === 1);
+  const chat = t.agent.chatQueries[0]?.options;
+  const scheduled = t.agent.taskQueries[0]?.options;
+  assert.ok(chat && scheduled);
+
+  assert.ok(registeredTools(scheduled).includes("end_quietly"));
+  assert.ok(!registeredTools(chat).includes("end_quietly"));
+  assert.ok(!chat.allowedTools?.includes(END_QUIETLY));
+  assert.match((await denial(scheduled, END_QUIETLY, { note: "x" }, { id: "agent-1", type: "researcher" })) ?? "", /may not end the run quietly/);
+  assert.equal(await denial(scheduled, END_QUIETLY, { note: "x" }), undefined, "the main thread may");
+});
