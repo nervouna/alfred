@@ -58,7 +58,7 @@ function setup(answers: Answer[] = [], whileAsking?: (store: InstanceType<typeof
     assert.ok(answer, `an unexpected question: ${question.question}`);
     whileAsking?.(store);
     if (answer === "cancel") return { cancelled: true };
-    return { answers: { [question.question]: "tap" in answer ? answer.tap : answer.write } };
+    return { answers: { [question.question]: "tap" in answer ? answer.tap : answer.write }, via: "tap" in answer ? "tap" : "typed" };
   });
   const call = async (name: string, input: Record<string, unknown>, extra: unknown = {}) => {
     const def = tools.find((t) => t.name === name);
@@ -105,6 +105,50 @@ test("bot_propose creates a bot on 确认: one card, the bot written, one bot.up
   assert.equal(s.updates().length, 1);
   assert.equal(s.updates()[0]?.id, "reader");
   assert.match(textOf(result), /Created bot reader/);
+});
+
+test("typing exactly 确认 while a bot card is open writes nothing and appends no bot.updated, for a create and a change", async () => {
+  const s = setup([{ write: "确认" }, { write: "确认" }]);
+  const created = await s.call("bot_propose", reader);
+  assert.ok(!created.isError, textOf(created));
+  assert.match(textOf(created), /did not tap/);
+  assert.ok(textOf(created).includes(JSON.stringify("确认")));
+  assert.equal(s.store.get("reader"), undefined);
+  assert.equal(s.updates().length, 0);
+
+  s.store.create({ ...reader, tools: [...reader.tools] });
+  const before = s.updates().length;
+  const changed = await s.call("bot_propose", { id: "reader", runBudgetUsd: 0.9 });
+  assert.match(textOf(changed), /did not tap/);
+  assert.equal(s.store.get("reader")?.runBudgetUsd, 0.3);
+  assert.equal(s.updates().length, before);
+  assert.equal(s.asked.length, 2);
+});
+
+test("a proposal naming a tool its configured server does not offer is refused before a card; one it offers is accepted", async () => {
+  const file = path.join(tmp, "state", "mcp-servers.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ search: { type: "http", url: "https://search.example/mcp", tools: ["find", "fetch"] } }));
+  try {
+    const s = setup([{ tap: "确认" }]);
+    const missing = await s.call("bot_propose", { ...reader, tools: ["mcp__search__nope"] });
+    assert.ok(missing.isError);
+    assert.match(textOf(missing), /mcp__search__nope/);
+    assert.equal(s.asked.length, 0);
+    assert.equal(s.store.get("reader"), undefined);
+
+    const offered = await s.call("bot_propose", { ...reader, tools: ["mcp__search__find"] });
+    assert.ok(!offered.isError, textOf(offered));
+    assert.equal(s.asked.length, 1);
+    assert.deepEqual(s.store.get("reader")?.tools, ["mcp__search__find"]);
+
+    // A whole-server name stays as it was.
+    const server = { name: "search", url: "https://search.example/mcp", headers: {}, tools: ["find"], unattended: [], subagents: [], spend: {}, mediaOrigins: [] };
+    assert.deepEqual(botToolOffer({ tools: ["mcp__search"] }, [server]).ignored, []);
+    assert.deepEqual(botToolOffer({ tools: ["mcp__search__nope"] }, [server]).ignored, ["mcp__search__nope"]);
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
 });
 
 test("the card of a create holds every field, the instructions in full, and every tool", async () => {

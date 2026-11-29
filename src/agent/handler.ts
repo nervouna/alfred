@@ -1248,7 +1248,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     const texts = new Set(open.questions.map((q) => q.question));
     const stray = Object.keys(answers).find((key) => !texts.has(key));
     if (stray !== undefined) throw new InvalidAnswer(`answers: ${JSON.stringify(stray.slice(0, 80))} is not the text of one of the question's questions`);
-    open.settle({ answers });
+    open.settle({ answers, via: "tap" });
     return true;
   }
 
@@ -2329,7 +2329,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     // A question is waiting: this message is its answer. It is recorded with the run's id and is not a follow-up.
     if (rt.questions.size > 0) {
       record(rt.run?.recorder.id);
-      for (const open of [...rt.questions.values()]) open.settle({ answers: answersFromReply(trimmed, open.questions) });
+      for (const open of [...rt.questions.values()]) open.settle({ answers: answersFromReply(trimmed, open.questions), via: "typed" });
       await sendNote();
       return;
     }
