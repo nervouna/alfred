@@ -48,7 +48,7 @@ test("create applies the defaults, computes the first run and writes the file", 
 
   assert.match(task.id, /^[2-9a-hjkmnp-z]{6}$/);
   assert.equal(task.status, "active");
-  assert.equal(task.model, "sonnet");
+  assert.equal(task.model, "haiku");
   assert.equal(task.budgetUsd, 2);
   assert.equal(task.origin, "chat");
   assert.deepEqual(task.skips, []);

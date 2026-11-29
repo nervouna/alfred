@@ -24,9 +24,11 @@ public struct Run: Decodable, Hashable, Sendable {
     public let costUsd: Double
     public let files: [RunFile]
     public let error: String?
+    /// Set only on a run that ended quietly: its one-line note for the owner.
+    public let quietNote: String?
 
     private enum CodingKeys: String, CodingKey {
-        case id, botId, kind, taskId, documentId, parentRunId, title, status, model, startedAt, endedAt, costUsd, files, error
+        case id, botId, kind, taskId, documentId, parentRunId, title, status, model, startedAt, endedAt, costUsd, files, error, quietNote
     }
 
     public init(from decoder: any Decoder) throws {
@@ -45,6 +47,7 @@ public struct Run: Decodable, Hashable, Sendable {
         costUsd = try container.decode(Double.self, forKey: .costUsd)
         files = try container.decode([RunFile].self, forKey: .files)
         error = try container.decodeIfPresent(String.self, forKey: .error)
+        quietNote = try container.decodeIfPresent(String.self, forKey: .quietNote)
     }
 }
 
