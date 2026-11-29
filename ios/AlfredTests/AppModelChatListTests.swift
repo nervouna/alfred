@@ -217,6 +217,44 @@ final class AppModelChatListTests: XCTestCase {
         XCTAssertEqual(bed.model.chatPath, [])
     }
 
+    func testWithBotsAnAlfredNotificationIsShownUnlessAlfredsChatIsOnScreen() async throws {
+        let bed = try makeBed()
+        _ = await start(bed)
+        await bed.model.refreshBots()
+        bed.model.selectedTab = .chat
+        XCTAssertFalse(bed.model.isChatVisible, "the list is on screen")
+
+        bed.model.chatAppeared("helper")
+        XCTAssertFalse(bed.model.isChatVisible, "a bot's chat is on screen")
+
+        bed.model.chatDisappeared("helper")
+        bed.model.chatAppeared(nil)
+        XCTAssertTrue(bed.model.isChatVisible, "Alfred's chat is on screen")
+    }
+
+    func testDiscussingAnIdeaWithBotsShowsAlfredsChatWhateverWasPushed() async throws {
+        let bed = try makeBed()
+        await bed.model.refreshBots()
+        bed.model.chatPath = [ChatRoute(chatId: "helper")]
+        bed.model.selectedTab = .ideas
+
+        bed.model.discuss(try TestData.idea("aaaaaa", title: "追踪价格", brief: "每周看一次定价页。"))
+
+        XCTAssertEqual(bed.model.selectedTab, .chat)
+        XCTAssertEqual(bed.model.chatPath, [.alfred])
+    }
+
+    func testDiscussingAnIdeaWithNoBotShowsTheChatWithNoList() async throws {
+        let bed = try makeBed(withBot: false)
+        await bed.model.refreshBots()
+        bed.model.selectedTab = .ideas
+
+        bed.model.discuss(try TestData.idea("aaaaaa", title: "追踪价格", brief: "每周看一次定价页。"))
+
+        XCTAssertEqual(bed.model.selectedTab, .chat)
+        XCTAssertEqual(bed.model.chatPath, [])
+    }
+
     func testABotsMonogramColourIsStable() {
         XCTAssertEqual(BotMonogram.hue(of: "helper"), BotMonogram.hue(of: "helper"))
         XCTAssertNotEqual(BotMonogram.hue(of: "helper"), BotMonogram.hue(of: "writer"))

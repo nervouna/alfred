@@ -554,18 +554,18 @@ final class AppModel {
         }
     }
 
-    /// Whether the chat is what the owner is looking at: the app is active, paired and showing the chat tab. A
-    /// notification that arrives then is not shown, because the chat already has the message.
+    /// Whether Alfred's chat is what the owner is looking at: the app is active, paired and showing the chat tab, and,
+    /// once there are bots, Alfred's chat is the one on screen rather than the list or a bot's chat. A notification
+    /// (always Alfred's for now) that arrives then is not shown, because the chat already has the message.
     var isChatVisible: Bool {
         isForeground && isPaired && streamFailure == nil && selectedTab == .chat
+            && (bots.isEmpty || visibleChat == Bot.alfredId)
     }
 
     /// The owner tapped a notification: show the chat, scrolled to the message or question it was about when the
     /// timeline has it.
     func openChat(for target: NotificationTarget) {
-        selectedTab = .chat
-        // Alfred's chat, pushed on the list when there is one.
-        chatPath = bots.isEmpty ? [] : [.alfred]
+        showAlfredsChat()
         guard let eventId = target.eventId, let itemId = itemIdsByEvent[eventId] else { return }
         revealCount += 1
         revealRequest = RevealRequest(itemId: itemId, number: revealCount)
@@ -759,7 +759,14 @@ final class AppModel {
     /// Nothing is sent.
     func discuss(_ idea: AlfredIdea) {
         composerText = IdeaPresentation.discussion(of: idea, after: composerText)
+        showAlfredsChat()
+    }
+
+    /// Shows Alfred's chat: the chat tab, with Alfred's chat pushed on the list when there is one, whatever chat or list
+    /// was on screen before.
+    private func showAlfredsChat() {
         selectedTab = .chat
+        chatPath = bots.isEmpty ? [] : [.alfred]
     }
 
     // MARK: Settings
