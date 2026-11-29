@@ -75,6 +75,19 @@ final class TaskFixtureTests: XCTestCase {
         XCTAssertEqual(message.runId, "b4n7cj")
     }
 
+    func testQuietRunCarriesItsNoteAndAnOrdinaryRunHasNone() throws {
+        guard case let .runUpdated(quiet) = try decodeEvent("events/run-updated-quiet.json").payload else {
+            return XCTFail("expected a run.updated event")
+        }
+        XCTAssertEqual(quiet.status, .done)
+        XCTAssertEqual(quiet.taskId, "p3r8vx")
+        XCTAssertEqual(quiet.quietNote, "VPS 价格与上次相同，没有需要告诉你的变化。")
+        guard case let .runUpdated(ordinary) = try decodeEvent("events/run-updated-task.json").payload else {
+            return XCTFail("expected a run.updated event")
+        }
+        XCTAssertNil(ordinary.quietNote)
+    }
+
     func testTaskListCarriesItsTimeZoneAndTasks() throws {
         let data = try Data(contentsOf: Fixtures.directory.appending(path: "responses/task-list.json"))
         let list = try JSONDecoder().decode(TaskList.self, from: data)

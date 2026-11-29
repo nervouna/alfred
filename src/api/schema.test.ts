@@ -540,6 +540,19 @@ test("a revision run names its document, and a document's versions have their re
   assert.equal(RunSchema.safeParse({ ...run, documentId: "R4F7MA" }).success, false, "a malformed document id");
 });
 
+test("a quiet run carries its one-line note, of 1 to 200 characters, and a run without one is not quiet", () => {
+  const run = eventData("run-updated-quiet.json");
+  assert.equal(RunSchema.parse(run).quietNote, "VPS 价格与上次相同，没有需要告诉你的变化。");
+  const { quietNote: _note, ...notQuiet } = run;
+  assert.equal(RunSchema.parse(notQuiet).quietNote, undefined);
+  assert.equal(RunSchema.safeParse({ ...run, quietNote: "" }).success, false, "an empty note");
+  assert.equal(RunSchema.safeParse({ ...run, quietNote: "a".repeat(200) }).success, true);
+  assert.equal(RunSchema.safeParse({ ...run, quietNote: "a".repeat(201) }).success, false, "a note of 201 characters");
+  assert.equal(RunSchema.safeParse({ ...run, quietNote: "😀".repeat(200) }).success, true, "200 emoji are 200 characters");
+  assert.equal(RunSchema.safeParse({ ...run, quietNote: "😀".repeat(201) }).success, false, "201 emoji");
+  assert.equal(EventSchema.safeParse({ id: 20, at: run.endedAt, type: "run.updated", data: { ...run, quietNote: "a".repeat(201) } }).success, false, "in an event");
+});
+
 // --- Ideas --------------------------------------------------------------------
 
 /** The data of an event fixture: the idea of an idea.updated one, the run of a run.updated one. */
