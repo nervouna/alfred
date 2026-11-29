@@ -5,6 +5,7 @@ A task is a brief the agent runs on a schedule, unattended. Code: `src/tasks/` (
 - **Schedules.** Once, daily, weekly on chosen weekdays, or every N hours; no cron. Times of day are in the process's time zone (`TZ`, also the daily cap's), so a phone in another zone moves nothing and daylight saving does not move the time of day.
 - **Due and missed.** At startup (after runs a restart cut short are marked lost) and every 30 s, the handler asks the store for due runs. The store moves a task to its next time as it hands a run over, so a run cut short by a restart is never rerun. A run missed by up to `MISSED_RUN_MS` (6 h) runs once; older misses are skipped, and several in a row run at most once. Skips (`missed`, `daily-cap`, `monthly-cap`) are recorded on the task, with no message. A one-time task is done once its run is taken.
 - **Beside the chat.** Due runs wait in one queue, shared with revision runs ([documents](documents.md)), and one goes at a time, never holding up or stopping the chat. A run now (`task.run`) joins it, leaves the schedule alone, and runs even if the task is paused.
+- **Model.** A new task without a model runs on Haiku (`DEFAULT_TASK_MODEL`); a task already stored keeps its model.
 - **Unattended.** A run of kind `task` with a `taskId`, on the task's model and per-run cap (`budgetUsd`, default $2, at most $20), through the chat's `execute` and `agentOptions`, except:
   - a fresh session with `persistSession: false`, so it is never memory-scanned;
   - no `AskUserQuestion` and no task tools;

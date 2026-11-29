@@ -27,13 +27,18 @@ final class TaskFormTests: XCTestCase {
 
     // MARK: A new task
 
-    func testANewFormStartsWithDailyAtEightSonnetAndTwoDollars() {
+    func testANewFormStartsWithDailyAtEightHaikuAndTwoDollars() {
         let form = TaskForm(now: now)
         XCTAssertEqual(form.kind, .daily)
         XCTAssertEqual(form.schedule, .daily(time: TimeOfDay(hour: 8, minute: 0)))
-        XCTAssertEqual(form.model, .sonnet)
+        XCTAssertEqual(form.model, .haiku)
         XCTAssertEqual(form.budgetText, "2")
         XCTAssertFalse(form.isEditing)
+    }
+
+    func testAnEditFormStartsOnTheTasksModelNotOnHaiku() throws {
+        XCTAssertEqual(try editing(model: "sonnet").model, .sonnet)
+        XCTAssertEqual(try editing(model: "opus").model, .opus)
     }
 
     func testANewFormsOneTimeRunDefaultsToTheFutureOnAWholeMinute() {
@@ -269,7 +274,7 @@ final class TaskFormTests: XCTestCase {
         let form = try editing(model: "gamma")
         XCTAssertEqual(form.model, TaskModel(rawValue: "gamma"))
         XCTAssertTrue(form.models.contains(TaskModel(rawValue: "gamma")))
-        XCTAssertEqual(TaskForm(now: now).models, [.sonnet, .opus, .haiku])
+        XCTAssertEqual(TaskForm(now: now).models, [.haiku, .sonnet, .opus])
         XCTAssertNil(form.changes())
     }
 

@@ -129,9 +129,9 @@ test("a task without a model or a cap is asked about with the defaults, and crea
   await s.call("task_create", { title: "周报", brief: "Weekly note.", schedule: { kind: "weekly", days: [1, 3], time: "09:30" } });
   const text = s.asked[0]?.question ?? "";
   assert.ok(text.includes("每周一、三 09:30（Asia/Taipei）"), text);
-  assert.ok(text.includes("sonnet") && text.includes("$2.00"), text);
+  assert.ok(text.includes("haiku") && text.includes("$2.00"), text);
   const [task] = s.store.list();
-  assert.deepEqual([task?.model, task?.budgetUsd], ["sonnet", 2]);
+  assert.deepEqual([task?.model, task?.budgetUsd], ["haiku", 2]);
 });
 
 test("task_create creates nothing on 不要, on free text or on a cancel, and says so in one line", async () => {
@@ -329,10 +329,10 @@ test("a change of title alone does not ask, and neither does a title with a paus
 test("a change that needs the tap carries the title change with it, and shows it", async () => {
   const s = setup({ tap: "确认" });
   const task = existing(s);
-  await s.call("task_update", { taskId: task.id, title: "早报", model: "haiku" });
+  await s.call("task_update", { taskId: task.id, title: "早报", model: "opus" });
   assert.equal(s.asked.length, 1);
   assert.ok((s.asked[0]?.question ?? "").includes("标题：每日 AI 简报 → 早报"), s.asked[0]?.question);
-  assert.deepEqual([s.store.get(task.id)?.title, s.store.get(task.id)?.model], ["早报", "haiku"]);
+  assert.deepEqual([s.store.get(task.id)?.title, s.store.get(task.id)?.model], ["早报", "opus"]);
 });
 
 test("a value the task already has is no change: nothing is asked and nothing is written", async () => {
@@ -419,7 +419,7 @@ test("task_list names the zone and gives every task with its id, status, schedul
     assert.ok(lineOf(a).includes(word), `${word} in ${lineOf(a)}`);
   }
   assert.ok(!text.includes("Second line stays out."));
-  for (const word of ["周报", "paused", "每周五 17:00", "sonnet", "$2.00", "Weekly note."]) assert.ok(lineOf(b).includes(word), `${word} in ${lineOf(b)}`);
+  for (const word of ["周报", "paused", "每周五 17:00", "haiku", "$2.00", "Weekly note."]) assert.ok(lineOf(b).includes(word), `${word} in ${lineOf(b)}`);
   assert.ok(/no next run/i.test(lineOf(b)), lineOf(b));
   for (const word of ["已结束的", "done", "每 12 小时"]) assert.ok(lineOf(c).includes(word), `${word} in ${lineOf(c)}`);
   assert.equal(s.asked.length, 0, "listing asks nothing");

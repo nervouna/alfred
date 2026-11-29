@@ -256,6 +256,8 @@ export const BUILTIN_TOOLS = [...FILE_TOOLS, ...WEB_TOOLS, "Skill", "Agent", "Ta
  */
 export interface SubagentRole {
   model: ModelKey;
+  /** The model in an unattended run (a task's, a revision's), in place of `model`. */
+  unattendedModel?: ModelKey;
   maxTurns: number;
   tools: string[];
   /** Shown to Alfred as the Agent tool's description of the role. */
@@ -278,6 +280,7 @@ export const SUBAGENT_ROLES = {
   },
   researcher: {
     model: "sonnet",
+    unattendedModel: "haiku",
     maxTurns: 40,
     tools: [...FILE_TOOLS, ...WEB_TOOLS],
     description:
@@ -314,14 +317,15 @@ export const SUBAGENT_RULES = `You are a subagent of Alfred, a personal research
 - Name every file you wrote by its workspace path, and cite every source you rely on as a link.`;
 
 /** Subagent definitions for the SDK's `agents` option, one per role; the shared rules come from the SubagentStart hook. */
-export function subagentDefinitions(options: { external?: readonly string[]; generateImage?: boolean } = {}): Record<SubagentRoleName, AgentDefinition> {
-  const { external = [], generateImage = true } = options;
+export function subagentDefinitions(options: { external?: readonly string[]; generateImage?: boolean; unattended?: boolean } = {}): Record<SubagentRoleName, AgentDefinition> {
+  const { external = [], generateImage = true, unattended = false } = options;
   const entries = Object.entries(SUBAGENT_ROLES).map(([name, role]): [string, AgentDefinition] => [
     name,
     {
       description: role.description,
       prompt: role.focus,
-      model: MODELS[role.model],
+      // An unattended run (a task's, a revision's) has its roles on their unattended model where the role names one.
+      model: MODELS[unattended && "unattendedModel" in role ? role.unattendedModel : role.model],
       // An external tool is listed only when the owner's file names it for subagents; Alfred's own image tool is left out when a configured server offers one.
       tools: [...role.tools.filter((t) => generateImage || t !== "mcp__alfred__generate_image"), ...external],
       disallowedTools: SUBAGENT_DISALLOWED_TOOLS,

@@ -59,7 +59,7 @@ struct TaskForm: Equatable {
     var days: Set<Int> = [1, 2, 3, 4, 5]
     var hours = 6
     var onceAt: Date
-    var model = TaskModel.sonnet
+    var model = TaskModel.haiku
     /// The cap as typed, in USD.
     var budgetText = "2"
     /// The task being edited; `nil` when the form makes a new one.
@@ -137,9 +137,9 @@ struct TaskForm: Equatable {
         offersNow ? [.now] + Self.ordinaryKinds : Self.ordinaryKinds
     }
 
-    /// The models to choose from: Alfred's three, and the task's own when it has another.
+    /// The models to choose from: Alfred's three, Haiku first, and the task's own when it has another.
     var models: [TaskModel] {
-        var models: [TaskModel] = [.sonnet, .opus, .haiku]
+        var models: [TaskModel] = [.haiku, .sonnet, .opus]
         for known in [original?.model, model] {
             if let known, !models.contains(known) { models.append(known) }
         }

@@ -62,6 +62,19 @@ test("tasks offer the subagent roles with their default models, and no role can 
   assert.match(String(options.systemPrompt), /# Delegating to subagents/);
 });
 
+test("the researcher of an unattended run is on haiku, and in chat it stays on its role's model", async () => {
+  const { MODELS } = await import("./config.ts");
+  prepareWorkspace();
+  const chat = agentOptions({ out: appOutbound(), model: "sonnet" });
+  assert.equal(chat.agents?.researcher?.model, MODELS.sonnet);
+  for (const run of [{ task: { budgetUsd: 1 } }, { revision: { budgetUsd: 1 } }]) {
+    const options = agentOptions({ out: appOutbound(), model: "sonnet", ...run });
+    assert.equal(options.agents?.researcher?.model, MODELS.haiku, JSON.stringify(run));
+    assert.equal(options.agents?.collector?.model, MODELS.haiku);
+    assert.equal(options.agents?.writer?.model, MODELS.opus);
+  }
+});
+
 test("tasks without subagents drop the Agent tool, the roles and the delegation rules", () => {
   prepareWorkspace();
   const options = agentOptions({ out: appOutbound(), model: "sonnet", subagents: false });
