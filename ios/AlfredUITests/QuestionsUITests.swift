@@ -165,7 +165,7 @@ final class QuestionsUITests: XCTestCase {
     private func newReply(_ known: [String], containing fragment: String, in app: XCUIApplication) -> XCUIElement {
         let fresh = NSPredicate(format: "identifier BEGINSWITH 'message.out.' AND NOT (identifier IN %@)", known)
         let matching = NSPredicate(format: "label CONTAINS %@", fragment)
-        return app.staticTexts.matching(NSCompoundPredicate(andPredicateWithSubpredicates: [fresh, matching])).firstMatch
+        return app.descendants(matching: .any).matching(NSCompoundPredicate(andPredicateWithSubpredicates: [fresh, matching])).firstMatch
     }
 
     /// The identifiers of the question cards on screen: `question.card.<id>`.
