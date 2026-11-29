@@ -11,6 +11,11 @@ public struct Bot: Decodable, Identifiable, Hashable, Sendable {
         botId == nil || botId == alfredId
     }
 
+    /// The chat a `botId` names: Alfred's for nil and `"alfred"`, the bot's own id otherwise.
+    public static func chatId(of botId: String?) -> String {
+        botId ?? alfredId
+    }
+
     /// Lowercase kebab-case ASCII, 1 to 32 characters, fixed at creation.
     public let id: String
     public let name: String

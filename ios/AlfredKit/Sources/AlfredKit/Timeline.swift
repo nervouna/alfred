@@ -32,8 +32,12 @@ public enum TimelineItem: Hashable, Sendable, Identifiable {
 public struct Timeline: Hashable, Sendable {
     private static let endedStatuses: Set<RunStatus> = [.done, .stopped, .failed, .lost]
 
+    /// The chat this timeline folds: `Bot.alfredId` for Alfred's, otherwise the bot's id.
+    public let botId: String
     /// Stored messages, in event id order.
     public private(set) var messages: [Message] = []
+    /// The stored event id of each message, by message id.
+    public private(set) var messageEventIds: [String: Int64] = [:]
     /// The owner's messages not yet stored, in the order they were sent.
     public private(set) var pending: [PendingMessage] = []
     /// The draft reply of each run, by run id.
@@ -69,7 +73,27 @@ public struct Timeline: Hashable, Sendable {
         return result
     }
 
-    public init() {}
+    /// A timeline of the chat `botId` names (nil and `"alfred"` are Alfred's). `Timeline()` is Alfred's.
+    public init(botId: String? = nil) {
+        self.init(botId: botId, lastEventId: 0)
+    }
+
+    /// A timeline that resumes after `lastEventId`: `Chats` creates a bot's timeline just below the event that
+    /// created it, so that event is applied.
+    init(botId: String?, lastEventId: Int64) {
+        self.botId = Bot.chatId(of: botId)
+        self.lastEventId = lastEventId
+    }
+
+    /// The number of outbound messages stored after the event `eventId`.
+    public func outboundCount(after eventId: Int64) -> Int {
+        messages.filter { $0.direction == .outbound && (messageEventIds[$0.id] ?? 0) > eventId }.count
+    }
+
+    /// Whether a `botId` on an object names this chat.
+    private func isInChat(_ botId: String?) -> Bool {
+        Bot.chatId(of: botId) == self.botId
+    }
 
     /// Shows the owner's message before the server has it.
     public mutating func addPending(clientId: String, text: String, files: [FileRef] = []) {
@@ -82,16 +106,16 @@ public struct Timeline: Hashable, Sendable {
             guard stored.id > lastEventId else { return }
             // An unknown stored event still moves the resume point, so it is not replayed.
             lastEventId = stored.id
-            applyStored(stored.payload)
+            applyStored(stored.payload, eventId: stored.id)
         case let .live(live):
             applyLive(live.payload)
         }
     }
 
-    private mutating func applyStored(_ payload: Event.Payload) {
+    private mutating func applyStored(_ payload: Event.Payload, eventId: Int64) {
         switch payload {
         case let .messageCreated(message):
-            guard Bot.isAlfred(message.botId) else { return }
+            guard isInChat(message.botId) else { return }
             if message.direction == .inbound, let clientId = message.clientId {
                 pending.removeAll { $0.clientId == clientId }
             }
@@ -100,9 +124,10 @@ public struct Timeline: Hashable, Sendable {
             }
             if !messages.contains(where: { $0.id == message.id }) {
                 messages.append(message)
+                messageEventIds[message.id] = eventId
             }
         case let .runUpdated(run):
-            guard Bot.isAlfred(run.botId) else { return }
+            guard isInChat(run.botId) else { return }
             runs[run.id] = run
             if Self.endedStatuses.contains(run.status) {
                 drafts[run.id] = nil
@@ -113,12 +138,12 @@ public struct Timeline: Hashable, Sendable {
                 }
             }
         case let .questionAsked(asked):
-            guard Bot.isAlfred(asked.botId) else { return }
+            guard isInChat(asked.botId) else { return }
             if !questions.contains(where: { $0.id == asked.id }) {
                 questions.append(QuestionRecord(asked: asked, afterMessages: messages.count, state: .open))
             }
         case let .questionAnswered(answered):
-            guard Bot.isAlfred(answered.botId) else { return }
+            guard isInChat(answered.botId) else { return }
             // An answer is a fact even when the run's end came first, so it replaces `ended` too.
             if let index = questions.firstIndex(where: { $0.id == answered.id }) {
                 questions[index].state = answered.cancelled ? .cancelled : .answered(answered.answers)
@@ -137,7 +162,7 @@ public struct Timeline: Hashable, Sendable {
     private mutating func applyLive(_ payload: LiveEvent.Payload) {
         switch payload {
         case let .messageDelta(runId, streamId, text, botId):
-            guard Bot.isAlfred(botId) else { return }
+            guard isInChat(botId) else { return }
             if let draft = drafts[runId], draft.streamId == streamId {
                 drafts[runId] = Draft(runId: runId, streamId: streamId, text: draft.text + text)
             } else {
