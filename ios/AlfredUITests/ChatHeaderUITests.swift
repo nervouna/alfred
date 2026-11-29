@@ -109,7 +109,8 @@ final class ChatHeaderUITests: XCTestCase {
         let app = try launchPaired()
         let menu = element("chat.header.menu", in: app)
         XCTAssertTrue(menu.waitForExistence(timeout: patience), "no menu button\n\(app.debugDescription)")
-        menu.tap()
+        // A tap on the element itself does not open the menu (the 更多 button wraps the real one); one at its centre does.
+        menu.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(app.buttons["取消配对"].waitForExistence(timeout: patience), "no 取消配对 in the menu\n\(app.debugDescription)")
     }
 
@@ -120,7 +121,8 @@ final class ChatHeaderUITests: XCTestCase {
         let menu = element("chat.header.menu", in: app)
         XCTAssertTrue(menu.waitForExistence(timeout: patience), "no menu button\n\(app.debugDescription)")
         let known = messageIds(in: app)
-        menu.tap()
+        // A tap on the element itself does not open the menu (the 更多 button wraps the real one); one at its centre does.
+        menu.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         let status = app.buttons["状态"]
         XCTAssertTrue(status.waitForExistence(timeout: patience), "no 状态 in the menu\n\(app.debugDescription)")
         status.tap()
@@ -274,7 +276,7 @@ final class ChatHeaderUITests: XCTestCase {
         } else if tab.exists {
             let more = app.buttons["更多"]
             XCTAssertTrue(more.waitForExistence(timeout: patience), "no menu button\n\(app.debugDescription)")
-            more.tap()
+            more.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
             let item = app.buttons["取消配对"]
             XCTAssertTrue(item.waitForExistence(timeout: patience), "no 取消配对 in the menu\n\(app.debugDescription)")
             item.tap()

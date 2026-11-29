@@ -170,7 +170,7 @@ final class PushUITests: XCTestCase {
         } else if tab.exists {
             let more = app.buttons["更多"]
             XCTAssertTrue(more.waitForExistence(timeout: patience), "no menu button\n\(app.debugDescription)")
-            more.tap()
+            more.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
             let item = app.buttons["取消配对"]
             XCTAssertTrue(item.waitForExistence(timeout: patience), "no 取消配对 in the menu\n\(app.debugDescription)")
             item.tap()
