@@ -1397,6 +1397,14 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
           status = "stopped";
           return;
         }
+        // The owner's spend may have reached a cap while the run waited: then it does not start, and says so in its chat.
+        const lateCap = capReached(owner);
+        if (lateCap) {
+          log.warn(`${lateCap === "month" ? "monthly" : "daily"} spend cap reached after waiting (${capText(owner, lateCap)}); not starting run ${recorder.id}`);
+          status = "stopped";
+          await run.out.text(`${capText(owner, lateCap)}，新运行${lateCap === "month" ? "下月" : "明天"}再开始。`).catch(() => {});
+          return;
+        }
         log.info(`run admitted run=${recorder.id} waited=${humanAge(Date.now() - (run.queuedSince ?? Date.now()))}`);
         run.queuedSince = undefined;
         run.startedAt = Date.now();

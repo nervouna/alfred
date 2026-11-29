@@ -1,0 +1,127 @@
+import Foundation
+
+/// Alfred's chat and every bot's, folded from one event stream: one `Timeline` per chat, the bots oldest created
+/// first, and one resume point for the stream. `apply` takes stored and live events, as `Timeline.apply` does.
+public struct Chats: Hashable, Sendable {
+    /// Alfred's chat. It always exists.
+    public private(set) var alfred = Timeline()
+    /// Each bot's chat by bot id, created on the first object seen for that bot.
+    private var botTimelines: [String: Timeline] = [:]
+    /// The bots, oldest created first.
+    public private(set) var bots: [Bot] = []
+    /// The id of the last stored event applied: where the stream resumes.
+    public private(set) var lastEventId: Int64 = 0
+    /// The chat each run belongs to, by run id, learned from the objects that name the run.
+    private var runChats: [String: String] = [:]
+
+    public init() {}
+
+    /// The chat a `botId` names (nil and `"alfred"` are Alfred's), or nil for a bot whose chat has not been seen.
+    public func timeline(botId: String?) -> Timeline? {
+        let chat = Bot.chatId(of: botId)
+        return chat == Bot.alfredId ? alfred : botTimelines[chat]
+    }
+
+    /// The last stored message of a chat.
+    public func lastMessage(botId: String?) -> Message? {
+        timeline(botId: botId)?.messages.last
+    }
+
+    /// The outbound messages of a chat stored after the event `eventId`.
+    public func unread(botId: String?, after eventId: Int64) -> Int {
+        timeline(botId: botId)?.outboundCount(after: eventId) ?? 0
+    }
+
+    public mutating func apply(_ event: StreamEvent) {
+        switch event {
+        case let .event(stored):
+            guard stored.id > lastEventId else { return }
+            lastEventId = stored.id
+            applyStored(stored)
+        case let .live(live):
+            applyLive(live)
+        }
+    }
+
+    /// Shows the owner's message in its chat before the server has it.
+    public mutating func addPending(botId: String?, clientId: String, text: String, files: [FileRef] = []) {
+        update(Bot.chatId(of: botId), resumingAfter: lastEventId) {
+            $0.addPending(clientId: clientId, text: text, files: files)
+        }
+    }
+
+    /// Takes the bots of a `GET /api/bots` read. A bot the events have already changed to a newer version keeps it.
+    public mutating func setBots(_ list: BotList) {
+        for bot in list.bots {
+            upsertBot(bot)
+        }
+    }
+
+    private mutating func applyStored(_ stored: Event) {
+        switch stored.payload {
+        case let .botUpdated(bot):
+            upsertBot(bot)
+        case let .messageCreated(message):
+            routeStored(stored, botId: message.botId, runId: message.runId)
+        case let .runUpdated(run):
+            routeStored(stored, botId: run.botId, runId: run.id)
+        case let .questionAsked(asked):
+            routeStored(stored, botId: asked.botId, runId: asked.runId)
+        case let .questionAnswered(answered):
+            routeStored(stored, botId: answered.botId, runId: answered.runId)
+        case .taskUpdated, .ideaUpdated, .settingsUpdated, .documentUpdated, .documentRemoved, .annotationUpdated,
+             .unknown:
+            // Tasks, ideas, settings, documents and unknown events are not part of any chat.
+            break
+        }
+    }
+
+    private mutating func applyLive(_ live: LiveEvent) {
+        switch live.payload {
+        case let .messageDelta(runId, _, _, botId):
+            let chat = Bot.chatId(of: botId)
+            runChats[runId] = chat
+            update(chat, resumingAfter: lastEventId) { $0.apply(.live(live)) }
+        case let .runStep(runId, _):
+            // A step names only its run, so it goes to the chat that run belongs to; a run no chat has seen is dropped.
+            guard let chat = runChats[runId] else { return }
+            update(chat, resumingAfter: lastEventId) { $0.apply(.live(live)) }
+        case .unknown:
+            break
+        }
+    }
+
+    /// Sends a stored event of one chat to that chat's timeline, creating the timeline on first sight so that the
+    /// event itself is applied.
+    private mutating func routeStored(_ stored: Event, botId: String?, runId: String?) {
+        let chat = Bot.chatId(of: botId)
+        if let runId {
+            runChats[runId] = chat
+        }
+        update(chat, resumingAfter: stored.id - 1) { $0.apply(.event(stored)) }
+    }
+
+    /// Runs `body` on a chat's timeline. A bot's timeline that does not exist yet is created resuming after
+    /// `eventId`.
+    private mutating func update(_ chat: String, resumingAfter eventId: Int64, _ body: (inout Timeline) -> Void) {
+        if chat == Bot.alfredId {
+            body(&alfred)
+            return
+        }
+        var timeline = botTimelines[chat] ?? Timeline(botId: chat, lastEventId: eventId)
+        body(&timeline)
+        botTimelines[chat] = timeline
+    }
+
+    /// A known bot is replaced when the new version is not older; a new bot goes in creation order.
+    private mutating func upsertBot(_ bot: Bot) {
+        if let index = bots.firstIndex(where: { $0.id == bot.id }) {
+            if bot.updatedAt >= bots[index].updatedAt {
+                bots[index] = bot
+            }
+        } else {
+            let index = bots.firstIndex { $0.createdAt > bot.createdAt } ?? bots.count
+            bots.insert(bot, at: index)
+        }
+    }
+}
