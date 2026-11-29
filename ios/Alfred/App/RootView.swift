@@ -30,7 +30,7 @@ struct RootView: View {
         } else {
             TabView(selection: $model.selectedTab) {
                 Tab("对话", systemImage: "bubble.left", value: AppTab.chat) {
-                    ChatView(model: model)
+                    ChatsTab(model: model)
                 }
                 Tab("任务", systemImage: "checklist", value: AppTab.tasks) {
                     TasksView()

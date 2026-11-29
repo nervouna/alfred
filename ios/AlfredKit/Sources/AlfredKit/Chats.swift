@@ -21,6 +21,11 @@ public struct Chats: Hashable, Sendable {
         botTimelines.values.reduce(into: alfred.runs) { $0.merge($1.runs) { first, _ in first } }
     }
 
+    /// Every chat's timeline: Alfred's, then the bots' whose chats have been seen.
+    public var timelines: [Timeline] {
+        [alfred] + botTimelines.values
+    }
+
     /// The chat a `botId` names (nil and `"alfred"` are Alfred's), or nil for a bot whose chat has not been seen.
     public func timeline(botId: String?) -> Timeline? {
         let chat = Bot.chatId(of: botId)

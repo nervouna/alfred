@@ -98,6 +98,10 @@ final class AppModel {
     var timeline: Timeline {
         chats.alfred
     }
+    /// The timeline of the chat a `botId` names (nil is Alfred's): empty for a bot whose chat has no objects yet.
+    func timeline(botId: String?) -> Timeline {
+        chats.timeline(botId: botId) ?? Timeline(botId: botId)
+    }
     /// The bots, oldest created first.
     var bots: [Bot] {
         chats.bots
@@ -134,6 +138,13 @@ final class AppModel {
     private(set) var notificationAuthorization: NotificationAuthorization?
     /// The ideas the owner has seen, kept on the phone.
     let seenIdeas: SeenIdeas
+    /// The event each chat has been seen up to: what the unread counts are counted from.
+    let seenChats: SeenChats
+    /// The chat on screen (its id: `Bot.alfredId` for Alfred's), or nil when none is. A chat reports itself in
+    /// `chatAppeared` and `chatDisappeared`.
+    private(set) var visibleChat: String?
+    /// The chats pushed on the 对话 tab's stack, below the list.
+    var chatPath: [ChatRoute] = []
     /// The comments on documents that the owner wrote and has not submitted. They are kept on the phone.
     let annotationDrafts: DraftStore
     /// Whether the event stream is connected right now.
@@ -159,7 +170,10 @@ final class AppModel {
     private var stagingCount = 0
     /// The tab on screen.
     var selectedTab = AppTab.chat {
-        didSet { noteIdeasSeen() }
+        didSet {
+            noteIdeasSeen()
+            noteChatsSeen()
+        }
     }
     /// What the owner has typed in the chat's composer and not sent. 讨论 adds an idea to it.
     var composerText = ""
@@ -199,6 +213,9 @@ final class AppModel {
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     /// Counts the streams started, so a stream that ended can tell it is not the current one.
     @ObservationIgnored private var streamGeneration = 0
+    /// Whether the stream has delivered its backlog since the pairing: a chat first listed before that would count the
+    /// replay of its old history as unread.
+    @ObservationIgnored private var hasBacklog = false
 
     init(
         store: any CredentialStore,
@@ -207,6 +224,7 @@ final class AppModel {
         pushEnvironment: PushEnvironment? = nil,
         draftFile: DraftFile? = nil,
         seenIdeas: SeenIdeas = SeenIdeas(),
+        seenChats: SeenChats = SeenChats(),
         settingsCoalescing: Duration = .milliseconds(500),
         makeClientId: @escaping () -> String = { "c-" + UUID().uuidString.lowercased() },
         openStream: @escaping StreamOpener = AppModel.openEventStream
@@ -214,6 +232,7 @@ final class AppModel {
         self.store = store
         annotationDrafts = DraftStore(file: draftFile)
         self.seenIdeas = seenIdeas
+        self.seenChats = seenChats
         self.settingsCoalescing = settingsCoalescing
         self.session = session
         self.push = push
@@ -231,7 +250,8 @@ final class AppModel {
             push: LivePushSystem(),
             pushEnvironment: PushToken.environment(),
             draftFile: .standard,
-            seenIdeas: SeenIdeas(defaults: .standard)
+            seenIdeas: SeenIdeas(defaults: .standard),
+            seenChats: SeenChats(defaults: .standard)
         )
     }
 
@@ -315,6 +335,10 @@ final class AppModel {
         settingsTimer?.cancel()
         settingsTimer = nil
         seenIdeas.clear()
+        seenChats.clear()
+        hasBacklog = false
+        visibleChat = nil
+        chatPath = []
         composerText = ""
         taskOpenRequest = nil
         annotationDrafts.clear()
@@ -352,6 +376,7 @@ final class AppModel {
         isForeground = true
         startStreamIfNeeded()
         noteIdeasSeen()
+        noteChatsSeen()
         Task { await refreshBots() }
         // The owner may have changed the permission in the system's settings.
         Task { await refreshNotificationState() }
@@ -408,12 +433,15 @@ final class AppModel {
         case let .received(event):
             apply(event)
             noteIdeasSeen()
+            noteChatsSeen()
             forgetClosedQuestions()
         case let .backlog(events):
             // One pass with no suspension, so the views see the list go from what it was to the whole backlog in one
             // update, not grow by an event at a time.
             for event in events { apply(event) }
+            hasBacklog = true
             noteIdeasSeen()
+            noteChatsSeen()
             forgetClosedQuestions()
         case .disconnected:
             isConnected = false
@@ -443,8 +471,45 @@ final class AppModel {
 
     /// Changes the chats, then tells the views.
     private func changeChats(_ change: (inout Chats) -> Void) {
+        let hadBots = !storedChats.bots.isEmpty
         change(&storedChats)
         chatsVersion += 1
+        // The first bot arrives while Alfred's chat is what the owner reads: the tab turns into the list with that chat
+        // pushed on it, so the screen does not change.
+        if !hadBots, !storedChats.bots.isEmpty, selectedTab == .chat, visibleChat == Bot.alfredId, chatPath.isEmpty {
+            chatPath = [.alfred]
+        }
+    }
+
+    // MARK: Seen and unread
+
+    /// A chat is on screen: the owner reads it.
+    func chatAppeared(_ botId: String?) {
+        visibleChat = Bot.chatId(of: botId)
+        noteChatsSeen()
+    }
+
+    /// A chat left the screen. Another chat that has appeared since stays the visible one.
+    func chatDisappeared(_ botId: String?) {
+        if visibleChat == Bot.chatId(of: botId) { visibleChat = nil }
+    }
+
+    /// How many of a chat's messages the owner has not seen: Alfred's outbound messages stored after the event the chat
+    /// has been seen up to. A chat that has not been listed yet has none.
+    func unreadCount(botId: String?) -> Int {
+        guard let seen = seenChats.eventId(of: Bot.chatId(of: botId)) else { return 0 }
+        return chats.unread(botId: botId, after: seen)
+    }
+
+    /// Starts the chats that were not seen before at the stream's last event, and moves the chat on screen up to its last
+    /// event while the app is in the foreground on the chat tab.
+    private func noteChatsSeen() {
+        guard hasBacklog else { return }
+        for chat in [Bot.alfredId] + chats.bots.map(\.id) {
+            seenChats.start(chat, at: chats.lastEventId)
+        }
+        guard isForeground, selectedTab == .chat, let visibleChat, let timeline = chats.timeline(botId: visibleChat) else { return }
+        seenChats.advance(visibleChat, to: timeline.lastEventId)
     }
 
     /// An access error from a command means the stream's failure too: show it instead of a chat that cannot send.
@@ -489,16 +554,18 @@ final class AppModel {
         }
     }
 
-    /// Whether the chat is what the owner is looking at: the app is active, paired and showing the chat tab. A
-    /// notification that arrives then is not shown, because the chat already has the message.
+    /// Whether Alfred's chat is what the owner is looking at: the app is active, paired and showing the chat tab, and,
+    /// once there are bots, Alfred's chat is the one on screen rather than the list or a bot's chat. A notification
+    /// (always Alfred's for now) that arrives then is not shown, because the chat already has the message.
     var isChatVisible: Bool {
         isForeground && isPaired && streamFailure == nil && selectedTab == .chat
+            && (bots.isEmpty || visibleChat == Bot.alfredId)
     }
 
     /// The owner tapped a notification: show the chat, scrolled to the message or question it was about when the
     /// timeline has it.
     func openChat(for target: NotificationTarget) {
-        selectedTab = .chat
+        showAlfredsChat()
         guard let eventId = target.eventId, let itemId = itemIdsByEvent[eventId] else { return }
         revealCount += 1
         revealRequest = RevealRequest(itemId: itemId, number: revealCount)
@@ -692,7 +759,14 @@ final class AppModel {
     /// Nothing is sent.
     func discuss(_ idea: AlfredIdea) {
         composerText = IdeaPresentation.discussion(of: idea, after: composerText)
+        showAlfredsChat()
+    }
+
+    /// Shows Alfred's chat: the chat tab, with Alfred's chat pushed on the list when there is one, whatever chat or list
+    /// was on screen before.
+    private func showAlfredsChat() {
         selectedTab = .chat
+        chatPath = bots.isEmpty ? [] : [.alfred]
     }
 
     // MARK: Settings
@@ -792,6 +866,7 @@ final class AppModel {
         // The pairing may have changed while the request was out.
         guard self.credentials == credentials else { return }
         changeChats { $0.setBots(list) }
+        noteChatsSeen()
     }
 
     // MARK: Documents
@@ -1023,41 +1098,43 @@ final class AppModel {
     // MARK: Sending
 
     /// Sends the owner's message with the files chosen for it, and clears them from the draft.
-    func sendDraft(_ text: String) async {
+    func sendDraft(_ text: String, botId: String? = nil) async {
         let attachments = draftAttachments
         draftAttachments = []
-        await send(text, attachments: attachments)
+        await send(text, attachments: attachments, botId: botId)
     }
 
     /// Sends the owner's message: it shows as pending at once, and stays pending until its echo arrives. Its files
     /// are uploaded first, in order; the message goes out once every one is saved. The text may be empty with files.
-    func send(_ text: String, attachments: [Attachment] = []) async {
+    func send(_ text: String, attachments: [Attachment] = [], botId: String? = nil) async {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !attachments.isEmpty else { return }
         let clientId = makeClientId()
-        changeChats { $0.addPending(botId: nil, clientId: clientId, text: text) }
+        let botId = Bot.isAlfred(botId) ? nil : botId
+        changeChats { $0.addPending(botId: botId, clientId: clientId, text: text) }
         if !attachments.isEmpty {
             outgoingAttachments[clientId] = attachments
         }
-        await deliver(clientId: clientId, text: text)
+        await deliver(clientId: clientId, text: text, botId: botId)
     }
 
     /// Sends a failed message again with the same client id, so a message that did arrive is not stored twice. Files
     /// that were saved are not uploaded again.
-    func retry(clientId: String) async {
-        guard failedClientIds.contains(clientId), let pending = timeline.pending.first(where: { $0.clientId == clientId }) else { return }
+    func retry(clientId: String, botId: String? = nil) async {
+        let botId = Bot.isAlfred(botId) ? nil : botId
+        guard failedClientIds.contains(clientId), let pending = timeline(botId: botId).pending.first(where: { $0.clientId == clientId }) else { return }
         failedClientIds.remove(clientId)
-        await deliver(clientId: clientId, text: pending.text)
+        await deliver(clientId: clientId, text: pending.text, botId: botId)
     }
 
-    private func deliver(clientId: String, text: String) async {
+    private func deliver(clientId: String, text: String, botId: String?) async {
         do {
             guard let client else { throw URLError(.userAuthenticationRequired) }
             let files = try await upload(filesOf: clientId, using: client)
-            try await client.send(.messageSend(clientId: clientId, text: text, files: files))
+            try await client.send(.messageSend(clientId: clientId, text: text, files: files, botId: botId))
         } catch {
             // The echo may have come first, with the response lost on the way back.
-            if timeline.pending.contains(where: { $0.clientId == clientId }) {
+            if timeline(botId: botId).pending.contains(where: { $0.clientId == clientId }) {
                 failedClientIds.insert(clientId)
             }
             noteAccess(error)
@@ -1188,7 +1265,7 @@ final class AppModel {
     /// A question that closed needs neither its answer on its way nor an error.
     private func forgetClosedQuestions() {
         guard !answeringQuestions.isEmpty || !answerFailures.isEmpty else { return }
-        let closed = Set(timeline.questions.filter { $0.state != .open }.map(\.id))
+        let closed = Set(chats.timelines.flatMap(\.questions).filter { $0.state != .open }.map(\.id))
         answeringQuestions.subtract(closed)
         answerFailures = answerFailures.filter { !closed.contains($0.key) }
     }
@@ -1214,25 +1291,40 @@ final class AppModel {
     /// The newest chat run that is running, which the avatar works for. A chat run is a run of kind `task` without a
     /// `taskId`. A scheduled task's run is not the chat's; `taskRunBanners` shows it.
     var runningChatRun: Run? {
-        timeline.runs.values
+        runningChatRun(botId: nil)
+    }
+
+    /// The newest chat run of a chat that is running.
+    func runningChatRun(botId: String?) -> Run? {
+        timeline(botId: botId).runs.values
             .filter { $0.kind == .task && $0.taskId == nil && $0.status == .running }
             .max { $0.startedAt < $1.startedAt }
     }
 
     /// The scheduled task runs that are running, oldest first, for the banner above the composer.
     var taskRunBanners: [TaskRunBanner] {
-        timeline.runs.values
+        taskRunBanners(botId: nil)
+    }
+
+    func taskRunBanners(botId: String?) -> [TaskRunBanner] {
+        let timeline = timeline(botId: botId)
+        return timeline.runs.values
             .filter { $0.kind == .task && $0.taskId != nil && $0.status == .running }
             .sorted { ($0.startedAt, $0.id) < ($1.startedAt, $1.id) }
             .map { run in
                 let title = run.taskId.flatMap { taskCatalog.task(id: $0)?.title } ?? run.title
-                return TaskRunBanner(runId: run.id, title: title, stepText: stepText(of: run.id))
+                return TaskRunBanner(runId: run.id, title: title, stepText: stepText(of: run.id, in: timeline))
             }
     }
 
     /// The replies being written and the steps being taken, oldest run first. A run shows when it is a running chat run,
     /// or when it has a draft. A scheduled task's run never shows here: the banner does.
     var liveReplies: [LiveReply] {
+        liveReplies(botId: nil)
+    }
+
+    func liveReplies(botId: String?) -> [LiveReply] {
+        let timeline = timeline(botId: botId)
         let runIds = Set(timeline.drafts.keys).union(
             timeline.runs.values.filter { $0.kind == .task && $0.status == .running }.map(\.id)
         )
@@ -1244,8 +1336,8 @@ final class AppModel {
                 let parts = isRunning ? ReplyParts.finished(draft ?? "") : ReplyParts.split(draft ?? "")
                 guard isRunning || !parts.isEmpty else { return nil }
                 let started = timeline.runs[runId]?.startedAt ?? .distantPast
-                let isTyping = isRunning && (draft != nil || !hasAnswered(runId)) && !asksTheOwner(runId)
-                return (started, LiveReply(runId: runId, parts: parts, isTyping: isTyping, stepText: stepText(of: runId)))
+                let isTyping = isRunning && (draft != nil || !hasAnswered(runId, in: timeline)) && !asksTheOwner(runId, in: timeline)
+                return (started, LiveReply(runId: runId, parts: parts, isTyping: isTyping, stepText: stepText(of: runId, in: timeline)))
             }
             .sorted { ($0.0, $0.1.runId) < ($1.0, $1.1.runId) }
             .map(\.1)
@@ -1253,18 +1345,18 @@ final class AppModel {
 
     /// Whether the newest message is the run's own reply: a run that stays on after it answered (its background
     /// subagents are working) is not typing.
-    private func hasAnswered(_ runId: String) -> Bool {
+    private func hasAnswered(_ runId: String, in timeline: Timeline) -> Bool {
         guard let last = timeline.messages.last else { return false }
         return last.direction == .outbound && last.runId == runId
     }
 
     /// Whether the run waits on the owner's answer to one of its questions.
-    private func asksTheOwner(_ runId: String) -> Bool {
+    private func asksTheOwner(_ runId: String, in timeline: Timeline) -> Bool {
         timeline.questions.contains { $0.asked.runId == runId && $0.state == .open }
     }
 
     /// A run's latest step as the chat shows it: `WebFetch：https://…`.
-    private func stepText(of runId: String) -> String? {
+    private func stepText(of runId: String, in timeline: Timeline) -> String? {
         timeline.latestStep[runId].map { "\($0.tool)：\($0.detail)" }
     }
 }
