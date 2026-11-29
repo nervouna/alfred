@@ -77,8 +77,13 @@ enum RunPresentation {
     /// The runs the list shows: those the app loaded and those only the stream has told it of, each in its latest
     /// version, newest first.
     static func merged(loaded: [Run], timeline: Timeline) -> [Run] {
+        merged(loaded: loaded, streamed: timeline.runs)
+    }
+
+    /// `merged` with the runs of every chat, as `Chats.runs` holds them.
+    static func merged(loaded: [Run], streamed: [String: Run]) -> [Run] {
         var runs = Dictionary(loaded.map { ($0.id, $0) }, uniquingKeysWith: { _, later in later })
-        for streamed in timeline.runs.values {
+        for streamed in streamed.values {
             runs[streamed.id] = latest(runs[streamed.id], streamed)
         }
         return runs.values.sorted { first, second in

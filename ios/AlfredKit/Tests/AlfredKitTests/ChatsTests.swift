@@ -69,6 +69,19 @@ final class ChatsTests: XCTestCase {
         XCTAssertEqual(chats.lastEventId, 35)
     }
 
+    func testRunsHoldsTheRunsOfEveryChat() throws {
+        var chats = Chats()
+        chats.apply(try streamEvent("events/run-updated-bot.json"))
+        chats.apply(try outbound(2, messageId: "m1002", botId: nil, runId: "r-alfred"))
+        XCTAssertEqual(chats.runs.keys.sorted(), ["m8d2qw"], "a message does not make a run")
+
+        let alfredRun = try decode(#"{"id":40,"at":"2026-11-28T03:00:00.000Z","type":"run.updated","data":{"id":"r-alfred","kind":"task","status":"running","title":"t","model":"claude-haiku-4-5","startedAt":"2026-11-28T03:00:00.000Z","costUsd":0,"files":[]}}"#)
+        chats.apply(alfredRun)
+        XCTAssertEqual(chats.runs.keys.sorted(), ["m8d2qw", "r-alfred"])
+        XCTAssertEqual(chats.runs["m8d2qw"], chats.timeline(botId: "x")?.runs["m8d2qw"])
+        XCTAssertEqual(chats.runs["r-alfred"], chats.alfred.runs["r-alfred"])
+    }
+
     func testReplayingTheSameEventsChangesNothing() throws {
         let events = try botExchange() + [try streamEvent("events/bot-updated.json")]
         var once = Chats()
@@ -90,7 +103,8 @@ final class ChatsTests: XCTestCase {
 
         chats.apply(try streamEvent("events/task-updated-bot.json"))
         XCTAssertNil(chats.timeline(botId: "x"), "a task is not part of a chat")
-        XCTAssertEqual(chats.timeline(botId: nil), before.timeline(botId: nil))
+        XCTAssertEqual(chats.timeline(botId: nil)?.messages, before.timeline(botId: nil)?.messages)
+        XCTAssertEqual(chats.timeline(botId: nil)?.lastEventId, 33, "Alfred's timeline moves its resume point past it, as a lone Timeline does")
         XCTAssertEqual(chats.bots, [])
         XCTAssertEqual(chats.lastEventId, 33)
     }

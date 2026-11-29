@@ -85,15 +85,27 @@ final class AppModel {
 
     /// The device's credentials; `nil` until it is paired.
     private(set) var credentials: Credentials?
-    /// What the chat shows. It is changed only through `changeTimeline`: the value is written first and the views are told
-    /// after. An observed property announces a change before it makes it, and SwiftUI can update the views right then, so a
-    /// view that read the timeline there saw the old one, and was not told again when the new one landed (#218).
-    var timeline: Timeline {
-        _ = timelineVersion
-        return storedTimeline
+    /// Alfred's chat and every bot's. It is changed only through `changeChats`: the value is written first and the views
+    /// are told after. An observed property announces a change before it makes it, and SwiftUI can update the views right
+    /// then, so a view that read the chats there saw the old ones, and was not told again when the new ones landed (#218).
+    var chats: Chats {
+        _ = chatsVersion
+        return storedChats
     }
-    @ObservationIgnored private var storedTimeline = Timeline()
-    private var timelineVersion = 0
+    @ObservationIgnored private var storedChats = Chats()
+    private var chatsVersion = 0
+    /// What the chat shows: Alfred's own timeline.
+    var timeline: Timeline {
+        chats.alfred
+    }
+    /// The bots, oldest created first.
+    var bots: [Bot] {
+        chats.bots
+    }
+    /// The runs of every chat, by run id.
+    var runs: [String: Run] {
+        chats.runs
+    }
     /// The owner's tasks: the list read from the server, kept current by `task.updated` events.
     private(set) var taskCatalog = TaskCatalog()
     /// Why the last read of the task list failed, until a read works.
@@ -266,6 +278,7 @@ final class AppModel {
         reset()
         credentials = candidate
         startStreamIfNeeded()
+        Task { await refreshBots() }
         startPush()
         await registerPushIfPossible()
     }
@@ -287,7 +300,7 @@ final class AppModel {
     }
 
     private func reset() {
-        changeTimeline { $0 = Timeline() }
+        changeChats { $0 = Chats() }
         taskCatalog = TaskCatalog()
         taskFailure = nil
         documentCatalog = DocumentCatalog()
@@ -339,6 +352,7 @@ final class AppModel {
         isForeground = true
         startStreamIfNeeded()
         noteIdeasSeen()
+        Task { await refreshBots() }
         // The owner may have changed the permission in the system's settings.
         Task { await refreshNotificationState() }
     }
@@ -359,7 +373,7 @@ final class AppModel {
 
     private func startStreamIfNeeded() {
         guard isForeground, streamTask == nil, streamFailure == nil, let client else { return }
-        let after = timeline.lastEventId
+        let after = chats.lastEventId
         let open = openStream
         streamGeneration += 1
         let generation = streamGeneration
@@ -411,7 +425,7 @@ final class AppModel {
 
     /// What one stream event changes. The work that only needs doing once per update is left to `handle`.
     private func apply(_ event: StreamEvent) {
-        changeTimeline { $0.apply(event) }
+        changeChats { $0.apply(event) }
         taskCatalog.apply(event)
         documentCatalog.apply(event)
         ideaCatalog.apply(event)
@@ -427,10 +441,10 @@ final class AppModel {
         }
     }
 
-    /// Changes the timeline, then tells the views.
-    private func changeTimeline(_ change: (inout Timeline) -> Void) {
-        change(&storedTimeline)
-        timelineVersion += 1
+    /// Changes the chats, then tells the views.
+    private func changeChats(_ change: (inout Chats) -> Void) {
+        change(&storedChats)
+        chatsVersion += 1
     }
 
     /// An access error from a command means the stream's failure too: show it instead of a chat that cannot send.
@@ -500,9 +514,9 @@ final class AppModel {
     private func trackItem(of event: StreamEvent) {
         guard case let .event(stored) = event else { return }
         switch stored.payload {
-        case let .messageCreated(message):
+        case let .messageCreated(message) where Bot.isAlfred(message.botId):
             itemIdsByEvent[stored.id] = TimelineItem.message(message).id
-        case let .questionAsked(asked):
+        case let .questionAsked(asked) where Bot.isAlfred(asked.botId):
             if let record = timeline.questions.first(where: { $0.id == asked.id }) {
                 itemIdsByEvent[stored.id] = TimelineItem.question(record).id
             }
@@ -768,6 +782,18 @@ final class AppModel {
         push.openNotificationSettings()
     }
 
+    // MARK: Bots
+
+    /// Reads the bot list (`GET /api/bots`) into the chats. After pairing and on each `foreground`. Any failure leaves
+    /// the list as it was, with no banner.
+    func refreshBots() async {
+        guard let client, let credentials else { return }
+        guard let list = try? await client.bots() else { return }
+        // The pairing may have changed while the request was out.
+        guard self.credentials == credentials else { return }
+        changeChats { $0.setBots(list) }
+    }
+
     // MARK: Documents
 
     /// Reads the document list (`GET /api/documents`) and merges it with what events have told. The tab asks for it when
@@ -1009,7 +1035,7 @@ final class AppModel {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !attachments.isEmpty else { return }
         let clientId = makeClientId()
-        changeTimeline { $0.addPending(clientId: clientId, text: text) }
+        changeChats { $0.addPending(botId: nil, clientId: clientId, text: text) }
         if !attachments.isEmpty {
             outgoingAttachments[clientId] = attachments
         }

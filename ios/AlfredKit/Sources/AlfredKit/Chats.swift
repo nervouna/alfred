@@ -16,6 +16,11 @@ public struct Chats: Hashable, Sendable {
 
     public init() {}
 
+    /// The runs of every chat, by run id.
+    public var runs: [String: Run] {
+        botTimelines.values.reduce(into: alfred.runs) { $0.merge($1.runs) { first, _ in first } }
+    }
+
     /// The chat a `botId` names (nil and `"alfred"` are Alfred's), or nil for a bot whose chat has not been seen.
     public func timeline(botId: String?) -> Timeline? {
         let chat = Bot.chatId(of: botId)
@@ -61,6 +66,7 @@ public struct Chats: Hashable, Sendable {
         switch stored.payload {
         case let .botUpdated(bot):
             upsertBot(bot)
+            alfred.apply(.event(stored))
         case let .messageCreated(message):
             routeStored(stored, botId: message.botId, runId: message.runId)
         case let .runUpdated(run):
@@ -71,8 +77,9 @@ public struct Chats: Hashable, Sendable {
             routeStored(stored, botId: answered.botId, runId: answered.runId)
         case .taskUpdated, .ideaUpdated, .settingsUpdated, .documentUpdated, .documentRemoved, .annotationUpdated,
              .unknown:
-            // Tasks, ideas, settings, documents and unknown events are not part of any chat.
-            break
+            // Tasks, ideas, settings, documents and unknown events are not part of any chat. Alfred's timeline still
+            // takes them as it always did: they move its resume point and change nothing else.
+            alfred.apply(.event(stored))
         }
     }
 

@@ -26,7 +26,7 @@ struct TaskDetailView: View {
     }
 
     private var runs: [Run] {
-        RunPresentation.merged(loaded: detail?.runs ?? [], timeline: model.timeline).filter { $0.taskId == taskId }
+        RunPresentation.merged(loaded: detail?.runs ?? [], streamed: model.runs).filter { $0.taskId == taskId }
     }
 
     /// The documents the task's runs delivered, most recently updated first.
