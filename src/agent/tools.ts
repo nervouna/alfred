@@ -8,6 +8,7 @@ import type { SdkMcpToolDefinition } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 
 import type { DeliveredDocument, Outbound } from "../channels.ts";
+import { botHome } from "../bots/home.ts";
 import { type Documents, deliverDocument } from "../documents/register.ts";
 import type { ReplyRefusal } from "../documents/store.ts";
 import { humanSize } from "../files.ts";
@@ -93,6 +94,15 @@ export function alfredToolDefinitions(
       if (anySignal(signal, callSignal(extra))?.aborted) return fail("The task was stopped; the file was not sent.");
       const real = resolveInside(WORKSPACE_DIR, p);
       if (!real) return fail(`${p} is outside the workspace.`);
+      // A bot's run delivers only from its home (#293): its document is revised later by the same bot, in place, and a file
+      // outside the home is one no revision can change. The check follows links and `..`, as resolveInside does.
+      if (run?.record.botId) {
+        const home = botHome(run.record.botId);
+        const homeReal = resolveInside(WORKSPACE_DIR, home);
+        if (!homeReal || (real !== homeReal && !real.startsWith(homeReal + path.sep))) {
+          return fail(`${p} is outside ${home}/, the bot's home, so it was not delivered. Copy the file into ${home}/ (for example ${home}/reports/) first and deliver the copy.`);
+        }
+      }
       // A revision run's document is posted as its revised version when the run ends. Delivered here, it would be a delivered
       // version that the undo cannot take back, and the owner would get it twice.
       if (run?.record.documentId !== undefined && documents?.store.get(run.record.documentId)?.path === relPath(real)) {

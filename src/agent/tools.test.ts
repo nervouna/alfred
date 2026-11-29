@@ -71,9 +71,10 @@ let stacks = 0;
 
 /**
  * Alfred's tools on a real git dir and document store of their own, delivering through `recorded`, so what the
- * owner is sent shows as message events. `versions` replaces the real Versions, for a repository that fails.
+ * owner is sent shows as message events. `versions` replaces the real Versions, for a repository that fails. `botId` makes
+ * the run a bot's.
  */
-async function documentStack(options: { versions?: VersionsType } = {}) {
+async function documentStack(options: { versions?: VersionsType; botId?: string } = {}) {
   const dir = path.join(tmp, `stack-${stacks++}`);
   const gitDir = path.join(dir, "versions.git");
   const events = new EventLog(path.join(dir, "events.jsonl"));
@@ -81,7 +82,7 @@ async function documentStack(options: { versions?: VersionsType } = {}) {
   await real.init();
   const versions = options.versions ?? real;
   const store = new DocumentStore({ file: path.join(dir, "documents.json"), events });
-  const run = new RunRecorder({ kind: "task", title: "整理笔记", events });
+  const run = new RunRecorder({ kind: "task", title: "整理笔记", events, botId: options.botId });
   const { out, sent } = fakeOutbound();
   const definitions = alfredToolDefinitions(recorded(out, events, { workspace, runId: run.id }), undefined, run, { versions, store });
   const call = (name: string, args: Record<string, unknown>) => {
@@ -278,6 +279,45 @@ test("a PDF is committed whatever its type when it is delivered, and a file over
   const file = s.messages().at(-1)?.files[0];
   assert.deepEqual(file, { path: "reports/deliver-big.pdf", kind: "file" });
   assert.ok(s.sent.some((p) => p.endsWith("deliver-big.pdf")), "the file went out");
+});
+
+test("a bot's run refuses to deliver a file outside its home: nothing is sent, no document is recorded, and the error names the home", async () => {
+  const s = await documentStack({ botId: "tax" });
+  write("inbox/2026-11-29/receipt.md", "# 收据\n");
+  const direct = await s.deliver("inbox/2026-11-29/receipt.md");
+  assert.equal(direct.isError, true);
+  assert.match(textOf(direct), /bots\/tax\//);
+  assert.match(textOf(direct), /[Cc]opy the file into bots\/tax\/ .* first and deliver the copy/);
+
+  const dotdot = await s.deliver("bots/tax/../../inbox/2026-11-29/receipt.md");
+  assert.equal(dotdot.isError, true, "a .. that climbs out of the home is outside it");
+
+  fs.mkdirSync(path.join(workspace, "bots", "tax", "reports"), { recursive: true });
+  fs.symlinkSync(path.join(workspace, "inbox", "2026-11-29", "receipt.md"), path.join(workspace, "bots", "tax", "reports", "linked.md"));
+  const linked = await s.deliver("bots/tax/reports/linked.md");
+  assert.equal(linked.isError, true, "a link out of the home is outside it");
+
+  assert.deepEqual(s.store.list(), [], "no document");
+  assert.deepEqual(s.sent, [], "nothing was sent");
+  assert.deepEqual(s.messages(), []);
+});
+
+test("a bot's run delivers a file in its home as a document of the bot", async () => {
+  const s = await documentStack({ botId: "tax" });
+  write("bots/tax/reports/due.md", "# 申报\n");
+  const result = await s.deliver("bots/tax/reports/due.md");
+  assert.notEqual(result.isError, true, textOf(result));
+  const [document] = s.store.list();
+  assert.deepEqual([document?.path, document?.botId], ["bots/tax/reports/due.md", "tax"]);
+});
+
+test("Alfred's run delivers a file in inbox/ as a document with no bot, as before", async () => {
+  const s = await documentStack();
+  write("inbox/2026-11-29/upload.md", "# 上传\n");
+  const result = await s.deliver("inbox/2026-11-29/upload.md");
+  assert.notEqual(result.isError, true, textOf(result));
+  const [document] = s.store.list();
+  assert.deepEqual([document?.path, document?.botId], ["inbox/2026-11-29/upload.md", undefined]);
 });
 
 test("a repository that fails still sends the file, with no document, and the tool says it was delivered", async () => {
