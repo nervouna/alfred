@@ -2,52 +2,69 @@ import AlfredKit
 import PhotosUI
 import SwiftUI
 
+/// One chat: Alfred's (`botId` nil) or a bot's. It sits in the 对话 tab's navigation stack, which `ChatsTab` owns.
 struct ChatView: View {
     let model: AppModel
+    /// The bot whose chat it is; nil for Alfred's.
+    var botId: String?
+    /// Whether the chat was pushed from the list of chats: its leading button goes back.
+    var canGoBack = false
     @State private var confirmsUnpairing = false
     @State private var showsProfile = false
+    @Environment(\.dismiss) private var dismiss
+
+    private var isAlfred: Bool { Bot.isAlfred(botId) }
+
+    private var bot: Bot? { model.bots.first { $0.id == botId } }
 
     var body: some View {
-        NavigationStack {
-            // The avatar hangs below the bar: the list starts under it.
-            MessageList(model: model, topMargin: AvatarMetrics.hang)
-                // The bar holds only the two buttons and is as tall as the system's own: the list's soft edge
-                // effect ends at its bottom edge.
-                .safeAreaBar(edge: .top, spacing: 0) {
-                    ChatHeader(
-                        isChatRunning: model.runningChatRun != nil,
-                        send: { command in Task { await ChatView.choose(command, in: model) } },
-                        unpair: { confirmsUnpairing = true }
-                    )
-                }
-                // Over the bar and the list, and not in the bar's content (see ChatHeader).
-                .overlay(alignment: .top) {
+        // The avatar hangs below the bar: the list starts under it. A bot's header has no avatar to make room for.
+        MessageList(model: model, botId: botId, topMargin: isAlfred ? AvatarMetrics.hang : 0)
+            // The bar holds only the two buttons and is as tall as the system's own: the list's soft edge
+            // effect ends at its bottom edge.
+            .safeAreaBar(edge: .top, spacing: 0) {
+                ChatHeader(
+                    isChatRunning: model.runningChatRun(botId: botId) != nil,
+                    send: { command in Task { await ChatView.choose(command, in: model, botId: botId) } },
+                    unpair: { confirmsUnpairing = true },
+                    commands: ChatCommand.menu(botId: botId),
+                    identity: isAlfred ? nil : ChatHeader.Identity(id: botId ?? "", name: bot?.name ?? botId ?? ""),
+                    back: canGoBack ? { dismiss() } : nil
+                )
+            }
+            // Over the bar and the list, and not in the bar's content (see ChatHeader).
+            .overlay(alignment: .top) {
+                if isAlfred {
                     ChatHeaderOverlay(
                         state: AvatarState(isWorking: model.runningChatRun != nil),
                         isConnected: model.isConnected,
                         openProfile: { showsProfile = true }
                     )
+                } else {
+                    BotConnecting(isConnected: model.isConnected)
                 }
-                // Like the header, a bar: the list's soft edge effect fades the messages out under the composer.
-                .safeAreaBar(edge: .bottom, spacing: 0) {
-                    Composer(model: model)
-                }
-                // The header is drawn by hand. The title stays for the back button of the screens this one opens.
-                .navigationTitle("对话")
-                .toolbar(.hidden, for: .navigationBar)
-                .navigationDestination(isPresented: $showsProfile) {
-                    ProfileView()
-                }
-                .confirmationDialog("取消配对？", isPresented: $confirmsUnpairing, titleVisibility: .visible) {
-                    Button("取消配对", role: .destructive) { model.unpair() }
-                }
-        }
+            }
+            // Like the header, a bar: the list's soft edge effect fades the messages out under the composer.
+            .safeAreaBar(edge: .bottom, spacing: 0) {
+                Composer(model: model, botId: botId)
+            }
+            // The header is drawn by hand. The title stays for the back button of the screens this one opens.
+            .navigationTitle(isAlfred ? "对话" : (bot?.name ?? "对话"))
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(isPresented: $showsProfile) {
+                ProfileView()
+            }
+            .confirmationDialog("取消配对？", isPresented: $confirmsUnpairing, titleVisibility: .visible) {
+                Button("取消配对", role: .destructive) { model.unpair() }
+            }
+            .onAppear { model.chatAppeared(botId) }
+            .onDisappear { model.chatDisappeared(botId) }
     }
 
     /// Sends a menu command as the owner's message, as typed. The composer is not touched, so a draft being typed stays.
     @MainActor
-    static func choose(_ command: ChatCommand, in model: AppModel) async {
-        await model.send(command.text)
+    static func choose(_ command: ChatCommand, in model: AppModel, botId: String? = nil) async {
+        await model.send(command.text, botId: botId)
     }
 }
 
@@ -56,8 +73,15 @@ struct ChatView: View {
 /// scrolls up, and a button above the composer takes it back to the newest message.
 private struct MessageList: View {
     let model: AppModel
+    /// The bot whose chat the list shows; nil for Alfred's.
+    let botId: String?
     /// Space above the first message, for the avatar that hangs over the top of the list.
     let topMargin: CGFloat
+
+    private var timeline: Timeline { model.timeline(botId: botId) }
+    private var liveReplies: [AppModel.LiveReply] { model.liveReplies(botId: botId) }
+    /// A tapped notification names a row of Alfred's chat only.
+    private var revealRequest: AppModel.RevealRequest? { Bot.isAlfred(botId) ? model.revealRequest : nil }
     /// The rows at least half on screen, by id.
     @State private var visibleIds: Set<String> = []
     /// Whether new content takes the list to its end, and the button is hidden. True at first. Only the owner's own
@@ -91,7 +115,7 @@ private struct MessageList: View {
                 LazyVStack(spacing: 0) {
                     let content = content(at: now)
                     let rows = content.rows
-                    let pending = model.timeline.pending
+                    let pending = timeline.pending
                     let steps = content.steps
                     let senders = rows.map(sender) + pending.map { _ in RowSender.owner }
                         + steps.map { _ in RowSender.alfred } + [RowSender.alfred]
@@ -112,7 +136,7 @@ private struct MessageList: View {
                         .modifier(Unfolding(isShown: row.isShown))
                     }
                     ForEach(Array(pending.enumerated()), id: \.element.clientId) { index, pending in
-                        PendingRow(model: model, pending: pending)
+                        PendingRow(model: model, botId: botId, pending: pending)
                             .padding(.top, RowSender.gap(at: rows.count + index, in: senders))
                     }
                     ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
@@ -160,7 +184,7 @@ private struct MessageList: View {
                 // follows keeps its end in view. A bubble of Alfred's grows into the list over a few frames, and the list
                 // follows it frame by frame, without an animation of its own (the anchor at the end does not follow
                 // content that grows, and an animated scroll aims at an end that has not settled yet).
-                guard follows, !isOwnerScrolling, model.revealRequest == nil else { return }
+                guard follows, !isOwnerScrolling, revealRequest == nil else { return }
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
                 withTransaction(transaction) { proxy.scrollTo(bottom, anchor: .bottom) }
@@ -171,7 +195,7 @@ private struct MessageList: View {
                 // Schedules Alfred's new bubbles and follows the list to its end, once.
                 pace(using: proxy)
             }
-            .onChange(of: model.liveReplies.compactMap(\.stepText)) { _, steps in
+            .onChange(of: liveReplies.compactMap(\.stepText)) { _, steps in
                 if !steps.isEmpty { heldSteps = steps }
             }
             .task(id: pacing.nextShow(after: now)) {
@@ -180,8 +204,8 @@ private struct MessageList: View {
                 guard !Task.isCancelled else { return }
                 show(at: .now, using: proxy)
             }
-            .task(id: model.revealRequest) {
-                await reveal(model.revealRequest, using: proxy)
+            .task(id: revealRequest) {
+                await reveal(revealRequest, using: proxy)
             }
             .task {
                 await followWhenTheOwnerSends()
@@ -214,10 +238,10 @@ private struct MessageList: View {
     /// What the list shows at `time`: the timeline without Alfred's messages still being typed, the parts of the drafts
     /// that have shown, and whether Alfred is typing.
     private func content(at time: Date) -> ListContent {
-        let replies = ReplyKeys(model.timeline.messages)
+        let replies = ReplyKeys(timeline.messages)
         var hidden = false
         var paced = 0
-        var rows: [ListRow] = model.timeline.items.map { item in
+        var rows: [ListRow] = timeline.items.map { item in
             guard case let .message(message) = item, let key = replies.keys[message.id] else {
                 return .item(item, id: item.id, isShown: true)
             }
@@ -227,7 +251,7 @@ private struct MessageList: View {
         }
         // Each draft's parts after the run's stored messages, with those the draft no longer holds (a stored message took
         // it away) until their own messages land, and the prefix of them that shows.
-        for reply in model.liveReplies {
+        for reply in liveReplies {
             let offset = replies.counts[reply.runId] ?? 0
             var index = 0
             while let text = index < reply.parts.count
@@ -242,22 +266,22 @@ private struct MessageList: View {
         }
         // Alfred types until every bubble of the reply has shown: the bubble stays between them, so the list does not jump
         // as each one comes.
-        let isTyping = hidden || pacing.isWaiting(at: time) || model.liveReplies.contains(where: \.isTyping)
-        let steps = model.liveReplies.compactMap(\.stepText)
+        let isTyping = hidden || pacing.isWaiting(at: time) || liveReplies.contains(where: \.isTyping)
+        let steps = liveReplies.compactMap(\.stepText)
         return ListContent(
             rows: rows,
             // A run's step under its parts when the typing bubble does not carry it.
             steps: isTyping ? [] : steps,
             isTyping: isTyping,
             typingSteps: steps.isEmpty ? heldSteps : steps,
-            pending: model.timeline.pending.count,
+            pending: timeline.pending.count,
             pacedRows: paced
         )
     }
 
     /// Takes the list to its end, when it follows and no tapped notification's row is being shown.
     private func followEnd(using proxy: ScrollViewProxy) {
-        guard model.revealRequest == nil, follows else { return }
+        guard revealRequest == nil, follows else { return }
         proxy.scrollTo(bottom, anchor: .bottom)
     }
 
@@ -273,7 +297,7 @@ private struct MessageList: View {
         let moves = next.layout != followedLayout
         followedLayout = next.layout
         // A new reply's typing bubble starts without the steps of the one before.
-        if next.isTyping, !previous.isTyping { heldSteps = model.liveReplies.compactMap(\.stepText) }
+        if next.isTyping, !previous.isTyping { heldSteps = liveReplies.compactMap(\.stepText) }
         // Whatever made the list draw again (the tick of a bubble that is due, or a change of the model that comes at the
         // same moment), a bubble that comes out unfolds.
         if next.pacedRows > previous.pacedRows, follows {
@@ -288,13 +312,13 @@ private struct MessageList: View {
     /// parts of their drafts, which come after them.
     private func pace(using proxy: ScrollViewProxy) {
         let current = Date()
-        let replies = ReplyKeys(model.timeline.messages)
-        let live = model.liveReplies
+        let replies = ReplyKeys(timeline.messages)
+        let live = liveReplies
         for reply in live where reply.isTyping {
             let count = replies.counts[reply.runId] ?? 0
             pacing.follow(reply.runId, existing: (0..<count).map { ReplyPacing.Key(runId: reply.runId, index: $0) })
         }
-        for message in model.timeline.messages {
+        for message in timeline.messages {
             guard let key = replies.keys[message.id] else { continue }
             pacing.see(key, length: message.text.count, now: current)
         }
@@ -338,8 +362,8 @@ private struct MessageList: View {
     /// again, and the list then sees only the echo, so the pending messages are watched as the model changes, not when the
     /// list draws. The list scrolls once it draws what was sent.
     private func followWhenTheOwnerSends() async {
-        var count = model.timeline.pending.count
-        for await now in Observations({ model.timeline.pending.count }) {
+        var count = timeline.pending.count
+        for await now in Observations({ timeline.pending.count }) {
             if now > count { follows = true }
             count = now
         }
@@ -360,13 +384,13 @@ private struct MessageList: View {
 
     /// Changes whenever something is added to the list or grows.
     private var contentSignature: ContentSignature {
-        let live = model.liveReplies
+        let live = liveReplies
         return ContentSignature(
-            pending: model.timeline.pending.count,
+            pending: timeline.pending.count,
             rest: [
-                model.timeline.messages.count,
-                model.timeline.questions.count,
-                model.timeline.openQuestions.count,
+                timeline.messages.count,
+                timeline.questions.count,
+                timeline.openQuestions.count,
                 model.answerFailures.count,
                 live.count,
                 live.reduce(0) { $0 + $1.parts.count + ($1.isTyping ? 1 : 0) + ($1.stepText?.utf8.count ?? 0) },
@@ -719,6 +743,7 @@ private struct FileChip: View {
 /// A message the server has not stored yet: dimmed, and tappable to send again once its send failed.
 private struct PendingRow: View {
     let model: AppModel
+    let botId: String?
     let pending: PendingMessage
 
     private var failed: Bool { model.failedClientIds.contains(pending.clientId) }
@@ -742,7 +767,7 @@ private struct PendingRow: View {
         .contentShape(Rectangle())
         .onTapGesture {
             guard failed else { return }
-            Task { await model.retry(clientId: pending.clientId) }
+            Task { await model.retry(clientId: pending.clientId, botId: botId) }
         }
         .accessibilityAddTraits(failed ? .isButton : [])
     }
@@ -912,10 +937,11 @@ private struct TypingBubble: View {
 /// title. A row opens the run's detail, which has its own stop.
 private struct TaskRunBanners: View {
     let model: AppModel
+    let botId: String?
 
     var body: some View {
         VStack(spacing: 4) {
-            ForEach(model.taskRunBanners) { banner in
+            ForEach(model.taskRunBanners(botId: botId)) { banner in
                 NavigationLink {
                     RunDetailView(runId: banner.runId)
                 } label: {
@@ -955,6 +981,7 @@ private struct TaskRunBanners: View {
 private struct Composer: View {
     /// The text being typed is the model's (`composerText`), so 讨论 can add an idea to it from another tab.
     @Bindable var model: AppModel
+    let botId: String?
     @State private var showsPhotoPicker = false
     @State private var showsFileImporter = false
     @State private var pickedPhotos: [PhotosPickerItem] = []
@@ -979,8 +1006,8 @@ private struct Composer: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            if !model.taskRunBanners.isEmpty {
-                TaskRunBanners(model: model)
+            if !model.taskRunBanners(botId: botId).isEmpty {
+                TaskRunBanners(model: model, botId: botId)
             }
             field
         }
@@ -1069,7 +1096,7 @@ private struct Composer: View {
                     let sent = model.composerText
                     model.composerText = ""
                     Self.resetFocusedTextView()
-                    Task { await model.sendDraft(sent) }
+                    Task { await model.sendDraft(sent, botId: botId) }
                 } label: {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 16, weight: .bold))

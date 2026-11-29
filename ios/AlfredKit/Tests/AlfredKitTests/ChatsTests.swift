@@ -69,6 +69,15 @@ final class ChatsTests: XCTestCase {
         XCTAssertEqual(chats.lastEventId, 35)
     }
 
+    func testTimelinesHoldsAlfredsAndEveryBotsChat() throws {
+        var chats = Chats()
+        XCTAssertEqual(chats.timelines.map(\.botId), ["alfred"])
+        for event in try botExchange() {
+            chats.apply(event)
+        }
+        XCTAssertEqual(chats.timelines.map(\.botId).sorted(), ["alfred", "x"])
+    }
+
     func testRunsHoldsTheRunsOfEveryChat() throws {
         var chats = Chats()
         chats.apply(try streamEvent("events/run-updated-bot.json"))

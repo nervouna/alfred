@@ -33,18 +33,38 @@ struct ChatHeader: View {
     let send: (ChatCommand) -> Void
     /// The 取消配对 item of the menu.
     let unpair: () -> Void
+    /// The commands the menu offers, in groups.
+    var commands: [[ChatCommand]] = ChatCommand.menu
+    /// A bot's monogram and name, shown in the middle of the bar. Alfred's chat has none: its avatar hangs below the bar.
+    var identity: Identity?
+    /// Goes back to the list of chats. Without it the leading button is the placeholder.
+    var back: (() -> Void)?
+
+    /// Who a bot's chat is with.
+    struct Identity {
+        let id: String
+        let name: String
+    }
 
     var body: some View {
         HStack {
-            // A slot for a feature that does not exist yet.
-            Button {} label: {
-                GlassCircle(symbol: "circle.dashed")
+            if let back {
+                Button(action: back) {
+                    GlassCircle(symbol: "chevron.left")
+                }
+                .accessibilityLabel("返回")
+                .accessibilityIdentifier("chat.header.back")
+            } else {
+                // A slot for a feature that does not exist yet.
+                Button {} label: {
+                    GlassCircle(symbol: "circle.dashed")
+                }
+                .accessibilityLabel("占位")
+                .accessibilityIdentifier("chat.header.leading")
             }
-            .accessibilityLabel("占位")
-            .accessibilityIdentifier("chat.header.leading")
             Spacer(minLength: 0)
             Menu {
-                ForEach(Array(ChatCommand.menu.enumerated()), id: \.offset) { _, group in
+                ForEach(Array(commands.enumerated()), id: \.offset) { _, group in
                     Section {
                         if group.allSatisfy(\.isModel) {
                             Menu("模型", systemImage: "cpu") {
@@ -66,6 +86,19 @@ struct ChatHeader: View {
         .buttonStyle(.plain)
         .padding(.horizontal, 16)
         .frame(height: Self.barHeight)
+        .overlay {
+            if let identity {
+                HStack(spacing: 8) {
+                    BotMonogram(name: identity.name, id: identity.id, diameter: 28)
+                    Text(identity.name)
+                        .font(.headline)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 64)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("chat.header.title")
+            }
+        }
         .background {
             // The bar as one element of its own, for the UI tests: the buttons stay what they are, and this one has the
             // bar's frame.
@@ -110,6 +143,22 @@ struct ChatHeaderOverlay: View {
         }
         .frame(maxWidth: .infinity, alignment: .top)
         .padding(.top, ChatHeader.avatarOffset)
+    }
+}
+
+/// What a bot's chat shows over its list while the stream is not connected: the capsule under the bar.
+struct BotConnecting: View {
+    let isConnected: Bool
+
+    var body: some View {
+        VStack {
+            if !isConnected {
+                ConnectingCapsule()
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .top)
+        .padding(.top, ChatHeader.barHeight + 6)
     }
 }
 

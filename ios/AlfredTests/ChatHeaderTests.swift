@@ -95,7 +95,7 @@ final class ChatHeaderTests: XCTestCase {
         model.foreground()
         for _ in 0..<100 where model.isConnected != connected { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertEqual(model.isConnected, connected)
-        let host = UIHostingController(rootView: ChatView(model: model))
+        let host = UIHostingController(rootView: NavigationStack { ChatView(model: model) })
         host.overrideUserInterfaceStyle = .dark
         let window = try show(host)
         window.overrideUserInterfaceStyle = .dark

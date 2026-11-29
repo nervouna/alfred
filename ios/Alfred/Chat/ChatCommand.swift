@@ -17,6 +17,14 @@ enum ChatCommand: Hashable, Sendable {
         [.status, .memory],
     ]
 
+    /// The menu of a bot's chat: without the models, which a bot's `/model` only answers are set by the bot.
+    static let botMenu: [[ChatCommand]] = menu.filter { !$0.allSatisfy(\.isModel) }
+
+    /// The menu of a chat: Alfred's (`botId` nil) or a bot's.
+    static func menu(botId: String?) -> [[ChatCommand]] {
+        Bot.isAlfred(botId) ? menu : botMenu
+    }
+
     /// The menu item's title.
     var title: String {
         switch self {
