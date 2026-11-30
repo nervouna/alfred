@@ -16,7 +16,7 @@ import { InvalidWatcher } from "../watchers/store.ts";
 import type { WatcherStore } from "../watchers/store.ts";
 import type { AskOwner } from "./questions.ts";
 import { askToConfirm, confirmation } from "./task-tools.ts";
-import { fail, ok } from "./tools.ts";
+import { anySignal, callSignal, fail, ok } from "./tools.ts";
 
 export const WATCHER_TOOL_NAMES = ["mcp__alfred__watcher_list", "mcp__alfred__watcher_propose"];
 
@@ -96,7 +96,6 @@ export function watcherToolDefinitions(store: WatcherStore, ask: AskOwner, botId
       ]);
       const refused = await askToConfirm(ask, signal, question, extra, "no watcher was created");
       if (refused) return refused;
-      if (mine().length >= MAX_WATCHERS_PER_BOT) return fail(`No watcher was created: there are already ${MAX_WATCHERS_PER_BOT} watchers, the most there can be.`);
       let json: unknown;
       try {
         json = await fetch(url);
@@ -109,6 +108,9 @@ export function watcherToolDefinitions(store: WatcherStore, ask: AskOwner, botId
       }
       const current = clipText(valueText(found.value), MAX_WATCHER_LAST_VALUE_CHARS);
       const already = condition.kind !== "changes" && holds(condition, current) ? " Its condition already holds, so the first check will send one message." : "";
+      // The fetch takes time: a stop in the meantime, or another proposal created first, still wins. Nothing awaits between here and create().
+      if (anySignal(signal, callSignal(extra))?.aborted) return fail("No watcher was created: the run was stopped while the URL was being fetched.");
+      if (mine().length >= MAX_WATCHERS_PER_BOT) return fail(`No watcher was created: there are already ${MAX_WATCHERS_PER_BOT} watchers, the most there can be.`);
       try {
         const watcher = store.create({ ...(self ? { botId: self } : {}), title, url, pointer, condition, intervalMinutes });
         log.info(`agent created watcher ${watcher.id} ${JSON.stringify(watcher.title)} (confirmed by the owner)`);

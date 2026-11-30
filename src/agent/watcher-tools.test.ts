@@ -287,3 +287,49 @@ test("equals and contains that already hold are reported after the tap; one that
   assert.equal(await told({ kind: "contains", value: "9" }), false);
   assert.equal(await told({ kind: "changes" }), false);
 });
+
+test("a stop while the URL is being fetched after the tap creates nothing", async () => {
+  const run = new AbortController();
+  const store = new WatcherStore({ file: path.join(tmp, "stop-watchers.json"), events: new EventLog(path.join(tmp, "stop-events.jsonl")) });
+  const [, propose] = watcherToolDefinitions(
+    store,
+    async (questions): Promise<QuestionOutcome> => ({ answers: { [questions[0]?.question ?? ""]: "确认" }, via: "tap" }),
+    undefined,
+    run.signal,
+    async () => {
+      run.abort();
+      return DOC;
+    },
+  );
+  assert.ok(propose);
+  const result = (await propose.handler(proposal as never, {})) as Result;
+  assert.equal(result.isError, true);
+  assert.match(textOf(result), /stopped/);
+  assert.equal(store.list().length, 0);
+});
+
+test("two proposals confirmed while their fetches overlap cannot pass the limit together", async () => {
+  const store = new WatcherStore({ file: path.join(tmp, "race-watchers.json"), events: new EventLog(path.join(tmp, "race-events.jsonl")) });
+  for (let i = 0; i < MAX_WATCHERS_PER_BOT - 1; i++) store.create({ botId: "reader", title: `w${i}`, url: URL_, pointer: "/a", condition: { kind: "changes" }, intervalMinutes: 5 });
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const [, propose] = watcherToolDefinitions(
+    store,
+    async (questions): Promise<QuestionOutcome> => ({ answers: { [questions[0]?.question ?? ""]: "确认" }, via: "tap" }),
+    "reader",
+    undefined,
+    async () => {
+      await gate;
+      return DOC;
+    },
+  );
+  assert.ok(propose);
+  const both = Promise.all([propose.handler(proposal as never, {}), propose.handler(proposal as never, {})]);
+  await new Promise((resolve) => setImmediate(resolve));
+  release();
+  const results = (await both) as Result[];
+  assert.equal(results.filter((r) => r.isError).length, 1);
+  assert.equal(store.list().length, MAX_WATCHERS_PER_BOT);
+});
