@@ -23,8 +23,8 @@ export const WATCHER_TOOL_NAMES = ["mcp__alfred__watcher_list", "mcp__alfred__wa
 /** The most watchers one bot (or Alfred) may have, active or paused. */
 export const MAX_WATCHERS_PER_BOT = 20;
 
-/** The fixed line of a card whose condition already holds: the first check will notify once. */
-export const ALREADY_HOLDS_LINE = "条件现在已成立：第一次检查就会通知一次。";
+/** The fixed last line of every card: the URL is fetched only after the tap. */
+export const CHECK_LINE = "确认后会访问一次该网址，核对指针。";
 
 /** Fetches the URL and returns its body parsed as JSON; throws an Error whose message says why not. Production: fetchJson. */
 export type JsonFetch = (url: string) => Promise<unknown>;
@@ -71,7 +71,7 @@ export function watcherToolDefinitions(store: WatcherStore, ask: AskOwner, botId
 
   const watcherPropose = tool(
     "watcher_propose",
-    "Propose a watcher: Alfred's code polls a public https JSON URL, with no model, and posts one message in this chat when the value at a JSON pointer meets a condition. Fetch the JSON first to find the pointer. The URL is fetched once now, and the owner is asked in the app to confirm, with the current value on the card; the watcher exists only if they tap 确认. Call this only when the owner asked to be told when something changes.",
+    "Propose a watcher: Alfred's code polls a public https JSON URL, with no model, and posts one message in this chat when the value at a JSON pointer meets a condition. Read the JSON first (with WebFetch, if you have it) to find the pointer. The owner is asked in the app to confirm; only after they tap 确认 is the URL fetched once to check the pointer, and the watcher exists only if that works. Call this only when the owner asked to be told when something changes.",
     {
       title: fields.title.describe("Short name, shown in the app and on each message"),
       url: fields.url.describe("The public https URL that returns JSON"),
@@ -83,17 +83,8 @@ export function watcherToolDefinitions(store: WatcherStore, ask: AskOwner, botId
       if (mine().length >= MAX_WATCHERS_PER_BOT) {
         return fail(`No watcher was proposed: there are already ${MAX_WATCHERS_PER_BOT} watchers, the most there can be, so the owner was not asked. They can delete one in the app.`);
       }
-      let json: unknown;
-      try {
-        json = await fetch(url);
-      } catch (err) {
-        return fail(`No watcher was proposed: the URL could not be fetched (${describeError(err)}), so the owner was not asked.`);
-      }
-      const found = resolvePointer(json, pointer);
-      if (!found.found) {
-        return fail(`No watcher was proposed: the pointer ${JSON.stringify(pointer)} names nothing in the JSON the URL returns, so the owner was not asked. Read the JSON again to find the right pointer.`);
-      }
-      const current = clipText(valueText(found.value), MAX_WATCHER_LAST_VALUE_CHARS);
+      // Ask first: the URL is the agent's, so fetching it before the owner's tap would let a run with no web tool of its
+      // own send a request to any public host. Only after 确认 is it fetched, once, to check the pointer.
       const question: Question = confirmation("新监视", [
         `创建监视「${title}」？`,
         ...(self ? [`所属 bot：${self}`] : []),
@@ -101,18 +92,28 @@ export function watcherToolDefinitions(store: WatcherStore, ask: AskOwner, botId
         `指针：${pointer === "" ? "（整个文档）" : pointer}`,
         `条件：${describeCondition(condition)}`,
         `间隔：${describeInterval(intervalMinutes)}`,
-        `当前值：${current}`,
-        ...(condition.kind !== "changes" && holds(condition, current) ? [ALREADY_HOLDS_LINE] : []),
+        CHECK_LINE,
       ]);
       const refused = await askToConfirm(ask, signal, question, extra, "no watcher was created");
       if (refused) return refused;
-      // The owner may have taken a while: another proposal may have filled the last place meanwhile.
       if (mine().length >= MAX_WATCHERS_PER_BOT) return fail(`No watcher was created: there are already ${MAX_WATCHERS_PER_BOT} watchers, the most there can be.`);
+      let json: unknown;
+      try {
+        json = await fetch(url);
+      } catch (err) {
+        return fail(`No watcher was created: the owner confirmed, but the URL could not be fetched (${describeError(err)}). Tell the owner; a corrected proposal asks them again.`);
+      }
+      const found = resolvePointer(json, pointer);
+      if (!found.found) {
+        return fail(`No watcher was created: the owner confirmed, but the pointer ${JSON.stringify(pointer)} names nothing in the JSON the URL returns. Tell the owner; a corrected proposal asks them again.`);
+      }
+      const current = clipText(valueText(found.value), MAX_WATCHER_LAST_VALUE_CHARS);
+      const already = condition.kind !== "changes" && holds(condition, current) ? " Its condition already holds, so the first check will send one message." : "";
       try {
         const watcher = store.create({ ...(self ? { botId: self } : {}), title, url, pointer, condition, intervalMinutes });
         log.info(`agent created watcher ${watcher.id} ${JSON.stringify(watcher.title)} (confirmed by the owner)`);
         return ok(
-          `Created watcher ${watcher.id} ${JSON.stringify(watcher.title)}: ${describeCondition(watcher.condition)} at ${watcher.pointer === "" ? "the whole document" : watcher.pointer}, ${describeInterval(watcher.intervalMinutes)}. The owner confirmed it, so it is active and its first check is due now.`,
+          `Created watcher ${watcher.id} ${JSON.stringify(watcher.title)}: ${describeCondition(watcher.condition)} at ${watcher.pointer === "" ? "the whole document" : watcher.pointer}, ${describeInterval(watcher.intervalMinutes)}. The owner confirmed it, so it is active and its first check is due now. Current value: ${JSON.stringify(current)}.${already}`,
         );
       } catch (err) {
         if (err instanceof InvalidWatcher) return fail(`No watcher was created: ${err.message}`);

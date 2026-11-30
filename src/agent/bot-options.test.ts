@@ -264,7 +264,7 @@ test("a bot that names watcher_propose gets both watcher tools and the Watchers 
   }
 });
 
-test("a bot's watcher_propose fetches with the real fetchJson: a private host is refused before any card, and nothing is created", async () => {
+test("a bot's watcher_propose fetches with the real fetchJson only after the tap: a private host is refused, and nothing is created", async () => {
   prepareWorkspace();
   ensureBotHome(workspace, BOT.id);
   const dir = fs.mkdtempSync(path.join(tmp, "watchers-"));
@@ -281,6 +281,6 @@ test("a bot's watcher_propose fetches with the real fetchJson: a private host is
     {},
   )) as { isError?: boolean };
   assert.equal(refused.isError, true);
-  assert.equal(asked, 0);
+  assert.equal(asked, 1);
   assert.equal(watchers.list().length, 0);
 });

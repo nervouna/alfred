@@ -15,7 +15,7 @@ import { EventLog } from "../events.ts";
 import { fetchJson } from "../watchers/fetch.ts";
 import { WatcherStore } from "../watchers/store.ts";
 import type { QuestionOutcome } from "./questions.ts";
-import { MAX_WATCHERS_PER_BOT, WATCHER_TOOL_NAMES, watcherToolDefinitions } from "./watcher-tools.ts";
+import { CHECK_LINE, MAX_WATCHERS_PER_BOT, WATCHER_TOOL_NAMES, watcherToolDefinitions } from "./watcher-tools.ts";
 import type { JsonFetch } from "./watcher-tools.ts";
 
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "alfred-watcher-tools-")));
@@ -86,11 +86,12 @@ test("the name list says which tools there are, as the agent's server names them
   );
 });
 
-test("a tap on 确认 creates exactly one watcher with the given rule and no bot, after the URL was fetched once; the card says what it will do", async () => {
+test("a tap on 确认 creates exactly one watcher with the given rule and no bot, fetching the URL once after the tap; the card says what it will do", async () => {
   const s = setup({}, { tap: "确认" });
   const result = await s.call("watcher_propose", proposal);
   assert.equal(result.isError, undefined);
   assert.match(textOf(result), /Created watcher/);
+  assert.match(textOf(result), /Current value: "42"/);
   assert.deepEqual(s.fetched, [URL_]);
   const watchers = s.store.list();
   assert.equal(watchers.length, 1);
@@ -108,7 +109,7 @@ test("a tap on 确认 creates exactly one watcher with the given rule and no bot
   assert.equal(card.multiSelect, false);
   assert.equal(
     card.question,
-    ["创建监视「价格」？", `网址：${URL_}`, "指针：/data/price", "条件：有变化", "间隔：每 30 分钟", "当前值：42"].join("\n"),
+    ["创建监视「价格」？", `网址：${URL_}`, "指针：/data/price", "条件：有变化", "间隔：每 30 分钟", CHECK_LINE].join("\n"),
   );
 });
 
@@ -125,19 +126,16 @@ test("the interval is in hours or days when whole, and the condition in words", 
   }
 });
 
-test("the current value on the card is the pointer's text: a string as it is, anything else as compact JSON, clipped to what lastValue holds", async () => {
+test("after the tap the agent is told the pointer's text: a string as it is, anything else as compact JSON, clipped to what lastValue holds", async () => {
   const doc = { s: "hello", list: [1, { a: 2 }], long: "x".repeat(900) };
-  const s = setup({ fetch: async () => doc }, { tap: "不要" }, { tap: "不要" }, { tap: "不要" }, { tap: "不要" });
-  await s.call("watcher_propose", { ...proposal, pointer: "/s" });
-  await s.call("watcher_propose", { ...proposal, pointer: "/list" });
-  await s.call("watcher_propose", { ...proposal, pointer: "/long" });
-  await s.call("watcher_propose", { ...proposal, pointer: "" });
-  const values = s.asked.map((q) => q.question.split("\n").find((line) => line.startsWith("当前值：")));
-  assert.equal(values[0], "当前值：hello");
-  assert.equal(values[1], '当前值：[1,{"a":2}]');
-  assert.equal(values[2], `当前值：${"x".repeat(500)}`);
-  assert.equal(values[3], `当前值：${JSON.stringify(doc).slice(0, 500)}`);
+  const s = setup({ fetch: async () => doc }, { tap: "确认" }, { tap: "确认" }, { tap: "确认" }, { tap: "确认" });
+  const told = async (pointer: string) => textOf(await s.call("watcher_propose", { ...proposal, pointer }));
+  assert.ok((await told("/s")).includes('Current value: "hello".'));
+  assert.ok((await told("/list")).includes(`Current value: ${JSON.stringify('[1,{"a":2}]')}.`));
+  assert.ok((await told("/long")).includes(`Current value: "${"x".repeat(500)}".`));
+  assert.ok((await told("")).includes(`Current value: ${JSON.stringify(JSON.stringify(doc).slice(0, 500))}.`));
   assert.ok(s.asked[3]?.question.includes("指针：（整个文档）"));
+  for (const card of s.asked) assert.ok(!card.question.includes("当前值"));
 });
 
 test("adversarial: a typed answer 确认 creates nothing, and 不要 and a cancelled question create nothing", async () => {
@@ -151,35 +149,53 @@ test("adversarial: a typed answer 确认 creates nothing, and 不要 and a cance
   assert.match(textOf(cancelled), /cancelled/);
   assert.equal(s.store.list().length, 0);
   assert.equal(s.remaining(), 0);
+  assert.deepEqual(s.fetched, [], "the URL is never fetched without a tap on 确认");
 });
 
-test("adversarial: a URL the fetch refuses, and a pointer that is not found, return an error and never ask", async () => {
+test("adversarial: nothing is fetched before the owner answers, so a declined proposal sends no request", async () => {
+  let fetches = 0;
+  let asked = 0;
+  const s = setup({
+    fetch: async () => {
+      fetches++;
+      assert.equal(asked, 1, "fetched only after the card was answered");
+      return DOC;
+    },
+  }, { tap: "不要" }, { tap: "确认" });
+  await s.call("watcher_propose", proposal);
+  assert.equal(fetches, 0);
+  asked = 1;
+  await s.call("watcher_propose", proposal);
+  assert.equal(fetches, 1);
+  assert.equal(s.store.list().length, 1);
+});
+
+test("adversarial: after 确认, a URL the fetch refuses and a pointer that is not found create nothing and say why", async () => {
   const refused = setup({
     fetch: async () => {
       throw new Error("the host is a non-public address");
     },
-  });
+  }, { tap: "确认" });
   const a = await refused.call("watcher_propose", { ...proposal, url: "https://10.0.0.1/p.json" });
   assert.equal(a.isError, true);
   assert.match(textOf(a), /non-public address/);
-  assert.equal(refused.asked.length, 0);
+  assert.equal(refused.store.list().length, 0);
 
-  const missing = setup();
+  const missing = setup({}, { tap: "确认" });
   const b = await missing.call("watcher_propose", { ...proposal, pointer: "/data/nope" });
   assert.equal(b.isError, true);
   assert.match(textOf(b), /\/data\/nope/);
-  assert.equal(missing.asked.length, 0);
   assert.equal(missing.store.list().length, 0);
 });
 
-test("adversarial: with the real fetchJson a private address is refused before any connection, and the owner is not asked", async () => {
-  const s = setup({ fetch: fetchJson });
-  for (const url of ["https://127.0.0.1/", "https://[::1]/p.json", "https://192.168.1.1/p.json"]) {
+test("adversarial: with the real fetchJson a private address is refused before any connection, and nothing is created", async () => {
+  const urls = ["https://127.0.0.1/", "https://[::1]/p.json", "https://192.168.1.1/p.json"];
+  const s = setup({ fetch: fetchJson }, ...urls.map(() => ({ tap: "确认" })));
+  for (const url of urls) {
     const result = await s.call("watcher_propose", { ...proposal, url });
     assert.equal(result.isError, true, url);
     assert.match(textOf(result), /non-public address/, url);
   }
-  assert.equal(s.asked.length, 0);
   assert.equal(s.store.list().length, 0);
 });
 
@@ -260,16 +276,14 @@ test("the 21st proposal for one bot is refused without a fetch or a card; anothe
   assert.equal(s.store.list().length, 21);
 });
 
-test("equals and contains that already hold carry the fixed line; one that does not hold does not; changes never does", async () => {
-  const LINE = "条件现在已成立：第一次检查就会通知一次。";
-  const lineOf = async (condition: Record<string, unknown>) => {
-    const s = setup({}, { tap: "不要" });
-    await s.call("watcher_propose", { ...proposal, condition });
-    return s.asked[0]?.question.split("\n").includes(LINE);
+test("equals and contains that already hold are reported after the tap; one that does not hold is not; changes never is", async () => {
+  const told = async (condition: Record<string, unknown>) => {
+    const s = setup({}, { tap: "确认" });
+    return /condition already holds/.test(textOf(await s.call("watcher_propose", { ...proposal, condition })));
   };
-  assert.equal(await lineOf({ kind: "equals", value: "42" }), true);
-  assert.equal(await lineOf({ kind: "contains", value: "4" }), true);
-  assert.equal(await lineOf({ kind: "equals", value: "43" }), false);
-  assert.equal(await lineOf({ kind: "contains", value: "9" }), false);
-  assert.equal(await lineOf({ kind: "changes" }), false);
+  assert.equal(await told({ kind: "equals", value: "42" }), true);
+  assert.equal(await told({ kind: "contains", value: "4" }), true);
+  assert.equal(await told({ kind: "equals", value: "43" }), false);
+  assert.equal(await told({ kind: "contains", value: "9" }), false);
+  assert.equal(await told({ kind: "changes" }), false);
 });

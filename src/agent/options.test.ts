@@ -264,7 +264,7 @@ test("the watcher tools are offered to a run that can ask and has a watcher stor
   }
 });
 
-test("the Watchers section is short and says: only on request, fetch the JSON first, the owner confirms in the app", async () => {
+test("the Watchers section is short and says: only on request, read the JSON first, fetched only after the owner confirms", async () => {
   const { systemPrompt } = await import("./config.ts");
   const prompt = systemPrompt(new Date("2026-12-01T01:00:00Z"), { watchers: true });
   const section = /^# Watchers\n([\s\S]*?)(?:\n\n|(?![\s\S]))/m.exec(prompt)?.[1] ?? "";
@@ -272,7 +272,8 @@ test("the Watchers section is short and says: only on request, fetch the JSON fi
   assert.match(section, /polls a public JSON URL, with no model/);
   assert.match(section, /one message is posted in this chat/);
   assert.match(section, /only when the owner asks to be told when something changes/);
-  assert.match(section, /fetching the JSON first/);
+  assert.match(section, /reading the JSON first/);
+  assert.match(section, /fetched only after the owner confirms/);
   assert.match(section, /owner confirms in the app/);
   assert.equal(systemPrompt(new Date("2026-12-01T01:00:00Z"), { watchers: false }), systemPrompt(new Date("2026-12-01T01:00:00Z")));
 });
