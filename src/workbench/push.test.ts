@@ -508,7 +508,7 @@ test("a bot's question names the bot in the body prefix, the title and the threa
   });
 });
 
-test("a bot id not in the list is titled Alfred, and the thread and botId still name the bot", () => {
+test("a bot id not in the list is titled Alfred, and the thread and botId still name the bot; a question is asked as Alfred", () => {
   const message = notificationFor(messageEvent(32, { botId: "ghost" }), botName);
   assert.equal(message?.aps.alert.title, "Alfred");
   assert.equal(message?.aps["thread-id"], "chat:ghost");
@@ -518,7 +518,7 @@ test("a bot id not in the list is titled Alfred, and the thread and botId still 
   event.data.botId = "ghost";
   const question = notificationFor(event, botName);
   assert.equal(question?.aps.alert.title, "Alfred");
-  assert.equal(question?.aps.alert.body, "ghost 想问你：报告用哪种格式？");
+  assert.equal(question?.aps.alert.body, "Alfred 想问你：报告用哪种格式？");
   assert.equal(question?.aps["thread-id"], "chat:ghost");
   assert.equal(question?.botId, "ghost");
 });

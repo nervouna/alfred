@@ -69,7 +69,7 @@ export function notificationFor(event: Event, botNameOf: BotNameOf = () => undef
     const botId = event.data.botId;
     const isBot = botId !== undefined && botId !== DEFAULT_BOT_ID;
     const name = isBot ? botNameOf(botId) : undefined;
-    return notify(`${isBot ? (name ?? botId) : "Alfred"} 想问你：${clip(first.question)}`, event.id, event.data.runId, botId, name);
+    return notify(`${name ?? "Alfred"} 想问你：${clip(first.question)}`, event.id, event.data.runId, botId, name);
   }
   if (event.type !== "message.created") return undefined;
   const message = event.data;
