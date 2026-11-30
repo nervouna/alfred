@@ -19,7 +19,11 @@ struct DocumentsView: View {
                     NavigationLink {
                         DocumentScreen(documentId: document.id)
                     } label: {
-                        DocumentRow(document: document, taskTitle: document.taskId.flatMap { model.taskCatalog.task(id: $0)?.title })
+                        DocumentRow(
+                            document: document,
+                            taskTitle: document.taskId.flatMap { model.taskCatalog.task(id: $0)?.title },
+                            botName: BotTag.name(of: document.botId, in: model.bots)
+                        )
                     }
                     .accessibilityIdentifier("document.row.\(document.id)")
                 }
@@ -55,6 +59,8 @@ private struct DocumentRow: View {
     let document: AlfredDocument
     /// The name of the task whose run delivered the document, when the app knows the task.
     let taskTitle: String?
+    /// The bot's name the document carries as a tag, nil for Alfred's documents (see `BotTag`).
+    let botName: String?
 
     var body: some View {
         HStack(spacing: 12) {
@@ -65,6 +71,9 @@ private struct DocumentRow: View {
                 Text(document.title)
                     .lineLimit(2)
                 HStack {
+                    if let botName, let botId = document.botId {
+                        BotTagView(name: botName, id: botId)
+                    }
                     let folder = DocumentPresentation.folder(of: document.path)
                     Text(folder.isEmpty ? "工作区" : folder)
                         .lineLimit(1)

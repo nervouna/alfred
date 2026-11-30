@@ -76,7 +76,7 @@ struct TaskDetailView: View {
                             NavigationLink {
                                 RunDetailView(runId: run.id)
                             } label: {
-                                RunRow(run: run)
+                                RunRow(run: run, botName: BotTag.name(of: run.botId, in: model.bots))
                             }
                             .accessibilityIdentifier("task.run.\(run.id)")
                         }

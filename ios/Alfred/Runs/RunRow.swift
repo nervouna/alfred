@@ -4,6 +4,8 @@ import SwiftUI
 /// A run in a list: its title, status, model, cost and start time.
 struct RunRow: View {
     let run: Run
+    /// The bot's name the run carries as a tag, nil for Alfred's runs (see `BotTag`).
+    var botName: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -11,6 +13,9 @@ struct RunRow: View {
                 .lineLimit(2)
             HStack(spacing: 6) {
                 StatusBadge(status: run.status)
+                if let botName, let botId = run.botId {
+                    BotTagView(name: botName, id: botId)
+                }
                 if RunPresentation.quietNote(run) != nil {
                     Text("静默")
                         .font(.caption2)
