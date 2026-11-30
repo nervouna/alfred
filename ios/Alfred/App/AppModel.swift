@@ -209,6 +209,9 @@ final class AppModel {
     /// it. A notification names an event.
     @ObservationIgnored private var itemsByEvent: [Int64: (chatId: String, itemId: String)] = [:]
     @ObservationIgnored private var revealCount = 0
+    /// The event of a tapped notification that the timeline does not have yet (a cold launch taps before the stream has
+    /// replayed it). It is revealed when that event is tracked, if its chat is still the one pushed; a later tap replaces it.
+    @ObservationIgnored private var pendingRevealEventId: Int64?
     /// A tapped notification of a bot the app has not listed yet (a cold launch taps before the bot list arrives): it is
     /// opened when that bot appears. A later tap replaces it.
     @ObservationIgnored private var pendingTarget: NotificationTarget?
@@ -358,6 +361,7 @@ final class AppModel {
         registeredPush = nil
         itemsByEvent = [:]
         revealRequest = nil
+        pendingRevealEventId = nil
         pendingTarget = nil
     }
 
@@ -575,6 +579,7 @@ final class AppModel {
     /// has it. A bot the app has not listed yet opens Alfred's chat for now, and its own chat once the bot appears.
     func openChat(for target: NotificationTarget) {
         pendingTarget = nil
+        pendingRevealEventId = nil
         var chatId = Bot.alfredId
         if let botId = target.botId, bots.contains(where: { $0.id == botId }) {
             chatId = botId
@@ -584,9 +589,24 @@ final class AppModel {
             if target.botId != nil { pendingTarget = target }
             showAlfredsChat()
         }
-        guard let eventId = target.eventId, let item = itemsByEvent[eventId], item.chatId == chatId else { return }
+        guard let eventId = target.eventId else { return }
+        guard let item = itemsByEvent[eventId] else {
+            pendingRevealEventId = eventId
+            return
+        }
+        guard item.chatId == chatId else { return }
+        revealItem(item)
+    }
+
+    private func revealItem(_ item: (chatId: String, itemId: String)) {
         revealCount += 1
-        revealRequest = RevealRequest(chatId: chatId, itemId: item.itemId, number: revealCount)
+        revealRequest = RevealRequest(chatId: item.chatId, itemId: item.itemId, number: revealCount)
+    }
+
+    /// Whether the owner is in this chat: the chat tab shows it, pushed on the list, or as Alfred's chat with no bots.
+    private func isChatPushed(_ chatId: String) -> Bool {
+        guard selectedTab == .chat else { return false }
+        return (chatPath.last?.chatId ?? (bots.isEmpty ? Bot.alfredId : nil)) == chatId
     }
 
     /// The chat has shown a request's row (or given up on it): the request is done. A newer request stays.
@@ -608,6 +628,9 @@ final class AppModel {
         default:
             break
         }
+        guard stored.id == pendingRevealEventId, let item = itemsByEvent[stored.id] else { return }
+        pendingRevealEventId = nil
+        if isChatPushed(item.chatId) { revealItem(item) }
     }
 
     // MARK: Tasks

@@ -338,6 +338,88 @@ final class AppModelChatListTests: XCTestCase {
         XCTAssertEqual(bed.model.chatPath, [.alfred])
     }
 
+    func testATapOnAnEventNotReplayedYetRevealsItOnceItArrives() async throws {
+        let bed = try makeBed()
+        let stream = await start(bed)
+        await bed.model.refreshBots()
+        stream.yield(.received(try message(1, bot: nil)))
+        await eventually { bed.model.chats.lastEventId == 1 }
+
+        bed.model.openChat(for: NotificationTarget(eventId: 2, runId: nil))
+        XCTAssertEqual(bed.model.chatPath, [.alfred])
+        XCTAssertNil(bed.model.revealRequest, "event 2 is not in the timeline yet")
+
+        stream.yield(.received(try message(2, bot: nil)))
+        await eventually { bed.model.revealRequest != nil }
+        XCTAssertEqual(bed.model.revealRequest?.chatId, Bot.alfredId)
+        XCTAssertEqual(bed.model.revealRequest?.itemId, "m-m2")
+
+        // Revealed once: a later event does not scroll again.
+        let issued = bed.model.revealRequest
+        stream.yield(.received(try message(3, bot: nil)))
+        await eventually { bed.model.chats.lastEventId == 3 }
+        XCTAssertEqual(bed.model.revealRequest, issued)
+    }
+
+    func testATapOnABotsEventNotReplayedYetRevealsItInThatBotsChatOnceItArrives() async throws {
+        let bed = try makeBed()
+        let stream = await start(bed)
+        await bed.model.refreshBots()
+
+        bed.model.openChat(for: NotificationTarget(eventId: 4, runId: nil, botId: "helper"))
+        XCTAssertEqual(bed.model.chatPath, [ChatRoute(chatId: "helper")])
+        XCTAssertNil(bed.model.revealRequest)
+
+        stream.yield(.received(try message(3, bot: nil)))
+        stream.yield(.received(try message(4, bot: "helper")))
+        await eventually { bed.model.revealRequest != nil }
+        XCTAssertEqual(bed.model.revealRequest?.chatId, "helper")
+        XCTAssertEqual(bed.model.revealRequest?.itemId, "m-m4")
+    }
+
+    func testALaterTapReplacesAPendingReveal() async throws {
+        let bed = try makeBed()
+        let stream = await start(bed)
+        await bed.model.refreshBots()
+        stream.yield(.received(try message(1, bot: nil)))
+        await eventually { bed.model.chats.lastEventId == 1 }
+
+        bed.model.openChat(for: NotificationTarget(eventId: 5, runId: nil))
+        bed.model.openChat(for: NotificationTarget(eventId: 1, runId: nil))
+        XCTAssertEqual(bed.model.revealRequest?.itemId, "m-m1")
+        bed.model.revealHandled(try XCTUnwrap(bed.model.revealRequest))
+
+        stream.yield(.received(try message(5, bot: nil)))
+        await eventually { bed.model.chats.lastEventId == 5 }
+        XCTAssertNil(bed.model.revealRequest, "the tap that event 5 answered was replaced")
+    }
+
+    func testAPendingRevealIsDroppedWhenItsChatIsNoLongerPushedWhenItArrives() async throws {
+        let bed = try makeBed()
+        let stream = await start(bed)
+        await bed.model.refreshBots()
+        bed.model.openChat(for: NotificationTarget(eventId: 6, runId: nil, botId: "helper"))
+        bed.model.chatPath = []
+
+        stream.yield(.received(try message(6, bot: "helper")))
+        await eventually { bed.model.chats.lastEventId == 6 }
+        XCTAssertNil(bed.model.revealRequest)
+    }
+
+    func testUnpairingDropsAPendingReveal() async throws {
+        let bed = try makeBed()
+        _ = await start(bed)
+        await bed.model.refreshBots()
+        bed.model.openChat(for: NotificationTarget(eventId: 7, runId: nil))
+
+        bed.model.unpair()
+        await bed.model.pair(with: bed.server.pairingJSON)
+        await eventually { bed.streams.opened.count == 2 }
+        bed.streams.opened[1].yield(.received(try message(7, bot: nil)))
+        await eventually { bed.model.chats.lastEventId == 7 }
+        XCTAssertNil(bed.model.revealRequest)
+    }
+
     func testDiscussingAnIdeaWithBotsShowsAlfredsChatWhateverWasPushed() async throws {
         let bed = try makeBed()
         await bed.model.refreshBots()
