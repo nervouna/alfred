@@ -245,30 +245,30 @@ final class PushTests: XCTestCase {
 
     func testTheChatIsVisibleOnlyOnItsTabInAnActiveApp() throws {
         let (model, _, _) = try makeBed()
-        XCTAssertFalse(model.isChatVisible, "the app is not active yet")
+        XCTAssertFalse(model.isChatVisible(botId: nil), "the app is not active yet")
 
         model.foreground()
-        XCTAssertTrue(model.isChatVisible)
-        XCTAssertEqual(NotificationPresentation.options(chatVisible: model.isChatVisible), [])
+        XCTAssertTrue(model.isChatVisible(botId: nil))
+        XCTAssertEqual(NotificationPresentation.options(chatVisible: model.isChatVisible(botId: nil)), [])
 
         model.selectedTab = .tasks
-        XCTAssertFalse(model.isChatVisible)
-        XCTAssertEqual(NotificationPresentation.options(chatVisible: model.isChatVisible), [.banner, .sound])
+        XCTAssertFalse(model.isChatVisible(botId: nil))
+        XCTAssertEqual(NotificationPresentation.options(chatVisible: model.isChatVisible(botId: nil)), [.banner, .sound])
 
         model.selectedTab = .documents
-        XCTAssertFalse(model.isChatVisible)
+        XCTAssertFalse(model.isChatVisible(botId: nil))
 
         model.selectedTab = .chat
-        XCTAssertTrue(model.isChatVisible)
+        XCTAssertTrue(model.isChatVisible(botId: nil))
 
         model.background()
-        XCTAssertFalse(model.isChatVisible)
+        XCTAssertFalse(model.isChatVisible(botId: nil))
     }
 
     func testTheChatIsNotVisibleOnThePairingScreen() throws {
         let (model, _, _) = try makeBed(paired: false)
         model.foreground()
-        XCTAssertFalse(model.isChatVisible)
+        XCTAssertFalse(model.isChatVisible(botId: nil))
     }
 
     func testTheChatIsNotVisibleBehindAnAccessError() async throws {
@@ -276,7 +276,7 @@ final class PushTests: XCTestCase {
         model.foreground()
         await model.registerPushToken(token)
         XCTAssertEqual(model.streamFailure, .unauthorized)
-        XCTAssertFalse(model.isChatVisible)
+        XCTAssertFalse(model.isChatVisible(botId: nil))
     }
 
     // MARK: The payload
@@ -320,6 +320,18 @@ final class PushTests: XCTestCase {
             let target = NotificationTarget(userInfo: try userInfo(json))
             XCTAssertNil(target.eventId, json)
             XCTAssertNil(target.runId, json)
+        }
+    }
+
+    func testTheBotIdIsReadFromThePayload() throws {
+        let bot = NotificationTarget(userInfo: try userInfo(#"{"eventId":3,"botId":"helper"}"#))
+        XCTAssertEqual(bot.botId, "helper")
+        XCTAssertEqual(bot.eventId, 3)
+    }
+
+    func testAMissingEmptyOrAlfredBotIdIsAlfredsChat() throws {
+        for json in [#"{"eventId":3}"#, #"{"botId":""}"#, #"{"botId":"alfred"}"#, #"{"botId":7}"#, #"{"botId":null}"#] {
+            XCTAssertNil(NotificationTarget(userInfo: try userInfo(json)).botId, json)
         }
     }
 
