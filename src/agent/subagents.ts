@@ -17,6 +17,7 @@ import { RULES_FILE } from "./rules.ts";
 import { SKILLS_DIR } from "./skills.ts";
 import { BOT_PROPOSAL_TOOL_NAMES } from "./bot-proposal-tools.ts";
 import { TASK_TOOL_NAMES } from "./task-tools.ts";
+import { WATCHER_TOOL_NAMES } from "./watcher-tools.ts";
 import { QUIET_TOOL_NAMES, SPEND_TOOL_NAMES } from "./tools.ts";
 
 const AGENT_TOOL = "Agent";
@@ -95,7 +96,7 @@ function deny(reason: string) {
 }
 
 /**
- * Returns a denial reason when a subagent calls deliver, end_quietly, reply_annotation, spend_query, a task tool or a bot tool: only Alfred talks to the user,
+ * Returns a denial reason when a subagent calls deliver, end_quietly, reply_annotation, spend_query, a task tool, a bot tool or a watcher tool: only Alfred talks to the user,
  * only Alfred answers the owner's annotations, only Alfred answers questions about spend, and only Alfred manages the owner's tasks, with the owner's tap. A role's
  * tool list already leaves them out, but built-in agent types and forked skills get every tool the main thread has.
  */
@@ -107,6 +108,9 @@ export function checkSubagentTool(toolName: string): string | undefined {
   }
   if (BOT_PROPOSAL_TOOL_NAMES.includes(toolName)) {
     return "Subagents may not propose bots: only a main agent the owner gave the bot tools proposes bots, with the owner's tap, and only when the owner asks. Do not try again; leave it out of your work.";
+  }
+  if (WATCHER_TOOL_NAMES.includes(toolName)) {
+    return "Subagents may not propose watchers: only a main agent the owner gave the watcher tools proposes them, with the owner's tap, and only when the owner asks. Do not try again; leave it out of your work.";
   }
   if (QUIET_TOOL_NAMES.includes(toolName)) return "Subagents may not end the run quietly: only Alfred decides what reaches the owner. Do not try again; report what you found in your final message instead.";
   if (SPEND_TOOL_NAMES.includes(toolName)) return "Subagents may not query Alfred's spend: only Alfred does, in the chat. Do not try again; leave it out of your work.";

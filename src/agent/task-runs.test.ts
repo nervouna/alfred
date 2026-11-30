@@ -39,6 +39,8 @@ const { taskCommands } = await import("../tasks/commands.ts");
 const { readRunFile } = await import("../runs.ts");
 const { localDate, localMonth } = await import("../files.ts");
 const { TASK_TOOL_NAMES } = await import("./task-tools.ts");
+const { WATCHER_TOOL_NAMES } = await import("./watcher-tools.ts");
+const { WatcherStore } = await import("../watchers/store.ts");
 
 const cleanups: (() => Promise<void>)[] = [];
 after(async () => {
@@ -221,7 +223,7 @@ function evening(s: ReturnType<typeof stack>, title: string) {
 }
 
 /** A handler on the stack's task store, a fake channel and a fake agent. It reads the stack's files, so tasks made before it starts are polled at once. */
-function start(s: ReturnType<typeof stack>, options: { turn?: TurnFn; taskPollMs?: number; tasks?: boolean; documents?: Documents } = {}) {
+function start(s: ReturnType<typeof stack>, options: { turn?: TurnFn; taskPollMs?: number; tasks?: boolean; documents?: Documents; watchers?: InstanceType<typeof WatcherStore> } = {}) {
   const app = fakeApp();
   const agent = fakeAgent(options.turn);
   const handler = createAgentHandler({
@@ -232,6 +234,7 @@ function start(s: ReturnType<typeof stack>, options: { turn?: TurnFn; taskPollMs
     ...(options.tasks === false ? {} : { tasks: s.store }),
     taskPollMs: options.taskPollMs,
     documents: options.documents,
+    watchers: options.watchers,
   });
   cleanups.push(() => handler.shutdown());
   const messages = (): Message[] => s.events.readSince(0).flatMap((e) => (e.type === "message.created" ? [e.data] : []));
@@ -961,6 +964,42 @@ test("a chat run is offered the task tools when the handler has a task store; a 
   assert.deepEqual(registeredTools(options).filter((name) => name.startsWith("task_")), []);
   assert.ok(!options.allowedTools?.some((name) => name.includes("task_")));
   assert.doesNotMatch(String(options.systemPrompt), /^# Tasks$/m);
+});
+
+test("a chat run is offered the watcher tools when the handler has a watcher store; a task run and a handler without one are not; a subagent is denied", async () => {
+  const s = stack();
+  const watchers = new WatcherStore({ file: path.join(s.dir, "watchers.json"), events: s.events });
+  const task = oneTime(s, "晨报");
+  clock = minutesAfterStart(2);
+  const t = start(s, { watchers });
+  await until("the task run to end", () => t.finished(task.id));
+  await t.send("你好");
+  await until("the chat query", () => t.agent.chatQueries.length === 1);
+  const chat = t.agent.chatQueries[0]?.options;
+  const scheduled = t.agent.taskQueries[0]?.options;
+  assert.ok(chat && scheduled);
+
+  for (const name of WATCHER_TOOL_NAMES) {
+    const short = name.replace("mcp__alfred__", "");
+    assert.ok(registeredTools(chat).includes(short), `chat has ${short}`);
+    assert.ok(chat.allowedTools?.includes(name), `chat may call ${short}`);
+    assert.ok(!registeredTools(scheduled).includes(short), `the task run has no ${short}`);
+    assert.ok(!scheduled.allowedTools?.includes(name));
+    assert.match((await denial(chat, name, {}, { id: "agent-1", type: "general-purpose" })) ?? "", /Subagents may not propose watchers/, name);
+    assert.equal(await denial(chat, name, {}), undefined, `the main thread calls ${short}`);
+  }
+  assert.match(String(chat.systemPrompt), /^# Watchers$/m);
+  assert.doesNotMatch(String(scheduled.systemPrompt), /^# Watchers$/m);
+
+  const bare = stack();
+  const b = start(bare);
+  await b.send("你好");
+  await until("the chat query", () => b.agent.chatQueries.length === 1);
+  const options = b.agent.chatQueries[0]?.options;
+  assert.ok(options);
+  assert.deepEqual(registeredTools(options).filter((name) => name.startsWith("watcher_")), []);
+  assert.ok(!options.allowedTools?.some((name) => name.includes("watcher_")));
+  assert.doesNotMatch(String(options.systemPrompt), /^# Watchers$/m);
 });
 
 test("a task made from chat waits for the owner's tap on a question: nothing exists until 确认, and then the task is the chat's", async () => {

@@ -108,7 +108,7 @@ async function cmdRun(args: string[]): Promise<void> {
   const bots = new BotStore();
   // The only watcher store: it is the only writer of watchers.json, and the watcher commands and the poller use it.
   const watchers = new WatcherStore();
-  const agent = createAgentHandler({ out: appOutbound(), tasks, documents, ideas, settings, bots });
+  const agent = createAgentHandler({ out: appOutbound(), tasks, documents, ideas, settings, bots, watchers });
   let closeApi: () => Promise<void>;
   try {
     // Without documents the API answers every document command 503, and a saved ALFRED.md or an edited memory is not committed to the history.

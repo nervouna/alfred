@@ -86,6 +86,8 @@ import type { SettingsStore } from "../settings/store.ts";
 import { externalSpendOfMonth, writeSpendMirror } from "../spend.ts";
 import { WORKSPACE_DIR } from "../store.ts";
 import type { TaskStore } from "../tasks/store.ts";
+import { fetchJson } from "../watchers/fetch.ts";
+import type { WatcherStore } from "../watchers/store.ts";
 import {
   AGENT_CONFIG_DIR,
   AGENT_SETTINGS,
@@ -136,6 +138,7 @@ import { SubagentTracker, agentFailureHook, subagentGuard, subagentRulesHook, un
 import type { AgentAdmission, LiveSubagent } from "./subagents.ts";
 import { TASK_TOOL_NAMES, taskToolDefinitions } from "./task-tools.ts";
 import { BOT_PROPOSAL_TOOL_NAMES, botProposalToolDefinitions } from "./bot-proposal-tools.ts";
+import { WATCHER_TOOL_NAMES, watcherToolDefinitions } from "./watcher-tools.ts";
 import { ALFRED_TOOL_NAMES, MEDIA_TOOL_NAMES, QUIET_TOOL_NAMES, REVISION_TOOL_NAMES, SPEND_TOOL_NAMES, createAlfredTools } from "./tools.ts";
 
 const PRUNE_INTERVAL_MS = 24 * 3_600_000;
@@ -326,6 +329,8 @@ export interface AgentHandlerOptions {
   interruptMs?: number;
   /** The owner's tasks: the handler runs them when they fall due. Without them nothing is scheduled. */
   tasks?: TaskStore;
+  /** The owner's watchers: with them an attended chat run is offered the watcher tools (watcher-tools.ts). The same store the poller and the watcher commands use. */
+  watchers?: WatcherStore;
   /** How often the tasks are asked which are due; 30 s by default. Tests drive it. */
   taskPollMs?: number;
   /**
@@ -630,6 +635,12 @@ export function agentOptions(params: {
    */
   bots?: BotStore;
   /**
+   * The owner's watchers: with `ask`, to confirm, the run is offered the watcher tools (watcher-tools.ts) on the task
+   * tools' terms: never an unattended run, never a run that could not ask the owner; a bot's chat only when its `tools`
+   * name watcher_propose.
+   */
+  watchers?: WatcherStore;
+  /**
    * Set for a run nobody watches, such as a scheduled task's, with its own budget in place of the runBudgetUsd setting. Its session
    * is not kept, so it can be neither resumed nor memory-scanned; memory/, skills/ and the ALFRED.md files are read-only
    * to it and to its subagents; and its background Agent calls are denied, whatever `admission` says.
@@ -677,6 +688,8 @@ export function agentOptions(params: {
   // Alfred's chat gets both; a bot's chat gets what the owner named in its `tools`, on the same terms (an owner to ask, a bot store, never an unattended run).
   const botProposals = offered ? offered.botProposals : "propose";
   const botTools = params.bots && params.ask && !unattended && botProposals !== "none" ? botProposalToolDefinitions(params.bots, params.ask, params.abortController?.signal, botProposals) : undefined;
+  // The watcher tools: Alfred's chat always, a bot's chat when it names watcher_propose; the run's own bot owns what is proposed.
+  const watcherTools = params.watchers && params.ask && !unattended && (offered ? offered.watchers : true) ? watcherToolDefinitions(params.watchers, params.ask, bot?.id, params.abortController?.signal, fetchJson) : undefined;
   const offer = externalOffer(external, Boolean(unattended));
   // Media: save_media only for a run that is offered a media tool, and Alfred's own image tool only when no configured server offers one.
   const media = mediaOffer(external, Boolean(unattended));
@@ -704,12 +717,13 @@ export function agentOptions(params: {
       subagents,
       questions: Boolean(params.ask),
       tasks: Boolean(taskTools),
+      watchers: Boolean(watcherTools),
       botProposals: botTools ? (botProposals === "list" ? "list" : "propose") : false,
       media: media.main,
       ...(bot ? { bot: { id: bot.id, name: bot.name, description: bot.description, instructions: bot.instructions }, botRules: rules.loadHome(botHome(bot.id)), unattended: Boolean(unattended) } : {}),
     }),
     tools,
-    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES.filter((n) => botProposals === "propose" || n.endsWith("bot_list")) : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...(quiet ? QUIET_TOOL_NAMES : []), ...offer.allowedTools],
+    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(watcherTools ? WATCHER_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES.filter((n) => botProposals === "propose" || n.endsWith("bot_list")) : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...(quiet ? QUIET_TOOL_NAMES : []), ...offer.allowedTools],
     plugins: skillPlugins(),
     skills: "all",
     agents: subagents ? subagentDefinitions({ external: subagentExternalTools(external, Boolean(unattended)), generateImage, unattended: Boolean(unattended) }) : undefined,
@@ -718,7 +732,7 @@ export function agentOptions(params: {
     disallowedTools: ["Agent(fork)"],
     // Not a way to grant anything: the CLI enables AskUserQuestion only when a canUseTool is set (see questions.ts).
     canUseTool: params.ask ? denyPermissionPrompts : undefined,
-    mcpServers: { alfred: createAlfredTools(params.out, params.abortController?.signal, params.run, [...(taskTools ?? []), ...(botTools ?? [])], params.documents, replying, spendQuery, { mediaOrigins: media.main ? media.origins : [], generateImage }, quiet), ...offer.mcpServers },
+    mcpServers: { alfred: createAlfredTools(params.out, params.abortController?.signal, params.run, [...(taskTools ?? []), ...(watcherTools ?? []), ...(botTools ?? [])], params.documents, replying, spendQuery, { mediaOrigins: media.main ? media.origins : [], generateImage }, quiet), ...offer.mcpServers },
     // A server's headers travel in the initialize request, never on the command line.
     mcpServersDelivery: "initialize",
     hooks: {
@@ -873,6 +887,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
   const documents = opts.documents;
   const ideas = opts.ideas;
   const bots = opts.bots;
+  const watchers = opts.watchers;
   /** The key of a chat's runtime and state record: the owner's for Alfred, `bot:<id>` for a bot. */
   const chatKey = (botId?: string): string => (botId ? `bot:${botId}` : owner);
   /** Runs beside the chat (a task's, a revision's) waiting for their turn, in the order they came. */
@@ -1086,6 +1101,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       ask: unattended ? undefined : (questions, signal) => askOwner(userId, run, questions, signal),
       tasks,
       bots,
+      watchers,
       task: run.task && { budgetUsd: run.task.budgetUsd },
       revision: run.revision && { budgetUsd: run.revision.budgetUsd },
       documents,
