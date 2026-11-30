@@ -142,7 +142,8 @@ export async function askToConfirm(ask: AskOwner, signal: AbortSignal | undefine
 
 // The fields are the contract's (src/api/schema.ts), so a tool refuses what a task.create or task.update would.
 const createFields = TaskCreateSchema.shape;
-const { type: _type, ...updateFields } = TaskUpdateSchema.shape;
+// The flag is left out: marking a task webhook-triggerable is the owner's act in the app, never the agent's.
+const { type: _type, webhook: _webhook, ...updateFields } = TaskUpdateSchema.shape;
 
 /**
  * The task tools, over the owner's task store. `ask` holds a question for the owner (the handler's askOwner) and

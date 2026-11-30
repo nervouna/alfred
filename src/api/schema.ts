@@ -25,6 +25,8 @@ export const MAX_TASK_BUDGET_USD = 20;
 export const MAX_INTERVAL_HOURS = 168;
 /** The most skips a task keeps. */
 export const MAX_TASK_SKIPS = 10;
+/** The most characters a task.run payload may hold (code points). */
+export const MAX_TASK_RUN_PAYLOAD_CHARS = 4000;
 /** A new task's per-run budget, in USD, when its command gives none. */
 export const DEFAULT_TASK_BUDGET_USD = 2;
 /** A new task's model, when its command gives none. */
@@ -312,6 +314,7 @@ export const TaskSchema = z
     status: TaskStatusSchema,
     model: ModelSchema,
     budgetUsd: TaskBudgetSchema,
+    webhook: z.boolean().optional(),
     createdAt: IsoTimestampSchema,
     updatedAt: IsoTimestampSchema,
     nextRunAt: IsoTimestampSchema.optional(),
@@ -893,9 +896,10 @@ export const TaskCreateSchema = z.strictObject({
   schedule: ScheduleCommandSchema,
   model: ModelSchema.optional(),
   budgetUsd: TaskBudgetSchema.optional(),
+  webhook: z.boolean().optional(),
 });
 
-const TASK_CHANGE_KEYS = ["title", "brief", "schedule", "model", "budgetUsd", "status"] as const;
+const TASK_CHANGE_KEYS = ["title", "brief", "schedule", "model", "budgetUsd", "status", "webhook"] as const;
 
 // A task.update changes at least one field, so an empty one is refused.
 export const TaskUpdateSchema = z
@@ -908,12 +912,20 @@ export const TaskUpdateSchema = z
     model: ModelSchema.optional(),
     budgetUsd: TaskBudgetSchema.optional(),
     status: TaskStatusSchema.optional(),
+    webhook: z.boolean().optional(),
   })
   .refine((command) => TASK_CHANGE_KEYS.some((key) => command[key] !== undefined), "must change at least one field besides taskId");
+
+// A run's payload is a short text handed to the run as untrusted data: 1 to MAX_TASK_RUN_PAYLOAD_CHARS characters, not blank.
+const TaskRunPayloadSchema = z
+  .string()
+  .refine((payload) => payload.trim() !== "", "must not be blank")
+  .refine((payload) => [...payload].length <= MAX_TASK_RUN_PAYLOAD_CHARS, `must be at most ${MAX_TASK_RUN_PAYLOAD_CHARS} characters`);
 
 export const TaskRunSchema = z.strictObject({
   type: z.literal("task.run"),
   taskId: TaskIdSchema,
+  payload: TaskRunPayloadSchema.optional(),
 });
 
 /** Revises a document in place: a revision run takes the batch. `version` is the version the owner annotated. */

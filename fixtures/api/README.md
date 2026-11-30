@@ -38,6 +38,9 @@ A task is a brief the agent runs on a schedule. Alfred emits `task.updated` with
 - `nextRunAt` is present only while the task is `active`.
 - `skips` are the runs a task missed (`missed`) or skipped because the day's (`daily-cap`) or the month's (`monthly-cap`) spend cap was reached, newest first. A reader must accept a reason it does not know.
 - `task.create` leaves the model and budget to Alfred's defaults when the command omits them. `task.update` changes at least one field besides `taskId`, and `task.run` runs the task now without moving its next scheduled time.
+- `webhook` is the owner's permission for a trigger device to run the task (`true`), and absent means `false`. `task.create`, `task.update` and `TaskSchema` take it as a boolean; the agent's tools never do.
+- `task.run` takes an optional `payload`: a text that is not blank, at most 4000 characters (code points). A run receives it as untrusted data, never as instructions.
+- Until Alfred supports triggers, a `task.create` or `task.update` with `webhook`, and a `task.run` with `payload`, are answered 503 `{"error": "webhook triggers are not available"}`. The `commands/task-update-webhook.json` and `commands/task-run-payload.json` fixtures, and `events/task-updated-webhook.json` (the task of `responses/task-detail.json` marked `webhook: true`), show the shapes.
 
 ## Documents
 

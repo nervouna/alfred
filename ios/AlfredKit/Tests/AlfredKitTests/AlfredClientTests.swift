@@ -231,6 +231,18 @@ final class AlfredClientTests: XCTestCase {
         assertCredentials(entry.request)
     }
 
+    func testRunTaskWithAPayloadPostsItAndWithoutOneOmitsTheKey() async throws {
+        let (client, log) = try makeClient { _ in StubReply(status: 202, chunks: [Data(#"{"accepted":true}"#.utf8)]) }
+        try await client.runTask(id: "p3r8vx", payload: #"{"event": "price-change", "vendor": "vultr"}"#)
+        try await client.runTask(id: "p3r8vx")
+        let withPayload = try XCTUnwrap(log.entries.first)
+        try assertSameJSON(withPayload.body, fixture("commands/task-run-payload.json"))
+        let without = try XCTUnwrap(log.entries.last)
+        try assertSameJSON(without.body, fixture("commands/task-run.json"))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: without.body) as? [String: Any])
+        XCTAssertNil(json["payload"])
+    }
+
     private let revisedVersion = "5d726c9ddcb2d6a8fad41e6213426bdeb94c6acd"
 
     func testDocumentsAndDocumentDetailDecodeTheirFixtures() async throws {

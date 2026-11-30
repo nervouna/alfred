@@ -348,6 +348,14 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
       }
       return sendJson(res, 404, { error: `no open question ${command.questionId}` });
     }
+    // A webhook flag or a run payload is refused with 503 before the task store is looked at: triggers are not served until
+    // device roles exist (B4 item 3b), and such a command never reaches the task store.
+    if (
+      ((command.type === "task.create" || command.type === "task.update") && command.webhook !== undefined) ||
+      (command.type === "task.run" && command.payload !== undefined)
+    ) {
+      return sendJson(res, 503, { error: "webhook triggers are not available" });
+    }
     // A task command never reaches the message path. Without a task store (none is wired in yet) it is refused with 503.
     if (command.type === "task.run" || command.type === "task.create" || command.type === "task.update") {
       if (!tasks) return sendJson(res, 503, { error: "tasks are not available" });

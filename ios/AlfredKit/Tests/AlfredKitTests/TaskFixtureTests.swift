@@ -134,6 +134,38 @@ final class TaskFixtureTests: XCTestCase {
         XCTAssertEqual(try decodeCommand("commands/task-run.json"), .taskRun(taskId: "p3r8vx"))
     }
 
+    func testTaskRunCarriesItsPayloadAndOmitsTheKeyWithoutOne() throws {
+        let withPayload = try decodeCommand("commands/task-run-payload.json")
+        XCTAssertEqual(
+            withPayload,
+            .taskRun(taskId: "p3r8vx", payload: #"{"event": "price-change", "vendor": "vultr"}"#)
+        )
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(withPayload)) as? [String: Any])
+        XCTAssertEqual(json["payload"] as? String, #"{"event": "price-change", "vendor": "vultr"}"#)
+
+        let plain = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Command.taskRun(taskId: "p3r8vx"))) as? [String: Any]
+        XCTAssertNil(plain?["payload"], "no payload key unless one is set")
+    }
+
+    func testTaskUpdateCarriesTheWebhookFlag() throws {
+        let command = try decodeCommand("commands/task-update-webhook.json")
+        XCTAssertEqual(command, .taskUpdate(taskId: "p3r8vx", changes: TaskChanges(webhook: true)))
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(command)) as? [String: Any])
+        XCTAssertEqual(json.keys.sorted(), ["taskId", "type", "webhook"])
+        XCTAssertEqual(json["webhook"] as? Bool, true)
+    }
+
+    func testTaskWebhookFlagDecodesAndAbsentMeansFalse() throws {
+        guard case let .taskUpdated(marked) = try decodeEvent("events/task-updated-webhook.json").payload else {
+            return XCTFail("expected a task.updated event")
+        }
+        XCTAssertTrue(marked.webhook)
+        guard case let .taskUpdated(daily) = try decodeEvent("events/task-updated-daily.json").payload else {
+            return XCTFail("expected a task.updated event")
+        }
+        XCTAssertFalse(daily.webhook)
+    }
+
     func testTimeOfDayCodesAsHHMM() throws {
         let time = try JSONDecoder().decode(TimeOfDay.self, from: Data(#""09:05""#.utf8))
         XCTAssertEqual(time, TimeOfDay(hour: 9, minute: 5))

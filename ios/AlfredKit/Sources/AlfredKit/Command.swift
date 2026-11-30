@@ -12,7 +12,7 @@ public enum Command: Hashable, Sendable, Codable {
     /// Changes a task. Only the fields `changes` sets are sent.
     case taskUpdate(taskId: String, changes: TaskChanges)
     /// Runs a task now. Its next scheduled time stays as it was.
-    case taskRun(taskId: String)
+    case taskRun(taskId: String, payload: String? = nil)
     /// Submits a batch of one to fifty annotations on a document's version, which a revision run takes. `version` is the
     /// version the owner annotated.
     case documentRevise(documentId: String, version: String, annotations: [AnnotationDraft])
@@ -38,7 +38,7 @@ public enum Command: Hashable, Sendable, Codable {
 
     private enum CodingKeys: String, CodingKey {
         case type, botId, clientId, text, runId, files, questionId, answers
-        case title, brief, schedule, model, budgetUsd, taskId, status
+        case title, brief, schedule, model, budgetUsd, taskId, status, webhook, payload
         case documentId, version, annotations
         case ideaId, reason, note
         case dailyBudgetUsd, monthlyBudgetUsd, runBudgetUsd, sessionIdleHours, compactTokens, memoryScanMinutes, memoryScanBudgetUsd
@@ -72,7 +72,8 @@ public enum Command: Hashable, Sendable, Codable {
                 schedule: try container.decode(Schedule.self, forKey: .schedule),
                 model: try container.decodeIfPresent(TaskModel.self, forKey: .model),
                 budgetUsd: try container.decodeIfPresent(Double.self, forKey: .budgetUsd),
-                botId: try container.decodeIfPresent(String.self, forKey: .botId)
+                botId: try container.decodeIfPresent(String.self, forKey: .botId),
+                webhook: try container.decodeIfPresent(Bool.self, forKey: .webhook)
             ))
         case "task.update":
             self = .taskUpdate(
@@ -83,11 +84,15 @@ public enum Command: Hashable, Sendable, Codable {
                     schedule: try container.decodeIfPresent(Schedule.self, forKey: .schedule),
                     model: try container.decodeIfPresent(TaskModel.self, forKey: .model),
                     budgetUsd: try container.decodeIfPresent(Double.self, forKey: .budgetUsd),
-                    status: try container.decodeIfPresent(TaskStatus.self, forKey: .status)
+                    status: try container.decodeIfPresent(TaskStatus.self, forKey: .status),
+                    webhook: try container.decodeIfPresent(Bool.self, forKey: .webhook)
                 )
             )
         case "task.run":
-            self = .taskRun(taskId: try container.decode(String.self, forKey: .taskId))
+            self = .taskRun(
+                taskId: try container.decode(String.self, forKey: .taskId),
+                payload: try container.decodeIfPresent(String.self, forKey: .payload)
+            )
         case "document.revise":
             self = .documentRevise(
                 documentId: try container.decode(String.self, forKey: .documentId),
@@ -190,6 +195,7 @@ public enum Command: Hashable, Sendable, Codable {
             try container.encode(draft.schedule, forKey: .schedule)
             try container.encodeIfPresent(draft.model, forKey: .model)
             try container.encodeIfPresent(draft.budgetUsd, forKey: .budgetUsd)
+            try container.encodeIfPresent(draft.webhook, forKey: .webhook)
         case let .taskUpdate(taskId, changes):
             try container.encode("task.update", forKey: .type)
             try container.encode(taskId, forKey: .taskId)
@@ -199,9 +205,11 @@ public enum Command: Hashable, Sendable, Codable {
             try container.encodeIfPresent(changes.model, forKey: .model)
             try container.encodeIfPresent(changes.budgetUsd, forKey: .budgetUsd)
             try container.encodeIfPresent(changes.status, forKey: .status)
-        case let .taskRun(taskId):
+            try container.encodeIfPresent(changes.webhook, forKey: .webhook)
+        case let .taskRun(taskId, payload):
             try container.encode("task.run", forKey: .type)
             try container.encode(taskId, forKey: .taskId)
+            try container.encodeIfPresent(payload, forKey: .payload)
         case let .documentRevise(documentId, version, annotations):
             try container.encode("document.revise", forKey: .type)
             try container.encode(documentId, forKey: .documentId)
