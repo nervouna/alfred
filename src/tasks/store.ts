@@ -38,10 +38,12 @@ export interface TaskInput {
   schedule: Schedule;
   model?: Task["model"];
   budgetUsd?: number;
+  /** Whether a trigger device may start the task; a task without it is not startable that way. */
+  webhook?: boolean;
 }
 
 /** What a change sets. A field left out keeps its value. */
-export type TaskChanges = Partial<Pick<Task, "title" | "brief" | "schedule" | "model" | "budgetUsd" | "status">>;
+export type TaskChanges = Partial<Pick<Task, "title" | "brief" | "schedule" | "model" | "budgetUsd" | "status" | "webhook">>;
 
 /** Told after update() has changed a task's status: the task as saved, and the status it had. */
 export type StatusListener = (task: Task, previous: Task["status"]) => void;
@@ -105,6 +107,7 @@ export class TaskStore {
         status: "active",
         model: input.model ?? DEFAULT_TASK_MODEL,
         budgetUsd: input.budgetUsd ?? DEFAULT_TASK_BUDGET_USD,
+        ...(input.webhook === undefined ? {} : { webhook: input.webhook }),
         createdAt: stamp,
         updatedAt: stamp,
         nextRunAt: nextRunAt.toISOString(),
@@ -143,6 +146,7 @@ export class TaskStore {
       schedule,
       model: changes.model ?? current.model,
       budgetUsd: changes.budgetUsd ?? current.budgetUsd,
+      ...(changes.webhook === undefined ? {} : { webhook: changes.webhook }),
       status,
       updatedAt: now.toISOString(),
       ...(nextRunAt ? { nextRunAt } : {}),

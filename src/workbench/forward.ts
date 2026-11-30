@@ -8,6 +8,7 @@ import http from "node:http";
 
 import { MAX_COMMAND_BYTES, MAX_UPLOAD_BYTES, parseCommand } from "../api/schema.ts";
 import type { ErrorResponse } from "../api/schema.ts";
+import { log } from "../log.ts";
 
 /** What a request answers with: a body read in full, or Alfred's event stream as it arrives. */
 export interface Reply {
@@ -19,6 +20,8 @@ export interface Reply {
 }
 
 const JSON_TYPE = "application/json; charset=utf-8";
+/** What a trigger device is told for anything but running a task. */
+export const TRIGGER_REFUSAL = "This device may only run webhook tasks.";
 const UNREACHABLE = "Alfred is not reachable; try again.";
 
 export function jsonReply(status: number, body: unknown): Reply {
@@ -111,7 +114,7 @@ function exchange(socket: string, method: string, target: string, headers: http.
  * is 413; a body that is not application/json, not JSON or not a valid command is
  * 400, with the parser's line for the last. A valid command goes to Alfred.
  */
-export async function forwardCommand(req: http.IncomingMessage, socket: string | undefined, gone: AbortSignal): Promise<Reply> {
+export async function forwardCommand(req: http.IncomingMessage, socket: string | undefined, gone: AbortSignal, role?: "trigger"): Promise<Reply> {
   const body = await readBody(req, MAX_COMMAND_BYTES);
   if (body === undefined) return tooLarge(`command is over ${MAX_COMMAND_BYTES} bytes`);
   if (!isJson(req.headers["content-type"])) return jsonError(400, "content type must be application/json");
@@ -123,9 +126,17 @@ export async function forwardCommand(req: http.IncomingMessage, socket: string |
   }
   const parsed = parseCommand(json);
   if (!parsed.ok) return jsonError(400, parsed.error);
+  // A trigger device runs webhook tasks and nothing else; the refusal comes before anything is sent.
+  if (role === "trigger" && parsed.command.type !== "task.run") {
+    log.warn(`workbench refused POST /api/commands: a trigger device sent ${parsed.command.type}`);
+    return jsonError(403, TRIGGER_REFUSAL);
+  }
   if (!socket) return unreachable();
   const payload = JSON.stringify(parsed.command);
-  return exchange(socket, "POST", "/commands", { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) }, payload, gone);
+  // The headers are built here, never copied from the client: only the workbench can say a command comes from a trigger device.
+  const headers: http.OutgoingHttpHeaders = { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) };
+  if (role) headers["Alfred-Device-Role"] = role;
+  return exchange(socket, "POST", "/commands", headers, payload, gone);
 }
 
 /**

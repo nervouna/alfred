@@ -18,6 +18,15 @@ A task is a brief the agent runs on a schedule, unattended. Code: `src/tasks/` (
 - **Tasks of bots.** A task may belong to a bot (`task.create` with its `botId`; Alfred's tasks store none). Its run is looked up with the bot at run time and runs as that bot, in the same queue and lane: the bot's prompt and tools, the task's model and cap, reports under `bots/<id>/reports/tasks/<task id>/`, `memory/` read-only ([agent](agent.md#bots)). Its `botId` is on the run record and the messages, and its delivery note goes to the bot's chat, not Alfred's. If the bot no longer exists the run does not start: one line in Alfred's chat, and a scheduled occurrence is dropped as a paused task's is. `task_list` and `task_update` see only Alfred's tasks.
 - **Pausing and ending** go through the store's `update`, whose `onStatusChange` is the one place the handler reacts: the live run is aborted (stopped, no message) and every queued run of the task is dropped, scheduled or run now, with no skip recorded. Resuming does not bring them back. The `done` a one-time task gets as its run is taken is not such a change, so that run goes on.
 
+## Webhooks
+
+The owner's own tools can start a task through a **trigger device** ([pairing](workbench.md#pairing-and-devices)), with a short text payload.
+
+- **The flag.** `webhook` on `task.create` / `task.update`, stored on the task and carried on `task.updated`; a task without it is not startable this way. It is the owner's act in the app: the agent's task tools do not carry it, and a trigger device cannot send `task.update`.
+- **The call.** `POST <server>/api/commands` with the Access service token headers, `Authorization: Bearer <device token>` and the body `{"type":"task.run","taskId":"…","payload":"…"}` (`payload` is optional, 1 to 4000 characters, not blank). The answer is 202 `{"accepted":true}` once the run is queued.
+- **What Alfred checks** (`postCommand` in `src/api/server.ts`, on the `Alfred-Device-Role: trigger` header only the workbench sets): the command is `task.run`, else 403; the task exists and has `webhook: true`, else 403 `{"error":"This task cannot be started by a webhook."}`, the same answer for an unknown id so a trigger cannot probe which ids exist; the task is `active`, else 409; no run of it is queued or running (`taskBusy` in the handler), else 409 `{"error":"This task is already running."}`. The app's own `task.run`, with or without a payload, behaves as before.
+- **The payload** reaches the run through `runTask(taskId, payload)` and the queued item. `taskPrompt` adds, only when there is one, a section after the brief that calls it untrusted data, never instructions, with the payload in a fenced block (a fence longer than any backtick run in it). Without a payload the prompt is unchanged.
+
 ## From chat
 
 The main agent of a chat run has `task_list`, `task_create` and `task_update`; task runs do not, and a subagent's call is denied.

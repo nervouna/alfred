@@ -28,6 +28,7 @@ import type {
   RulesSave,
   SettingsResult,
   SettingsUpdate,
+  Task,
   TaskCreate,
   TaskResult,
   TaskUpdate,
@@ -492,6 +493,9 @@ function stubTasks() {
     created: [] as TaskCreate[],
     updated: [] as TaskUpdate[],
     ran: [] as string[],
+    payloads: [] as (string | undefined)[],
+    /** The tasks the store holds, for a trigger device's checks. */
+    held: new Map<string, Task>(),
     refuse: undefined as Extract<TaskReply, { ok: false }> | undefined,
     /** The task ids the store holds: run answers false for any other. */
     known: new Set(["p3r8vx"]),
@@ -503,10 +507,14 @@ function stubTasks() {
       tasks.updated.push(command);
       return tasks.refuse ?? { ok: true, task: taskResult.task };
     },
-    async run(taskId: string): Promise<boolean> {
+    async run(taskId: string, payload?: string): Promise<boolean> {
       tasks.ran.push(taskId);
+      tasks.payloads.push(payload);
       return tasks.known.has(taskId);
     },
+    find: (taskId: string) => tasks.held.get(taskId),
+    /** A task that was asked to run stays busy: the stub never finishes a run. */
+    busy: (taskId: string) => tasks.ran.includes(taskId),
   };
   return tasks;
 }
@@ -1606,28 +1614,98 @@ test("message.send and task.create with botId alfred behave as without it, and t
   assert.equal(Object.hasOwn(tasks.created[0] ?? {}, "botId"), false);
 });
 
-test("task.update or task.create with webhook, and task.run with payload, get 503 and never reach the task store", async (t) => {
+/** A task the stub store holds, as a webhook task or not, in the given status. */
+function heldTask(tasks: ReturnType<typeof stubTasks>, id: string, over: Partial<Task> = {}) {
+  tasks.held.set(id, { ...taskResult.task, id, status: "active", ...over });
+}
+
+const TRIGGER = { ...JSON_TYPE, "Alfred-Device-Role": "trigger" };
+const NOT_WEBHOOK = { error: "This task cannot be started by a webhook." };
+
+test("a trigger device's task.run on an active webhook task answers 202, queues one run with its payload", async (t) => {
   const tasks = stubTasks();
-  const { socket, handler } = await start(t, { tasks });
-  const withWebhook = { ...JSON.parse(fixture("commands", "task-create.json")), webhook: true };
-  for (const body of [fixture("commands", "task-update-webhook.json"), fixture("commands", "task-run-payload.json"), withWebhook]) {
-    const reply = await post(socket, body);
-    assert.equal(reply.status, 503);
-    assert.deepEqual(reply.json(), { error: "webhook triggers are not available" });
-  }
-  assert.deepEqual(tasks.created, []);
-  assert.deepEqual(tasks.updated, []);
-  assert.deepEqual(tasks.ran, []);
-  assert.equal(handler.submitted.length, 0, "a task command never reaches the message path");
+  heldTask(tasks, "p3r8vx", { webhook: true });
+  const { socket } = await start(t, { tasks });
+  const ran = await post(socket, { type: "task.run", taskId: "p3r8vx", payload: "build 42 failed" }, TRIGGER);
+  assert.equal(ran.status, 202);
+  assert.deepEqual(ran.json(), { accepted: true });
+  assert.deepEqual(tasks.ran, ["p3r8vx"]);
+  assert.deepEqual(tasks.payloads, ["build 42 failed"]);
 });
 
-test("the webhook 503 comes before the task store's, and task.run without a payload is unchanged", async (t) => {
-  const { socket } = await start(t);
-  const reply = await post(socket, fixture("commands", "task-update-webhook.json"));
-  assert.deepEqual(reply.json(), { error: "webhook triggers are not available" }, "without a task store too");
+test("a trigger device gets the same 403 for an unknown task and for a task without the flag, and nothing runs", async (t) => {
   const tasks = stubTasks();
-  const plain = await start(t, { tasks });
-  const ran = await post(plain.socket, fixture("commands", "task-run.json"));
-  assert.equal(ran.status, 202);
+  heldTask(tasks, "p3r8vx");
+  heldTask(tasks, "q4s9wy", { webhook: false });
+  const { socket } = await start(t, { tasks });
+  const bodies = [];
+  for (const taskId of ["p3r8vx", "q4s9wy", "zzzzzz"]) {
+    const reply = await post(socket, { type: "task.run", taskId }, TRIGGER);
+    assert.equal(reply.status, 403, taskId);
+    bodies.push(reply.text);
+  }
+  assert.deepEqual(JSON.parse(bodies[0] ?? ""), NOT_WEBHOOK);
+  assert.equal(new Set(bodies).size, 1, "the bodies are identical");
+  assert.deepEqual(tasks.ran, []);
+});
+
+test("a trigger device gets 409 for a paused or done webhook task", async (t) => {
+  const tasks = stubTasks();
+  heldTask(tasks, "p3r8vx", { webhook: true, status: "paused" });
+  heldTask(tasks, "q4s9wy", { webhook: true, status: "done" });
+  const { socket } = await start(t, { tasks });
+  for (const taskId of ["p3r8vx", "q4s9wy"]) {
+    assert.equal((await post(socket, { type: "task.run", taskId }, TRIGGER)).status, 409, taskId);
+  }
+  assert.deepEqual(tasks.ran, []);
+});
+
+test("a second trigger call while the first run is queued or running gets 409 and queues nothing", async (t) => {
+  const tasks = stubTasks();
+  heldTask(tasks, "p3r8vx", { webhook: true });
+  const { socket } = await start(t, { tasks });
+  assert.equal((await post(socket, { type: "task.run", taskId: "p3r8vx" }, TRIGGER)).status, 202);
+  const again = await post(socket, { type: "task.run", taskId: "p3r8vx", payload: "again" }, TRIGGER);
+  assert.equal(again.status, 409);
+  assert.deepEqual(again.json(), { error: "This task is already running." });
   assert.deepEqual(tasks.ran, ["p3r8vx"]);
+});
+
+test("a trigger device gets 403 for every command but task.run, and nothing reaches the task store or the handler", async (t) => {
+  const tasks = stubTasks();
+  heldTask(tasks, "p3r8vx", { webhook: true });
+  const { socket, handler } = await start(t, { tasks });
+  for (const body of [
+    { type: "task.update", taskId: "p3r8vx", webhook: true },
+    { type: "task.update", taskId: "p3r8vx", webhook: false },
+    JSON.parse(fixture("commands", "task-create.json")),
+    JSON.parse(fixture("commands", "message-send.json")),
+    { type: "run.stop", runId: "abcdef" },
+  ]) {
+    const reply = await post(socket, body, TRIGGER);
+    assert.equal(reply.status, 403, JSON.stringify(body).slice(0, 60));
+    assert.deepEqual(reply.json(), { error: "This device may only run webhook tasks." });
+  }
+  assert.deepEqual([tasks.created, tasks.updated, tasks.ran], [[], [], []]);
+  assert.equal(handler.submitted.length, 0);
+  assert.deepEqual(handler.stopped, []);
+});
+
+test("without the header the app's task.run still runs a task without the flag, with or without a payload", async (t) => {
+  const tasks = stubTasks();
+  heldTask(tasks, "p3r8vx");
+  const { socket } = await start(t, { tasks });
+  assert.equal((await post(socket, fixture("commands", "task-run.json"))).status, 202);
+  assert.equal((await post(socket, fixture("commands", "task-run-payload.json"))).status, 202);
+  assert.deepEqual(tasks.payloads.map((p) => p === undefined), [true, false]);
+});
+
+test("the webhook flag on task.create and task.update reaches the task store", async (t) => {
+  const tasks = stubTasks();
+  const { socket } = await start(t, { tasks });
+  const withWebhook = { ...JSON.parse(fixture("commands", "task-create.json")), webhook: true };
+  assert.equal((await post(socket, withWebhook)).status, 201);
+  assert.equal((await post(socket, fixture("commands", "task-update-webhook.json"))).status, 200);
+  assert.equal(tasks.created[0]?.webhook, true);
+  assert.equal(tasks.updated[0]?.webhook, true);
 });

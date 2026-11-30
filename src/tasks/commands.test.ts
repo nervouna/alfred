@@ -14,6 +14,7 @@ after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 const { EventLog } = await import("../events.ts");
 const { taskCommands } = await import("./commands.ts");
 const { TaskStore } = await import("./store.ts");
+const { readTaskList } = await import("../workbench/data.ts");
 
 const NOW = new Date("2026-10-27T01:00:00Z"); // Tuesday 09:00 in Taipei
 const daily = { kind: "daily", time: "09:30" } as const;
@@ -26,6 +27,7 @@ function open(runs = true) {
   const store = new TaskStore({ file: path.join(dir, "tasks.json"), events, now: () => NOW });
   const asked: string[] = [];
   const commands = taskCommands(store, {
+    taskBusy: () => false,
     runTask(taskId) {
       asked.push(taskId);
       return runs;
@@ -102,7 +104,7 @@ test("an error that is not the store's refusal is not turned into an answer", as
       throw new Error("disk full");
     },
   } as unknown as InstanceType<typeof TaskStore>;
-  const commands = taskCommands(broken, { runTask: () => true });
+  const commands = taskCommands(broken, { runTask: () => true, taskBusy: () => false });
   assert.throws(() => commands.create({ type: "task.create", title: "x", brief: "x", schedule: daily }), /disk full/);
   assert.throws(() => commands.update({ type: "task.update", taskId: "k7m2qa", title: "y" }), /disk full/);
 });
@@ -114,4 +116,49 @@ test("run asks the runner to run the task, and answers what it answers", async (
 
   const no = open(false);
   assert.equal(await no.commands.run("k7m2qa"), false);
+});
+
+test("webhook round-trips through create, update and the file the workbench reads", async () => {
+  const { store, events, commands } = open();
+  const file = path.join(tmp, `store-${opened - 1}`, "tasks.json");
+  const plain = await commands.create({ type: "task.create", title: "a", brief: "x", schedule: daily });
+  assert.ok(plain.ok);
+  assert.notEqual(plain.task.webhook, true, "a task without the flag reads as false");
+
+  const made = await commands.create({ type: "task.create", title: "b", brief: "x", schedule: daily, webhook: true });
+  assert.ok(made.ok);
+  assert.equal(made.task.webhook, true);
+  const logged = events.readSince(0).filter((e) => e.type === "task.updated");
+  assert.equal((logged.at(-1)?.data as { webhook?: boolean }).webhook, true, "task.updated carries the flag");
+
+  const off = await commands.update({ type: "task.update", taskId: made.task.id, webhook: false });
+  assert.ok(off.ok, "a webhook-only update is accepted");
+  assert.equal(off.task.webhook, false);
+  const { webhook: _a, updatedAt: _b, ...before } = made.task;
+  const { webhook: _c, updatedAt: _d, ...after } = off.task;
+  assert.deepEqual(after, before, "nothing else changed");
+
+  const on = await commands.update({ type: "task.update", taskId: made.task.id, webhook: true });
+  assert.ok(on.ok);
+  assert.equal(readTaskList(file).tasks.find((t) => t.id === made.task.id)?.webhook, true, "the workbench's file has it");
+  const other = await commands.update({ type: "task.update", taskId: made.task.id, title: "c" });
+  assert.ok(other.ok);
+  assert.equal(other.task.webhook, true, "an update that leaves the flag out keeps it");
+  assert.equal(store.get(made.task.id)?.webhook, true);
+});
+
+test("run passes the payload to the runner, and find and busy come from the store and the runner", async () => {
+  const { store } = open();
+  const seen: [string, string | undefined][] = [];
+  const commands = taskCommands(store, {
+    runTask: (id, payload) => (seen.push([id, payload]), true),
+    taskBusy: (id) => id === "busy00",
+  });
+  const task = store.create({ title: "t", brief: "x", schedule: daily }, "manual");
+  await commands.run(task.id, "data");
+  await commands.run(task.id);
+  assert.deepEqual(seen, [[task.id, "data"], [task.id, undefined]]);
+  assert.deepEqual(commands.find(task.id), task);
+  assert.equal(commands.find("zzzzzz"), undefined);
+  assert.deepEqual([commands.busy("busy00"), commands.busy(task.id)], [true, false]);
 });
