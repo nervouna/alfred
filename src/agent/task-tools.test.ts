@@ -440,3 +440,16 @@ test("a bot's task is not Alfred's tools' to list or change: task_list leaves it
   assert.equal(s.store.get(bots.id)?.status, "active", "nothing changed");
   assert.equal(s.asked.length, 0, "the owner was not asked");
 });
+
+test("neither task tool takes webhook: the owner marks a task webhook-triggerable in the app, not the agent", async () => {
+  const s = setup();
+  for (const name of ["task_create", "task_update"]) {
+    const def = s.tools.find((t) => t.name === name);
+    assert.ok(def, name);
+    assert.equal("webhook" in def.inputSchema, false, `${name} has no webhook input`);
+  }
+  const task = existing(s);
+  const result = await s.call("task_update", { taskId: task.id, webhook: true, status: "paused" });
+  assert.equal(result.isError, undefined, "the rest of the call goes through");
+  assert.equal(s.store.get(task.id)?.webhook, undefined, "the flag is not written");
+});

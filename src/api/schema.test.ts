@@ -39,6 +39,7 @@ import {
   MAX_RUN_BUDGET_USD,
   MAX_SESSION_IDLE_HOURS,
   MAX_TASK_BUDGET_USD,
+  MAX_TASK_RUN_PAYLOAD_CHARS,
   MIN_COMPACT_TOKENS,
   MemoryKindSchema,
   MemoryListSchema,
@@ -1119,4 +1120,37 @@ test("a bot's limits: name 1 to 40 characters, description 1 to 200, instruction
   assert.equal(ok({ tools: ["t".repeat(128)] }), true);
   assert.equal(ok({ tools: ["t".repeat(129)] }), false);
   assert.equal(ok({ tools: [""] }), false);
+});
+
+test("a task may carry a webhook flag: absent means false, and task.create, task.update take it as a boolean", () => {
+  const task = JSON.parse(readFixture("responses", "task-detail.json")).task as Record<string, unknown>;
+  assert.equal(TaskSchema.safeParse(task).success, true, "a task without the flag");
+  assert.equal(TaskSchema.parse({ ...task, webhook: true }).webhook, true);
+  assert.equal(TaskSchema.parse(task).webhook, undefined, "absent is not written back");
+  assert.equal(TaskSchema.safeParse({ ...task, webhook: "yes" }).success, false, "not a boolean");
+  assert.equal(parseCommand({ type: "task.update", taskId: "p3r8vx", webhook: false }).ok, true, "webhook alone is a change");
+  assert.equal(parseCommand({ type: "task.update", taskId: "p3r8vx", webhook: "yes" }).ok, false);
+  assert.equal(
+    parseCommand({ type: "task.create", title: "每日 VPS 价格", brief: "查定价页。", schedule: { kind: "daily", time: "09:00" }, webhook: true }).ok,
+    true,
+  );
+});
+
+test("task.run takes an optional payload: 1 to MAX_TASK_RUN_PAYLOAD_CHARS characters, not blank", () => {
+  assert.equal(MAX_TASK_RUN_PAYLOAD_CHARS, 4000);
+  const run = (payload: unknown) => parseCommand({ type: "task.run", taskId: "p3r8vx", payload });
+  assert.equal(run(undefined).ok, true, "no payload");
+  assert.equal(run("x".repeat(MAX_TASK_RUN_PAYLOAD_CHARS)).ok, true, "4000 characters");
+  assert.equal(run("x".repeat(MAX_TASK_RUN_PAYLOAD_CHARS + 1)).ok, false, "4001 characters");
+  assert.equal(run("字".repeat(MAX_TASK_RUN_PAYLOAD_CHARS)).ok, true, "4000 code points");
+  assert.equal(run("字".repeat(MAX_TASK_RUN_PAYLOAD_CHARS + 1)).ok, false, "4001 code points");
+  for (const bad of ["", " \n\t", 42, null]) assert.equal(run(bad).ok, false, JSON.stringify(bad));
+});
+
+test("the three webhook invalid commands are rejected by parseCommand", () => {
+  for (const name of ["task-run-payload-blank.json", "task-run-payload-4001.json", "task-run-payload-number.json"]) {
+    assert.equal(parseCommand(JSON.parse(readFixture("invalid-commands", name))).ok, false, name);
+  }
+  assert.equal(parseCommand(JSON.parse(readFixture("commands", "task-update-webhook.json"))).ok, true);
+  assert.equal(parseCommand(JSON.parse(readFixture("commands", "task-run-payload.json"))).ok, true);
 });

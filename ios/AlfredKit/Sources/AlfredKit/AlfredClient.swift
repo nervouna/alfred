@@ -33,9 +33,10 @@ public struct AlfredClient: Sendable {
         try JSONDecoder().decode(TaskResult.self, from: await post(.taskUpdate(taskId: id, changes: changes))).task
     }
 
-    /// POST /api/commands with `task.run`: the task runs now, and its next scheduled time stays as it was.
-    public func runTask(id: String) async throws {
-        try await send(.taskRun(taskId: id))
+    /// POST /api/commands with `task.run`: the task runs now, and its next scheduled time stays as it was. A `payload`
+    /// is sent with the run when given, as untrusted data for it.
+    public func runTask(id: String, payload: String? = nil) async throws {
+        try await send(.taskRun(taskId: id, payload: payload))
     }
 
     /// GET /api/tasks: the tasks, newest created first, with the zone their schedules are computed in.
