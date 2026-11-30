@@ -99,13 +99,14 @@ struct ChatHeader: View {
                             .font(.headline)
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 64)
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
                 .disabled(openBot == nil)
                 .accessibilityLabel(identity.name)
                 .accessibilityIdentifier("chat.header.title")
+                // Outside the button, so a long name's hit area stops short of the side buttons.
+                .padding(.horizontal, 64)
             }
         }
         .background {
