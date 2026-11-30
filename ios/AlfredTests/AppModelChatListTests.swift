@@ -310,6 +310,34 @@ final class AppModelChatListTests: XCTestCase {
         XCTAssertEqual(bed.model.chatPath, [.alfred])
     }
 
+    func testABotsNotificationIsShownWhileTheAppKnowsNoBots() async throws {
+        let bed = try makeBed(withBot: false)
+        bed.model.foreground()
+        await bed.model.refreshBots()
+        bed.model.selectedTab = .chat
+        bed.model.chatAppeared(nil)
+        XCTAssertTrue(bed.model.isChatVisible(botId: nil), "Alfred's chat is on screen")
+        XCTAssertFalse(bed.model.isChatVisible(botId: "helper"), "a bot's notification needs its own chat on screen")
+    }
+
+    func testATapBeforeTheBotListArrivesOpensTheBotsChatOnceItIsListed() async throws {
+        let bed = try makeBed()
+        XCTAssertTrue(bed.model.bots.isEmpty)
+        bed.model.selectedTab = .tasks
+
+        bed.model.openChat(for: NotificationTarget(eventId: nil, runId: nil, botId: "helper"))
+        XCTAssertEqual(bed.model.selectedTab, .chat)
+        XCTAssertEqual(bed.model.chatPath, [], "Alfred's chat for now")
+
+        await bed.model.refreshBots()
+        XCTAssertEqual(bed.model.chatPath, [ChatRoute(chatId: "helper")], "the bot's chat once it is listed")
+
+        // Opened once: a later change to the chats does not push it again.
+        bed.model.chatPath = [.alfred]
+        await bed.model.refreshBots()
+        XCTAssertEqual(bed.model.chatPath, [.alfred])
+    }
+
     func testDiscussingAnIdeaWithBotsShowsAlfredsChatWhateverWasPushed() async throws {
         let bed = try makeBed()
         await bed.model.refreshBots()

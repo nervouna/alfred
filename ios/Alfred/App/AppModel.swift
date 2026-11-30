@@ -209,6 +209,9 @@ final class AppModel {
     /// it. A notification names an event.
     @ObservationIgnored private var itemsByEvent: [Int64: (chatId: String, itemId: String)] = [:]
     @ObservationIgnored private var revealCount = 0
+    /// A tapped notification of a bot the app has not listed yet (a cold launch taps before the bot list arrives): it is
+    /// opened when that bot appears. A later tap replaces it.
+    @ObservationIgnored private var pendingTarget: NotificationTarget?
     @ObservationIgnored private var taskOpenCount = 0
     /// Whether the scene is in the foreground. The stream runs only then.
     @ObservationIgnored private var isForeground = false
@@ -355,6 +358,7 @@ final class AppModel {
         registeredPush = nil
         itemsByEvent = [:]
         revealRequest = nil
+        pendingTarget = nil
     }
 
     private static func pairing(in text: String) -> Pairing? {
@@ -481,6 +485,9 @@ final class AppModel {
         if !hadBots, !storedChats.bots.isEmpty, selectedTab == .chat, visibleChat == Bot.alfredId, chatPath.isEmpty {
             chatPath = [.alfred]
         }
+        if let pending = pendingTarget, let botId = pending.botId, storedChats.bots.contains(where: { $0.id == botId }) {
+            openChat(for: pending)
+        }
     }
 
     // MARK: Seen and unread
@@ -561,18 +568,20 @@ final class AppModel {
     /// notification of that chat that arrives then is not shown, because the chat already has the message.
     func isChatVisible(botId: String?) -> Bool {
         isForeground && isPaired && streamFailure == nil && selectedTab == .chat
-            && (bots.isEmpty || visibleChat == Bot.chatId(of: botId))
+            && (Bot.isAlfred(botId) ? bots.isEmpty || visibleChat == Bot.alfredId : visibleChat == Bot.chatId(of: botId))
     }
 
     /// The owner tapped a notification: show its chat, scrolled to the message or question it was about when the timeline
-    /// has it. A bot the app does not know yet opens Alfred's chat.
+    /// has it. A bot the app has not listed yet opens Alfred's chat for now, and its own chat once the bot appears.
     func openChat(for target: NotificationTarget) {
+        pendingTarget = nil
         var chatId = Bot.alfredId
         if let botId = target.botId, bots.contains(where: { $0.id == botId }) {
             chatId = botId
             selectedTab = .chat
             chatPath = [ChatRoute(chatId: botId)]
         } else {
+            if target.botId != nil { pendingTarget = target }
             showAlfredsChat()
         }
         guard let eventId = target.eventId, let item = itemsByEvent[eventId], item.chatId == chatId else { return }
