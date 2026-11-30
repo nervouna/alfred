@@ -674,7 +674,9 @@ export function agentOptions(params: {
   const admission = unattended ? unattendedAdmission : params.admission;
   // The task tools confirm with the owner through `ask`, and only the chat has an owner to ask: an unattended run never gets them.
   const taskTools = params.tasks && params.ask && !unattended && !bot ? taskToolDefinitions(params.tasks, params.ask, params.abortController?.signal) : undefined;
-  const botTools = params.bots && params.ask && !unattended && !bot ? botProposalToolDefinitions(params.bots, params.ask, params.abortController?.signal) : undefined;
+  // Alfred's chat gets both; a bot's chat gets what the owner named in its `tools`, on the same terms (an owner to ask, a bot store, never an unattended run).
+  const botProposals = offered ? offered.botProposals : "propose";
+  const botTools = params.bots && params.ask && !unattended && botProposals !== "none" ? botProposalToolDefinitions(params.bots, params.ask, params.abortController?.signal, botProposals) : undefined;
   const offer = externalOffer(external, Boolean(unattended));
   // Media: save_media only for a run that is offered a media tool, and Alfred's own image tool only when no configured server offers one.
   const media = mediaOffer(external, Boolean(unattended));
@@ -702,12 +704,12 @@ export function agentOptions(params: {
       subagents,
       questions: Boolean(params.ask),
       tasks: Boolean(taskTools),
-      botProposals: Boolean(botTools),
+      botProposals: botTools ? (botProposals === "list" ? "list" : "propose") : false,
       media: media.main,
       ...(bot ? { bot: { id: bot.id, name: bot.name, description: bot.description, instructions: bot.instructions }, botRules: rules.loadHome(botHome(bot.id)), unattended: Boolean(unattended) } : {}),
     }),
     tools,
-    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...(quiet ? QUIET_TOOL_NAMES : []), ...offer.allowedTools],
+    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES.filter((n) => botProposals === "propose" || n.endsWith("bot_list")) : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...(quiet ? QUIET_TOOL_NAMES : []), ...offer.allowedTools],
     plugins: skillPlugins(),
     skills: "all",
     agents: subagents ? subagentDefinitions({ external: subagentExternalTools(external, Boolean(unattended)), generateImage, unattended: Boolean(unattended) }) : undefined,

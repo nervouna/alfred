@@ -1,9 +1,11 @@
 // Alfred's tools for the owner's bots (see bots/store.ts): list them, and propose a new one or a change to one. Every
 // create and every change waits for the owner's tap on a question card, so nothing the agent reads on the web or in a
 // file can make or change a bot by itself: only the owner creates or changes a bot. The card is an ordinary structured
-// question (see questions.ts), described here from the arguments the agent gave, not in words the agent chose. Only the
-// main thread of Alfred's attended chat gets these tools (agentOptions), like the task tools; a bot's `tools` cannot
-// name them (botToolOffer ignores the names) and a subagent's call is denied (subagents.ts).
+// question (see questions.ts), described here from the arguments the agent gave, not in words the agent chose. Two
+// proposers: the main thread of Alfred's attended chat, and the attended chat of a bot whose `tools` the owner gave
+// bot_propose or bot_list (botToolOffer); both on the task tools' terms (agentOptions: an owner to ask and a bot store,
+// never a task, revision or ideas run). A subagent's call is denied (subagents.ts). A card that gives a bot these tools
+// says so in a fixed line, so the owner never grants the power unnoticed.
 
 import { isDeepStrictEqual } from "node:util";
 
@@ -30,6 +32,10 @@ import { askToConfirm, confirmation, cut, money } from "./task-tools.ts";
 import { fail, ok } from "./tools.ts";
 
 export const BOT_PROPOSAL_TOOL_NAMES = ["mcp__alfred__bot_list", "mcp__alfred__bot_propose"];
+
+/** The card's extra line when a create names, or a change adds, a bot tool: the bot would be able to propose bots. */
+export const BOT_MAKER_WARNING = "注意：此 bot 将能向你提议创建或修改 bot";
+const grantsBotTools = (tools: readonly string[]) => tools.some((t) => BOT_PROPOSAL_TOOL_NAMES.includes(t));
 
 /** How much of a bot's instructions a listing shows: the first line, cut here. */
 const LIST_INSTRUCTIONS_CHARS = 100;
@@ -64,6 +70,7 @@ function createLines(bot: BotInput): string[] {
     `每次运行上限：${money(bot.runBudgetUsd)}`,
     `工具：${toolsText(bot.tools)}`,
     `指令：${bot.instructions}`,
+    ...(grantsBotTools(bot.tools) ? [BOT_MAKER_WARNING] : []),
   ];
 }
 
@@ -76,6 +83,8 @@ function changeLines(current: Bot, changes: BotChanges): string[] {
   if (changes.runBudgetUsd !== undefined) lines.push(`${FIELD_NAMES.runBudgetUsd}：${money(current.runBudgetUsd)} → ${money(changes.runBudgetUsd)}`);
   if (changes.tools !== undefined) lines.push(`${FIELD_NAMES.tools}：${toolsText(current.tools)} → ${toolsText(changes.tools)}`);
   if (changes.instructions !== undefined) lines.push(`${FIELD_NAMES.instructions}：${cut(current.instructions)} → ${changes.instructions}`);
+  // Only a grant is flagged: a change that removes the tools shows it in the old → new tools line.
+  if (changes.tools !== undefined && BOT_PROPOSAL_TOOL_NAMES.some((t) => changes.tools?.includes(t) && !current.tools.includes(t))) lines.push(BOT_MAKER_WARNING);
   return lines;
 }
 
@@ -97,9 +106,10 @@ const idSchema = z.string().describe(`The bot's id, fixed once created: lowercas
 
 /**
  * The bot tools, over the owner's bot store. `ask` holds a question for the owner (the handler's askOwner) and `signal`
- * is the run's: a stop or the run's end cancels a question that is open, and the tool then changes nothing.
+ * is the run's: a stop or the run's end cancels a question that is open, and the tool then changes nothing. With
+ * `offer` "list" only bot_list is made (a bot the owner gave the list alone).
  */
-export function botProposalToolDefinitions(store: BotStore, ask: AskOwner, signal?: AbortSignal) {
+export function botProposalToolDefinitions(store: BotStore, ask: AskOwner, signal?: AbortSignal, offer: "list" | "propose" = "propose") {
   const botList = tool(
     "bot_list",
     "List the owner's bots: id, name, model, per-run cap, tools, description and the first line of the instructions. Alfred itself is not in the list.",
@@ -128,7 +138,7 @@ export function botProposalToolDefinitions(store: BotStore, ask: AskOwner, signa
       tools: z
         .array(z.string())
         .optional()
-        .describe("Tools beyond the defaults, from: WebSearch, WebFetch, Agent, mcp__alfred__generate_image, and configured external tools by their full names. An empty list adds none"),
+        .describe("Tools beyond the defaults, from: WebSearch, WebFetch, Agent, mcp__alfred__generate_image, and configured external tools by their full names, and mcp__alfred__bot_list and mcp__alfred__bot_propose, which let that bot propose bots (the card says so). An empty list adds none"),
     },
     async ({ id, ...given }, extra) => {
       const idProblem = BotSchema.shape.id.safeParse(id);
@@ -158,7 +168,7 @@ export function botProposalToolDefinitions(store: BotStore, ask: AskOwner, signa
         const { ignored } = botToolOffer({ tools }, externalServersForRun());
         if (ignored.length) {
           return fail(
-            `No ${current ? "change" : "bot"} was proposed: these tools match nothing a bot can be given: ${ignored.join(", ")}. Use names from WebSearch, WebFetch, Agent, mcp__alfred__generate_image and the configured external tools.`,
+            `No ${current ? "change" : "bot"} was proposed: these tools match nothing a bot can be given: ${ignored.join(", ")}. Use names from WebSearch, WebFetch, Agent, mcp__alfred__generate_image, mcp__alfred__bot_list, mcp__alfred__bot_propose and the configured external tools.`,
           );
         }
       }
@@ -191,5 +201,5 @@ export function botProposalToolDefinitions(store: BotStore, ask: AskOwner, signa
     },
   );
 
-  return [botList, botPropose];
+  return offer === "list" ? [botList] : [botList, botPropose];
 }
