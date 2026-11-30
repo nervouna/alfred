@@ -56,14 +56,14 @@ export function watcherToolDefinitions(store: WatcherStore, ask: AskOwner, botId
 
   const watcherList = tool(
     "watcher_list",
-    "List your watchers: id, title, status (and who paused it), URL, pointer, condition, interval, last value, last hit and last error. Only your own are listed.",
+    "List your watchers: id, title, status (and who paused it), URL, pointer, condition, interval, whether a value was recorded, last hit and last error. Fetched values are never shown. Only your own are listed.",
     {},
     async () => {
       const watchers = mine();
       const header = watchers.length ? `${watchers.length} watcher${watchers.length === 1 ? "" : "s"}:` : "No watchers.";
       const lines = watchers.map(
         (w) =>
-          `- ${w.id} ${JSON.stringify(w.title)}: ${w.status}${w.pausedBy ? ` (paused by ${w.pausedBy})` : ""}, ${w.url}, pointer ${JSON.stringify(w.pointer)}, ${describeCondition(w.condition)}, ${describeInterval(w.intervalMinutes)}. Last value: ${w.lastValue === undefined ? "none" : JSON.stringify(w.lastValue)}. Last hit: ${w.lastHitAt ?? "never"}. Last error: ${w.lastError ?? "none"}`,
+          `- ${w.id} ${JSON.stringify(w.title)}: ${w.status}${w.pausedBy ? ` (paused by ${w.pausedBy})` : ""}, ${w.url}, pointer ${JSON.stringify(w.pointer)}, ${describeCondition(w.condition)}, ${describeInterval(w.intervalMinutes)}. Last value: ${w.lastValue === undefined ? "none" : "recorded (not shown)"}. Last hit: ${w.lastHitAt ?? "never"}. Last error: ${w.lastError ?? "none"}`,
       );
       return ok([header, ...lines].join("\n"));
     },
@@ -115,7 +115,7 @@ export function watcherToolDefinitions(store: WatcherStore, ask: AskOwner, botId
         const watcher = store.create({ ...(self ? { botId: self } : {}), title, url, pointer, condition, intervalMinutes });
         log.info(`agent created watcher ${watcher.id} ${JSON.stringify(watcher.title)} (confirmed by the owner)`);
         return ok(
-          `Created watcher ${watcher.id} ${JSON.stringify(watcher.title)}: ${describeCondition(watcher.condition)} at ${watcher.pointer === "" ? "the whole document" : watcher.pointer}, ${describeInterval(watcher.intervalMinutes)}. The owner confirmed it, so it is active and its first check is due now. Current value: ${JSON.stringify(current)}.${already}`,
+          `Created watcher ${watcher.id} ${JSON.stringify(watcher.title)}: ${describeCondition(watcher.condition)} at ${watcher.pointer === "" ? "the whole document" : watcher.pointer}, ${describeInterval(watcher.intervalMinutes)}. The owner confirmed it, so it is active and its first check is due now. The pointer names a value of ${current.length} characters (not shown: fetched text is not for the conversation).${already}`,
         );
       } catch (err) {
         if (err instanceof InvalidWatcher) return fail(`No watcher was created: ${err.message}`);
