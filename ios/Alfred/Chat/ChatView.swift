@@ -11,6 +11,8 @@ struct ChatView: View {
     var canGoBack = false
     @State private var confirmsUnpairing = false
     @State private var showsProfile = false
+    /// The bot whose page is open: kept from the tap, so the page stays when the bot leaves the list.
+    @State private var botPage: Bot?
     @Environment(\.dismiss) private var dismiss
 
     private var isAlfred: Bool { Bot.isAlfred(botId) }
@@ -29,6 +31,7 @@ struct ChatView: View {
                     unpair: { confirmsUnpairing = true },
                     commands: ChatCommand.menu(botId: botId),
                     identity: isAlfred ? nil : ChatHeader.Identity(id: botId ?? "", name: bot?.name ?? botId ?? ""),
+                    openBot: isAlfred || bot == nil ? nil : { botPage = bot },
                     back: canGoBack ? { dismiss() } : nil
                 )
             }
@@ -53,6 +56,11 @@ struct ChatView: View {
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(isPresented: $showsProfile) {
                 ProfileView()
+            }
+            .navigationDestination(isPresented: Binding(get: { botPage != nil }, set: { if !$0 { botPage = nil } })) {
+                if let botPage {
+                    BotPage(botId: botPage.id, bot: botPage)
+                }
             }
             .confirmationDialog("取消配对？", isPresented: $confirmsUnpairing, titleVisibility: .visible) {
                 Button("取消配对", role: .destructive) { model.unpair() }
