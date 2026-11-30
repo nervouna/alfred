@@ -222,3 +222,142 @@ test("startWatchers checks at start, and stop() waits for a check in progress an
   assert.ok(s.store.find(first.id)?.lastCheckedAt);
   assert.equal(s.store.find(second.id)?.lastCheckedAt, undefined);
 });
+
+// A hit may wake the watcher's task. The task store is a fake: the poller only reads `get`.
+type FakeTask = { id: string; title: string; botId?: string; status: "active" | "paused" | "done" };
+function wakeStack(known: string[] = ["x", "y"]) {
+  const s = open(known);
+  const tasks = new Map<string, FakeTask>();
+  const woken: { taskId: string; payload: string }[] = [];
+  const busy = new Set<string>();
+  const options = {
+    ...s.options,
+    tasks: { get: (id: string) => tasks.get(id) as never },
+    wake: (taskId: string, payload: string) => {
+      woken.push({ taskId, payload });
+      return true;
+    },
+    busy: (taskId: string) => busy.has(taskId),
+  };
+  const add = (task: Partial<FakeTask> & { id: string }) => tasks.set(task.id, { title: "晨报", status: "active", ...task });
+  /** The baseline check, then a hit. */
+  const hit = async (watcherInput: Partial<WatcherInput> & { botId?: string; taskId?: string }, to: unknown = { price: 2 }) => {
+    s.store.create({ ...input, ...watcherInput });
+    await checkDueWatchers(options);
+    s.advance(5);
+    s.behaviour.json = to;
+    await checkDueWatchers(options);
+    return s.messages().at(-1)?.text;
+  };
+  return { ...s, options, tasks, add, woken, busy, hit };
+}
+
+test("a hit wakes an active task of the same owner once, with the title and the value in the payload, and the message says so", async () => {
+  const w = wakeStack();
+  w.add({ id: "k7m2qa" });
+  const text = await w.hit({ taskId: "k7m2qa" });
+  assert.equal(text, "「价格」有变化：2\n已运行任务「晨报」\nprices.example.com");
+  assert.equal(w.woken.length, 1);
+  assert.equal(w.woken[0]?.taskId, "k7m2qa");
+  const payload = w.woken[0]?.payload ?? "";
+  assert.ok(payload.includes("价格") && payload.includes("https://prices.example.com/p.json") && payload.includes("/price") && payload.includes("有变化"));
+  assert.ok(payload.endsWith("Value: 2"));
+  assert.ok(payload.length <= 4000);
+  assert.equal(w.messages().length, 1, "still one message");
+});
+
+test("a bot's watcher wakes the bot's task; Alfred's watcher wakes a task with botId alfred or none", async () => {
+  const bot = wakeStack();
+  bot.add({ id: "k7m2qa", botId: "x" });
+  assert.match((await bot.hit({ botId: "x", taskId: "k7m2qa" })) ?? "", /已运行任务/);
+  const alfred = wakeStack();
+  alfred.add({ id: "k7m2qa", botId: "alfred" });
+  assert.match((await alfred.hit({ taskId: "k7m2qa" })) ?? "", /已运行任务/);
+  assert.equal(bot.woken.length + alfred.woken.length, 2);
+});
+
+test("a long value is clipped in the payload to the task payload limit", async () => {
+  const w = wakeStack();
+  w.add({ id: "k7m2qa" });
+  w.store.create({ ...input, taskId: "k7m2qa", title: "t".repeat(60), pointer: "" });
+  w.behaviour.json = "a";
+  await checkDueWatchers(w.options);
+  w.advance(5);
+  w.behaviour.json = "z".repeat(900);
+  await checkDueWatchers(w.options);
+  assert.equal(w.woken.length, 1);
+  assert.ok((w.woken[0]?.payload ?? "").length <= 4000);
+  assert.ok((w.woken[0]?.payload ?? "").endsWith("z".repeat(500)), "the value as lastValue stores it");
+});
+
+test("no wake on the changes baseline, on a failure, or on a second check where an equals still holds", async () => {
+  const w = wakeStack();
+  w.add({ id: "k7m2qa" });
+  const baseline = w.store.create({ ...input, taskId: "k7m2qa" });
+  await checkDueWatchers(w.options);
+  assert.equal(w.woken.length, 0, "the baseline");
+  w.advance(5);
+  w.behaviour.error = "the server answered 500";
+  await checkDueWatchers(w.options);
+  assert.equal(w.woken.length, 0, "a failure");
+  assert.equal(w.messages().length, 0);
+  w.store.remove(baseline.id);
+
+  const e = wakeStack();
+  e.add({ id: "k7m2qa" });
+  e.store.create({ ...input, taskId: "k7m2qa", condition: { kind: "equals", value: "1" } });
+  await checkDueWatchers(e.options);
+  assert.equal(e.woken.length, 1, "the first check of an equals that holds is a hit and wakes");
+  e.advance(5);
+  await checkDueWatchers(e.options);
+  assert.equal(e.woken.length, 1, "the second check, still holding, wakes nothing");
+  assert.equal(e.messages().length, 1);
+});
+
+test("a paused, done, busy, deleted or another bot's task is not woken, and the message says why", async () => {
+  const cases: { name: string; setup: (w: ReturnType<typeof wakeStack>) => void; line: string }[] = [
+    { name: "paused", setup: (w) => w.add({ id: "k7m2qa", botId: "x", status: "paused" }), line: "任务「晨报」未运行：已暂停" },
+    { name: "done", setup: (w) => w.add({ id: "k7m2qa", botId: "x", status: "done" }), line: "任务「晨报」未运行：已完成" },
+    { name: "busy", setup: (w) => (w.add({ id: "k7m2qa", botId: "x" }), w.busy.add("k7m2qa")), line: "任务「晨报」未运行：已在运行" },
+    { name: "deleted", setup: () => {}, line: "任务「k7m2qa」未运行：不存在" },
+    // The adversarial case: a watcher of bot x, written straight into the store, names the task of bot y.
+    { name: "another bot's", setup: (w) => w.add({ id: "k7m2qa", botId: "y", title: "秘密任务" }), line: "任务「k7m2qa」未运行：不存在" },
+  ];
+  for (const c of cases) {
+    const w = wakeStack();
+    c.setup(w);
+    const text = await w.hit({ botId: "x", taskId: "k7m2qa" });
+    assert.equal(text, `「价格」有变化：2\n${c.line}\nprices.example.com`, c.name);
+    assert.equal(w.woken.length, 0, c.name);
+  }
+  const alfred = wakeStack();
+  alfred.add({ id: "k7m2qa", botId: "y" });
+  assert.match((await alfred.hit({ taskId: "k7m2qa" })) ?? "", /未运行：不存在/, "Alfred's watcher and a bot's task");
+  assert.equal(alfred.woken.length, 0);
+});
+
+test("a wake that is refused says the task is already running", async () => {
+  const w = wakeStack();
+  w.add({ id: "k7m2qa" });
+  const text = await w.hit({ taskId: "k7m2qa" });
+  assert.ok(text);
+  const refusing = wakeStack();
+  refusing.add({ id: "k7m2qa" });
+  refusing.options.wake = () => false;
+  refusing.store.create({ ...input, taskId: "k7m2qa" });
+  await checkDueWatchers(refusing.options);
+  refusing.advance(5);
+  refusing.behaviour.json = { price: 2 };
+  await checkDueWatchers(refusing.options);
+  assert.equal(refusing.messages().at(-1)?.text, "「价格」有变化：2\n任务「晨报」未运行：已在运行\nprices.example.com");
+});
+
+test("without tasks and wake in the options a watcher with a taskId behaves as before", async () => {
+  const s = open();
+  s.store.create({ ...input, taskId: "k7m2qa" });
+  await checkDueWatchers(s.options);
+  s.advance(5);
+  s.behaviour.json = { price: 2 };
+  await checkDueWatchers(s.options);
+  assert.equal(s.messages().at(-1)?.text, "「价格」有变化：2\nprices.example.com");
+});

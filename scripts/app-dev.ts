@@ -624,6 +624,10 @@ async function main(options: Options): Promise<void> {
         fetch: fixture ? async () => JSON.parse(fs.readFileSync(fixture, "utf-8")) as unknown : (url) => fetchJson(url),
         events: sharedEventLog(),
         workspace: WORKSPACE_DIR,
+        // The same task store and handler as the API's, so a hit wakes a task as in `run`.
+        tasks,
+        wake: (taskId, payload) => handler.runTask(taskId, payload, "watcher"),
+        busy: (taskId) => handler.taskBusy(taskId),
       }),
     );
     // Pushed before the API's cleanup, so it runs after the API closes, as archiving stops after the API in `run`.

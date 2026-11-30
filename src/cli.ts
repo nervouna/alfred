@@ -136,8 +136,18 @@ async function cmdRun(args: string[]): Promise<void> {
   log.info(dailyIdeasAt ? `daily ideas at ${dailyIdeasAt}` : "daily ideas are off");
   // The time is read at each check, so the owner can move it or turn the generation off while Alfred runs.
   const stopDailyIdeas = startDailyIdeas({ at: () => settings.get().ideasAt, ideas, generate: (trigger) => agent.generateIdeas(trigger) });
-  // No model is called: a watcher is fetched and checked by code, and a hit or a pause is a message written here.
-  const stopWatchers = startWatchers({ store: watchers, bots, fetch: (url) => fetchJson(url), events: sharedEventLog(), workspace: WORKSPACE_DIR });
+  // No model is called by the poll: a watcher is fetched and checked by code, and a hit or a pause is a message written here.
+  // A hit may wake the watcher's task: the one task store and the handler's run queue.
+  const stopWatchers = startWatchers({
+    store: watchers,
+    bots,
+    fetch: (url) => fetchJson(url),
+    events: sharedEventLog(),
+    workspace: WORKSPACE_DIR,
+    tasks,
+    wake: (taskId, payload) => agent.runTask(taskId, payload, "watcher"),
+    busy: (taskId) => agent.taskBusy(taskId),
+  });
   log.info(`Alfred running: workspace=${WORKSPACE_DIR} api=${socket}`);
 
   await untilSignal();
