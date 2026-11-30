@@ -28,7 +28,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, @preconcurrency UNUser
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
-        NotificationPresentation.options(chatVisible: model.isChatVisible)
+        let target = NotificationTarget(userInfo: notification.request.content.userInfo)
+        return NotificationPresentation.options(chatVisible: model.isChatVisible(botId: target.botId))
     }
 
     /// The owner tapped a notification.

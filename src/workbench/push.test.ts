@@ -483,3 +483,87 @@ test("startPush says push is off and names the variables that are missing, and r
   assert.match(line, /ALFRED_APNS_KEY_FILE, ALFRED_APNS_KEY_ID, ALFRED_APNS_TEAM_ID, ALFRED_APNS_TOPIC not set/);
   await stop();
 });
+
+const HELPER = { id: "helper", name: "助手" };
+const botName = (id: string) => (id === HELPER.id ? HELPER.name : undefined);
+
+test("a bot's outbound message is titled with the bot's name, in the bot's thread, and carries its id", () => {
+  assert.deepEqual(notificationFor(messageEvent(30, { botId: "helper", text: "好了", runId: "abcdef" }), botName), {
+    aps: { alert: { title: "助手", body: "好了" }, sound: "default", "thread-id": "chat:helper" },
+    eventId: 30,
+    runId: "abcdef",
+    botId: "helper",
+  });
+});
+
+test("a bot's question names the bot in the body prefix, the title and the thread", () => {
+  const event = questionEvent(31);
+  if (event.type !== "question.asked") throw new Error("not a question");
+  event.data.botId = "helper";
+  assert.deepEqual(notificationFor(event, botName), {
+    aps: { alert: { title: "助手", body: "助手 想问你：报告用哪种格式？" }, sound: "default", "thread-id": "chat:helper" },
+    eventId: 31,
+    runId: "abcdef",
+    botId: "helper",
+  });
+});
+
+test("a bot id not in the list is titled Alfred, and the thread and botId still name the bot", () => {
+  const message = notificationFor(messageEvent(32, { botId: "ghost" }), botName);
+  assert.equal(message?.aps.alert.title, "Alfred");
+  assert.equal(message?.aps["thread-id"], "chat:ghost");
+  assert.equal(message?.botId, "ghost");
+  const event = questionEvent(33);
+  if (event.type !== "question.asked") throw new Error("not a question");
+  event.data.botId = "ghost";
+  const question = notificationFor(event, botName);
+  assert.equal(question?.aps.alert.title, "Alfred");
+  assert.equal(question?.aps.alert.body, "ghost 想问你：报告用哪种格式？");
+  assert.equal(question?.aps["thread-id"], "chat:ghost");
+  assert.equal(question?.botId, "ghost");
+});
+
+test("Alfred's own message and question are as before, with no botId key, with or without botId alfred", () => {
+  const never = () => assert.fail("Alfred's event does not look up a bot");
+  const message = { aps: { alert: { title: "Alfred", body: "好" }, sound: "default", "thread-id": "chat" }, eventId: 34 };
+  assert.deepEqual(notificationFor(messageEvent(34), never), message);
+  assert.deepEqual(notificationFor(messageEvent(34, { botId: "alfred" }), never), message);
+  const asked = questionEvent(35);
+  if (asked.type !== "question.asked") throw new Error("not a question");
+  const expected = {
+    aps: { alert: { title: "Alfred", body: "Alfred 想问你：报告用哪种格式？" }, sound: "default", "thread-id": "chat" },
+    eventId: 35,
+    runId: "abcdef",
+  };
+  assert.deepEqual(notificationFor(asked, never), expected);
+  asked.data.botId = "alfred";
+  assert.deepEqual(notificationFor(asked, never), expected);
+  assert.deepEqual(notify("推送测试"), { aps: { alert: { title: "Alfred", body: "推送测试" }, sound: "default", "thread-id": "chat" } });
+});
+
+test("the dispatcher reads the bot list when a bot's event arrives, so a bot created after it started has its name", async () => {
+  const { BOTS_FILE } = await import("../bots/store.ts");
+  const socket = path.join(tmp, "bots.sock");
+  const alfred = await fakeAlfred(socket, [messageEvent(1)]);
+  const cursorFile = path.join(tmp, "bots", "push-cursor.json");
+  const apns = fakeApns();
+  const signal = new AbortController();
+  const done = runPushDispatcher({ socket, cursorFile, devices: storeWithPhone(), apns, signal: signal.signal, backoff: BACKOFF });
+  try {
+    await waitFor(() => alfred.streamCount() === 1, "the stream to open");
+    alfred.emit(messageEvent(2, { botId: "later", text: "早" }));
+    await waitFor(() => apns.sent.length === 1, "event 2 to be pushed");
+    fs.mkdirSync(path.dirname(BOTS_FILE), { recursive: true });
+    const bot = { id: "later", name: "后来者", description: "d", instructions: "i", model: "haiku", runBudgetUsd: 0.5, tools: [], createdAt: AT, updatedAt: AT };
+    fs.writeFileSync(BOTS_FILE, JSON.stringify({ bots: [bot] }));
+    alfred.emit(messageEvent(3, { botId: "later", text: "晚" }));
+    await waitFor(() => apns.sent.length === 2, "event 3 to be pushed");
+    const titles = apns.sent.map((s) => (s.payload as { aps: { alert: { title: string } } }).aps.alert.title);
+    assert.deepEqual(titles, ["Alfred", "后来者"]);
+  } finally {
+    signal.abort();
+    await done;
+    await alfred.close();
+    fs.rmSync(BOTS_FILE, { force: true });
+  }
+});

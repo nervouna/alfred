@@ -11,19 +11,23 @@ import { request, streamEvents } from "../api/client.ts";
 import type { Frame } from "../api/client.ts";
 import { apiSocketPath } from "../api/server.ts";
 import { EventSchema } from "../api/schema.ts";
+import { DEFAULT_BOT_ID } from "../api/schema.ts";
 import type { Event, Message, PushRegistration } from "../api/schema.ts";
 import { describeError, log } from "../log.ts";
 import { readJson, writeJson } from "../store.ts";
 import { ApnsClient, apnsSettings } from "./apns.ts";
 import type { ApnsResult } from "./apns.ts";
+import { readBotList } from "./data.ts";
 import { DeviceStore, deviceStateDir } from "./devices.ts";
 
 /** What the APNs payload carries: the alert, the sound and thread, and the app's own keys. */
 export interface Notification {
-  aps: { alert: { title: string; body: string }; sound: "default"; "thread-id": "chat" };
+  aps: { alert: { title: string; body: string }; sound: "default"; "thread-id": string };
   /** The event the notification is about, so the app can open it. */
   eventId?: number;
   runId?: string;
+  /** The bot whose chat the notification is from; absent for Alfred's. */
+  botId?: string;
 }
 
 /** The part of the APNs client the dispatcher uses. */
@@ -31,13 +35,22 @@ export type Sender = Pick<ApnsClient, "send">;
 
 const TITLE = "Alfred";
 const BODY_CHARS = 100;
-const QUESTION_ASKED = "Alfred 想问你：";
 
-/** A notification with this body; `eventId` and `runId` are included only when given. */
-export function notify(body: string, eventId?: number, runId?: string): Notification {
-  const note: Notification = { aps: { alert: { title: TITLE, body }, sound: "default", "thread-id": "chat" } };
+/** The name of the bot with this id, or undefined when it is not known (yet). */
+export type BotNameOf = (botId: string) => string | undefined;
+
+/**
+ * A notification with this body; `eventId` and `runId` are included only when given. For a bot's chat (`botId` set, not
+ * "alfred") the thread is `chat:<botId>` and `botId` is carried; the title is `botName`, or Alfred when it is not known.
+ */
+export function notify(body: string, eventId?: number, runId?: string, botId?: string, botName?: string): Notification {
+  const bot = botId !== undefined && botId !== DEFAULT_BOT_ID ? botId : undefined;
+  const note: Notification = {
+    aps: { alert: { title: bot !== undefined ? (botName ?? TITLE) : TITLE, body }, sound: "default", "thread-id": bot !== undefined ? `chat:${bot}` : "chat" },
+  };
   if (eventId !== undefined) note.eventId = eventId;
   if (runId !== undefined) note.runId = runId;
+  if (bot !== undefined) note.botId = bot;
   return note;
 }
 
@@ -46,17 +59,23 @@ export function notify(body: string, eventId?: number, runId?: string): Notifica
  * outbound message on the app channel does; so does a question Alfred asks, with the first
  * question as its body: a run is waiting for the answer. Nothing else does, and a message of
  * a retired channel that is still in the log never does. A new event that should notify is
- * added here.
+ * added here. A bot's event names the bot, through `botNameOf`, in its title and in a question's prefix; the lookup is
+ * called only for a bot's event.
  */
-export function notificationFor(event: Event): Notification | undefined {
+export function notificationFor(event: Event, botNameOf: BotNameOf = () => undefined): Notification | undefined {
   if (event.type === "question.asked") {
     const first = event.data.questions[0];
-    return first ? notify(`${QUESTION_ASKED}${clip(first.question)}`, event.id, event.data.runId) : undefined;
+    if (!first) return undefined;
+    const botId = event.data.botId;
+    const isBot = botId !== undefined && botId !== DEFAULT_BOT_ID;
+    const name = isBot ? botNameOf(botId) : undefined;
+    return notify(`${isBot ? (name ?? botId) : "Alfred"} 想问你：${clip(first.question)}`, event.id, event.data.runId, botId, name);
   }
   if (event.type !== "message.created") return undefined;
   const message = event.data;
   if (message.direction !== "out" || message.channel !== "app") return undefined;
-  return notify(clip(bodyText(message)), event.id, message.runId);
+  const name = message.botId !== undefined && message.botId !== DEFAULT_BOT_ID ? botNameOf(message.botId) : undefined;
+  return notify(clip(bodyText(message)), event.id, message.runId, message.botId, name);
 }
 
 /** The message's text, or for a file-only message the name of its first file. */
@@ -137,6 +156,18 @@ export interface DispatcherOptions {
   backoff?: { minMs: number; maxMs: number };
   /** How long GET /health may take before it counts as a failure; 10 s by default. */
   healthTimeoutMs?: number;
+  /** The name of a bot, looked up when a bot's event notifies; by default from the bot list read at that moment. */
+  botNameOf?: BotNameOf;
+}
+
+/** A bot's name from the bot list, read now so a bot created after start has its name; undefined when unknown or unreadable. */
+function currentBotName(botId: string): string | undefined {
+  try {
+    return readBotList().bots.find((bot) => bot.id === botId)?.name;
+  } catch (err) {
+    log.warn(`push: the bot list cannot be read, so bot ${botId} is not named: ${describeError(err)}`);
+    return undefined;
+  }
 }
 
 /**
@@ -217,7 +248,7 @@ async function handle(frame: Frame, opts: DispatcherOptions): Promise<void> {
     log.warn(`push: event ${frame.id} does not fit the client schema, so it is not checked for a push`);
     return;
   }
-  const note = notificationFor(parsed.data);
+  const note = notificationFor(parsed.data, opts.botNameOf ?? currentBotName);
   if (note) await pushToDevices(note, opts.devices, opts.apns);
 }
 

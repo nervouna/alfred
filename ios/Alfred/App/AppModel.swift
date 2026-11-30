@@ -67,9 +67,11 @@ final class AppModel {
         var id: String { runId }
     }
 
-    /// A message or a question card the chat should scroll to. `number` is new for each request, so asking for the same
+    /// A message or a question card the chat should scroll to. `chatId` is the chat the row is in (`Bot.alfredId` or a
+    /// bot's id): only that chat's view acts on the request. `number` is new for each request, so asking for the same
     /// row twice scrolls twice.
     struct RevealRequest: Hashable {
+        let chatId: String
         let itemId: String
         let number: Int
     }
@@ -203,9 +205,9 @@ final class AppModel {
     @ObservationIgnored private var pushToken: Data?
     /// The registration Alfred accepted for these credentials, so the same token is not sent again.
     @ObservationIgnored private var registeredPush: PushRegistration?
-    /// The timeline row of each stored message and question, by the id of the event that created it. A notification
-    /// names an event.
-    @ObservationIgnored private var itemIdsByEvent: [Int64: String] = [:]
+    /// The timeline row of each stored message and question, and the chat it is in, by the id of the event that created
+    /// it. A notification names an event.
+    @ObservationIgnored private var itemsByEvent: [Int64: (chatId: String, itemId: String)] = [:]
     @ObservationIgnored private var revealCount = 0
     @ObservationIgnored private var taskOpenCount = 0
     /// Whether the scene is in the foreground. The stream runs only then.
@@ -351,7 +353,7 @@ final class AppModel {
         streamFailure = nil
         isConnected = false
         registeredPush = nil
-        itemIdsByEvent = [:]
+        itemsByEvent = [:]
         revealRequest = nil
     }
 
@@ -554,21 +556,28 @@ final class AppModel {
         }
     }
 
-    /// Whether Alfred's chat is what the owner is looking at: the app is active, paired and showing the chat tab, and,
-    /// once there are bots, Alfred's chat is the one on screen rather than the list or a bot's chat. A notification
-    /// (always Alfred's for now) that arrives then is not shown, because the chat already has the message.
-    var isChatVisible: Bool {
+    /// Whether a chat is what the owner is looking at: the app is active, paired and showing the chat tab, and, once there
+    /// are bots, that chat (a bot's, or Alfred's for nil) is the one on screen rather than the list or another chat. A
+    /// notification of that chat that arrives then is not shown, because the chat already has the message.
+    func isChatVisible(botId: String?) -> Bool {
         isForeground && isPaired && streamFailure == nil && selectedTab == .chat
-            && (bots.isEmpty || visibleChat == Bot.alfredId)
+            && (bots.isEmpty || visibleChat == Bot.chatId(of: botId))
     }
 
-    /// The owner tapped a notification: show the chat, scrolled to the message or question it was about when the
-    /// timeline has it.
+    /// The owner tapped a notification: show its chat, scrolled to the message or question it was about when the timeline
+    /// has it. A bot the app does not know yet opens Alfred's chat.
     func openChat(for target: NotificationTarget) {
-        showAlfredsChat()
-        guard let eventId = target.eventId, let itemId = itemIdsByEvent[eventId] else { return }
+        var chatId = Bot.alfredId
+        if let botId = target.botId, bots.contains(where: { $0.id == botId }) {
+            chatId = botId
+            selectedTab = .chat
+            chatPath = [ChatRoute(chatId: botId)]
+        } else {
+            showAlfredsChat()
+        }
+        guard let eventId = target.eventId, let item = itemsByEvent[eventId], item.chatId == chatId else { return }
         revealCount += 1
-        revealRequest = RevealRequest(itemId: itemId, number: revealCount)
+        revealRequest = RevealRequest(chatId: chatId, itemId: item.itemId, number: revealCount)
     }
 
     /// The chat has shown a request's row (or given up on it): the request is done. A newer request stays.
@@ -581,11 +590,11 @@ final class AppModel {
     private func trackItem(of event: StreamEvent) {
         guard case let .event(stored) = event else { return }
         switch stored.payload {
-        case let .messageCreated(message) where Bot.isAlfred(message.botId):
-            itemIdsByEvent[stored.id] = TimelineItem.message(message).id
-        case let .questionAsked(asked) where Bot.isAlfred(asked.botId):
-            if let record = timeline.questions.first(where: { $0.id == asked.id }) {
-                itemIdsByEvent[stored.id] = TimelineItem.question(record).id
+        case let .messageCreated(message):
+            itemsByEvent[stored.id] = (Bot.chatId(of: message.botId), TimelineItem.message(message).id)
+        case let .questionAsked(asked):
+            if let record = timeline(botId: asked.botId).questions.first(where: { $0.id == asked.id }) {
+                itemsByEvent[stored.id] = (Bot.chatId(of: asked.botId), TimelineItem.question(record).id)
             }
         default:
             break

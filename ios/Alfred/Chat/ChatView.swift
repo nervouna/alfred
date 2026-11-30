@@ -88,8 +88,10 @@ private struct MessageList: View {
 
     private var timeline: Timeline { model.timeline(botId: botId) }
     private var liveReplies: [AppModel.LiveReply] { model.liveReplies(botId: botId) }
-    /// A tapped notification names a row of Alfred's chat only.
-    private var revealRequest: AppModel.RevealRequest? { Bot.isAlfred(botId) ? model.revealRequest : nil }
+    /// A tapped notification names a row of one chat: this list acts on it only when it is that chat's.
+    private var revealRequest: AppModel.RevealRequest? {
+        model.revealRequest.flatMap { $0.chatId == Bot.chatId(of: botId) ? $0 : nil }
+    }
     /// The rows at least half on screen, by id.
     @State private var visibleIds: Set<String> = []
     /// Whether new content takes the list to its end, and the button is hidden. True at first. Only the owner's own

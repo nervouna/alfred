@@ -222,14 +222,92 @@ final class AppModelChatListTests: XCTestCase {
         _ = await start(bed)
         await bed.model.refreshBots()
         bed.model.selectedTab = .chat
-        XCTAssertFalse(bed.model.isChatVisible, "the list is on screen")
+        XCTAssertFalse(bed.model.isChatVisible(botId: nil), "the list is on screen")
 
         bed.model.chatAppeared("helper")
-        XCTAssertFalse(bed.model.isChatVisible, "a bot's chat is on screen")
+        XCTAssertFalse(bed.model.isChatVisible(botId: nil), "a bot's chat is on screen")
 
         bed.model.chatDisappeared("helper")
         bed.model.chatAppeared(nil)
-        XCTAssertTrue(bed.model.isChatVisible, "Alfred's chat is on screen")
+        XCTAssertTrue(bed.model.isChatVisible(botId: nil), "Alfred's chat is on screen")
+    }
+
+    func testANotificationIsHiddenOnlyForTheChatOnScreen() async throws {
+        let bed = try makeBed()
+        _ = await start(bed)
+        await bed.model.refreshBots()
+        bed.model.selectedTab = .chat
+        XCTAssertFalse(bed.model.isChatVisible(botId: "helper"), "the list is on screen")
+
+        bed.model.chatAppeared("helper")
+        XCTAssertTrue(bed.model.isChatVisible(botId: "helper"), "the bot's own chat is on screen")
+        XCTAssertFalse(bed.model.isChatVisible(botId: nil), "Alfred's chat is not")
+        XCTAssertFalse(bed.model.isChatVisible(botId: "writer"), "another bot's chat is not")
+
+        bed.model.chatDisappeared("helper")
+        bed.model.chatAppeared(nil)
+        XCTAssertTrue(bed.model.isChatVisible(botId: nil))
+        XCTAssertFalse(bed.model.isChatVisible(botId: "helper"))
+    }
+
+    func testWithNoBotsTheForegroundCheckIsAsBefore() async throws {
+        let bed = try makeBed(withBot: false)
+        bed.model.foreground()
+        await bed.model.refreshBots()
+        bed.model.selectedTab = .chat
+        XCTAssertTrue(bed.model.isChatVisible(botId: nil))
+        bed.model.selectedTab = .tasks
+        XCTAssertFalse(bed.model.isChatVisible(botId: nil))
+    }
+
+    func testATapOnABotsNotificationOpensItsChatAtTheMessage() async throws {
+        let bed = try makeBed()
+        let stream = await start(bed)
+        await bed.model.refreshBots()
+        stream.yield(.received(try message(1, bot: "helper", text: "助手说")))
+        stream.yield(.received(try message(2, bot: nil, text: "Alfred 说")))
+        await eventually { bed.model.chats.lastEventId == 2 }
+        bed.model.selectedTab = .tasks
+
+        bed.model.openChat(for: NotificationTarget(eventId: 1, runId: nil, botId: "helper"))
+
+        XCTAssertEqual(bed.model.selectedTab, .chat)
+        XCTAssertEqual(bed.model.chatPath, [ChatRoute(chatId: "helper")])
+        let request = try XCTUnwrap(bed.model.revealRequest)
+        XCTAssertEqual(request.chatId, "helper")
+        XCTAssertEqual(request.itemId, "m-m1")
+    }
+
+    func testATapOnAnAlfredNotificationRevealsInAlfredsChatNotInTheBots() async throws {
+        let bed = try makeBed()
+        let stream = await start(bed)
+        await bed.model.refreshBots()
+        stream.yield(.received(try message(1, bot: "helper")))
+        stream.yield(.received(try message(2, bot: nil)))
+        await eventually { bed.model.chats.lastEventId == 2 }
+
+        bed.model.openChat(for: NotificationTarget(eventId: 2, runId: nil))
+        XCTAssertEqual(bed.model.chatPath, [.alfred])
+        XCTAssertEqual(bed.model.revealRequest?.chatId, Bot.alfredId)
+        XCTAssertEqual(bed.model.revealRequest?.itemId, "m-m2")
+
+        // A target that names Alfred's chat with a bot's event reveals nothing.
+        bed.model.revealHandled(try XCTUnwrap(bed.model.revealRequest))
+        bed.model.openChat(for: NotificationTarget(eventId: 1, runId: nil, botId: nil))
+        XCTAssertNil(bed.model.revealRequest)
+    }
+
+    func testATapOnAnUnknownBotsNotificationOpensAlfredsChat() async throws {
+        let bed = try makeBed()
+        _ = await start(bed)
+        await bed.model.refreshBots()
+        bed.model.selectedTab = .tasks
+        bed.model.chatPath = [ChatRoute(chatId: "helper")]
+
+        bed.model.openChat(for: NotificationTarget(eventId: nil, runId: nil, botId: "ghost"))
+
+        XCTAssertEqual(bed.model.selectedTab, .chat)
+        XCTAssertEqual(bed.model.chatPath, [.alfred])
     }
 
     func testDiscussingAnIdeaWithBotsShowsAlfredsChatWhateverWasPushed() async throws {
