@@ -1,0 +1,5 @@
+{
+  "type": "task.run",
+  "taskId": "p3r8vx",
+  "payload": "{\"event\": \"price-change\", \"vendor\": \"vultr\"}"
+}

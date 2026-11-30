@@ -1605,3 +1605,29 @@ test("message.send and task.create with botId alfred behave as without it, and t
   assert.deepEqual(tasks.created, [parsedCommand("task-create.json")], "the store gets the command without the key");
   assert.equal(Object.hasOwn(tasks.created[0] ?? {}, "botId"), false);
 });
+
+test("task.update or task.create with webhook, and task.run with payload, get 503 and never reach the task store", async (t) => {
+  const tasks = stubTasks();
+  const { socket, handler } = await start(t, { tasks });
+  const withWebhook = { ...JSON.parse(fixture("commands", "task-create.json")), webhook: true };
+  for (const body of [fixture("commands", "task-update-webhook.json"), fixture("commands", "task-run-payload.json"), withWebhook]) {
+    const reply = await post(socket, body);
+    assert.equal(reply.status, 503);
+    assert.deepEqual(reply.json(), { error: "webhook triggers are not available" });
+  }
+  assert.deepEqual(tasks.created, []);
+  assert.deepEqual(tasks.updated, []);
+  assert.deepEqual(tasks.ran, []);
+  assert.equal(handler.submitted.length, 0, "a task command never reaches the message path");
+});
+
+test("the webhook 503 comes before the task store's, and task.run without a payload is unchanged", async (t) => {
+  const { socket } = await start(t);
+  const reply = await post(socket, fixture("commands", "task-update-webhook.json"));
+  assert.deepEqual(reply.json(), { error: "webhook triggers are not available" }, "without a task store too");
+  const tasks = stubTasks();
+  const plain = await start(t, { tasks });
+  const ran = await post(plain.socket, fixture("commands", "task-run.json"));
+  assert.equal(ran.status, 202);
+  assert.deepEqual(tasks.ran, ["p3r8vx"]);
+});

@@ -45,6 +45,8 @@ public struct AlfredTask: Decodable, Identifiable, Hashable, Sendable {
     public let model: TaskModel
     /// The most one run may spend, in USD.
     public let budgetUsd: Double
+    /// Whether the owner lets a trigger device run this task. Absent means false.
+    public let webhook: Bool
     public let createdAt: Date
     public let updatedAt: Date
     /// Set only while the task is active.
@@ -55,7 +57,7 @@ public struct AlfredTask: Decodable, Identifiable, Hashable, Sendable {
     public let skips: [TaskSkip]
 
     private enum CodingKeys: String, CodingKey {
-        case id, botId, title, brief, origin, schedule, status, model, budgetUsd, createdAt, updatedAt
+        case id, botId, title, brief, origin, schedule, status, model, budgetUsd, webhook, createdAt, updatedAt
         case nextRunAt, lastRunId, lastRunAt, skips
     }
 
@@ -70,6 +72,7 @@ public struct AlfredTask: Decodable, Identifiable, Hashable, Sendable {
         status = try container.decode(TaskStatus.self, forKey: .status)
         model = try container.decode(TaskModel.self, forKey: .model)
         budgetUsd = try container.decode(Double.self, forKey: .budgetUsd)
+        webhook = try container.decodeIfPresent(Bool.self, forKey: .webhook) ?? false
         createdAt = try container.decodeTimestamp(forKey: .createdAt)
         updatedAt = try container.decodeTimestamp(forKey: .updatedAt)
         nextRunAt = try container.decodeTimestampIfPresent(forKey: .nextRunAt)
@@ -88,14 +91,25 @@ public struct TaskDraft: Hashable, Sendable {
     public let budgetUsd: Double?
     /// The bot the task is for. Nil, like `"alfred"`, means Alfred.
     public let botId: String?
+    /// Sent only when set: whether a trigger device may run the task.
+    public let webhook: Bool?
 
-    public init(title: String, brief: String, schedule: Schedule, model: TaskModel? = nil, budgetUsd: Double? = nil, botId: String? = nil) {
+    public init(
+        title: String,
+        brief: String,
+        schedule: Schedule,
+        model: TaskModel? = nil,
+        budgetUsd: Double? = nil,
+        botId: String? = nil,
+        webhook: Bool? = nil
+    ) {
         self.botId = botId
         self.title = title
         self.brief = brief
         self.schedule = schedule
         self.model = model
         self.budgetUsd = budgetUsd
+        self.webhook = webhook
     }
 }
 
@@ -107,6 +121,8 @@ public struct TaskChanges: Hashable, Sendable {
     public let model: TaskModel?
     public let budgetUsd: Double?
     public let status: TaskStatus?
+    /// Whether a trigger device may run the task. Sent only when set.
+    public let webhook: Bool?
 
     public init(
         title: String? = nil,
@@ -114,7 +130,8 @@ public struct TaskChanges: Hashable, Sendable {
         schedule: Schedule? = nil,
         model: TaskModel? = nil,
         budgetUsd: Double? = nil,
-        status: TaskStatus? = nil
+        status: TaskStatus? = nil,
+        webhook: Bool? = nil
     ) {
         self.title = title
         self.brief = brief
@@ -122,5 +139,6 @@ public struct TaskChanges: Hashable, Sendable {
         self.model = model
         self.budgetUsd = budgetUsd
         self.status = status
+        self.webhook = webhook
     }
 }
