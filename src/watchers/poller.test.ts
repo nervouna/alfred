@@ -139,6 +139,19 @@ test("a missing pointer is a failure, and a not-yet-due watcher is not fetched",
   assert.equal(s.fetched.length, 2);
 });
 
+test("a check that throws is that watcher's failure, and the pass goes on to the next watcher", async () => {
+  const s = open();
+  const deep = s.store.create(input);
+  const next = s.store.create({ ...input, title: "下一个", url: "https://other.example.com/p.json" });
+  let nested: unknown = 1;
+  for (let i = 0; i < 20_000; i++) nested = [nested];
+  s.behaviour.json = { price: nested };
+  await checkDueWatchers(s.options);
+  assert.equal(s.store.find(deep.id)?.failures, 1);
+  assert.ok(s.store.find(deep.id)?.lastError);
+  assert.equal(s.fetched.length, 2, "the second watcher is still fetched");
+});
+
 test("a watcher of an unknown bot is not fetched and not counted as a failure", async () => {
   const s = open(["x"]);
   const { id } = s.store.create({ ...input, botId: "gone" });

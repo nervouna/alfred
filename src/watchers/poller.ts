@@ -4,7 +4,7 @@
 // docs/watchers.md.
 
 import type { BotStore } from "../bots/store.ts";
-import { DEFAULT_BOT_ID, MAX_WATCHER_FAILURES, type Watcher } from "../api/schema.ts";
+import { DEFAULT_BOT_ID, MAX_WATCHER_ERROR_CHARS, MAX_WATCHER_FAILURES, type Watcher } from "../api/schema.ts";
 import { appOutbound, recorded } from "../channels.ts";
 import type { EventLog } from "../events.ts";
 import { describeError, log } from "../log.ts";
@@ -73,7 +73,13 @@ export async function checkDueWatchers(options: WatchersOptions, stopped: () => 
     // The owner may have paused or deleted it while the fetch ran: then the answer is dropped.
     const current = store.find(due.id);
     if (!current || current.status !== "active") continue;
-    const outcome = failure === undefined ? checkWatcher(current, json) : { ok: false as const, error: failure };
+    // A check that throws (a value too deep to serialise) is this watcher's failure, never the end of the pass.
+    let outcome: ReturnType<typeof checkWatcher>;
+    try {
+      outcome = failure === undefined ? checkWatcher(current, json) : { ok: false, error: failure };
+    } catch (err) {
+      outcome = { ok: false, error: describeError(err).slice(0, MAX_WATCHER_ERROR_CHARS) };
+    }
     const saved = store.recordCheck(current.id, outcome);
     if (!saved) continue;
     if (outcome.ok && outcome.hit) await say(options, saved, hitMessage(saved, outcome.value));
