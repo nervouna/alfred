@@ -152,6 +152,23 @@ test("a check that throws is that watcher's failure, and the pass goes on to the
   assert.equal(s.fetched.length, 2, "the second watcher is still fetched");
 });
 
+test("a watcher paused while an earlier one's fetch runs is not fetched", async () => {
+  const s = open();
+  const first = s.store.create(input);
+  const second = s.store.create({ ...input, title: "第二个", url: "https://other.example.com/p.json" });
+  const fetch = s.options.fetch;
+  const options = {
+    ...s.options,
+    fetch: async (url: string) => {
+      if (url === input.url) s.store.setStatus(second.id, "paused", "owner");
+      return fetch(url);
+    },
+  };
+  await checkDueWatchers(options);
+  assert.deepEqual(s.fetched, [input.url]);
+  assert.equal(s.store.find(first.id)?.lastCheckedAt !== undefined, true);
+});
+
 test("a watcher of an unknown bot is not fetched and not counted as a failure", async () => {
   const s = open(["x"]);
   const { id } = s.store.create({ ...input, botId: "gone" });

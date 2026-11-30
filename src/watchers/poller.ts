@@ -57,8 +57,11 @@ async function say(options: WatchersOptions, watcher: Watcher, text: string): Pr
 export async function checkDueWatchers(options: WatchersOptions, stopped: () => boolean = () => false): Promise<void> {
   const { store, bots } = options;
   const now = options.now ?? (() => new Date());
-  for (const due of store.due(now())) {
+  for (const listed of store.due(now())) {
     if (stopped()) return;
+    // The batch was listed before the first fetch: one paused or deleted since is not fetched.
+    const due = store.find(listed.id);
+    if (!due || due.status !== "active") continue;
     if (due.botId && due.botId !== DEFAULT_BOT_ID && !bots.get(due.botId)) {
       log.warn(`watcher ${due.id} belongs to bot ${due.botId}, which does not exist: not checking it`);
       continue;
