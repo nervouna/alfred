@@ -12,6 +12,7 @@ import { z } from "zod";
 
 import type { Question } from "../api/schema.ts";
 import { EventLog } from "../events.ts";
+import { TaskStore } from "../tasks/store.ts";
 import { fetchJson } from "../watchers/fetch.ts";
 import { WatcherStore } from "../watchers/store.ts";
 import type { QuestionOutcome } from "./questions.ts";
@@ -34,7 +35,7 @@ const DOC = { data: { price: 42, name: "Widget", tags: ["a", "b"] } };
 let stacks = 0;
 
 /** A temp store, and the tools of the run of `botId` with an owner who answers the questions in `answers`, in order. */
-function setup(options: { botId?: string; fetch?: JsonFetch; store?: WatcherStore } = {}, ...answers: Answer[]) {
+function setup(options: { botId?: string; fetch?: JsonFetch; store?: WatcherStore; tasks?: TaskStore } = {}, ...answers: Answer[]) {
   const dir = path.join(tmp, `stack-${stacks++}`);
   const events = new EventLog(path.join(dir, "events.jsonl"));
   const store = options.store ?? new WatcherStore({ file: path.join(dir, "watchers.json"), events });
@@ -62,6 +63,7 @@ function setup(options: { botId?: string; fetch?: JsonFetch; store?: WatcherStor
     options.botId,
     undefined,
     fetch,
+    options.tasks,
   );
   /** Calls a tool the way the SDK does, with its input checked against the tool's own schema first. */
   const call = async (name: string, input: Record<string, unknown>, extra: unknown = {}) => {
@@ -211,9 +213,9 @@ test("the contract's schemas refuse what WatcherSchema would: a URL that is not 
   assert.deepEqual(s.fetched, []);
 });
 
-test("an argument that names a bot or a task is not part of the tool: the created watcher is the run's own", async () => {
+test("an argument that names a bot is not part of the tool: the created watcher is the run's own", async () => {
   const alfred = setup({}, { tap: "确认" });
-  await alfred.call("watcher_propose", { ...proposal, botId: "evil", taskId: "k7m2qa" });
+  await alfred.call("watcher_propose", { ...proposal, botId: "evil" });
   assert.equal(alfred.store.list()[0]?.botId, undefined);
   assert.equal(alfred.store.list()[0]?.taskId, undefined);
 
@@ -221,7 +223,7 @@ test("an argument that names a bot or a task is not part of the tool: the create
   await bot.call("watcher_propose", { ...proposal, botId: "evil" });
   assert.equal(bot.store.list().length, 1);
   assert.equal(bot.store.list()[0]?.botId, "reader");
-  assert.ok(!Object.keys(bot.tools.find((t) => t.name === "watcher_propose")?.inputSchema ?? {}).some((key) => key === "botId" || key === "taskId"));
+  assert.ok(!Object.keys(bot.tools.find((t) => t.name === "watcher_propose")?.inputSchema ?? {}).some((key) => key === "botId"));
 });
 
 test("a bot's card names the bot; Alfred's does not", async () => {
@@ -336,4 +338,62 @@ test("two proposals confirmed while their fetches overlap cannot pass the limit 
   const results = (await both) as Result[];
   assert.equal(results.filter((r) => r.isError).length, 1);
   assert.equal(store.list().length, MAX_WATCHERS_PER_BOT);
+});
+
+/** A task store with one task of Alfred's, one of the bot "reader" and one done task of Alfred's. */
+function taskStack() {
+  const tasks = new TaskStore({ file: path.join(tmp, `tasks-${stacks++}.json`), events: new EventLog(path.join(tmp, `task-events-${stacks}.jsonl`)) });
+  const schedule = { kind: "daily", time: "08:00" } as const;
+  const alfreds = tasks.create({ title: "晨报", brief: "b", schedule }, "manual");
+  const readers = tasks.create({ botId: "reader", title: "读书笔记", brief: "b", schedule }, "manual");
+  const ended = tasks.create({ title: "旧任务", brief: "b", schedule }, "manual");
+  tasks.update(ended.id, { status: "done" });
+  return { tasks, alfreds, readers, ended };
+}
+
+test("a proposal naming a task puts one fixed line on the card, and the created watcher carries the taskId", async () => {
+  const { tasks, alfreds } = taskStack();
+  const s = setup({ tasks }, { tap: "确认" });
+  const result = await s.call("watcher_propose", { ...proposal, taskId: alfreds.id });
+  assert.equal(result.isError, undefined);
+  const lines = s.asked[0]?.question.split("\n") ?? [];
+  assert.deepEqual(lines.slice(-2), ["命中后运行任务「晨报」", CHECK_LINE]);
+  assert.equal(s.store.list()[0]?.taskId, alfreds.id);
+  const listed = textOf(await s.call("watcher_list", {}));
+  assert.ok(listed.includes(`wakes task ${alfreds.id} on a hit`));
+});
+
+test("a bot's own task is accepted from the bot's run, and a paused task is accepted", async () => {
+  const { tasks, readers } = taskStack();
+  const s = setup({ tasks, botId: "reader" }, { tap: "确认" });
+  assert.equal((await s.call("watcher_propose", { ...proposal, taskId: readers.id })).isError, undefined);
+  assert.equal(s.store.list()[0]?.taskId, readers.id);
+});
+
+test("a taskId of Alfred's task from a bot's run and an unknown id give the same error and ask nothing; a done task is refused too", async () => {
+  const { tasks, alfreds, readers, ended } = taskStack();
+  const bot = setup({ tasks, botId: "reader" });
+  const other = await bot.call("watcher_propose", { ...proposal, taskId: alfreds.id });
+  const unknown = await bot.call("watcher_propose", { ...proposal, taskId: "zzzzzz" });
+  assert.equal(other.isError, true);
+  assert.equal(textOf(other), textOf(unknown));
+  assert.ok(!textOf(other).includes(alfreds.title));
+  // The same from Alfred's run for a bot's task.
+  const alfred = setup({ tasks });
+  assert.equal(textOf(await alfred.call("watcher_propose", { ...proposal, taskId: readers.id })), textOf(other));
+  const done = await alfred.call("watcher_propose", { ...proposal, taskId: ended.id });
+  assert.equal(done.isError, true);
+  assert.equal(textOf(done), textOf(other));
+  for (const s of [bot, alfred]) {
+    assert.equal(s.asked.length, 0);
+    assert.equal(s.store.list().length, 0);
+    assert.equal(s.fetched.length, 0);
+  }
+});
+
+test("a proposal with a taskId is refused when the tools have no task store", async () => {
+  const { alfreds } = taskStack();
+  const s = setup();
+  assert.equal((await s.call("watcher_propose", { ...proposal, taskId: alfreds.id })).isError, true);
+  assert.equal(s.asked.length, 0);
 });

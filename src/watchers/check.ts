@@ -3,6 +3,12 @@
 
 import { MAX_WATCHER_LAST_VALUE_CHARS, type Watcher } from "../api/schema.ts";
 
+/** The condition in words. */
+export function describeCondition(condition: Watcher["condition"]): string {
+  if (condition.kind === "changes") return "有变化";
+  return condition.kind === "equals" ? `等于「${condition.value}」` : `包含「${condition.value}」`;
+}
+
 export type CheckResult = { ok: true; value: string; hit: boolean } | { ok: false; error: string };
 
 /** At most `max` UTF-16 units of the text, never cutting a character in two. */
