@@ -265,7 +265,8 @@ function logged() {
 }
 
 const say = (s: Stack, direction: "in" | "out", text: string, at = new Date()) =>
-  s.events.append("message.created", { id: `m-${Math.random().toString(36).slice(2)}`, channel: "app", direction, text, files: [], at: at.toISOString() });
+  // What a run says carries its run id; idea generation reads no outbound message without one.
+  s.events.append("message.created", { id: `m-${Math.random().toString(36).slice(2)}`, channel: "app", direction, text, files: [], at: at.toISOString(), ...(direction === "out" ? { runId: "k7m2qa" } : {}) });
 
 test("generating answers 202 with the run's id, records a run of kind ideas, and marks the generation in the store", async () => {
   const s = stack();

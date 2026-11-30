@@ -33,6 +33,10 @@ import { SettingsStore } from "./settings/store.ts";
 import { STATE_DIR, WORKSPACE_DIR } from "./store.ts";
 import { taskCommands } from "./tasks/commands.ts";
 import { TaskStore } from "./tasks/store.ts";
+import { watcherCommands } from "./watchers/commands.ts";
+import { fetchJson } from "./watchers/fetch.ts";
+import { startWatchers } from "./watchers/poller.ts";
+import { WatcherStore } from "./watchers/store.ts";
 import { AccessVerifier } from "./workbench/access.ts";
 import { ApnsClient, apnsSettings } from "./workbench/apns.ts";
 import { alfredStatus } from "./workbench/data.ts";
@@ -102,6 +106,8 @@ async function cmdRun(args: string[]): Promise<void> {
   const ideas = new IdeaStore();
   // The only bot store: it is the only writer of bots.json, and the handler and the API both read it.
   const bots = new BotStore();
+  // The only watcher store: it is the only writer of watchers.json, and the watcher commands and the poller use it.
+  const watchers = new WatcherStore();
   const agent = createAgentHandler({ out: appOutbound(), tasks, documents, ideas, settings, bots });
   let closeApi: () => Promise<void>;
   try {
@@ -114,6 +120,7 @@ async function cmdRun(args: string[]): Promise<void> {
       settings: settingsCommands(settings, agent),
       tasks: taskCommands(tasks, agent),
       ideas: ideaCommands(ideas, tasks, { generate: (trigger) => agent.generateIdeas(trigger) }),
+      watchers: watcherCommands(watchers),
       rules: rulesCommands({ workspace: WORKSPACE_DIR, versions: documents?.versions }),
       // The memory commands hold the handler's memory lock: a second lock in this process would not share it.
       memory: memoryCommands(agent, { workspace: WORKSPACE_DIR, versions: documents?.versions }),
@@ -129,6 +136,8 @@ async function cmdRun(args: string[]): Promise<void> {
   log.info(dailyIdeasAt ? `daily ideas at ${dailyIdeasAt}` : "daily ideas are off");
   // The time is read at each check, so the owner can move it or turn the generation off while Alfred runs.
   const stopDailyIdeas = startDailyIdeas({ at: () => settings.get().ideasAt, ideas, generate: (trigger) => agent.generateIdeas(trigger) });
+  // No model is called: a watcher is fetched and checked by code, and a hit or a pause is a message written here.
+  const stopWatchers = startWatchers({ store: watchers, bots, fetch: (url) => fetchJson(url), events: sharedEventLog(), workspace: WORKSPACE_DIR });
   log.info(`Alfred running: workspace=${WORKSPACE_DIR} api=${socket}`);
 
   await untilSignal();
@@ -137,6 +146,7 @@ async function cmdRun(args: string[]): Promise<void> {
   try {
     await closeApi();
   } finally {
+    await stopWatchers();
     stopDailyIdeas();
     stopArchiving();
     // Running tasks would keep their Claude Code processes alive until the container is killed.
