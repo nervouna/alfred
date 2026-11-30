@@ -393,6 +393,37 @@ final class AlfredClientTests: XCTestCase {
         }
     }
 
+    func testWatchersFetchesTheListAndDecodesIt() async throws {
+        let (client, log) = try makeClient { _ in StubReply(chunks: [(try? fixture("responses/watcher-list.json")) ?? Data()]) }
+        let list = try await client.watchers()
+        XCTAssertEqual(list.watchers.map(\.id), ["t4vq8n", "h9rw2c"])
+        let entry = try XCTUnwrap(log.entries.first)
+        XCTAssertEqual(entry.request.httpMethod, "GET")
+        XCTAssertEqual(try encodedPath(entry.request), "/api/watchers")
+        assertCredentials(entry.request)
+    }
+
+    func testUpdateWatcherPostsTheStatusAndAnyTwoHundredIsAccepted() async throws {
+        let (client, log) = try makeClient { _ in StubReply(status: 202) }
+        try await client.updateWatcher(id: "t4vq8n", status: .paused)
+        try await client.updateWatcher(id: "h9rw2c", status: .active)
+        let pause = try XCTUnwrap(log.entries.first)
+        XCTAssertEqual(pause.request.httpMethod, "POST")
+        XCTAssertEqual(try encodedPath(pause.request), "/api/commands")
+        try assertSameJSON(pause.body, fixture("commands/watcher-update-pause.json"))
+        assertCredentials(pause.request)
+        let resume = try XCTUnwrap(log.entries.last)
+        try assertSameJSON(resume.body, fixture("commands/watcher-update-resume.json"))
+    }
+
+    func testDeleteWatcherPostsTheCommandAndAnyTwoHundredIsAccepted() async throws {
+        let (client, log) = try makeClient { _ in StubReply(status: 202) }
+        try await client.deleteWatcher(id: "t4vq8n")
+        let entry = try XCTUnwrap(log.entries.first)
+        XCTAssertEqual(entry.request.httpMethod, "POST")
+        try assertSameJSON(entry.body, fixture("commands/watcher-delete.json"))
+    }
+
     func testBotsFetchesTheListAndDecodesIt() async throws {
         let (client, log) = try makeClient { _ in StubReply(chunks: [(try? fixture("responses/bot-list.json")) ?? Data()]) }
         let list = try await client.bots()

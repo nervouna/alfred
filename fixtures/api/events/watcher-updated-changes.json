@@ -1,0 +1,22 @@
+{
+  "id": 41,
+  "at": "2026-11-29T08:00:00.000Z",
+  "type": "watcher.updated",
+  "data": {
+    "id": "t4vq8n",
+    "title": "VPS 价格页",
+    "url": "https://prices.example.com/vps.json",
+    "pointer": "/plans/0/price",
+    "condition": {
+      "kind": "changes"
+    },
+    "intervalMinutes": 360,
+    "status": "paused",
+    "pausedBy": "owner",
+    "failures": 0,
+    "lastValue": "4.5",
+    "lastCheckedAt": "2026-11-29T06:00:00.000Z",
+    "createdAt": "2026-11-27T02:00:00.000Z",
+    "updatedAt": "2026-11-29T08:00:00.000Z"
+  }
+}

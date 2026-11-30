@@ -166,6 +166,21 @@ public struct AlfredClient: Sendable {
         _ = try await post(.memoryDelete(file: file, version: version))
     }
 
+    /// POST /api/commands with `watcher.update`: pauses or resumes a watcher. Any 2xx is success.
+    public func updateWatcher(id: String, status: WatcherStatus) async throws {
+        _ = try await post(.watcherUpdate(watcherId: id, status: status))
+    }
+
+    /// POST /api/commands with `watcher.delete`. Any 2xx is success.
+    public func deleteWatcher(id: String) async throws {
+        _ = try await post(.watcherDelete(watcherId: id))
+    }
+
+    /// GET /api/watchers: the watchers, oldest created first.
+    public func watchers() async throws -> WatcherList {
+        try await get(WatcherList.self, "/api/watchers")
+    }
+
     /// GET /api/documents: the documents, newest updated first.
     public func documents() async throws -> DocumentList {
         try await get(DocumentList.self, "/api/documents")

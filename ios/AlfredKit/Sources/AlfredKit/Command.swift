@@ -35,6 +35,10 @@ public enum Command: Hashable, Sendable, Codable {
     case memoryUpdate(file: String, version: String, name: String, description: String, kind: String, body: String)
     /// Deletes a memory: its file moves into `.trash/memory/`. `version` is the `version` of the `Memory` the owner read.
     case memoryDelete(file: String, version: String)
+    /// Pauses or resumes a watcher. Resuming a watcher paused by failures restarts it. `status` is `active` or `paused`.
+    case watcherUpdate(watcherId: String, status: WatcherStatus)
+    /// Deletes a watcher.
+    case watcherDelete(watcherId: String)
 
     private enum CodingKeys: String, CodingKey {
         case type, botId, clientId, text, runId, files, questionId, answers
@@ -45,6 +49,7 @@ public enum Command: Hashable, Sendable, Codable {
         case ideasAt, reset
         case file, name, kind, body
         case memoryDescription = "description"
+        case watcherId
     }
 
     public init(from decoder: any Decoder) throws {
@@ -160,6 +165,13 @@ public enum Command: Hashable, Sendable, Codable {
                 file: try container.decode(String.self, forKey: .file),
                 version: try container.decode(String.self, forKey: .version)
             )
+        case "watcher.update":
+            self = .watcherUpdate(
+                watcherId: try container.decode(String.self, forKey: .watcherId),
+                status: try container.decode(WatcherStatus.self, forKey: .status)
+            )
+        case "watcher.delete":
+            self = .watcherDelete(watcherId: try container.decode(String.self, forKey: .watcherId))
         default:
             throw DecodingError.dataCorruptedError(
                 forKey: .type,
@@ -277,6 +289,13 @@ public enum Command: Hashable, Sendable, Codable {
             try container.encode("memory.delete", forKey: .type)
             try container.encode(file, forKey: .file)
             try container.encode(version, forKey: .version)
+        case let .watcherUpdate(watcherId, status):
+            try container.encode("watcher.update", forKey: .type)
+            try container.encode(watcherId, forKey: .watcherId)
+            try container.encode(status, forKey: .status)
+        case let .watcherDelete(watcherId):
+            try container.encode("watcher.delete", forKey: .type)
+            try container.encode(watcherId, forKey: .watcherId)
         }
     }
 

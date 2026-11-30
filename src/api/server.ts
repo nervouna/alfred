@@ -435,6 +435,10 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
       if (!reply.ok) return sendJson(res, reply.status, { error: reply.error });
       return sendJson(res, 200, { settings: reply.settings });
     }
+    // A watcher command never reaches the message path either. The watcher store is not wired in yet, so it is refused with 503.
+    if (command.type === "watcher.update" || command.type === "watcher.delete") {
+      return sendJson(res, 503, { error: "watchers are not available" });
+    }
     // A message's files are checked before anything is submitted: one that is not in the inbox refuses the message.
     const files = command.files ?? [];
     const missing = files.findIndex((file) => !inboxFile(file.path));
