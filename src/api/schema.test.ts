@@ -62,6 +62,8 @@ import {
   TaskResultSchema,
   TaskSchema,
   UploadResultSchema,
+  WatcherListSchema,
+  WatcherSchema,
   parseCommand,
 } from "./schema.ts";
 
@@ -103,6 +105,8 @@ const SCHEMAS_BY_NAME: Record<string, ZodType> = {
   "idea-list": IdeaListSchema,
   "settings-result": SettingsResultSchema,
   "settings-detail": SettingsDetailSchema,
+  watcher: WatcherSchema,
+  "watcher-list": WatcherListSchema,
 };
 
 function schemaNamed(name: string): ZodType {
@@ -1153,4 +1157,22 @@ test("the three webhook invalid commands are rejected by parseCommand", () => {
   }
   assert.equal(parseCommand(JSON.parse(readFixture("commands", "task-update-webhook.json"))).ok, true);
   assert.equal(parseCommand(JSON.parse(readFixture("commands", "task-run-payload.json"))).ok, true);
+});
+
+test("a watcher's limits, its pausedBy rule and its https URL", () => {
+  const watcher = JSON.parse(readFixture("responses", "watcher-list.json")).watchers[0];
+  const parse = (change: Record<string, unknown>) => WatcherSchema.safeParse({ ...watcher, ...change }).success;
+  assert.equal(parse({ intervalMinutes: 5 }), true, "five minutes");
+  assert.equal(parse({ intervalMinutes: 10080 }), true, "a week");
+  assert.equal(parse({ intervalMinutes: 10081 }), false, "past a week");
+  assert.equal(parse({ title: "a".repeat(81) }), false, "a title of 81 characters");
+  assert.equal(parse({ title: "   " }), false, "a blank title");
+  assert.equal(parse({ url: "https://prices.example.com/vps.json" }), true);
+  assert.equal(parse({ url: "https://" }), false, "no host");
+  assert.equal(parse({ pointer: "/a~2b" }), false, "a ~ not escaped");
+  assert.equal(parse({ pointer: "/a~1b~0c" }), true, "escaped ~ and /");
+  assert.equal(parse({ failures: 6 }), false, "six failures");
+  assert.equal(parse({ status: "paused" }), false, "paused without pausedBy");
+  assert.equal(parse({ status: "paused", pausedBy: "owner" }), true);
+  assert.equal(parse({ pausedBy: "owner", status: "active" }), false, "pausedBy while active");
 });

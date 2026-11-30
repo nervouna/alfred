@@ -1,0 +1,25 @@
+{
+  "id": 42,
+  "at": "2026-11-28T03:00:00.000Z",
+  "type": "watcher.updated",
+  "data": {
+    "id": "b3wd6k",
+    "botId": "x",
+    "title": "机票库存",
+    "url": "https://flights.example.com/fares.json",
+    "pointer": "/items/0/availability",
+    "condition": {
+      "kind": "contains",
+      "value": "in stock"
+    },
+    "intervalMinutes": 30,
+    "taskId": "p3r8vx",
+    "status": "active",
+    "failures": 0,
+    "lastValue": "\"in stock\"",
+    "lastCheckedAt": "2026-11-29T07:30:00.000Z",
+    "lastHitAt": "2026-11-29T07:30:00.000Z",
+    "createdAt": "2026-11-28T03:00:00.000Z",
+    "updatedAt": "2026-11-28T03:00:00.000Z"
+  }
+}

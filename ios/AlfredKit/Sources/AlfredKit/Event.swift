@@ -25,6 +25,10 @@ public struct Event: Decodable, Hashable, Sendable {
         case settingsUpdated(AlfredSettings)
         /// A bot was created or changed: the whole bot, as Alfred now holds it. Not part of the chat.
         case botUpdated(Bot)
+        /// A watcher was created or changed: the whole watcher, as Alfred now holds it. Not part of the chat.
+        case watcherUpdated(Watcher)
+        /// A watcher was deleted: its id, and its bot when it has one. Not part of the chat.
+        case watcherRemoved(id: String, botId: String?)
         /// An event type this client does not know. Its `data` is not decoded.
         case unknown(type: String)
     }
@@ -65,6 +69,11 @@ public struct Event: Decodable, Hashable, Sendable {
             payload = .settingsUpdated(try container.decode(AlfredSettings.self, forKey: .data))
         case "bot.updated":
             payload = .botUpdated(try container.decode(Bot.self, forKey: .data))
+        case "watcher.updated":
+            payload = .watcherUpdated(try container.decode(Watcher.self, forKey: .data))
+        case "watcher.removed":
+            let removed = try container.decode(WatcherRemoved.self, forKey: .data)
+            payload = .watcherRemoved(id: removed.id, botId: removed.botId)
         default:
             payload = .unknown(type: type)
         }
@@ -73,5 +82,11 @@ public struct Event: Decodable, Hashable, Sendable {
     /// The data of a `document.removed` event.
     private struct DocumentRemoved: Decodable {
         let id: String
+    }
+
+    /// The data of a `watcher.removed` event.
+    private struct WatcherRemoved: Decodable {
+        let id: String
+        let botId: String?
     }
 }

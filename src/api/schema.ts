@@ -83,6 +83,15 @@ export const MAX_BOT_INSTRUCTIONS_CHARS = 8000;
 export const MAX_BOT_TOOLS = 64;
 /** The most characters one of a bot's tool names holds. */
 export const MAX_BOT_TOOL_NAME_CHARS = 128;
+export const MAX_WATCHER_TITLE_CHARS = 80;
+export const MAX_WATCHER_URL_CHARS = 2048;
+export const MAX_WATCHER_POINTER_CHARS = 256;
+export const MAX_WATCHER_VALUE_CHARS = 200;
+export const MIN_WATCHER_INTERVAL_MINUTES = 5;
+export const MAX_WATCHER_INTERVAL_MINUTES = 10_080;
+export const MAX_WATCHER_FAILURES = 5;
+export const MAX_WATCHER_LAST_VALUE_CHARS = 500;
+export const MAX_WATCHER_ERROR_CHARS = 300;
 const MAX_ANNOTATION_REPLY_CHARS = 4000;
 const MAX_TEXT_CHARS = 20_000;
 /** The most characters a quiet run's note holds. */
@@ -372,6 +381,89 @@ export const DocumentSchema = z.object({
 /** The data of document.removed: the document the agent deleted. A restore announces it again as document.updated. */
 export const DocumentRemovedSchema = z.object({ id: DocumentIdSchema });
 
+// A watcher id has the run id's alphabet and length.
+const WatcherIdSchema = z.string().regex(/^[2-9a-hjkmnp-z]{6}$/, "must be a six-character watcher id");
+
+const WatcherTitleSchema = z
+  .string()
+  .refine((title) => title.trim() !== "", "must not be blank")
+  .refine((title) => [...title].length <= MAX_WATCHER_TITLE_CHARS, `must be at most ${MAX_WATCHER_TITLE_CHARS} characters`);
+
+// An absolute https URL. Whether its host is a public address is the server's check, not the schema's.
+const WatcherUrlSchema = z
+  .string()
+  .max(MAX_WATCHER_URL_CHARS, `must be at most ${MAX_WATCHER_URL_CHARS} characters`)
+  .refine((url) => {
+    try {
+      return new URL(url).protocol === "https:";
+    } catch {
+      return false;
+    }
+  }, "must be an absolute https URL");
+
+// A JSON pointer (RFC 6901): empty, or a sequence of /-prefixed reference tokens in which ~ is only ~0 or ~1.
+const WatcherPointerSchema = z
+  .string()
+  .max(MAX_WATCHER_POINTER_CHARS, `must be at most ${MAX_WATCHER_POINTER_CHARS} characters`)
+  .refine((pointer) => pointer === "" || pointer.startsWith("/"), "must be a JSON pointer: empty or starting with /")
+  .refine((pointer) => !/~(?![01])/.test(pointer), "must escape ~ as ~0 or ~1");
+
+const WatcherValueSchema = z
+  .string()
+  .refine((value) => [...value].length >= 1, "must not be empty")
+  .refine((value) => [...value].length <= MAX_WATCHER_VALUE_CHARS, `must be at most ${MAX_WATCHER_VALUE_CHARS} characters`);
+
+/** What a watcher looks for in the extracted value: any change from the last one, or equal to or containing `value`. */
+export const WatcherConditionSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("changes") }),
+  z.object({ kind: z.literal("equals"), value: WatcherValueSchema }),
+  z.object({ kind: z.literal("contains"), value: WatcherValueSchema }),
+]);
+
+const WatcherStatusSchema = z.enum(["active", "paused"]);
+const WatcherPausedBySchema = z.enum(["owner", "failures"]);
+
+/**
+ * A watcher: a declarative rule Alfred's code polls. `botId` absent or `alfred` is Alfred's; `pausedBy` is present exactly
+ * when the watcher is paused. `lastValue`, `lastError`, `lastCheckedAt` and `lastHitAt` are absent until there is one.
+ */
+export const WatcherSchema = z
+  .object({
+    id: WatcherIdSchema,
+    botId: BotIdSchema.optional(),
+    title: WatcherTitleSchema,
+    url: WatcherUrlSchema,
+    pointer: WatcherPointerSchema,
+    condition: WatcherConditionSchema,
+    intervalMinutes: z
+      .int()
+      .min(MIN_WATCHER_INTERVAL_MINUTES, `must be at least ${MIN_WATCHER_INTERVAL_MINUTES} minutes`)
+      .max(MAX_WATCHER_INTERVAL_MINUTES, `must be at most ${MAX_WATCHER_INTERVAL_MINUTES} minutes`),
+    taskId: TaskIdSchema.optional(),
+    status: WatcherStatusSchema,
+    pausedBy: WatcherPausedBySchema.optional(),
+    failures: z.int().min(0, "must be at least 0").max(MAX_WATCHER_FAILURES, `must be at most ${MAX_WATCHER_FAILURES}`),
+    lastValue: z
+      .string()
+      .max(MAX_WATCHER_LAST_VALUE_CHARS, `must be at most ${MAX_WATCHER_LAST_VALUE_CHARS} characters`)
+      .optional(),
+    lastCheckedAt: IsoTimestampSchema.optional(),
+    lastHitAt: IsoTimestampSchema.optional(),
+    lastError: z
+      .string()
+      .max(MAX_WATCHER_ERROR_CHARS, `must be at most ${MAX_WATCHER_ERROR_CHARS} characters`)
+      .optional(),
+    createdAt: IsoTimestampSchema,
+    updatedAt: IsoTimestampSchema,
+  })
+  .refine((watcher) => (watcher.pausedBy !== undefined) === (watcher.status === "paused"), {
+    path: ["pausedBy"],
+    message: "must be set exactly when the watcher is paused",
+  });
+
+/** The data of watcher.removed: the watcher Alfred deleted, and its bot when it has one. */
+export const WatcherRemovedSchema = z.object({ id: WatcherIdSchema, botId: BotIdSchema.optional() });
+
 const AnnotationQuoteSchema = z
   .string()
   .refine((quote) => quote.trim() !== "", "must not be blank")
@@ -593,6 +685,9 @@ export const BotSchema = z.object({
 /** The body of GET /api/bots: the bots, oldest created first. Alfred is not in the list. */
 export const BotListSchema = z.object({ bots: z.array(BotSchema) });
 
+/** The body of GET /api/watchers: the watchers, oldest created first. */
+export const WatcherListSchema = z.object({ watchers: z.array(WatcherSchema) });
+
 const EventEnvelope = { id: z.int().positive(), at: IsoTimestampSchema };
 
 export const EventSchema = z.discriminatedUnion("type", [
@@ -607,6 +702,8 @@ export const EventSchema = z.discriminatedUnion("type", [
   z.object({ ...EventEnvelope, type: z.literal("idea.updated"), data: IdeaSchema }),
   z.object({ ...EventEnvelope, type: z.literal("settings.updated"), data: SettingsSchema }),
   z.object({ ...EventEnvelope, type: z.literal("bot.updated"), data: BotSchema }),
+  z.object({ ...EventEnvelope, type: z.literal("watcher.updated"), data: WatcherSchema }),
+  z.object({ ...EventEnvelope, type: z.literal("watcher.removed"), data: WatcherRemovedSchema }),
 ]);
 
 const StreamIdSchema = z.string().regex(/^[A-Za-z0-9_.:-]{1,64}$/, "must be 1-64 letters, digits, _, ., : or -");
@@ -1104,6 +1201,16 @@ export const SettingsUpdateSchema = z
     message: "must not name a setting that is also set",
   });
 
+/** Pauses or resumes a watcher. Resuming a watcher paused by failures restarts it and resets its failure count. Strict. */
+export const WatcherUpdateSchema = z.strictObject({
+  type: z.literal("watcher.update"),
+  watcherId: WatcherIdSchema,
+  status: WatcherStatusSchema,
+});
+
+/** Deletes a watcher. Strict. */
+export const WatcherDeleteSchema = z.strictObject({ type: z.literal("watcher.delete"), watcherId: WatcherIdSchema });
+
 export const CommandSchema = z.discriminatedUnion("type", [
   MessageSendSchema,
   RunStopSchema,
@@ -1121,11 +1228,19 @@ export const CommandSchema = z.discriminatedUnion("type", [
   MemoryUpdateSchema,
   MemoryDeleteSchema,
   SettingsUpdateSchema,
+  WatcherUpdateSchema,
+  WatcherDeleteSchema,
 ]);
 
 export type Channel = z.infer<typeof ChannelSchema>;
 export type FileRef = z.infer<typeof FileRefSchema>;
 export type Bot = z.infer<typeof BotSchema>;
+export type WatcherCondition = z.infer<typeof WatcherConditionSchema>;
+export type Watcher = z.infer<typeof WatcherSchema>;
+export type WatcherRemoved = z.infer<typeof WatcherRemovedSchema>;
+export type WatcherList = z.infer<typeof WatcherListSchema>;
+export type WatcherUpdate = z.infer<typeof WatcherUpdateSchema>;
+export type WatcherDelete = z.infer<typeof WatcherDeleteSchema>;
 export type BotList = z.infer<typeof BotListSchema>;
 export type Message = z.infer<typeof MessageSchema>;
 export type Run = z.infer<typeof RunSchema>;

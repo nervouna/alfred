@@ -927,6 +927,18 @@ test("each settings command fixture gets 503 until settings are wired in, and ne
   assert.deepEqual(handler.answered, []);
 });
 
+test("each watcher command fixture gets 503 until watchers are wired in, and never reaches the handler", async (t) => {
+  const { socket, handler } = await start(t);
+  for (const name of ["watcher-update-pause.json", "watcher-update-resume.json", "watcher-delete.json"]) {
+    const reply = await post(socket, fixture("commands", name));
+    assert.equal(reply.status, 503, name);
+    assert.deepEqual(reply.json(), { error: "watchers are not available" }, name);
+  }
+  assert.equal(handler.submitted.length, 0, "a watcher command never reaches the message path");
+  assert.deepEqual(handler.stopped, []);
+  assert.deepEqual(handler.answered, []);
+});
+
 /** Stands in for the settings service: records the commands it is given, and answers the fixture's settings or `refuse`. */
 function stubSettings() {
   const answer = JSON.parse(fixture("responses", "settings-result.json")) as SettingsResult;

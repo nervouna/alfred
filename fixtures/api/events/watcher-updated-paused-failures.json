@@ -1,0 +1,23 @@
+{
+  "id": 43,
+  "at": "2026-11-29T05:00:00.000Z",
+  "type": "watcher.updated",
+  "data": {
+    "id": "h9rw2c",
+    "title": "门票余量",
+    "url": "https://tickets.example.com/api/status",
+    "pointer": "/status",
+    "condition": {
+      "kind": "equals",
+      "value": "available"
+    },
+    "intervalMinutes": 60,
+    "status": "paused",
+    "pausedBy": "failures",
+    "failures": 5,
+    "lastCheckedAt": "2026-11-29T05:00:00.000Z",
+    "lastError": "HTTP 503 from tickets.example.com",
+    "createdAt": "2026-11-26T09:00:00.000Z",
+    "updatedAt": "2026-11-29T05:00:00.000Z"
+  }
+}
