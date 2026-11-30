@@ -1,0 +1,29 @@
+# Watchers
+
+A watcher is a rule Alfred's own code polls: an `https` URL, an RFC 6901 pointer into the JSON it returns, a condition on that value, and an interval. It calls no model and costs nothing. Code: `src/watchers/` (the store, the only writer of `workbench/watchers.json`; `fetch.ts`; `check.ts`; `poller.ts`; commands). Shapes and limits are in `src/api/schema.ts` and `fixtures/api/README.md`. Nothing creates a watcher yet except the store's `create` (tests, `app-dev --seed-watcher`); the owner's tap on a proposal card will. The app can list, pause, resume and delete them.
+
+## What a hit is
+
+The poller runs at start and every minute; an active watcher is due when it was never checked or its last check is at least `intervalMinutes` old. Due watchers are checked one at a time, and a tick that finds a check still running does nothing. A watcher of a bot that does not exist is skipped with a log line, not counted as a failure.
+
+- The value's text is a JSON string's own text, or compact JSON for anything else, clipped to 500 characters. That clipped text is what `lastValue` stores and what every comparison uses.
+- `changes` hits when there is a `lastValue` and the text differs; the first check only sets the baseline.
+- `equals` and `contains` hit when the condition holds for the new text and did not hold for `lastValue`, so a condition that stays true sends one message, not one per poll.
+- A hit posts one message into the watcher's bot's chat (Alfred's when it has none) and sets `lastHitAt`. The message is written by code and carries no `runId`: fetched text is not a run's words, and idea generation reads outbound messages only when they have a `runId`, so a fetched value cannot reach it as something Alfred said. An outbound message in the app pushes as any other.
+- `taskId` is stored and ignored for now.
+
+## Events
+
+`watcher.updated` is appended only when `status`, `pausedBy`, `failures`, `lastHitAt` or `lastError` changes, or `lastValue` is set for the first time. A check that only moves `lastCheckedAt` or `lastValue` is written to the file and nothing else: every cold launch replays the event log from event 0, and a watcher polled every five minutes would otherwise add a few hundred events a day for a value that moves without hitting. `watcher.removed` carries `{id, botId?}`.
+
+## The address rule
+
+`fetchJson` goes to `https:` URLs without a user or password, on port 443, and nowhere else. The host must resolve only to public addresses: the request connects through a `lookup` that resolves the host once and refuses unless every address it returns passes `isPublicAddress`, then hands those same addresses to the connection, so a second resolution cannot differ from the check. A literal IP host is checked before the request, since Node does not call `lookup` for one. An IPv4-mapped IPv6 address is judged by its IPv4 address, and the private, loopback, link-local, reserved, documentation, multicast, translation and tunnelling ranges are refused. Redirects are not followed (a 3xx is a failure), the body is at most 1 MB, and the whole request has 20 s. Nothing in `src/` switches the check off.
+
+## Failures
+
+A failed check (refused address, non-2xx, redirect, timeout, body too large or not JSON, pointer not found) adds one to `failures` and records `lastError`. The fifth in a row pauses the watcher with `pausedBy: failures` and posts one message naming the last error. A success resets `failures` to 0 and clears the error. Resuming, by the owner, does the same reset; an owner's pause sets `pausedBy: owner`. A check that comes back after the owner paused or deleted the watcher is dropped.
+
+## Development
+
+`scripts/app-dev.ts` takes two options that `run` has no counterpart of (`scripts/` is not in the image): `--seed-watcher` creates one Alfred watcher (`changes` on `/price`, every 5 minutes) when there is none, and `--watcher-fixture <file>` makes the poller's fetch return that file's JSON for every URL, read afresh at each check, so a local stack can make a watcher hit without the network.

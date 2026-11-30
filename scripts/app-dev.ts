@@ -3,7 +3,7 @@
 // device. It opens the workspace's history and the document store as `run` does, so deliveries become documents and the
 // app's revisions and undos run. It prints the pairing to paste into the app, then every event as it happens: [event] for
 // stored ones, [live] for message deltas and steps. Ctrl-C or SIGTERM stops everything; it exits 0.
-// usage: node scripts/app-dev.ts [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-bot] [--ideas-at <HH:MM>]
+// usage: node scripts/app-dev.ts [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-bot] [--seed-watcher] [--watcher-fixture <file>] [--ideas-at <HH:MM>]
 //   --port            the workbench's loopback port (default 8787)
 //   --model           the model the owner's messages run on (default haiku)
 //   --repair          revoke the simulator's device and pair a new one. A device's token is shown once and
@@ -29,6 +29,11 @@
 //                     collapses. A log that already has a message is left alone.
 //   --seed-bot        before Alfred starts, create the bot helper (助手, haiku, run budget $0.5, no extra tools, told to answer
 //                     briefly) through the bot store, for the app's bots. A bot with that id is left alone.
+//   --seed-watcher    create one of Alfred's watchers (a `changes` watcher on /price of an example URL, every 5 minutes) through
+//                     the watcher store, when there is none.
+//   --watcher-fixture <file>  the watcher poller gets this file's JSON for every URL, read afresh at each check, so a stack can
+//                     make a watcher hit without the network: edit the file's /price and the next check is a hit. Without it
+//                     the poller fetches as `run` does.
 //   --ideas-at        start the daily generation of ideas at this local time (HH:MM). Without it the stack never generates
 //                     ideas on its own, so it spends nothing on them; the app's button (idea.generate) works either way and
 //                     calls the model (Sonnet, at most $0.20 a generation).
@@ -65,6 +70,10 @@ import { SettingsStore } from "../src/settings/store.ts";
 import { STATE_DIR, WORKSPACE_DIR } from "../src/store.ts";
 import { taskCommands } from "../src/tasks/commands.ts";
 import { TaskStore } from "../src/tasks/store.ts";
+import { watcherCommands } from "../src/watchers/commands.ts";
+import { fetchJson } from "../src/watchers/fetch.ts";
+import { startWatchers } from "../src/watchers/poller.ts";
+import { WatcherStore } from "../src/watchers/store.ts";
 import { DeviceStore } from "../src/workbench/devices.ts";
 import { buildPairing } from "../src/workbench/pairing.ts";
 import { startWorkbench } from "../src/workbench/server.ts";
@@ -72,7 +81,7 @@ import { createLocalHandler } from "./local-stack.ts";
 
 const REQUIRED = ["ALFRED_STATE_DIR", "ALFRED_WORKSPACE", "ALFRED_ANTHROPIC_API_KEY"];
 const USAGE =
-  "usage: node scripts/app-dev.ts [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-bot] [--ideas-at <HH:MM>]";
+  "usage: node scripts/app-dev.ts [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-bot] [--seed-watcher] [--watcher-fixture <file>] [--ideas-at <HH:MM>]";
 const DEVICE_NAME = "simulator";
 /** Placeholder Access values for the pairing. Nothing checks them: the workbench runs here without the Access check. */
 const ACCESS_CLIENT_ID = "app-dev.access";
@@ -88,6 +97,9 @@ interface Options {
   seedLongChat: boolean;
   seedLongMessage: boolean;
   seedBot: boolean;
+  seedWatcher: boolean;
+  /** A JSON file the watcher poller returns for every URL, read at each check, so no check touches the network. */
+  watcherFixture?: string;
   /** The local time (HH:MM) of the daily generation of ideas; none means the stack never generates them on its own. */
   ideasAt?: string;
 }
@@ -104,6 +116,7 @@ function parseArgs(args: string[]): Options {
     seedLongChat: false,
     seedLongMessage: false,
     seedBot: false,
+    seedWatcher: false,
   };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -124,6 +137,11 @@ function parseArgs(args: string[]): Options {
       options.seedLongMessage = true;
     } else if (arg === "--seed-bot") {
       options.seedBot = true;
+    } else if (arg === "--seed-watcher") {
+      options.seedWatcher = true;
+    } else if (arg === "--watcher-fixture" && value !== undefined) {
+      options.watcherFixture = path.resolve(value);
+      i++;
     } else if (arg === "--ideas-at" && value !== undefined) {
       let time: string | undefined;
       try {
@@ -430,6 +448,22 @@ function seedBot(): void {
   log.info("app-dev: seeded the bot helper");
 }
 
+/** Creates one of Alfred's watchers through the watcher store, unless the store has a watcher. */
+function seedWatcher(store: WatcherStore): void {
+  if (store.list().length > 0) {
+    log.info("app-dev: there is a watcher, so none is seeded");
+    return;
+  }
+  store.create({
+    title: "示例价格",
+    url: "https://prices.example.com/price.json",
+    pointer: "/price",
+    condition: { kind: "changes" },
+    intervalMinutes: 5,
+  });
+  log.info("app-dev: seeded a watcher on /price");
+}
+
 /**
  * Writes the seed memories into the workspace's memory/ and rebuilds the index. A memory that is already there is left
  * alone, so a stack that is started again keeps what it has, and what the owner changed in it.
@@ -579,6 +613,19 @@ async function main(options: Options): Promise<void> {
     const bots = new BotStore();
     const handler = createLocalHandler({ tasks, documents, ideas, settings, bots });
     cleanups.push(() => handler.shutdown());
+    // The one watcher store, as in `run`. The fixture option only exists here: src/ has no way around the address check.
+    const watchers = new WatcherStore();
+    if (options.seedWatcher) seedWatcher(watchers);
+    const fixture = options.watcherFixture;
+    cleanups.push(
+      startWatchers({
+        store: watchers,
+        bots,
+        fetch: fixture ? async () => JSON.parse(fs.readFileSync(fixture, "utf-8")) as unknown : (url) => fetchJson(url),
+        events: sharedEventLog(),
+        workspace: WORKSPACE_DIR,
+      }),
+    );
     // Pushed before the API's cleanup, so it runs after the API closes, as archiving stops after the API in `run`.
     cleanups.push(startArchiving(ideas));
     // Read at each check, as in `run`. The app's button (idea.generate) works without a time.
@@ -593,6 +640,7 @@ async function main(options: Options): Promise<void> {
         settings: settingsCommands(settings, handler),
         tasks: taskCommands(tasks, handler),
         ideas: ideaCommands(ideas, tasks, { generate: (trigger) => handler.generateIdeas(trigger) }),
+        watchers: watcherCommands(watchers),
         rules: rulesCommands({ workspace: WORKSPACE_DIR, versions: documents?.versions }),
         memory: memoryCommands(handler, { workspace: WORKSPACE_DIR, versions: documents?.versions }),
         ...(documents ? { documents: documentCommands(handler, documents) } : {}),

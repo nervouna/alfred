@@ -7,8 +7,9 @@ import path from "node:path";
 
 import { AGENT_CONFIG_DIR } from "../agent/config.ts";
 import { transcriptDirs } from "../agent/memory-scan.ts";
-import { BotListSchema, IdeaListSchema, SettingsSchema, TaskListSchema } from "../api/schema.ts";
-import type { BotList, IdeaList, Settings, TaskList } from "../api/schema.ts";
+import { BotListSchema, IdeaListSchema, SettingsSchema, TaskListSchema, WatcherListSchema } from "../api/schema.ts";
+import type { BotList, IdeaList, Settings, TaskList, WatcherList } from "../api/schema.ts";
+import { WATCHERS_FILE } from "../watchers/store.ts";
 import { BOTS_FILE } from "../bots/store.ts";
 import { IDEAS_FILE } from "../ideas/store.ts";
 import { describeError } from "../log.ts";
@@ -76,6 +77,23 @@ export function readIdeaList(file = IDEAS_FILE): IdeaList {
   const parsed = IdeaListSchema.safeParse(raw);
   if (!parsed.success) throw new Error(`${file} does not fit an idea list: ${parsed.error.message}`);
   return parsed.data;
+}
+
+/**
+ * The watchers the watcher store keeps in watchers.json, through WatcherListSchema, oldest created first. With no such
+ * file there are no watchers. A file that cannot be read or does not fit throws, naming the file.
+ */
+export function readWatcherList(file = WATCHERS_FILE): WatcherList {
+  let raw: unknown;
+  try {
+    raw = readJson<unknown>(file);
+  } catch (err) {
+    throw new Error(`cannot read ${file}: ${describeError(err)}`);
+  }
+  if (raw === undefined) return { watchers: [] };
+  const parsed = WatcherListSchema.safeParse(raw);
+  if (!parsed.success) throw new Error(`${file} does not fit a watcher list: ${parsed.error.message}`);
+  return { watchers: parsed.data.watchers.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)) };
 }
 
 /**
