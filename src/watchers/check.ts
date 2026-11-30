@@ -40,7 +40,7 @@ export function valueText(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value);
 }
 
-function holds(condition: Exclude<Watcher["condition"], { kind: "changes" }>, text: string): boolean {
+export function holds(condition: Exclude<Watcher["condition"], { kind: "changes" }>, text: string): boolean {
   return condition.kind === "equals" ? text === condition.value : text.includes(condition.value);
 }
 

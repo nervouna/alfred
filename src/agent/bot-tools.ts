@@ -10,6 +10,7 @@ const WEB_TOOLS = ["WebSearch", "WebFetch"];
 const IMAGE_TOOL = `mcp__${OWN_SERVER}__generate_image`;
 const BOT_LIST_TOOL = `mcp__${OWN_SERVER}__bot_list`;
 const BOT_PROPOSE_TOOL = `mcp__${OWN_SERVER}__bot_propose`;
+const WATCHER_PROPOSE_TOOL = `mcp__${OWN_SERVER}__watcher_propose`;
 /** The tools Alfred's own server gives every bot's run. */
 const BOT_ALFRED_TOOLS = ["mcp__alfred__deliver", "mcp__alfred__move_file", "mcp__alfred__render_pdf"];
 
@@ -24,6 +25,8 @@ export interface BotToolOffer {
   agent: boolean;
   /** The bot-making tools the bot names: naming bot_propose brings bot_list with it, naming only bot_list gives the list alone. Offered by agentOptions on Alfred's terms. */
   botProposals: "none" | "list" | "propose";
+  /** Whether the bot names watcher_propose, which brings watcher_list with it: offered by agentOptions on the task tools' terms. Naming watcher_list alone is ignored. */
+  watchers: boolean;
   /** The configured servers, narrowed to the tools the bot names: a server it names nothing of keeps none. */
   servers: ExternalServer[];
   /** Names in `bot.tools` that are none of the above, for the log. */
@@ -47,7 +50,7 @@ export function botToolOffer(bot: Pick<Bot, "tools">, configured: readonly Exter
   const wholeServers = new Set<string>();
   const toolsOf = new Map<string, Set<string>>();
   for (const name of bot.tools) {
-    if (WEB_TOOLS.includes(name) || name === "Agent" || name === IMAGE_TOOL || name === BOT_LIST_TOOL || name === BOT_PROPOSE_TOOL) continue;
+    if (WEB_TOOLS.includes(name) || name === "Agent" || name === IMAGE_TOOL || name === BOT_LIST_TOOL || name === BOT_PROPOSE_TOOL || name === WATCHER_PROPOSE_TOOL) continue;
     const whole = configured.find((s) => name === `mcp__${s.name}`);
     if (whole) {
       wholeServers.add(whole.name);
@@ -70,6 +73,7 @@ export function botToolOffer(bot: Pick<Bot, "tools">, configured: readonly Exter
     generateImage: named.has(IMAGE_TOOL),
     agent,
     botProposals: named.has(BOT_PROPOSE_TOOL) ? "propose" : named.has(BOT_LIST_TOOL) ? "list" : "none",
+    watchers: named.has(WATCHER_PROPOSE_TOOL),
     servers: configured
       .filter((server) => server.name !== OWN_SERVER)
       .map((server) => ({ ...server, tools: keep(server, server.tools), unattended: keep(server, server.unattended), subagents: keep(server, server.subagents) })),

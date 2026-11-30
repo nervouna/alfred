@@ -237,6 +237,46 @@ test("the task tools are offered to a run that can ask and has a task store, and
   }
 });
 
+test("the watcher tools are offered to a run that can ask and has a watcher store, and to no unattended run or run without either", async () => {
+  const { WATCHER_TOOL_NAMES } = await import("./watcher-tools.ts");
+  const { WatcherStore } = await import("../watchers/store.ts");
+  const { EventLog } = await import("../events.ts");
+  prepareWorkspace();
+  const watchers = new WatcherStore({ file: path.join(tmp, "watchers-offer.json"), events: new EventLog(path.join(tmp, "events-offer.jsonl")) });
+  const ask = async () => ({ cancelled: true as const });
+  const names = WATCHER_TOOL_NAMES.map((name) => name.replace("mcp__alfred__", ""));
+
+  const chat = agentOptions({ out: appOutbound(), model: "sonnet", ask, watchers });
+  assert.deepEqual(alfredTools(chat).filter((n) => n.startsWith("watcher_")), names);
+  for (const name of WATCHER_TOOL_NAMES) assert.ok(chat.allowedTools?.includes(name), name);
+  assert.match(String(chat.systemPrompt), /^# Watchers$/m);
+
+  const others = {
+    "a run of a task": agentOptions({ out: appOutbound(), model: "sonnet", ask, watchers, task: { budgetUsd: 1 } }),
+    "a revision run": agentOptions({ out: appOutbound(), model: "sonnet", ask, watchers, revision: { budgetUsd: 1 } }),
+    "a run without a watcher store": agentOptions({ out: appOutbound(), model: "sonnet", ask }),
+    "a run that cannot ask, such as an ideas run": agentOptions({ out: appOutbound(), model: "sonnet", watchers }),
+  };
+  for (const [what, options] of Object.entries(others)) {
+    assert.deepEqual(alfredTools(options).filter((n) => n.startsWith("watcher_")), [], what);
+    assert.ok(!options.allowedTools?.some((n) => n.includes("watcher_")), what);
+    assert.doesNotMatch(String(options.systemPrompt), /^# Watchers$/m, what);
+  }
+});
+
+test("the Watchers section is short and says: only on request, fetch the JSON first, the owner confirms in the app", async () => {
+  const { systemPrompt } = await import("./config.ts");
+  const prompt = systemPrompt(new Date("2026-12-01T01:00:00Z"), { watchers: true });
+  const section = /^# Watchers\n([\s\S]*?)(?:\n\n|(?![\s\S]))/m.exec(prompt)?.[1] ?? "";
+  assert.ok(section.split(/\s+/).length <= 150, `${section.split(/\s+/).length} words`);
+  assert.match(section, /polls a public JSON URL, with no model/);
+  assert.match(section, /one message is posted in this chat/);
+  assert.match(section, /only when the owner asks to be told when something changes/);
+  assert.match(section, /fetching the JSON first/);
+  assert.match(section, /owner confirms in the app/);
+  assert.equal(systemPrompt(new Date("2026-12-01T01:00:00Z"), { watchers: false }), systemPrompt(new Date("2026-12-01T01:00:00Z")));
+});
+
 test("spend_query is offered to a chat run, and to no unattended run, no revision run and no run that cannot ask", () => {
   prepareWorkspace();
   const ask = async () => ({ cancelled: true as const });

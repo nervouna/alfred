@@ -1,6 +1,6 @@
 # Watchers
 
-A watcher is a rule Alfred's own code polls: an `https` URL, an RFC 6901 pointer into the JSON it returns, a condition on that value, and an interval. It calls no model and costs nothing. Code: `src/watchers/` (the store, the only writer of `workbench/watchers.json`; `fetch.ts`; `check.ts`; `poller.ts`; commands). Shapes and limits are in `src/api/schema.ts` and `fixtures/api/README.md`. Nothing creates a watcher yet except the store's `create` (tests, `app-dev --seed-watcher`); the owner's tap on a proposal card will. The app can list, pause, resume and delete them.
+A watcher is a rule Alfred's own code polls: an `https` URL, an RFC 6901 pointer into the JSON it returns, a condition on that value, and an interval. It calls no model and costs nothing. Code: `src/watchers/` (the store, the only writer of `workbench/watchers.json`; `fetch.ts`; `check.ts`; `poller.ts`; commands). Shapes and limits are in `src/api/schema.ts` and `fixtures/api/README.md`. The app can list, pause, resume and delete them; it cannot create one. A watcher is created by the owner's tap on a proposal card (see [Proposing](#proposing)), or by the store's `create` in tests and `app-dev --seed-watcher`.
 
 ## What a hit is
 
@@ -11,6 +11,10 @@ The poller runs at start and every minute; an active watcher is due when it was 
 - `equals` and `contains` hit when the condition holds for the new text and did not hold for `lastValue`, so a condition that stays true sends one message, not one per poll.
 - A hit posts one message into the watcher's bot's chat (Alfred's when it has none) and sets `lastHitAt`. The message is written by code and carries no `runId`: fetched text is not a run's words, and idea generation reads outbound messages only when they have a `runId`, so a fetched value cannot reach it as something Alfred said. An outbound message in the app pushes as any other.
 - `taskId` is stored and ignored for now.
+
+## Proposing
+
+Only the agent proposes (`src/agent/watcher-tools.ts`): `watcher_list` lists the run's own watchers (a bot's run sees its bot's, Alfred's sees Alfred's), and `watcher_propose` takes `title`, `url`, `pointer`, `condition` and `intervalMinutes` with the contract's schemas, and no `botId` or `taskId`: the owner of the watcher is the run's bot. Before any card it fetches the URL once with `fetchJson` (so the address rule below applies to a proposal too) and resolves the pointer; a failed fetch or a missing pointer is a tool error and asks nothing, and so is a 21st watcher for the same bot (active or paused). The card is the task tools' confirmation (`新监视`, answers 确认 and 不要), written from the arguments: title, URL, pointer, condition in words, interval, the current value clipped to what `lastValue` holds, a line naming the bot for a bot's watcher, and for `equals` or `contains` whose condition already holds one fixed line that the first check will notify once. Only a tap on 确认 creates; a typed answer, 不要 and a cancelled question create nothing. The tools are offered on the task tools' terms (an owner to ask, a store, never a task, revision or ideas run) to Alfred's chat always and to a bot's chat when its `tools` name `mcp__alfred__watcher_propose`; a subagent's call is denied. There is no tool that pauses, changes or deletes a watcher: the app does that.
 
 ## Events
 

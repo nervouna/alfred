@@ -1,0 +1,126 @@
+// The agent's tools for the owner's watchers (see watchers/store.ts): list the run's own, and propose a new one. A
+// proposal first fetches the URL once and resolves the pointer, so the owner's card shows the value the URL returns
+// right now; only the owner's tap on 确认 creates it, so nothing the agent reads can plant a watcher by itself. The
+// card is an ordinary structured question (see questions.ts), described from the arguments the agent gave, not in words
+// it chose. There is no tool that changes or deletes a watcher: the app does that. The tools are offered on the task
+// tools' terms (agentOptions): an owner to ask and a store, never an unattended run; to Alfred's chat always, and to a
+// bot's chat when its `tools` name watcher_propose (botToolOffer). A subagent's call is denied (subagents.ts).
+
+import { tool } from "@anthropic-ai/claude-agent-sdk";
+
+import { DEFAULT_BOT_ID, MAX_WATCHER_LAST_VALUE_CHARS, WatcherSchema } from "../api/schema.ts";
+import type { Question, Watcher } from "../api/schema.ts";
+import { describeError, log } from "../log.ts";
+import { clipText, holds, resolvePointer, valueText } from "../watchers/check.ts";
+import { InvalidWatcher } from "../watchers/store.ts";
+import type { WatcherStore } from "../watchers/store.ts";
+import type { AskOwner } from "./questions.ts";
+import { askToConfirm, confirmation } from "./task-tools.ts";
+import { fail, ok } from "./tools.ts";
+
+export const WATCHER_TOOL_NAMES = ["mcp__alfred__watcher_list", "mcp__alfred__watcher_propose"];
+
+/** The most watchers one bot (or Alfred) may have, active or paused. */
+export const MAX_WATCHERS_PER_BOT = 20;
+
+/** The fixed line of a card whose condition already holds: the first check will notify once. */
+export const ALREADY_HOLDS_LINE = "条件现在已成立：第一次检查就会通知一次。";
+
+/** Fetches the URL and returns its body parsed as JSON; throws an Error whose message says why not. Production: fetchJson. */
+export type JsonFetch = (url: string) => Promise<unknown>;
+
+const fields = WatcherSchema.shape;
+
+/** The condition in words. */
+export function describeCondition(condition: Watcher["condition"]): string {
+  if (condition.kind === "changes") return "有变化";
+  return condition.kind === "equals" ? `等于「${condition.value}」` : `包含「${condition.value}」`;
+}
+
+/** The interval in words: minutes, or hours or days when whole. */
+export function describeInterval(minutes: number): string {
+  if (minutes % 1440 === 0) return `每 ${minutes / 1440} 天`;
+  if (minutes % 60 === 0) return `每 ${minutes / 60} 小时`;
+  return `每 ${minutes} 分钟`;
+}
+
+/**
+ * The watcher tools, over the owner's watcher store, for the run of the bot `botId` (Alfred's run: none). `ask` holds a
+ * question for the owner (the handler's askOwner) and `signal` is the run's: a stop or the run's end cancels a question
+ * that is open, and the tool then creates nothing. `fetch` gets the JSON of a URL.
+ */
+export function watcherToolDefinitions(store: WatcherStore, ask: AskOwner, botId: string | undefined, signal: AbortSignal | undefined, fetch: JsonFetch) {
+  const self = botId === DEFAULT_BOT_ID ? undefined : botId;
+  // The watchers of this run's bot only: Alfred's have no botId, a bot's have its own.
+  const mine = () => store.list().filter((watcher) => (watcher.botId === DEFAULT_BOT_ID ? undefined : watcher.botId) === self);
+
+  const watcherList = tool(
+    "watcher_list",
+    "List your watchers: id, title, status (and who paused it), URL, pointer, condition, interval, last value, last hit and last error. Only your own are listed.",
+    {},
+    async () => {
+      const watchers = mine();
+      const header = watchers.length ? `${watchers.length} watcher${watchers.length === 1 ? "" : "s"}:` : "No watchers.";
+      const lines = watchers.map(
+        (w) =>
+          `- ${w.id} ${JSON.stringify(w.title)}: ${w.status}${w.pausedBy ? ` (paused by ${w.pausedBy})` : ""}, ${w.url}, pointer ${JSON.stringify(w.pointer)}, ${describeCondition(w.condition)}, ${describeInterval(w.intervalMinutes)}. Last value: ${w.lastValue === undefined ? "none" : JSON.stringify(w.lastValue)}. Last hit: ${w.lastHitAt ?? "never"}. Last error: ${w.lastError ?? "none"}`,
+      );
+      return ok([header, ...lines].join("\n"));
+    },
+  );
+
+  const watcherPropose = tool(
+    "watcher_propose",
+    "Propose a watcher: Alfred's code polls a public https JSON URL, with no model, and posts one message in this chat when the value at a JSON pointer meets a condition. Fetch the JSON first to find the pointer. The URL is fetched once now, and the owner is asked in the app to confirm, with the current value on the card; the watcher exists only if they tap 确认. Call this only when the owner asked to be told when something changes.",
+    {
+      title: fields.title.describe("Short name, shown in the app and on each message"),
+      url: fields.url.describe("The public https URL that returns JSON"),
+      pointer: fields.pointer.describe('An RFC 6901 JSON pointer to the value, such as "/data/price"; empty for the whole document'),
+      condition: fields.condition.describe('{kind: "changes"} (any change from the last value), {kind: "equals", value: "..."} or {kind: "contains", value: "..."}; the value is compared as text'),
+      intervalMinutes: fields.intervalMinutes.describe("Minutes between checks, 5 to 10080"),
+    },
+    async ({ title, url, pointer, condition, intervalMinutes }, extra) => {
+      if (mine().length >= MAX_WATCHERS_PER_BOT) {
+        return fail(`No watcher was proposed: there are already ${MAX_WATCHERS_PER_BOT} watchers, the most there can be, so the owner was not asked. They can delete one in the app.`);
+      }
+      let json: unknown;
+      try {
+        json = await fetch(url);
+      } catch (err) {
+        return fail(`No watcher was proposed: the URL could not be fetched (${describeError(err)}), so the owner was not asked.`);
+      }
+      const found = resolvePointer(json, pointer);
+      if (!found.found) {
+        return fail(`No watcher was proposed: the pointer ${JSON.stringify(pointer)} names nothing in the JSON the URL returns, so the owner was not asked. Read the JSON again to find the right pointer.`);
+      }
+      const current = clipText(valueText(found.value), MAX_WATCHER_LAST_VALUE_CHARS);
+      const question: Question = confirmation("新监视", [
+        `创建监视「${title}」？`,
+        ...(self ? [`所属 bot：${self}`] : []),
+        `网址：${url}`,
+        `指针：${pointer === "" ? "（整个文档）" : pointer}`,
+        `条件：${describeCondition(condition)}`,
+        `间隔：${describeInterval(intervalMinutes)}`,
+        `当前值：${current}`,
+        ...(condition.kind !== "changes" && holds(condition, current) ? [ALREADY_HOLDS_LINE] : []),
+      ]);
+      const refused = await askToConfirm(ask, signal, question, extra, "no watcher was created");
+      if (refused) return refused;
+      // The owner may have taken a while: another proposal may have filled the last place meanwhile.
+      if (mine().length >= MAX_WATCHERS_PER_BOT) return fail(`No watcher was created: there are already ${MAX_WATCHERS_PER_BOT} watchers, the most there can be.`);
+      try {
+        const watcher = store.create({ ...(self ? { botId: self } : {}), title, url, pointer, condition, intervalMinutes });
+        log.info(`agent created watcher ${watcher.id} ${JSON.stringify(watcher.title)} (confirmed by the owner)`);
+        return ok(
+          `Created watcher ${watcher.id} ${JSON.stringify(watcher.title)}: ${describeCondition(watcher.condition)} at ${watcher.pointer === "" ? "the whole document" : watcher.pointer}, ${describeInterval(watcher.intervalMinutes)}. The owner confirmed it, so it is active and its first check is due now.`,
+        );
+      } catch (err) {
+        if (err instanceof InvalidWatcher) return fail(`No watcher was created: ${err.message}`);
+        log.error(`creating a watcher failed: ${describeError(err)}`);
+        return fail(`No watcher was created: ${describeError(err)}`);
+      }
+    },
+  );
+
+  return [watcherList, watcherPropose];
+}
