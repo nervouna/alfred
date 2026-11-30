@@ -53,7 +53,7 @@ struct TasksView: View {
                             NavigationLink {
                                 RunDetailView(runId: run.id)
                             } label: {
-                                RunRow(run: run)
+                                RunRow(run: run, botName: BotTag.name(of: run.botId, in: model.bots))
                             }
                             .accessibilityIdentifier("run.row.\(run.id)")
                         }
@@ -98,7 +98,7 @@ struct TasksView: View {
         NavigationLink {
             TaskDetailView(taskId: task.id)
         } label: {
-            TaskRow(task: task, ownerZone: model.taskCatalog.timeZone)
+            TaskRow(task: task, ownerZone: model.taskCatalog.timeZone, botName: BotTag.name(of: task.botId, in: model.bots))
         }
         .accessibilityIdentifier("task.row.\(task.id)")
     }
@@ -166,6 +166,8 @@ private struct EndedToggle: View {
 private struct TaskRow: View {
     let task: AlfredTask
     let ownerZone: String?
+    /// The bot's name the task carries as a tag, nil for Alfred's tasks (see `BotTag`).
+    let botName: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -179,6 +181,9 @@ private struct TaskRow: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
                         .overlay(Capsule().stroke(.orange.opacity(0.6), lineWidth: 0.5))
+                }
+                if let botName, let botId = task.botId {
+                    BotTagView(name: botName, id: botId)
                 }
             }
             Text(SchedulePresentation.words(task.schedule, ownerZone: ownerZone))
