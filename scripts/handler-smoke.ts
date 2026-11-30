@@ -54,6 +54,10 @@
 //                was logged, and a message to that bot is answered with its id; asked to change its
 //                description, a card (header 改 bot) is answered 不要, and the bot is unchanged with no
 //                second bot.updated; ends with one pass or fail line per check and the spend
+//   bot-maker    the real handler on a bot store with a bot whose tools name mcp__alfred__bot_propose, driven
+//                over HTTP only, on haiku: a message to that bot asks for a bot with a given id; a
+//                question.asked card carrying the maker's botId appears and is answered 确认, bots.json holds
+//                the new bot and GET /api/bots lists it; ends with one pass or fail line per check and the spend
 //   compact      the real handler on haiku, with the SDK's query watched: a 4000-line workspace file is read to
 //                its end, then a short question; ends with one pass or fail line per check: the first turn's
 //                usage writes the prompt cache for an hour, a compaction is reported and logged, the reply names
@@ -1165,6 +1169,122 @@ async function chatBots(): Promise<number> {
   return failed;
 }
 
+/** The bot-maker scenario: a bot the owner gave bot_propose proposes a bot in its own chat, the owner confirms, on the real handler, driven over HTTP only. Returns the number of checks that failed. */
+async function botMaker(): Promise<number> {
+  const bots = new BotStore();
+  bots.create({
+    id: "maker",
+    name: "造 bot 的",
+    description: "Proposes bots to the owner",
+    instructions: "You make bots for the owner: when asked for one, propose it with bot_propose and report what happened in one line.",
+    model: "haiku",
+    runBudgetUsd: 0.3,
+    tools: ["mcp__alfred__bot_propose"],
+  });
+  const handler = createLocalHandler({ bots });
+  // A short path: Unix socket paths are limited to about 100 bytes.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alf-"));
+  const socket = path.join(dir, "api.sock");
+  const closeApi = await startApi({ socket, handler, events: sharedEventLog(), bots });
+  let failed = 0;
+  const check = (name: string, problems: string[]) => {
+    if (problems.length) failed++;
+    console.log(`[${problems.length ? "fail" : "pass"}] ${name}${problems.length ? `: ${problems.join("; ")}` : ""}`);
+  };
+
+  const followed: Event[] = [];
+  const stopFollowing = new AbortController();
+  const follower = (async () => {
+    try {
+      for await (const frame of streamEvents(socket, { signal: stopFollowing.signal })) {
+        if (Number.isNaN(frame.id)) continue; // a live event has no id and is not in the log
+        const event = JSON.parse(frame.data) as Event;
+        followed.push(event);
+        if (event.type === "question.asked") console.log(`[question] ${at()} ${event.data.id} run=${event.data.runId} header=${event.data.questions.map((q) => q.header).join("/")} ${flat(event.data.questions.map((q) => q.question).join(" / "))}`);
+        if (event.type === "question.answered") console.log(`[answered] ${at()} ${event.data.id} ${event.data.cancelled ? "cancelled" : JSON.stringify(event.data.answers).slice(0, 80)}`);
+        if (event.type === "bot.updated") console.log(`[bot] ${at()} ${event.data.id} "${event.data.name}" model=${event.data.model} budget=$${event.data.runBudgetUsd} tools=${event.data.tools.join(",") || "-"} "${event.data.description}"`);
+      }
+    } catch (err) {
+      if (!stopFollowing.signal.aborted) console.log(`[follower] ended: ${err}`);
+    }
+  })();
+  const post = (command: unknown) => request(socket, "POST", "/commands", command);
+  const json = (value: unknown) => JSON.stringify(value);
+  const messageOf = (pick: (m: Message) => boolean) => {
+    const found = followed.find((e) => e.type === "message.created" && pick(e.data));
+    return found?.type === "message.created" ? found.data : undefined;
+  };
+  const questions = () => followed.flatMap((e) => (e.type === "question.asked" ? [e.data] : []));
+  const botUpdates = () => followed.flatMap((e) => (e.type === "bot.updated" ? [e.data] : []));
+  /** Sends a message the way the app does, and returns the id of the run it started. */
+  const say = async (clientId: string, text: string, botId?: string) => {
+    console.log(`[app] ${at()} ${botId ? `(to ${botId}) ` : ""}${text.slice(0, 80)}`);
+    await post({ type: "message.send", clientId, text, ...(botId ? { botId } : {}) });
+    return (await waitFor(() => messageOf((m) => m.direction === "in" && m.clientId === clientId), 30_000))?.runId;
+  };
+  /** Answers the card a run asked, once it is there. */
+  const answerCard = async (runId: string | undefined, header: string, answer: string) => {
+    const asked = await waitFor(() => questions().find((q) => q.runId === runId), 120_000);
+    const card = asked?.questions[0];
+    check(
+      `the agent proposes it on a question.asked card: header ${header}, one single-select question, options 确认 and 不要`,
+      asked && card && asked.questions.length === 1 && card.header === header && !card.multiSelect && card.options.map((o) => o.label).join() === "确认,不要"
+        ? []
+        : [`run=${runId ?? "none"} asked=${json(asked)?.slice(0, 200)}`],
+    );
+    console.log(`[confirmation] ${flat(card?.question ?? "-")}`);
+    if (asked && card) {
+      const result = await post({ type: "question.answer", questionId: asked.id, answers: { [card.question]: answer } });
+      check(`question.answer with ${answer} is answered 202`, result.status === 202 ? [] : [`got ${result.status} ${result.body}`]);
+    }
+  };
+
+  try {
+    const run = await say(
+      "smoke-maker-1",
+      "帮我建一个 bot：id 是 echo，名字叫“回声”，描述是“Repeats the owner's message back in one line”，指令是“Reply with exactly the owner's message, in one line.”，模型 haiku，每次运行上限 0.3 美元，不要额外工具。信息都在这里了，不用再问我别的，直接用 bot_propose 提交。",
+      "maker",
+    );
+    const asked = await waitFor(() => questions().find((q) => q.runId === run), 120_000);
+    check("a question.asked card carrying the maker's botId appears", asked && asked.botId === "maker" ? [] : [`got ${json(asked)?.slice(0, 300)}`]);
+    await answerCard(run, "新 bot", "确认");
+    const created = await waitFor(() => botUpdates().find((b) => b.id === "echo"), 120_000);
+    check("a bot.updated for echo follows", created && created.name === "回声" && created.model === "haiku" ? [] : [`got ${json(created)?.slice(0, 300)}`]);
+    await idle();
+    const file = path.join(STATE_DIR, "workbench", "bots.json");
+    check("bots.json holds the new bot", bots.get("echo") && fs.existsSync(file) && fs.readFileSync(file, "utf8").includes('"echo"') ? [] : ["not in the store or the file"]);
+    const workbenchSocket = path.join(dir, "wb.sock");
+    const closeWorkbench = await startWorkbench({ workspace: WORKSPACE_DIR, socket: workbenchSocket });
+    const { token } = new DeviceStore().createDevice("smoke phone");
+    const listed = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      http
+        .get({ socketPath: workbenchSocket, path: "/api/bots", headers: { Authorization: `Bearer ${token}` }, agent: false }, (res) => {
+          let text = "";
+          res.setEncoding("utf8");
+          res.on("data", (chunk: string) => (text += chunk));
+          res.on("end", () => resolve({ status: res.statusCode ?? 0, body: text }));
+        })
+        .on("error", reject);
+    });
+    await closeWorkbench();
+    const listedIds = ((JSON.parse(listed.body) as { bots?: { id: string }[] }).bots ?? []).map((b) => b.id);
+    check("GET /api/bots lists it", listed.status === 200 && listedIds.includes("echo") ? [] : [`got ${listed.status} ${listed.body.slice(0, 200)}`]);
+    const reply = messageOf((m) => m.direction === "out" && m.runId === run && m.channel === "app" && m.text.trim() !== "");
+    console.log(`[reply] ${flat(reply?.text ?? "-").slice(0, 200)}`);
+
+    summary();
+    const runs = listRunFiles();
+    console.log(`[spend] $${runs.reduce((sum, f) => sum + f.costUsd, 0).toFixed(4)} across ${runs.length} run(s)`);
+  } finally {
+    stopFollowing.abort();
+    await follower;
+    await closeApi();
+    await handler.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  return failed;
+}
+
 /** The SDK's query, with each message shown to `observe` on its way to the handler; the messages pass on unchanged. */
 function observed(observe: (m: SDKMessage) => void): typeof query {
   return (params) => {
@@ -1525,6 +1645,8 @@ if (scenario === "background") {
   failedRules = await chatTasks();
 } else if (scenario === "bots") {
   failedRules = await chatBots();
+} else if (scenario === "bot-maker") {
+  failedRules = await botMaker();
 } else if (scenario === "compact") {
   failedRules = await compact();
 } else if (scenario === "documents") {
@@ -1532,7 +1654,7 @@ if (scenario === "background") {
 } else if (scenario === "revision") {
   failedRules = await revision();
 } else {
-  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|compact|documents|revision|prompt <text>");
+  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|bot-maker|compact|documents|revision|prompt <text>");
   process.exit(2);
 }
 process.exit(failedRules ? 1 : 0);

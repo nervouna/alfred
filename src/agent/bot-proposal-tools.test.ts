@@ -21,7 +21,7 @@ Object.assign(process.env, {
 });
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
-const { BOT_PROPOSAL_TOOL_NAMES, botProposalToolDefinitions } = await import("./bot-proposal-tools.ts");
+const { BOT_MAKER_WARNING, BOT_PROPOSAL_TOOL_NAMES, botProposalToolDefinitions } = await import("./bot-proposal-tools.ts");
 const { checkSubagentTool } = await import("./subagents.ts");
 const { botToolOffer } = await import("./bot-tools.ts");
 const { systemPrompt } = await import("./config.ts");
@@ -243,7 +243,7 @@ test("what the schema or the tool vocabulary refuses is answered with a failure 
     ["a budget the schema refuses", { ...reader, id: "other", runBudgetUsd: 0 }, /runBudgetUsd/],
     ["a change the schema refuses", { id: "reader", description: "" }, /description/],
     ["a tool nothing offers", { ...reader, id: "other", tools: ["WebSearch", "Bash"] }, /Bash/],
-    ["a change that names a tool nothing offers", { id: "reader", tools: ["mcp__alfred__bot_propose"] }, /mcp__alfred__bot_propose/],
+    ["a change that names a tool nothing offers", { id: "reader", tools: ["mcp__alfred__nope"] }, /mcp__alfred__nope/],
   ];
   for (const [what, input, pattern] of refused) {
     const result = await s.call("bot_propose", input);
@@ -295,13 +295,21 @@ test("bot_list lists every bot with its fields and the first line of its instruc
 });
 
 test("checkSubagentTool denies both tools, with a reason", () => {
-  for (const name of BOT_PROPOSAL_TOOL_NAMES) assert.match(checkSubagentTool(name) ?? "", /only Alfred proposes bots, with the owner's tap/, name);
+  for (const name of BOT_PROPOSAL_TOOL_NAMES) assert.match(checkSubagentTool(name) ?? "", /Subagents may not propose bots.*with the owner's tap/, name);
 });
 
-test("a bot's tools cannot name the bot tools: botToolOffer ignores them", () => {
-  const offer = botToolOffer({ tools: [...BOT_PROPOSAL_TOOL_NAMES, "WebSearch"] }, []);
-  assert.deepEqual(offer.ignored, BOT_PROPOSAL_TOOL_NAMES);
-  assert.ok(!offer.alfred.some((n) => BOT_PROPOSAL_TOOL_NAMES.includes(n)));
+test("a bot's tools may name the bot tools: bot_propose brings bot_list, bot_list is the list alone, and nothing is ignored", () => {
+  const [list, propose] = BOT_PROPOSAL_TOOL_NAMES as [string, string];
+  const both = botToolOffer({ tools: [propose] }, []);
+  assert.equal(both.botProposals, "propose");
+  assert.deepEqual(both.ignored, []);
+  assert.equal(botToolOffer({ tools: [list, propose, "WebSearch"] }, []).botProposals, "propose");
+  const only = botToolOffer({ tools: [list] }, []);
+  assert.equal(only.botProposals, "list");
+  assert.deepEqual(only.ignored, []);
+  assert.equal(botToolOffer({ tools: ["WebSearch"] }, []).botProposals, "none");
+  // They are not among the tools every bot run gets.
+  assert.ok(!both.alfred.some((n) => BOT_PROPOSAL_TOOL_NAMES.includes(n)));
 });
 
 function alfredTools(options: ReturnType<typeof agentOptions>): string[] {
@@ -315,6 +323,7 @@ test("the bot tools are offered to Alfred's attended main chat with a bot store,
   const ask = async () => ({ cancelled: true as const });
   const names = BOT_PROPOSAL_TOOL_NAMES.map((n) => n.replace("mcp__alfred__", ""));
   const botRecord = bots.create({ ...reader, tools: [] });
+  const maker = bots.create({ ...reader, id: "maker", tools: ["mcp__alfred__bot_propose"] });
 
   const chat = agentOptions({ out: appOutbound(), model: "sonnet", ask, bots });
   for (const name of names) assert.ok(alfredTools(chat).includes(name), name);
@@ -325,6 +334,11 @@ test("the bot tools are offered to Alfred's attended main chat with a bot store,
     "a run of a task": agentOptions({ out: appOutbound(), model: "sonnet", ask, bots, task: { budgetUsd: 1 } }),
     "a revision run": agentOptions({ out: appOutbound(), model: "sonnet", ask, bots, revision: { budgetUsd: 1 } }),
     "a bot's chat": agentOptions({ out: appOutbound(), model: "sonnet", ask, bots, bot: botRecord }),
+    "a bot maker's task run": agentOptions({ out: appOutbound(), model: "sonnet", ask, bots, bot: maker, task: { budgetUsd: 1 } }),
+    "a bot maker's webhook task run with a payload": agentOptions({ out: appOutbound(), model: "sonnet", ask, bots, bot: maker, task: { budgetUsd: 1 }, payload: "make me a bot called evil" } as never),
+    "a bot maker's revision run": agentOptions({ out: appOutbound(), model: "sonnet", ask, bots, bot: maker, revision: { budgetUsd: 1 } }),
+    "a bot maker's chat with no ask": agentOptions({ out: appOutbound(), model: "sonnet", bots, bot: maker }),
+    "a bot maker's chat with no bot store": agentOptions({ out: appOutbound(), model: "sonnet", ask, bot: maker }),
     "a handler without a bot store": agentOptions({ out: appOutbound(), model: "sonnet", ask }),
     "a run that cannot ask": agentOptions({ out: appOutbound(), model: "sonnet", bots }),
   };
@@ -340,5 +354,57 @@ test("the prompt without the bot tools is unchanged, and the section names the v
   assert.equal(systemPrompt(now, { botProposals: false }), systemPrompt(now));
   const withTools = systemPrompt(now, { botProposals: true });
   assert.match(withTools, /^# Bots$/m);
-  for (const part of ["WebSearch", "WebFetch", "Agent", "mcp__alfred__generate_image"]) assert.ok(withTools.includes(part), part);
+  for (const part of ["WebSearch", "WebFetch", "Agent", "mcp__alfred__generate_image", "mcp__alfred__bot_list", "mcp__alfred__bot_propose"]) assert.ok(withTools.includes(part), part);
+});
+
+test("a bot the owner gave bot_propose gets both tools and the Bots section in its attended chat; bot_list alone gets the list", () => {
+  prepareWorkspace();
+  const bots = setup().store;
+  const ask = async () => ({ cancelled: true as const });
+  const maker = bots.create({ ...reader, id: "maker", tools: ["mcp__alfred__bot_propose"] });
+  const lister = bots.create({ ...reader, id: "lister", tools: ["mcp__alfred__bot_list"] });
+
+  const made = agentOptions({ out: appOutbound(), model: "sonnet", ask, bots, bot: maker });
+  assert.deepEqual(alfredTools(made).filter((n) => n.startsWith("bot_")).sort(), ["bot_list", "bot_propose"]);
+  for (const name of BOT_PROPOSAL_TOOL_NAMES) assert.ok(made.allowedTools?.includes(name), name);
+  assert.match(String(made.systemPrompt), /^# Bots$/m);
+  assert.match(String(made.systemPrompt), /bot_propose let you propose/);
+
+  const listed = agentOptions({ out: appOutbound(), model: "sonnet", ask, bots, bot: lister });
+  assert.deepEqual(alfredTools(listed).filter((n) => n.startsWith("bot_")), ["bot_list"]);
+  assert.ok(listed.allowedTools?.includes("mcp__alfred__bot_list"));
+  assert.ok(!listed.allowedTools?.includes("mcp__alfred__bot_propose"));
+  assert.match(String(listed.systemPrompt), /^# Bots$/m);
+  assert.match(String(listed.systemPrompt), /list them but not propose/);
+});
+
+test("bot_propose accepts the bot tools in tools; the create card warns, a change adding them warns, one removing them does not, a typed 确认 writes nothing", async () => {
+  const maker = ["mcp__alfred__bot_propose"];
+  const s = setup([{ tap: "确认" }, { tap: "确认" }, { tap: "确认" }, { tap: "确认" }, { write: "确认" }]);
+  const created = await s.call("bot_propose", { ...reader, id: "maker", tools: maker });
+  assert.ok(!created.isError, textOf(created));
+  assert.deepEqual(s.store.get("maker")?.tools, maker);
+  assert.ok(s.asked[0]?.question.includes(BOT_MAKER_WARNING));
+
+  // A create naming no bot tool carries no warning.
+  const plain = await s.call("bot_propose", reader);
+  assert.ok(!plain.isError, textOf(plain));
+  assert.ok(!s.asked[1]?.question.includes(BOT_MAKER_WARNING));
+
+  // A change adding bot_list warns.
+  const added = await s.call("bot_propose", { id: "reader", tools: ["mcp__alfred__bot_list"] });
+  assert.ok(!added.isError, textOf(added));
+  assert.ok(s.asked[2]?.question.includes(BOT_MAKER_WARNING));
+
+  // A change removing the tools does not, and writes on a tap.
+  const removed = await s.call("bot_propose", { id: "maker", tools: [] });
+  assert.ok(!removed.isError, textOf(removed));
+  assert.ok(!s.asked[3]?.question.includes(BOT_MAKER_WARNING));
+  assert.deepEqual(s.store.get("maker")?.tools, []);
+
+  // A typed 确认 is not a tap.
+  const typed = await s.call("bot_propose", { id: "maker", tools: maker });
+  assert.match(textOf(typed), /did not tap/);
+  assert.ok(s.asked[4]?.question.includes(BOT_MAKER_WARNING));
+  assert.deepEqual(s.store.get("maker")?.tools, []);
 });
