@@ -37,6 +37,8 @@ struct ChatHeader: View {
     var commands: [[ChatCommand]] = ChatCommand.menu
     /// A bot's monogram and name, shown in the middle of the bar. Alfred's chat has none: its avatar hangs below the bar.
     var identity: Identity?
+    /// Opens the bot's page from the identity. Without it the identity is not a button.
+    var openBot: (() -> Void)?
     /// Goes back to the list of chats. Without it the leading button is the placeholder.
     var back: (() -> Void)?
 
@@ -88,15 +90,23 @@ struct ChatHeader: View {
         .frame(height: Self.barHeight)
         .overlay {
             if let identity {
-                HStack(spacing: 8) {
-                    BotMonogram(name: identity.name, id: identity.id, diameter: 28)
-                    Text(identity.name)
-                        .font(.headline)
-                        .lineLimit(1)
+                Button {
+                    openBot?()
+                } label: {
+                    HStack(spacing: 8) {
+                        BotMonogram(name: identity.name, id: identity.id, diameter: 28)
+                        Text(identity.name)
+                            .font(.headline)
+                            .lineLimit(1)
+                    }
+                    .contentShape(.rect)
                 }
-                .padding(.horizontal, 64)
-                .accessibilityElement(children: .combine)
+                .buttonStyle(.plain)
+                .disabled(openBot == nil)
+                .accessibilityLabel(identity.name)
                 .accessibilityIdentifier("chat.header.title")
+                // Outside the button, so a long name's hit area stops short of the side buttons.
+                .padding(.horizontal, 64)
             }
         }
         .background {

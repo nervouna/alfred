@@ -2,7 +2,8 @@ import XCTest
 
 /// Pairs the app with a running `scripts/app-dev.ts --seed-bot` (the bot 助手, on Haiku) and goes through the list of
 /// chats: 对话 lists Alfred and 助手, a message sent in 助手's chat is answered there and not in Alfred's, and back on the
-/// list Alfred's row has not changed. The second step calls the model once: a fraction of a cent. The pairing comes from
+/// list Alfred's row has not changed. The second step calls the model once: a fraction of a cent. The bot's page, opened
+/// from its chat's header, shows its settings and calls no model. The pairing comes from
 /// `ALFRED_PAIRING` (pass `TEST_RUNNER_ALFRED_PAIRING` to xcodebuild); without it the test skips itself.
 ///
 /// When `ALFRED_SHOTS` names a directory (pass `TEST_RUNNER_ALFRED_SHOTS`), the test saves screenshots of the list and of
@@ -57,6 +58,40 @@ final class BotsUITests: XCTestCase {
         XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience))
         sleep(2)
         XCTAssertFalse(messageIds(in: app).contains(replyId), "the bot's reply is in Alfred's chat")
+    }
+
+    /// 助手's page opens from its chat's header and shows its settings, read-only; back returns to the chat. No model call.
+    @MainActor
+    func testTheBotsPageShowsItsSettings() throws {
+        let app = try launchPaired()
+        let botRow = element("chats.row.helper", in: app)
+        XCTAssertTrue(botRow.waitForExistence(timeout: patience), "no row for 助手\n\(app.debugDescription)")
+        botRow.tap()
+        let title = element("chat.header.title", in: app)
+        XCTAssertTrue(title.waitForExistence(timeout: patience), "no bot header\n\(app.debugDescription)")
+        title.tap()
+
+        let page = element("bot.page", in: app)
+        XCTAssertTrue(page.waitForExistence(timeout: patience), "the bot's page did not open\n\(app.debugDescription)")
+        XCTAssertTrue(element("bot.page.name", in: app).label.contains("助手"), "no name on the page")
+        let model = element("bot.page.model", in: app)
+        XCTAssertTrue(model.waitForExistence(timeout: patience), "no model on the page\n\(app.debugDescription)")
+        XCTAssertTrue(model.label.contains("haiku"), model.label)
+        let budget = element("bot.page.budget", in: app)
+        XCTAssertTrue(budget.exists, "no budget on the page")
+        XCTAssertTrue(budget.label.contains("$0.50"), budget.label)
+        let tools = element("bot.page.tools", in: app)
+        XCTAssertTrue(tools.exists, "no tools on the page")
+        XCTAssertTrue(tools.label.contains("无"), tools.label)
+        let instructions = element("bot.page.instructions", in: app)
+        XCTAssertTrue(instructions.exists, "no instructions on the page\n\(app.debugDescription)")
+        XCTAssertGreaterThan(instructions.frame.height, 0, "the instructions are empty")
+        snapshot("bot-page")
+
+        // Back returns to the chat, which is 助手's.
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(element("chat.header.title", in: app).waitForExistence(timeout: patience), "back did not return to the chat\n\(app.debugDescription)")
+        XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience))
     }
 
     // MARK: Helpers
