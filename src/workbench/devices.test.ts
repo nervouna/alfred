@@ -176,3 +176,29 @@ test("forgetPush drops a registration only while it still holds the token it was
   assert.equal(store.list().find((d) => d.id === phone.id)?.push, undefined);
   assert.equal(store.authenticate(phone.token)?.id, phone.id, "the device itself is kept");
 });
+
+test("a devices file without roles parses, and its devices are apps", () => {
+  const dir = freshDir();
+  const store = new DeviceStore(dir);
+  const { token } = store.createDevice("iPhone");
+  const written = JSON.parse(fs.readFileSync(store.file, "utf8")) as { devices: Record<string, unknown>[] };
+  assert.equal("role" in (written.devices[0] ?? {}), false, "an app device stores no role, as in a file from before roles");
+  assert.equal(new DeviceStore(dir).authenticate(token)?.role, undefined);
+});
+
+test("createDevice with the trigger role stores it, and authenticate returns it", () => {
+  const dir = freshDir();
+  const store = new DeviceStore(dir);
+  const hook = store.createDevice("ci", "trigger");
+  const app = store.createDevice("iPhone");
+  assert.equal(store.authenticate(hook.token)?.role, "trigger");
+  assert.equal(store.authenticate(app.token)?.role, undefined);
+  assert.equal(new DeviceStore(dir).list().find((d) => d.id === hook.id)?.role, "trigger");
+});
+
+test("a revoked trigger device does not authenticate", () => {
+  const store = new DeviceStore(freshDir());
+  const hook = store.createDevice("ci", "trigger");
+  store.revokeDevice(hook.id);
+  assert.equal(store.authenticate(hook.token), undefined);
+});

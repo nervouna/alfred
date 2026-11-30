@@ -74,9 +74,20 @@ export type TaskReply = { ok: true; task: Task } | { ok: false; status: 400 | 40
 export interface TaskCommands {
   create(command: TaskCreate): TaskReply | Promise<TaskReply>;
   update(command: TaskUpdate): TaskReply | Promise<TaskReply>;
-  /** Starts a run of the task now, or queues it; false when there is no such task. */
-  run(taskId: string): boolean | Promise<boolean>;
+  /** Starts a run of the task now, or queues it, with the payload a webhook caller sent; false when there is no such task. */
+  run(taskId: string, payload?: string): boolean | Promise<boolean>;
+  /** The task as the store holds it. A trigger device is judged on this alone. */
+  find(taskId: string): Task | undefined;
+  /** Whether the task has a run queued or running. */
+  busy(taskId: string): boolean;
 }
+
+/** What a trigger device is told for a command other than task.run; the workbench answers the same text. */
+const TRIGGER_ONLY_RUNS = "This device may only run webhook tasks.";
+/** The same answer for an unknown task and a task that is not a webhook, so a trigger cannot probe which ids exist. */
+const NOT_WEBHOOK = "This task cannot be started by a webhook.";
+/** Set by the workbench, never by a client, on a command from a trigger device. */
+const DEVICE_ROLE_HEADER = "alfred-device-role";
 
 /** A document command's answer: the body to send, or the status and the reason it was refused. */
 export type DocumentReply<T> = { ok: true; body: T } | { ok: false; status: 400 | 404 | 409 | 500; error: string };
@@ -320,6 +331,8 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
     }
     const parsed = parseCommand(json);
     if (!parsed.ok) return sendJson(res, 400, { error: parsed.error });
+    const trigger = req.headers[DEVICE_ROLE_HEADER] === "trigger";
+    if (trigger && parsed.command.type !== "task.run") return sendJson(res, 403, { error: TRIGGER_ONLY_RUNS });
 
     // "alfred" means the same as no botId, and the key is dropped, so nothing downstream sees it. A message or a task for another bot
     // goes on with the bot's id when the store has the bot; 404 when it does not, and without a bot store neither can be served: 503.
@@ -348,19 +361,18 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
       }
       return sendJson(res, 404, { error: `no open question ${command.questionId}` });
     }
-    // A webhook flag or a run payload is refused with 503 before the task store is looked at: triggers are not served until
-    // device roles exist (B4 item 3b), and such a command never reaches the task store.
-    if (
-      ((command.type === "task.create" || command.type === "task.update") && command.webhook !== undefined) ||
-      (command.type === "task.run" && command.payload !== undefined)
-    ) {
-      return sendJson(res, 503, { error: "webhook triggers are not available" });
-    }
     // A task command never reaches the message path. Without a task store (none is wired in yet) it is refused with 503.
     if (command.type === "task.run" || command.type === "task.create" || command.type === "task.update") {
       if (!tasks) return sendJson(res, 503, { error: "tasks are not available" });
       if (command.type === "task.run") {
-        if (await tasks.run(command.taskId)) return sendJson(res, 202, { accepted: true });
+        if (trigger) {
+          // A trigger device starts only a task the owner marked for it, and only one that is active and idle.
+          const task = tasks.find(command.taskId);
+          if (!task?.webhook) return sendJson(res, 403, { error: NOT_WEBHOOK });
+          if (task.status !== "active") return sendJson(res, 409, { error: `This task is ${task.status}.` });
+          if (tasks.busy(task.id)) return sendJson(res, 409, { error: "This task is already running." });
+        }
+        if (await tasks.run(command.taskId, command.payload)) return sendJson(res, 202, { accepted: true });
         return sendJson(res, 404, { error: `no task ${command.taskId}` });
       }
       const reply = command.type === "task.create" ? await tasks.create(command) : await tasks.update(command);

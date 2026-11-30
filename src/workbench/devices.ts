@@ -25,6 +25,8 @@ const DeviceSchema = z.object({
   tokenSha256: z.string().regex(/^[0-9a-f]{64}$/),
   createdAt: z.string(),
   revokedAt: z.string().optional(),
+  /** What the device may do: a trigger starts webhook tasks and nothing else. Without a role it is the app, with full access. */
+  role: z.literal("trigger").optional(),
   /** The app's APNs registration, set by POST /api/push and dropped when APNs reports its token dead. */
   push: PushRegistrationSchema.optional(),
 });
@@ -59,7 +61,7 @@ export class DeviceStore {
   }
 
   /** Pairs a new device; the token is returned here and never stored. */
-  createDevice(name: string): { id: string; token: string } {
+  createDevice(name: string, role?: "trigger"): { id: string; token: string } {
     const clean = name.trim();
     if (!clean || [...clean].length > MAX_NAME_CHARS || /\p{Cc}/u.test(clean)) {
       throw new Error(`a device name is 1-${MAX_NAME_CHARS} characters without control characters`);
@@ -67,7 +69,7 @@ export class DeviceStore {
     const devices = this.list();
     const id = newRunId((candidate) => devices.some((d) => d.id === candidate));
     const token = crypto.randomBytes(32).toString("base64url");
-    devices.push({ id, name: clean, tokenSha256: sha256(token).toString("hex"), createdAt: new Date().toISOString() });
+    devices.push({ id, name: clean, tokenSha256: sha256(token).toString("hex"), createdAt: new Date().toISOString(), ...(role ? { role } : {}) });
     this.save(devices);
     return { id, token };
   }

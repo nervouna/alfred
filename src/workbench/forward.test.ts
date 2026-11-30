@@ -430,3 +430,81 @@ test("a method a forwarding route does not take gets 405 naming the one it takes
     assert.equal(res.headers.get("allow"), allow, `${method} ${p}`);
   }
 });
+
+// --- Trigger devices ----------------------------------------------------------------
+
+const trigger = devices.createDevice("ci hook", "trigger");
+const triggerBearer = { Authorization: `Bearer ${trigger.token}` };
+const TRIGGER_BODY = { error: "This device may only run webhook tasks." };
+
+test("a trigger device is refused 403 everywhere but a task.run, and nothing reaches Alfred", async () => {
+  const before = upstreamSeen.length;
+  const json = { ...triggerBearer, "Content-Type": "application/json" };
+  const attempts: [string, string, string | undefined, Record<string, string>][] = [
+    ["GET", "/api/events", undefined, triggerBearer],
+    ["GET", "/api/tasks", undefined, triggerBearer],
+    ["GET", "/api/runs", undefined, triggerBearer],
+    ["GET", "/api/ping", undefined, triggerBearer],
+    ["GET", "/api/commands", undefined, triggerBearer],
+    ["POST", "/api/push", "{}", json],
+    ["POST", "/api/uploads?name=a.bin", "abc", { ...triggerBearer, "Content-Type": "application/octet-stream" }],
+    ["PUT", "/api/commands", "{}", json],
+    ["POST", "/api/commands", JSON.stringify({ type: "message.send", clientId: "c-trig-1", text: "hi" }), json],
+    ["POST", "/api/commands", JSON.stringify({ type: "task.update", taskId: "p3r8vx", webhook: true }), json],
+    ["POST", "/api/commands", JSON.stringify({ type: "task.create", title: "t", brief: "b", schedule: { kind: "daily", time: "09:00" } }), json],
+  ];
+  for (const [method, p, body, headers] of attempts) {
+    const res = await fetch(`${open}${p}`, { method, headers, body });
+    assert.equal(res.status, 403, `${method} ${p}`);
+    assert.deepEqual(await res.json(), TRIGGER_BODY, `${method} ${p}`);
+  }
+  assert.equal(upstreamSeen.length, before, "nothing was forwarded");
+});
+
+test("a trigger device's task.run reaches Alfred with Alfred-Device-Role: trigger and its payload", async () => {
+  const before = reached("/commands").length;
+  const command = { type: "task.run", taskId: "p3r8vx", payload: "deploy finished" };
+  const res = await fetch(`${open}/api/commands`, { method: "POST", headers: { ...triggerBearer, "Content-Type": "application/json" }, body: JSON.stringify(command) });
+  assert.equal(res.status, 202);
+  const seen = reached("/commands").slice(before);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]?.headers["alfred-device-role"], "trigger");
+  assert.deepEqual(JSON.parse(seen[0]?.body.toString("utf8") ?? ""), command);
+});
+
+test("a trigger device cannot override the role header: the workbench sets it itself", async () => {
+  const before = reached("/commands").length;
+  const res = await fetch(`${open}/api/commands`, {
+    method: "POST",
+    headers: { ...triggerBearer, "Content-Type": "application/json", "Alfred-Device-Role": "app" },
+    body: JSON.stringify({ type: "task.run", taskId: "p3r8vx" }),
+  });
+  assert.equal(res.status, 202);
+  assert.equal(reached("/commands").slice(before)[0]?.headers["alfred-device-role"], "trigger");
+});
+
+test("an app device's task.run with its own Alfred-Device-Role header reaches Alfred without it", async () => {
+  const before = reached("/commands").length;
+  for (const value of ["trigger", "app"]) {
+    const res = await fetch(`${open}/api/commands`, {
+      method: "POST",
+      headers: { ...bearer, "Content-Type": "application/json", "Alfred-Device-Role": value },
+      body: JSON.stringify({ type: "task.run", taskId: "p3r8vx" }),
+    });
+    assert.equal(res.status, 202);
+  }
+  const seen = reached("/commands").slice(before);
+  assert.equal(seen.length, 2);
+  for (const s of seen) assert.equal(s.headers["alfred-device-role"], undefined);
+});
+
+test("a revoked trigger device is refused 401", async () => {
+  const gone = devices.createDevice("old hook", "trigger");
+  devices.revokeDevice(gone.id);
+  const res = await fetch(`${open}/api/commands`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${gone.token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ type: "task.run", taskId: "p3r8vx" }),
+  });
+  assert.equal(res.status, 401);
+});

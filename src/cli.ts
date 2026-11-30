@@ -52,7 +52,9 @@ const USAGE = `usage: node src/cli.ts <command>
   apns-test [text]           send a test notification to every device with a push registration
   pair [--name <name>] [--json]
                              pair the app: create a device and show a QR code to scan (--json: print the pairing instead)
-  devices                    list the paired devices
+  pair --trigger [--name <name>]
+                             pair a trigger device for one of your tools: print its pairing JSON once, no QR code
+  devices                    list the paired devices and their roles
   devices revoke <id>        lock a device out
   api send [--file <inbox path>]… <text…>
                              send a message to the running Alfred over its local API socket; each --file attaches a file from the inbox
@@ -267,13 +269,15 @@ async function cmdApnsTest(args: string[]): Promise<void> {
 
 /** Creates a device and shows the pairing the app scans: server, Access service token and the new device's token. */
 function cmdPair(args: string[]): void {
-  const usage = "usage: pair [--name <name>] [--json]";
-  let name = "iPhone";
+  const usage = "usage: pair [--name <name>] [--json] | pair --trigger [--name <name>]";
+  let name: string | undefined;
   let json = false;
+  let trigger = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     const value = args[i + 1];
     if (arg === "--json") json = true;
+    else if (arg === "--trigger") trigger = true;
     else if (arg === "--name" && value && !value.startsWith("--")) {
       name = value;
       i++;
@@ -281,9 +285,11 @@ function cmdPair(args: string[]): void {
   }
   // The settings come first, so a missing variable leaves no device behind.
   const settings = pairingSettings();
-  const device = new DeviceStore().createDevice(name);
+  name ??= trigger ? "webhook" : "iPhone";
+  const device = new DeviceStore().createDevice(name, trigger ? "trigger" : undefined);
   const pairing = JSON.stringify(buildPairing(settings, device));
-  if (json) {
+  // A trigger device's pairing goes to a tool, not to the app, so there is no code to scan.
+  if (json || trigger) {
     console.log(pairing);
     return;
   }
@@ -307,7 +313,7 @@ function cmdDevices(args: string[]): void {
     console.log("no devices paired");
     return;
   }
-  const rows = [["ID", "NAME", "CREATED", "REVOKED"], ...devices.map((d) => [d.id, d.name, d.createdAt, d.revokedAt ?? "-"])];
+  const rows = [["ID", "NAME", "ROLE", "CREATED", "REVOKED"], ...devices.map((d) => [d.id, d.name, d.role ?? "app", d.createdAt, d.revokedAt ?? "-"])];
   const widths = rows[0]?.map((_, col) => Math.max(...rows.map((row) => (row[col] ?? "").length))) ?? [];
   for (const row of rows) console.log(row.map((cell, col) => cell.padEnd(widths[col] ?? 0)).join("  ").trimEnd());
 }

@@ -42,7 +42,7 @@ import {
   tailLog,
 } from "./data.ts";
 import { DeviceStore } from "./devices.ts";
-import { forwardCommand, forwardEvents, forwardUpload, jsonError, jsonReply, readBody } from "./forward.ts";
+import { TRIGGER_REFUSAL, forwardCommand, forwardEvents, forwardUpload, jsonError, jsonReply, readBody } from "./forward.ts";
 import { html, trusted } from "./html.ts";
 import type { Html } from "./html.ts";
 import { renderMarkdown } from "./markdown.ts";
@@ -594,13 +594,15 @@ async function apiRoute(req: http.IncomingMessage, url: URL, ctx: ApiContext): P
     return refuse(401, "token" in bearer ? "not a paired device" : bearer.reason, "A paired device's token is required.", { "WWW-Authenticate": "Bearer" });
   }
   const method = req.method ?? "";
+  // A trigger device may only POST /api/commands, and there only to run a task; the rest of the gate is in forwardCommand.
+  if (device.role === "trigger" && !(method === "POST" && url.pathname === "/api/commands")) return refuse(403, `trigger device ${device.id} asked for something else`, TRIGGER_REFUSAL);
   if (method !== "GET" && method !== "POST") return jsonError(405, "Only GET and POST are allowed.", { Allow: "GET, POST" });
   // A route takes one method; any other gets 405 naming it.
   const only = (want: "GET" | "POST", handle: () => Response | Promise<Response>) =>
     method === want ? handle() : jsonError(405, `Only ${want} is allowed here.`, { Allow: want });
   const p = url.pathname;
   if (p === "/api/ping") return only("GET", () => ({ status: 204, headers: {}, body: "" }));
-  if (p === "/api/commands") return only("POST", () => forwardCommand(req, ctx.alfred, ctx.gone));
+  if (p === "/api/commands") return only("POST", () => forwardCommand(req, ctx.alfred, ctx.gone, device.role));
   if (p === "/api/uploads") return only("POST", () => forwardUpload(req, url.searchParams.get("name"), ctx.alfred, ctx.gone));
   if (p === "/api/events") return only("GET", () => forwardEvents(req, url, ctx.alfred, ctx.gone));
   if (p === "/api/runs") return only("GET", () => runList());
