@@ -1,0 +1,186 @@
+import AlfredAppCore
+import AlfredKit
+import AppKit
+import PDFKit
+import SwiftUI
+
+/// One document, as its current version: the file in the viewer of its kind. A document that no catalog entry names
+/// (opened from a run before the list loaded) is looked for when the screen appears.
+struct MacDocumentScreen: View {
+    let documentId: String
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        Group {
+            if let document = model.documentCatalog.document(id: documentId) {
+                MacFileScreen(path: document.path, title: document.title)
+            } else if model.documentCatalog.hasLoaded {
+                ContentUnavailableView("找不到这个文档", systemImage: "doc.questionmark")
+            } else {
+                ProgressView()
+            }
+        }
+        .task { await model.refreshDocuments() }
+    }
+}
+
+/// A screen that downloads a workspace file and shows it in the viewer its extension picks. A failed download shows its
+/// reason and a retry.
+struct MacFileScreen: View {
+    let path: String
+    var title: String?
+    @Environment(AppModel.self) private var model
+    @State private var download = FileDownload()
+
+    var body: some View {
+        content
+            .task(id: FileDownload.Key(path: path, version: nil)) {
+                await download.ensureLoaded(path: path, using: model.client)
+            }
+            .navigationTitle(title ?? DocumentPresentation.name(of: path))
+            .toolbar {
+                if let url = download.loadedURL {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            NSWorkspace.shared.open(url)
+                        } label: {
+                            Label("用默认应用打开", systemImage: "arrow.up.forward.app")
+                        }
+                        .accessibilityIdentifier("viewer.open")
+                    }
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch download.state {
+        case .loading:
+            ProgressView()
+        case let .failed(reason):
+            ContentUnavailableView {
+                Label("无法打开文件", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text(reason)
+                    .accessibilityIdentifier("viewer.failure")
+            } actions: {
+                Button("重试") {
+                    Task { await download.load(path: path, using: model.client) }
+                }
+                .accessibilityIdentifier("viewer.retry")
+            }
+        case let .loaded(url):
+            MacFileContent(url: url, kind: FileViewerKind(path: path))
+                // A reloaded file is a new screen: nothing of the one before it stays.
+                .id(url)
+        }
+    }
+}
+
+/// The viewer for a downloaded file: Markdown, PDF and images in place; every other kind (text, HTML and SVG reports, and
+/// the rest) is opened in the default app, so a report never runs inside Alfred.
+private struct MacFileContent: View {
+    let url: URL
+    let kind: FileViewerKind
+
+    var body: some View {
+        switch kind {
+        case .markdown:
+            MacMarkdownFile(url: url)
+        case .pdf:
+            MacPDFView(url: url)
+                .accessibilityIdentifier("viewer.pdf")
+        case .image:
+            MacImageFile(url: url)
+        case .text, .report, .quickLook:
+            MacExternalFile(url: url)
+        }
+    }
+}
+
+/// How much of a Markdown file the viewer reads: the start of a larger one.
+private let markdownLimit = 1024 * 1024
+
+private struct MacMarkdownFile: View {
+    let url: URL
+    @State private var blocks: [MarkdownBlock]?
+    @State private var failure: String?
+
+    var body: some View {
+        Group {
+            if let blocks {
+                ScrollView {
+                    MessageMarkdown(blocks: blocks, palette: .alfred)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: 760, alignment: .leading)
+                        .padding(24)
+                        .frame(maxWidth: .infinity)
+                }
+                .accessibilityIdentifier("viewer.markdown")
+            } else if let failure {
+                ContentUnavailableView("无法读取文件", systemImage: "exclamationmark.triangle", description: Text(failure))
+            } else {
+                ProgressView()
+            }
+        }
+        .task(id: url) {
+            do {
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
+                let data = try handle.read(upToCount: markdownLimit) ?? Data()
+                blocks = MarkdownDocument.blocks(from: String(decoding: data, as: UTF8.self))
+            } catch {
+                failure = error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct MacPDFView: NSViewRepresentable {
+    let url: URL
+
+    func makeNSView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.autoScales = true
+        view.displayMode = .singlePageContinuous
+        view.document = PDFDocument(url: url)
+        return view
+    }
+
+    func updateNSView(_ view: PDFView, context: Context) {}
+}
+
+private struct MacImageFile: View {
+    let url: URL
+
+    var body: some View {
+        if let image = NSImage(contentsOf: url) {
+            ScrollView([.horizontal, .vertical]) {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .accessibilityIdentifier("viewer.image")
+        } else {
+            ContentUnavailableView("无法读取图片", systemImage: "photo")
+        }
+    }
+}
+
+/// A file the app does not show itself: a button to open it in the default app.
+private struct MacExternalFile: View {
+    let url: URL
+
+    var body: some View {
+        ContentUnavailableView {
+            Label(url.lastPathComponent, systemImage: FileViewerKind(path: url.lastPathComponent).symbol)
+        } description: {
+            Text("这种文件在应用里不预览")
+        } actions: {
+            Button("用默认应用打开") { NSWorkspace.shared.open(url) }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("viewer.openExternal")
+        }
+    }
+}

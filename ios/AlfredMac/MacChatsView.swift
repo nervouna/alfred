@@ -8,24 +8,46 @@ struct MacChatsView: View {
     @Bindable var selection: ChatSelectionState
 
     private var chatIds: [String] { ChatSelection.chatIds(botIds: model.bots.map(\.id)) }
-    private var current: String { ChatSelection.resolved(selection.chatId, in: chatIds) }
+    private var current: SidebarItem { selection.item.resolved(chatIds: chatIds) }
 
     var body: some View {
         NavigationSplitView {
-            List(selection: Binding(get: { current }, set: { selection.chatId = $0 ?? Bot.alfredId })) {
-                ForEach(chatIds, id: \.self) { chatId in
-                    MacChatRow(model: model, chatId: chatId)
-                        .tag(chatId)
-                        .accessibilityIdentifier("chats.row." + chatId)
+            List(selection: Binding(get: { current }, set: { selection.item = $0 ?? .alfred })) {
+                Section {
+                    ForEach(chatIds, id: \.self) { chatId in
+                        MacChatRow(model: model, chatId: chatId)
+                            .tag(SidebarItem.chat(chatId))
+                            .accessibilityIdentifier("chats.row." + chatId)
+                    }
+                }
+                Section {
+                    Label("任务", systemImage: "checklist")
+                        .tag(SidebarItem.tasks)
+                        .accessibilityIdentifier("sidebar.tasks")
+                    Label("文档", systemImage: "doc.text")
+                        .tag(SidebarItem.documents)
+                        .accessibilityIdentifier("sidebar.documents")
                 }
             }
             .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 360)
         } detail: {
-            MacChatView(model: model, botId: Bot.isAlfred(current) ? nil : current)
-                // A new chat is a new view: its scroll position and focus start over.
+            detail
+                // A new item is a new view: its scroll position and focus start over.
                 .id(current)
         }
         .frame(minWidth: 720, minHeight: 480)
+    }
+
+    @ViewBuilder
+    private var detail: some View {
+        switch current {
+        case let .chat(chatId):
+            MacChatView(model: model, botId: Bot.isAlfred(chatId) ? nil : chatId)
+        case .tasks:
+            MacTasksView()
+        case .documents:
+            MacDocumentsView()
+        }
     }
 }
 
