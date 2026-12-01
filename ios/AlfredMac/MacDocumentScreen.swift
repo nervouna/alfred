@@ -163,11 +163,17 @@ private struct MacPDFView: NSViewRepresentable {
 
     func updateNSView(_ view: PDFView, context: Context) {}
 
-    /// Removes every annotation action but a jump within the document or a web link.
+    /// Removes every annotation action but a jump within the document or a web link: form widgets go entirely, and no
+    /// annotation keeps its additional actions (those fire on focus, hover and other events, not only a click).
     private static func disarm(_ document: PDFDocument) {
         for index in 0..<document.pageCount {
             guard let page = document.page(at: index) else { continue }
             for annotation in page.annotations {
+                if annotation.type == PDFAnnotationSubtype.widget.rawValue.replacingOccurrences(of: "/", with: "") {
+                    page.removeAnnotation(annotation)
+                    continue
+                }
+                annotation.removeValue(forAnnotationKey: .additionalActions)
                 if let action = annotation.action, !(action is PDFActionGoTo), !((action as? PDFActionURL)?.url.map(WebLink.opens) ?? false) {
                     annotation.action = nil
                 }
