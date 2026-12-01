@@ -94,12 +94,33 @@ test("a bot's chat writes only its home, memory/ and .trash/; elsewhere the reas
       ["mcp__alfred__move_file", { from: "notes/a.md", to: ".trash/a.md" }],
       ["mcp__alfred__render_pdf", { source: "bots/tax/reports/r.md", output: "reports/r.pdf" }],
       ["mcp__alfred__render_pdf", { source: "reports/r.md" }],
-      ["mcp__alfred__generate_image", { prompt: "x" }],
-      ["mcp__alfred__save_media", { url: "https://example.com/x.png" }],
       ["mcp__alfred__save_media", { url: "https://example.com/x.png", output: "images/x.png" }],
     ],
     /outside where this run may write: only bots\/tax\/, memory\/, \.trash\/ may be changed/,
   );
+});
+
+test("a bot's no-output media calls default under its home, so the guard checks that folder", () => {
+  const scope = writeScope({ botId: "tax" });
+  allowed(scope, [
+    ["mcp__alfred__generate_image", { prompt: "x" }],
+    ["mcp__alfred__save_media", { url: "https://example.com/x.png" }],
+  ]);
+  // The old default spelled out by hand, and another bot's home, stay refused.
+  denied(
+    scope,
+    [
+      ["mcp__alfred__generate_image", { prompt: "x", output: "images/x.jpg" }],
+      ["mcp__alfred__generate_image", { prompt: "x", output: "bots/other/images/x.jpg" }],
+      ["mcp__alfred__save_media", { url: "https://example.com/x.png", output: "video/x.mp4" }],
+    ],
+    /outside where this run may write/,
+  );
+  allowed(writeScope({ botId: "tax", unattended: true }), [["mcp__alfred__generate_image", { prompt: "x" }]]);
+  allowed(writeScope({}), [
+    ["mcp__alfred__generate_image", { prompt: "x" }],
+    ["mcp__alfred__save_media", { url: "https://example.com/x.png" }],
+  ]);
 });
 
 test("a bot's chat never writes skills/ or an ALFRED.md outside its own home, and its own bots/<id>/ALFRED.md is writable", () => {

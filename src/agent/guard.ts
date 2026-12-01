@@ -6,6 +6,7 @@ import path from "node:path";
 import type { HookCallbackMatcher } from "@anthropic-ai/claude-agent-sdk";
 
 import { log } from "../log.ts";
+import { type OutputKind, defaultOutputDir } from "./outputs.ts";
 
 function lexists(p: string): boolean {
   try {
@@ -104,18 +105,20 @@ export interface WriteScope {
   readOnly?: ReadOnlyPaths;
   /** Prefixes the `readOnly` folders and names do not apply under: a bot's own home, whose ALFRED.md it may change. */
   except?: readonly string[];
+  /** The folder a run's default outputs go under (a bot's home), as image.ts and media.ts write them; the workspace root when unset. */
+  outputBase?: string;
 }
 
 export type GuardOptions = WriteScope;
 
-/** Where generate_image and save_media write when the call names no output: the folders their defaults live in (see image.ts and media.ts). */
-const DEFAULT_OUTPUTS: Record<string, string[]> = {
-  mcp__alfred__generate_image: ["images"],
-  mcp__alfred__save_media: ["images", "video", "audio"],
+/** The kinds of file generate_image and save_media write when the call names no output (see outputs.ts). */
+const DEFAULT_OUTPUTS: Record<string, OutputKind[]> = {
+  mcp__alfred__generate_image: ["image"],
+  mcp__alfred__save_media: ["image", "video", "audio"],
 };
 
 /** The paths a tool call writes to, as it spells them. */
-function writtenPaths(toolName: string, input: Record<string, unknown>): string[] {
+function writtenPaths(toolName: string, input: Record<string, unknown>, outputBase?: string): string[] {
   const named = (WRITE_PATHS[toolName] ?? []).flatMap((key) => {
     const p = input[key];
     return typeof p === "string" && p ? [p] : [];
@@ -125,7 +128,7 @@ function writtenPaths(toolName: string, input: Record<string, unknown>): string[
   if (toolName === "mcp__alfred__render_pdf" && !named.length && typeof source === "string" && source) {
     return [`${source.slice(0, source.length - path.extname(source).length)}.pdf`];
   }
-  return named.length ? named : (DEFAULT_OUTPUTS[toolName] ?? []);
+  return named.length ? named : (DEFAULT_OUTPUTS[toolName] ?? []).map((kind) => defaultOutputDir(kind, outputBase));
 }
 
 function segmentsUnder(rel: string[], prefix: string): boolean {
@@ -151,7 +154,7 @@ export function scopeAllowsWrite(rel: string, scope: WriteScope): boolean {
 /** What a write scope refuses in a tool call: the path as the call spelled it and the reason; undefined when the call writes only where the scope lets it. */
 export function scopeViolation(root: string, toolName: string, input: Record<string, unknown>, scope: WriteScope): { path: string; reason: string } | undefined {
   const rootReal = fs.realpathSync(root);
-  for (const p of writtenPaths(toolName, input)) {
+  for (const p of writtenPaths(toolName, input, scope.outputBase)) {
     const real = resolveInside(root, p);
     if (!real) continue; // The workspace check refuses paths outside the workspace.
     const relPath = path.relative(rootReal, real);
