@@ -61,15 +61,3 @@ struct BotTagView: View {
             .overlay(Capsule().stroke(BotMonogram.color(of: id).opacity(0.6), lineWidth: 0.5))
     }
 }
-
-/// A place the 对话 tab's stack can push: a chat, by its id (`Bot.alfredId` for Alfred's).
-struct ChatRoute: Hashable {
-    let chatId: String
-
-    static let alfred = ChatRoute(chatId: Bot.alfredId)
-
-    /// The `botId` a chat view takes: nil for Alfred's.
-    var botId: String? {
-        Bot.isAlfred(chatId) ? nil : chatId
-    }
-}

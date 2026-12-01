@@ -1,3 +1,4 @@
+import AlfredAppCore
 import Foundation
 
 /// Which blocks of a Markdown version changed against the version before it. A block is compared by the text

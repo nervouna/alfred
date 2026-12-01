@@ -28,6 +28,8 @@ targets:
       - path: Shared
     dependencies:
       - package: AlfredKit
+      - package: AlfredKit
+        product: AlfredAppCore
       - target: AlfredShare
     info:
       path: Alfred/Info.plist
@@ -67,9 +69,13 @@ targets:
     platform: iOS
     sources:
       - path: AlfredTests
+      # The helpers the package's tests share with these tests.
+      - path: AlfredKit/Tests/AlfredAppCoreTests/Support
     dependencies:
       - target: Alfred
       - package: AlfredKit
+      - package: AlfredKit
+        product: AlfredAppCore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(ALFRED_BUNDLE_ID).tests
@@ -96,6 +102,8 @@ targets:
       - path: Shared
     dependencies:
       - package: AlfredKit
+      - package: AlfredKit
+        product: AlfredAppCore
     info:
       path: AlfredShare/Info.plist
       properties:

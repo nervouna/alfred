@@ -4,6 +4,7 @@ import UIKit
 import XCTest
 
 @testable import Alfred
+@testable import AlfredAppCore
 
 /// The chat's header: a bar as tall as the system's inline navigation bar, with Alfred's avatar outside it, 24 pt of the
 /// avatar below the bar's bottom edge.

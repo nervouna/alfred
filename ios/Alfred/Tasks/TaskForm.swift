@@ -1,3 +1,4 @@
+import AlfredAppCore
 import AlfredKit
 import Foundation
 
@@ -239,14 +240,4 @@ struct TaskForm: Equatable {
     private static func trimmed(_ text: String) -> String {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
-}
-
-/// What `idea.accept` takes: the task as the owner confirmed it in the form. A `nil` schedule makes a one-time task that
-/// runs at once.
-struct IdeaAcceptance: Equatable {
-    let title: String
-    let brief: String
-    let schedule: Schedule?
-    let model: TaskModel
-    let budgetUsd: Double
 }

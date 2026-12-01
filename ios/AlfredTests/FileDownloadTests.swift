@@ -2,6 +2,7 @@ import AlfredKit
 import XCTest
 
 @testable import Alfred
+@testable import AlfredAppCore
 
 @MainActor
 final class FileDownloadTests: XCTestCase {

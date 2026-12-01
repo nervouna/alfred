@@ -50,8 +50,9 @@ public actor EventStream {
         self.sleep = sleep
     }
 
-    /// The updates, starting with the first connection.
-    public func updates() -> AsyncStream<EventStreamUpdate> {
+    /// The updates, starting with the first connection. It reads no state of the actor, so the caller takes the stream
+    /// without an await.
+    public nonisolated func updates() -> AsyncStream<EventStreamUpdate> {
         AsyncStream { continuation in
             let task = Task { await self.run(continuation) }
             continuation.onTermination = { _ in task.cancel() }

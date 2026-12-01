@@ -1,3 +1,4 @@
+import AlfredAppCore
 import UIKit
 @preconcurrency import UserNotifications
 

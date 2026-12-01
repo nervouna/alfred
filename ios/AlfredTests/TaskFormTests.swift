@@ -2,6 +2,7 @@ import AlfredKit
 import XCTest
 
 @testable import Alfred
+@testable import AlfredAppCore
 
 final class TaskFormTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_792_000_000)

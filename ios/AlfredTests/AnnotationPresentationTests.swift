@@ -2,6 +2,7 @@ import AlfredKit
 import XCTest
 
 @testable import Alfred
+@testable import AlfredAppCore
 
 /// How annotations read: the sections of the 批注 list, the highlights, the count, the banner while Alfred revises, and the
 /// undo offer.

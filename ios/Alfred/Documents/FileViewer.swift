@@ -1,3 +1,4 @@
+import AlfredAppCore
 import AlfredKit
 import SwiftUI
 import WebKit

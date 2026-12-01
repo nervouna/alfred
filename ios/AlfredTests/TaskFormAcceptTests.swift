@@ -2,6 +2,7 @@ import AlfredKit
 import XCTest
 
 @testable import Alfred
+@testable import AlfredAppCore
 
 /// The task form in its accept mode: filled in from an idea, with 立即 for a one-off idea.
 final class TaskFormAcceptTests: XCTestCase {

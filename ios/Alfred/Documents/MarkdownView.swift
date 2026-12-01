@@ -1,3 +1,4 @@
+import AlfredAppCore
 import SwiftUI
 
 /// A Markdown document laid out block by block: headings, paragraphs, lists, quotes, code and tables. Images show

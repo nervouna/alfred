@@ -1,3 +1,4 @@
+import AlfredAppCore
 import SwiftUI
 
 /// The first screen: pair by scanning the QR code, or by pasting the pairing. The paste button needs no paste
