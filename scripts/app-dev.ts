@@ -29,8 +29,9 @@
 //                     collapses. A log that already has a message is left alone.
 //   --seed-bot        before Alfred starts, create the bot helper (助手, haiku, run budget $0.5, no extra tools, told to answer
 //                     briefly) through the bot store, for the app's bots. A bot with that id is left alone.
-//   --seed-watcher    create one of Alfred's watchers (a `changes` watcher on /price of an example URL, every 5 minutes) through
-//                     the watcher store, when there is none.
+//   --seed-watcher    create one of Alfred's watchers (示例价格, a `changes` watcher on /price of an example URL, every 5 minutes)
+//                     through the watcher store, when Alfred has none, and, when the bot helper exists (--seed-bot), one of
+//                     the helper's (助手的价格, the same rule), when it has none.
 //   --watcher-fixture <file>  the watcher poller gets this file's JSON for every URL, read afresh at each check, so a stack can
 //                     make a watcher hit without the network: edit the file's /price and the next check is a hit. Without it
 //                     the poller fetches as `run` does.
@@ -448,20 +449,28 @@ function seedBot(): void {
   log.info("app-dev: seeded the bot helper");
 }
 
-/** Creates one of Alfred's watchers through the watcher store, unless the store has a watcher. */
-function seedWatcher(store: WatcherStore): void {
-  if (store.list().length > 0) {
-    log.info("app-dev: there is a watcher, so none is seeded");
-    return;
+/** Creates one watcher for Alfred and one for the bot helper (when it exists) through the watcher store, each unless its owner has one. */
+function seedWatcher(store: WatcherStore, bots: BotStore): void {
+  const seeds = [
+    { botId: undefined, title: "示例价格" },
+    ...(bots.get("helper") ? [{ botId: "helper", title: "助手的价格" }] : []),
+  ];
+  for (const { botId, title } of seeds) {
+    const owner = botId ?? "alfred";
+    if (store.list().some((watcher) => (watcher.botId ?? "alfred") === owner)) {
+      log.info(`app-dev: ${owner} has a watcher, so none is seeded for it`);
+      continue;
+    }
+    store.create({
+      ...(botId ? { botId } : {}),
+      title,
+      url: "https://prices.example.com/price.json",
+      pointer: "/price",
+      condition: { kind: "changes" },
+      intervalMinutes: 5,
+    });
+    log.info(`app-dev: seeded a watcher on /price for ${owner}`);
   }
-  store.create({
-    title: "示例价格",
-    url: "https://prices.example.com/price.json",
-    pointer: "/price",
-    condition: { kind: "changes" },
-    intervalMinutes: 5,
-  });
-  log.info("app-dev: seeded a watcher on /price");
 }
 
 /**
@@ -611,11 +620,12 @@ async function main(options: Options): Promise<void> {
     // stack does not spend on ideas on its own, whatever ALFRED_IDEAS_AT the shell has. The app can still turn it on.
     const settings = new SettingsStore({ env: () => ({ ...envSettings(), ideasAt: options.ideasAt ?? null }) });
     const bots = new BotStore();
-    const handler = createLocalHandler({ tasks, documents, ideas, settings, bots });
-    cleanups.push(() => handler.shutdown());
-    // The one watcher store, as in `run`. The fixture option only exists here: src/ has no way around the address check.
+    // The one watcher store, as in `run`: the handler (the agent's proposal tool), the commands and the poller share it. The
+    // fixture option only exists here: src/ has no way around the address check, so the proposal tool fetches for real.
     const watchers = new WatcherStore();
-    if (options.seedWatcher) seedWatcher(watchers);
+    if (options.seedWatcher) seedWatcher(watchers, bots);
+    const handler = createLocalHandler({ tasks, documents, ideas, settings, bots, watchers });
+    cleanups.push(() => handler.shutdown());
     const fixture = options.watcherFixture;
     cleanups.push(
       startWatchers({

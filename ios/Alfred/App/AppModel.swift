@@ -116,6 +116,11 @@ final class AppModel {
     private(set) var taskCatalog = TaskCatalog()
     /// Why the last read of the task list failed, until a read works.
     private(set) var taskFailure: String?
+    /// The watchers of Alfred and the bots: the list read from the server, kept current by `watcher.updated` and
+    /// `watcher.removed` events.
+    private(set) var watcherCatalog = WatcherCatalog()
+    /// Why the last read of the watcher list failed, until a read works.
+    private(set) var watcherFailure: String?
     /// The owner's documents: the list read from the server, kept current by `document.updated` events.
     private(set) var documentCatalog = DocumentCatalog()
     /// Why the last read of the document list failed, until a read works.
@@ -331,6 +336,8 @@ final class AppModel {
         changeChats { $0 = Chats() }
         taskCatalog = TaskCatalog()
         taskFailure = nil
+        watcherCatalog = WatcherCatalog()
+        watcherFailure = nil
         documentCatalog = DocumentCatalog()
         documentFailure = nil
         ideaCatalog = IdeaCatalog()
@@ -439,6 +446,7 @@ final class AppModel {
             isConnected = true
             // The stream is up, or up again: whatever changed while it was down is in the list.
             Task { await refreshTasks() }
+            Task { await refreshWatchers() }
             Task { await refreshIdeas() }
         case let .received(event):
             apply(event)
@@ -465,6 +473,7 @@ final class AppModel {
     private func apply(_ event: StreamEvent) {
         changeChats { $0.apply(event) }
         taskCatalog.apply(event)
+        watcherCatalog.apply(event)
         documentCatalog.apply(event)
         ideaCatalog.apply(event)
         settingsCatalog.apply(event)
@@ -666,6 +675,42 @@ final class AppModel {
     /// Queues a run of the task now. Its next scheduled time stays as it was, and the run arrives as a `run.updated` event.
     func runTask(id: String) async throws {
         try await perform({ try await $0.runTask(id: id) }, then: { _ in })
+    }
+
+    // MARK: Watchers
+
+    /// Reads the watcher list (`GET /api/watchers`) and merges it with what events have told. The 任务 tab asks for it on
+    /// pull to refresh, and the stream asks each time it connects. A failure is kept in `watcherFailure`.
+    func refreshWatchers() async {
+        guard let client, let credentials else { return }
+        do {
+            let list = try await client.watchers()
+            // The pairing may have changed while the request was out.
+            guard self.credentials == credentials else { return }
+            watcherCatalog.load(list)
+            watcherFailure = nil
+        } catch where LoadFailure.isCancellation(error) {
+            return
+        } catch {
+            guard self.credentials == credentials else { return }
+            watcherFailure = LoadFailure.message(for: error)
+        }
+    }
+
+    /// Pauses a watcher. The command returns no body: the new status arrives as a `watcher.updated` event. A refusal is
+    /// thrown, for the screen to show.
+    func pauseWatcher(id: String) async throws {
+        try await perform({ try await $0.updateWatcher(id: id, status: .paused) }, then: { _ in })
+    }
+
+    /// Resumes a watcher, which also resets the failures that paused it. The status arrives as a `watcher.updated` event.
+    func resumeWatcher(id: String) async throws {
+        try await perform({ try await $0.updateWatcher(id: id, status: .active) }, then: { _ in })
+    }
+
+    /// Deletes a watcher, and drops it from the catalog at once, ahead of its `watcher.removed` event.
+    func deleteWatcher(id: String) async throws {
+        try await perform({ try await $0.deleteWatcher(id: id) }, then: { _ in watcherCatalog.remove(id: id) })
     }
 
     /// The title to show above a message a task's run delivered, when the app knows the task.

@@ -45,6 +45,15 @@ struct BotPage: View {
                 LabeledContent("工具", value: bot.tools.isEmpty ? "无" : bot.tools.joined(separator: "、"))
                     .accessibilityIdentifier("bot.page.tools")
             }
+            let watchers = model.watcherCatalog.watchers(ofBot: botId)
+            if !watchers.isEmpty {
+                Section {
+                    WatcherRows(watchers: watchers)
+                } header: {
+                    Text("监视器")
+                        .accessibilityIdentifier("bot.page.watchers")
+                }
+            }
             Section("指令") {
                 MarkdownBlocksView(blocks: MarkdownDocument.blocks(from: bot.instructions))
                     .accessibilityElement(children: .contain)

@@ -14,10 +14,11 @@ import type { Documents } from "../src/documents/register.ts";
 import type { IdeaStore } from "../src/ideas/store.ts";
 import type { SettingsStore } from "../src/settings/store.ts";
 import type { TaskStore } from "../src/tasks/store.ts";
+import type { WatcherStore } from "../src/watchers/store.ts";
 
-/** The agent handler for the owner, with the app as its only channel. With a task store it runs the tasks when they fall due, polling every `taskPollMs` (30 s by default). `runQuery` replaces the SDK's query (the compact scenario watches its messages). `documents` is what startDocuments (src/documents/startup.ts) opens: with it, files delivered become documents and runs commit their files, as in `run`. With `ideas` (the one idea store) the handler generates ideas. With `settings` (the one settings store) it follows the owner's settings. With `bots` (the one bot store) a message sent to a bot starts a run of that bot. */
+/** The agent handler for the owner, with the app as its only channel. With a task store it runs the tasks when they fall due, polling every `taskPollMs` (30 s by default). `runQuery` replaces the SDK's query (the compact scenario watches its messages). `documents` is what startDocuments (src/documents/startup.ts) opens: with it, files delivered become documents and runs commit their files, as in `run`. With `ideas` (the one idea store) the handler generates ideas. With `settings` (the one settings store) it follows the owner's settings. With `bots` (the one bot store) a message sent to a bot starts a run of that bot. With `watchers` (the one watcher store) an attended chat run can propose a watcher. */
 export function createLocalHandler(
-  options: { tasks?: TaskStore; taskPollMs?: number; runQuery?: typeof query; documents?: Documents; ideas?: IdeaStore; settings?: SettingsStore; bots?: BotStore } = {},
+  options: { tasks?: TaskStore; taskPollMs?: number; runQuery?: typeof query; documents?: Documents; ideas?: IdeaStore; settings?: SettingsStore; bots?: BotStore; watchers?: WatcherStore } = {},
 ): AgentHandler {
   return createAgentHandler({ out: appOutbound(), ...options });
 }
