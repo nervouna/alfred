@@ -142,18 +142,49 @@ private struct MacMarkdownFile: View {
     }
 }
 
+/// A PDF, with its links made inert except web addresses and jumps within the document: a PDF the agent wrote could
+/// otherwise name a `file:` URL or another file to open, which PDFKit hands to the system outside SwiftUI's `openURL`.
 private struct MacPDFView: NSViewRepresentable {
     let url: URL
+
+    func makeCoordinator() -> LinkGate { LinkGate() }
 
     func makeNSView(context: Context) -> PDFView {
         let view = PDFView()
         view.autoScales = true
         view.displayMode = .singlePageContinuous
-        view.document = PDFDocument(url: url)
+        view.delegate = context.coordinator
+        if let document = PDFDocument(url: url) {
+            Self.disarm(document)
+            view.document = document
+        }
         return view
     }
 
     func updateNSView(_ view: PDFView, context: Context) {}
+
+    /// Removes every annotation action but a jump within the document or a web link.
+    private static func disarm(_ document: PDFDocument) {
+        for index in 0..<document.pageCount {
+            guard let page = document.page(at: index) else { continue }
+            for annotation in page.annotations {
+                if let action = annotation.action, !(action is PDFActionGoTo), !((action as? PDFActionURL)?.url.map(WebLink.opens) ?? false) {
+                    annotation.action = nil
+                }
+                if let link = annotation.url, !WebLink.opens(link) {
+                    annotation.url = nil
+                }
+            }
+        }
+    }
+
+    /// Opens a clicked link only when it is a web address.
+    final class LinkGate: NSObject, PDFViewDelegate {
+        func pdfViewWillClick(onLink sender: PDFView, with url: URL) {
+            guard WebLink.opens(url) else { return }
+            NSWorkspace.shared.open(url)
+        }
+    }
 }
 
 private struct MacImageFile: View {
