@@ -253,7 +253,7 @@ node scripts/app-dev.ts --port 8787 # a local Alfred for the app in the simulato
 
 ## Docs
 
-[api](docs/api.md) (the app channel, command API, event stream, steering and stopping), [workbench](docs/workbench.md) (pages, device pairing, push, host setup), [agent](docs/agent.md) (sessions, memory, `ALFRED.md` rules, skills, sandbox, spend), [subagents](docs/subagents.md), [tasks](docs/tasks.md), [documents](docs/documents.md), [ideas](docs/ideas.md), [watchers](docs/watchers.md), [computers](docs/computers.md) (the channel a paired computer's runner holds open to Alfred).
+[api](docs/api.md) (the app channel, command API, event stream, steering and stopping), [workbench](docs/workbench.md) (pages, device pairing, push, host setup), [agent](docs/agent.md) (sessions, memory, `ALFRED.md` rules, skills, sandbox, spend), [subagents](docs/subagents.md), [tasks](docs/tasks.md), [documents](docs/documents.md), [ideas](docs/ideas.md), [watchers](docs/watchers.md), [computers](docs/computers.md) (the channel a paired computer's runner holds open to Alfred, and the tools that use it).
 
 ## License
 

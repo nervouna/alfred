@@ -47,7 +47,7 @@ test("every invalid fixture is refused by the parser of the direction its name s
 });
 
 test("an exec needs a profile of observe or operate, and keeps the one it has", () => {
-  for (const [name, profile] of [["exec.json", "observe"], ["exec-with-cwd.json", "operate"]]) {
+  for (const [name, profile] of [["exec.json", "observe"], ["exec-with-cwd.json", "operate"]] as const) {
     const parsed = parseDown(read("down", name));
     assert.ok(parsed.ok && parsed.value.type === "exec" && parsed.value.profile === profile, name);
   }

@@ -1680,3 +1680,36 @@ test("a chat run is offered the computer access tools; a scheduled task run, a w
   assert.deepEqual(registeredTools(options).filter((name) => name.startsWith("computer_access_")), []);
   assert.ok(!options.allowedTools?.some((name) => name.includes("computer_access_")));
 });
+
+test("an operate grant sends operate from the chat and observe from a scheduled run, a watcher-woken run and a webhook run", async () => {
+  const s = stack();
+  const profiles: string[] = [];
+  const hub = {
+    connected: () => [{ id: "c1", name: "书房的 Mac" }],
+    run: async (_computerId: string, spec: { profile: string }) => {
+      profiles.push(spec.profile);
+      return { code: 0, signal: null, durationMs: 1, stoppedBy: null, truncated: false, stdout: Buffer.from("ok"), stderr: Buffer.alloc(0) };
+    },
+  };
+  const access = new ComputerAccess({ events: s.events });
+  access.record({ botId: "alfred", computerId: "c1", computerName: "书房的 Mac", profile: "operate" });
+  const task = oneTime(s, "晨报");
+  clock = minutesAfterStart(2);
+  const t = start(s, {
+    computerAccess: { access, hub } as unknown as ComputerGrants,
+    turn: async (_prompt, _signal, options) => {
+      await callTool(options, "computer_exec", { computer: "c1", argv: ["id"] });
+      return "done";
+    },
+  });
+  await until("the scheduled run", () => profiles.length === 1);
+  await until("the task run to end", () => t.finished(task.id));
+  assert.equal(t.handler.runTask(task.id, "payload", "watcher"), true);
+  await until("the watcher-woken run", () => profiles.length === 2);
+  assert.equal(t.handler.runTask(task.id, "payload", "webhook"), true);
+  await until("the webhook run", () => profiles.length === 3);
+  await t.send("你好");
+  await until("the chat run", () => profiles.length === 4);
+  assert.deepEqual(profiles, ["observe", "observe", "observe", "operate"]);
+  assert.ok(t.agent.taskQueries[0]?.options.allowedTools?.includes("mcp__alfred__computer_exec"));
+});

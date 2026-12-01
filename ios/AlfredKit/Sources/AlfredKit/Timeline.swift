@@ -154,7 +154,7 @@ public struct Timeline: Hashable, Sendable {
         case .documentUpdated, .documentRemoved, .annotationUpdated:
             // Documents and their annotations are not part of the chat's timeline.
             break
-        case .watcherUpdated, .watcherRemoved, .computerAccess:
+        case .watcherUpdated, .watcherRemoved, .computerAccess, .computerExec:
             // Watchers and computer grants are not part of the chat's timeline.
             break
         case .unknown:

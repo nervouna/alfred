@@ -1,0 +1,25 @@
+{
+  "id": 54,
+  "at": "2026-12-02T10:05:00.000Z",
+  "type": "computer.exec",
+  "data": {
+    "botId": "x",
+    "computerId": "dev-laptop-1",
+    "computerName": "书房的 Mac",
+    "runId": "k4m9xq",
+    "argv": [
+      "npm",
+      "test"
+    ],
+    "cwd": "/home/me/project",
+    "cut": false,
+    "profile": "operate",
+    "exitCode": null,
+    "signal": "SIGTERM",
+    "error": null,
+    "stoppedBy": "timeout",
+    "durationMs": 120004,
+    "stdoutBytes": 1048576,
+    "stderrBytes": 3021
+  }
+}

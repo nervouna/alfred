@@ -74,7 +74,7 @@ export function computerAccessToolDefinitions(
 
   const accessPropose = tool(
     "computer_access_propose",
-    "Propose that a bot (or Alfred itself, botId \"alfred\") may use one of the owner's computers with a profile: observe (look only), operate (also change things), or none (withdraw the access). The computer must be connected now. The owner is asked in the app to confirm and only their tap on 确认 records the grant; the card names the bot and the computer from Alfred's own records. Call this only when the owner asked to give or take away a computer's access. A grant alone does nothing yet and sends nothing to the computer.",
+    "Propose that a bot (or Alfred itself, botId \"alfred\") may use one of the owner's computers with a profile: observe (look only), operate (also change things), or none (withdraw the access). The computer must be connected now. The owner is asked in the app to confirm and only their tap on 确认 records the grant; the card names the bot and the computer from Alfred's own records. Call this only when the owner asked to give or take away a computer's access. The grant itself sends nothing to the computer: it gives that bot computer_list and computer_exec under the profile.",
     {
       botId: z.string().describe('The id of the bot, or "alfred" for Alfred itself'),
       computerId: z.string().describe("The id of a computer that is connected now"),
@@ -113,7 +113,7 @@ export function computerAccessToolDefinitions(
       return ok(
         profile === "none"
           ? `Withdrawn: ${JSON.stringify(name)} no longer has access to ${JSON.stringify(computer.name)}. The owner confirmed it.`
-          : `Granted: ${JSON.stringify(name)} has ${profile} access to ${JSON.stringify(computer.name)}. The owner confirmed it. Nothing was sent to the computer, and no tool uses the grant yet.`,
+          : `Granted: ${JSON.stringify(name)} has ${profile} access to ${JSON.stringify(computer.name)}. The owner confirmed it. Nothing was sent to the computer; the bot now has computer_list and computer_exec under that profile (an unattended run is always observe).`,
       );
     },
   );

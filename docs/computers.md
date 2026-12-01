@@ -1,6 +1,6 @@
 # Computers
 
-A computer is a machine of the owner's that runs a small program, the runner, which holds a request stream open to Alfred, takes jobs from it and reports what they print and how they ended. This note is the channel's protocol: how a computer is paired, the two routes, the messages in each direction, the limits, and what happens on a drop and on Alfred's restart. Code: `src/computers/` (`protocol.ts` the parser, `hub.ts` the job hub), the routes in `src/workbench/` (`server.ts`, `forward.ts`) and `src/api/server.ts`. Examples of every message: [`fixtures/runner/`](../fixtures/runner/README.md). Nothing here is part of the app's contract, and no agent tool reaches a computer yet.
+A computer is a machine of the owner's that runs a small program, the runner, which holds a request stream open to Alfred, takes jobs from it and reports what they print and how they ended. This note is the channel's protocol: how a computer is paired, the two routes, the messages in each direction, the limits, and what happens on a drop and on Alfred's restart. Code: `src/computers/` (`protocol.ts` the parser, `hub.ts` the job hub), the routes in `src/workbench/` (`server.ts`, `forward.ts`) and `src/api/server.ts`. Examples of every message: [`fixtures/runner/`](../fixtures/runner/README.md). The channel itself is not part of the app's contract; the only thing of it the app sees is the `computer.exec` event ([The tools](#the-tools)).
 
 ## Pairing and roles
 
@@ -8,7 +8,7 @@ A computer is a machine of the owner's that runs a small program, the runner, wh
 - **A computer device** may call `GET /api/runner/stream` and `POST /api/runner/results` on the workbench and nothing else: every other route and method answers 403 before anything is forwarded, and the refusal is logged. An app or trigger device gets 403 on both runner routes.
 - The workbench puts `Alfred-Device-Role: computer` and `Alfred-Device-Id: <the device's id>` on what it forwards. It builds those headers itself: a client's own never go on, and a request from an app or trigger device carries neither. Alfred's socket serves `/runner/stream` and `/runner/results` only to a request with the computer role and a device id, and refuses every other route (`/commands`, `/uploads`, `/events`, `/health`) to a request with that role. One computer is one device id: a second stream from it replaces the first.
 - On the stream the workbench also puts `Alfred-Device-Name`, the device's name from its own store, percent-encoded (a header holds ASCII only). A client's own never goes on, and Alfred ignores a name that is missing, malformed, blank, over 64 characters or holds a control character (the hub then shows the id). The hub keeps the name of each connected computer (`JobHub.connected()`).
-- **Revocation.** The next request of a revoked device is 401, as for any device. A stream that is open when its device is revoked is closed by the workbench within 2 s (it checks the device store while the stream is open), so a revoked computer gets no more jobs without having to reconnect.
+- **Revocation.** The next request of a revoked device is 401, as for any device. A stream that is open when its device is revoked is closed by the workbench within 2 s (`endWhenRevoked` in `src/workbench/server.ts` checks the device store, re-read when its file changes, while the stream is open), so a revoked computer gets no more jobs without having to reconnect. This holds when the revoke is made by `devices revoke` in another process; a test in `src/workbench/runner.test.ts` revokes through a second store and checks the hub holds no stream within one keep-alive interval.
 
 ## The two routes
 
@@ -21,7 +21,7 @@ The request stream: `200`, `Content-Type: application/x-ndjson`, one JSON object
 | `type` | Fields | Meaning |
 |---|---|---|
 | `hello` | `streamId`, `keepAliveMs` | First line, sent with the headers. The stream's id and the keep-alive interval: a runner that hears nothing for three intervals treats the stream as dead and reconnects. |
-| `exec` | `jobId`, `argv`, `cwd?`, `timeoutMs`, `outputCapBytes` | Run this job. `argv` is the program and its arguments, run without a shell. `timeoutMs` is the wall time (1 ms to 1 h); `outputCapBytes` (1 to 16 MiB) is the most stdout and stderr together the runner keeps and sends. |
+| `exec` | `jobId`, `profile`, `argv`, `cwd?`, `timeoutMs`, `outputCapBytes` | Run this job. `profile` is `observe` or `operate`, required: what the job may do, which the runner confines it to or refuses ([Profiles](#profiles-and-failing-closed)). `argv` is the program and its arguments, run without a shell. `timeoutMs` is the wall time (1 ms to 1 h); `outputCapBytes` (1 to 16 MiB) is the most stdout and stderr together the runner keeps and sends. |
 | `cancel` | `jobId` | Stop this job. A runner that has no such job ignores it. |
 | `ping` | none | Keep-alive, written every 15 s (`KEEP_ALIVE_MS`) so a proxy in front does not cut an idle stream. |
 
@@ -67,7 +67,23 @@ Which bot may use which computer is the owner's decision, kept as events, never 
 - **The event.** `computer.access` carries `{botId, computerId, computerName, profile}`, `profile` being `observe`, `operate` or `none` (withdraws). `botId` is a bot's id, or `alfred` for Alfred itself. The app decodes it and ignores it; an older app skips it as unknown.
 - **The store.** `ComputerAccess` (`src/computers/access.ts`) replays the log from event 0 and folds each event into the current grant per bot and computer; `none` removes it. `src/cli.ts` builds it with the job hub and hands both to the agent handler. Alfred cannot read the device list (it lives in the workbench's state), so it knows a computer only by its stream.
 - **The card.** `computer_access_propose {botId, computerId, profile}` is offered to Alfred's own attended main thread only: not to a bot's chat, a subagent (denied) or an unattended run. It refuses an unknown bot, and a computer that is not connected now (which also refuses a revoked device), before any card. The card (`电脑权限`) is built from the bot store's name, the hub's name for the computer and the profile; `operate` adds the fixed line `注意：operate 可以改动这台电脑`. Only a tap on 确认 writes the event; a computer that disconnects or is renamed while the card is open is refused. `computer_access_list` lists the grants with names.
-- **Inert.** Neither tool sends anything to a computer, and nothing reads a grant yet: the tools that use it come with `computer_exec`.
+- **What reads a grant.** The two access tools send nothing to a computer. The tools of [The tools](#the-tools) read the grants, at each call.
+
+## Profiles and failing closed
+
+A job is sent under a profile, `observe` (look, read-only, unprivileged) or `operate` (may change the machine). The runner's executor declares which profiles it enforces; the generic process-group executor enforces none. A runner therefore refuses every job with exit 126 and one line on stderr saying the profile is not enforced, and the command never starts, unless its config sets `unenforcedProfiles: true`, which is for local tests only ([runner README](../runner/README.md)). Until the enforcing executors of items 4 and 5 of B5 exist, nothing an agent calls runs on a real machine. There is no other bypass.
+
+## The tools
+
+A run whose bot has at least one grant (Alfred is the bot `alfred`) is offered `computer_list` and `computer_exec`, with no entry in the bot's `tools`: the owner's tap on the grant card was the consent. A bot with no grant is offered neither, and a direct call is refused. A subagent's call is denied. Code: `src/agent/computer-exec-tools.ts`.
+
+- **`computer_list`** gives each granted computer's name and id, the profile commands run under in this run, and whether it is connected now.
+- **`computer_exec {computer, argv, cwd?, timeoutSec?}`** runs one command through `JobHub.run` and waits. `computer` is a name or an id from the list. `timeoutSec` defaults to 120 and is at most 1800; the output cap sent is 1 MiB.
+- **The profile sent** is the grant's, lowered to `observe` in every unattended run: a scheduled task, a watcher's or a webhook's run (all runs of a task) and a revision run (`jobProfile`, called with `unattended` from `agentOptions`).
+- **Checked at each call.** The grant is read from the store when the call is made, never cached at the start of the run: a grant withdrawn mid-run fails the next call before it reaches the runner. A computer that is not connected fails at once (`offline`) and nothing is queued.
+- **Stopping.** The run's stop reaches `hub.run` as its abort signal and cancels the job. The hub keeps no deadline for a job, so the call itself aborts at the job's timeout plus `CANCEL_GRACE_MS`; the hub then waits its own grace for the exit and rejects the job (`no-exit`).
+- **The result** gives the exit code (or signal), `stoppedBy`, whether output was truncated, the duration, and stdout and stderr each cut to their last 32 KiB with a note of how much was cut.
+- **Recorded.** Every call that was sent, or failed on the hub (offline, lost, no exit, closed, stopped before sending), appends a `computer.exec` event: bot, computer, run, `argv` and `cwd` cut to 4096 bytes together with `cut` set when something was left out, the profile sent, the exit code or error kind, `stoppedBy`, the duration, and the byte counts of stdout and stderr, never the output. A call refused before the hub (no grant, unknown computer) is not recorded. The app decodes the event and ignores it; its shape is in [fixtures/api](../fixtures/api/README.md).
 
 ## Limits, together
 
@@ -79,6 +95,9 @@ Which bot may use which computer is the owner's decision, kept as events, never 
 | Cancel grace | 10 s | `CANCEL_GRACE_MS`, `protocol.ts` |
 | Job timeout, output cap | up to 1 h, up to 16 MiB | `MAX_TIMEOUT_MS`, `MAX_OUTPUT_CAP_BYTES`, `protocol.ts` |
 | Bytes unread on a stream before it is dropped | 1 MiB | `hub.ts` |
+| `computer_exec` timeout: default, at most | 120 s, 30 min | `computer-exec-tools.ts` |
+| `computer_exec` output cap, and what a result returns per stream | 1 MiB, last 32 KiB | `computer-exec-tools.ts` |
+| `argv` and `cwd` of a recorded call, together | 4096 bytes | `MAX_COMPUTER_EXEC_RECORDED_BYTES`, `schema.ts` |
 
 ## What is refused
 
