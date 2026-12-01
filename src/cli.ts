@@ -17,6 +17,7 @@ import { rulesCommands } from "./agent/rules.ts";
 import { describeEvent, request, streamEvents } from "./api/client.ts";
 import { apiSocketPath, startApi } from "./api/server.ts";
 import { appOutbound } from "./channels.ts";
+import { ComputerAccess } from "./computers/access.ts";
 import { JobHub } from "./computers/hub.ts";
 import { documentCommands } from "./documents/commands.ts";
 import { startDocuments } from "./documents/startup.ts";
@@ -111,9 +112,11 @@ async function cmdRun(args: string[]): Promise<void> {
   const bots = new BotStore();
   // The only watcher store: it is the only writer of watchers.json, and the watcher commands and the poller use it.
   const watchers = new WatcherStore();
-  const agent = createAgentHandler({ out: appOutbound(), tasks, documents, ideas, settings, bots, watchers });
-  // The only job hub: the computers' streams end here. No agent tool reaches it yet.
+  // The only job hub: the computers' streams end here. The computer access tools read which computers are connected.
   const computers = new JobHub();
+  // The only grant store: it folds the owner's computer.access events, and only the handler's tools write them.
+  const computerAccess = new ComputerAccess();
+  const agent = createAgentHandler({ out: appOutbound(), tasks, documents, ideas, settings, bots, watchers, computerAccess: { access: computerAccess, hub: computers } });
   let closeApi: () => Promise<void>;
   try {
     // Without documents the API answers every document command 503, and a saved ALFRED.md or an edited memory is not committed to the history.

@@ -1,0 +1,11 @@
+{
+  "id": 51,
+  "at": "2026-12-02T09:00:00.000Z",
+  "type": "computer.access",
+  "data": {
+    "botId": "x",
+    "computerId": "dev-laptop-1",
+    "computerName": "书房的 Mac",
+    "profile": "operate"
+  }
+}

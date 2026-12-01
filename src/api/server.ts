@@ -21,7 +21,7 @@ import { describeError, log } from "../log.ts";
 import type { JobHub } from "../computers/hub.ts";
 import { MAX_RESULTS_BYTES } from "../computers/protocol.ts";
 import { STATE_DIR, WORKSPACE_DIR } from "../store.ts";
-import { DEFAULT_BOT_ID, MAX_COMMAND_BYTES, MAX_UPLOAD_BYTES, parseCommand } from "./schema.ts";
+import { DEFAULT_BOT_ID, MAX_COMMAND_BYTES, MAX_COMPUTER_NAME_CHARS, MAX_UPLOAD_BYTES, parseCommand } from "./schema.ts";
 import type {
   DocumentResult,
   DocumentRevise,
@@ -95,6 +95,8 @@ const NOT_WEBHOOK = "This task cannot be started by a webhook.";
 const DEVICE_ROLE_HEADER = "alfred-device-role";
 /** Set by the workbench, with the role, on a request from a computer: the device's id. */
 const DEVICE_ID_HEADER = "alfred-device-id";
+/** Set by the workbench on a runner stream: the device's name from its own store, percent-encoded. */
+const DEVICE_NAME_HEADER = "alfred-device-name";
 const RUNNER_ROUTES = new Set(["/runner/stream", "/runner/results"]);
 const DEVICE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -254,6 +256,19 @@ function uploadKind(fileName: string): UploadResult["file"]["kind"] {
   if (IMAGE_EXTS.has(ext)) return "image";
   return VIDEO_EXTS.has(ext) ? "video" : "file";
 }
+
+/** The device name a stream's `Alfred-Device-Name` header carries (the workbench percent-encodes it): undefined when it is missing, malformed, blank, too long or holds a control character. */
+function deviceName(header: string | string[] | undefined): string | undefined {
+  if (typeof header !== "string") return undefined;
+  let name: string;
+  try {
+    name = decodeURIComponent(header).trim();
+  } catch {
+    return undefined;
+  }
+  return name !== "" && name.length <= MAX_COMPUTER_NAME_CHARS && !CONTROL_CHARS.test(name) ? name : undefined;
+}
+const CONTROL_CHARS = /\p{Cc}/u;
 
 /** Whether `rel` is a regular file inside the workspace's inbox, following symlinks: what a message may attach. */
 function inboxFile(rel: string): boolean {
@@ -613,9 +628,9 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
   }
 
   /** GET /runner/stream: the computer's request stream, held by the hub. */
-  function getRunnerStream(res: http.ServerResponse, computerId: string): void {
+  function getRunnerStream(req: http.IncomingMessage, res: http.ServerResponse, computerId: string): void {
     if (!computers) return sendJson(res, 503, { error: "computers are not available" });
-    computers.attach(computerId, res);
+    computers.attach(computerId, res, deviceName(req.headers[DEVICE_NAME_HEADER]));
   }
 
   /** POST /runner/results: a batch of the runner's events, applied by the hub. */
@@ -649,7 +664,7 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
     if (RUNNER_ROUTES.has(pathname)) {
       const id = req.headers[DEVICE_ID_HEADER];
       if (!computer || typeof id !== "string" || !DEVICE_ID.test(id)) return sendJson(res, 403, { error: "the runner routes are for a computer device" });
-      if (pathname === "/runner/stream") return method === "GET" ? getRunnerStream(res, id) : methodNotAllowed(res, "GET");
+      if (pathname === "/runner/stream") return method === "GET" ? getRunnerStream(req, res, id) : methodNotAllowed(res, "GET");
       return method === "POST" ? postRunnerResults(req, res, id) : methodNotAllowed(res, "POST");
     }
     if (computer) return sendJson(res, 403, { error: "a computer device may only use the runner routes" });

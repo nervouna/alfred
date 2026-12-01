@@ -77,7 +77,7 @@ export function cut(brief: string): string {
 }
 
 /** The confirmation: one single-select question with the two answers and the text that says what will happen. */
-export function confirmation(header: "新任务" | "改任务" | "新 bot" | "改 bot" | "新监视", lines: string[]): Question {
+export function confirmation(header: "新任务" | "改任务" | "新 bot" | "改 bot" | "新监视" | "电脑权限", lines: string[]): Question {
   return {
     header,
     question: lines.join("\n"),

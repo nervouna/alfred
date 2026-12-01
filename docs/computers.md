@@ -7,6 +7,7 @@ A computer is a machine of the owner's that runs a small program, the runner, wh
 - `node src/cli.ts pair --computer [--name <name>] [--json]` creates a device with the role `computer` and prints its pairing JSON (server, Access service token, device token) once, with no QR code; the name defaults to `computer`. `devices` lists it with the role `computer`, and `devices revoke <id>` locks it out like any device. A device is app, trigger or computer, never two ([workbench](workbench.md#pairing-and-devices)).
 - **A computer device** may call `GET /api/runner/stream` and `POST /api/runner/results` on the workbench and nothing else: every other route and method answers 403 before anything is forwarded, and the refusal is logged. An app or trigger device gets 403 on both runner routes.
 - The workbench puts `Alfred-Device-Role: computer` and `Alfred-Device-Id: <the device's id>` on what it forwards. It builds those headers itself: a client's own never go on, and a request from an app or trigger device carries neither. Alfred's socket serves `/runner/stream` and `/runner/results` only to a request with the computer role and a device id, and refuses every other route (`/commands`, `/uploads`, `/events`, `/health`) to a request with that role. One computer is one device id: a second stream from it replaces the first.
+- On the stream the workbench also puts `Alfred-Device-Name`, the device's name from its own store, percent-encoded (a header holds ASCII only). A client's own never goes on, and Alfred ignores a name that is missing, malformed, blank, over 64 characters or holds a control character (the hub then shows the id). The hub keeps the name of each connected computer (`JobHub.connected()`).
 - **Revocation.** The next request of a revoked device is 401, as for any device. A stream that is open when its device is revoked is closed by the workbench within 2 s (it checks the device store while the stream is open), so a revoked computer gets no more jobs without having to reconnect.
 
 ## The two routes
@@ -58,6 +59,15 @@ A new stream from the same computer replaces the old one, which Alfred ends. The
 - **A drop.** When a stream ends, its computer's jobs stay pending for 60 s (`RECONNECT_WINDOW_MS`). A new stream in that time keeps them: the runner reports them first and goes on. Past it they reject as lost (`lost`) and the hub forgets them; the runner's next `report` is answered with `cancel` for them. Output posted while the stream is down is still applied: the POST route does not need the stream. A job whose runner reconnects but never sends its exit (the runner restarted and lost the job) stays pending until the caller aborts it; the hub does not time jobs out on its own.
 - **Alfred's restart** drops every stream and every job. The runners reconnect, report what is still live, and are told to cancel all of it.
 - **Shutdown.** `close()` ends the streams and rejects pending jobs (`closed`).
+
+## Grants
+
+Which bot may use which computer is the owner's decision, kept as events, never as agent input.
+
+- **The event.** `computer.access` carries `{botId, computerId, computerName, profile}`, `profile` being `observe`, `operate` or `none` (withdraws). `botId` is a bot's id, or `alfred` for Alfred itself. The app decodes it and ignores it; an older app skips it as unknown.
+- **The store.** `ComputerAccess` (`src/computers/access.ts`) replays the log from event 0 and folds each event into the current grant per bot and computer; `none` removes it. `src/cli.ts` builds it with the job hub and hands both to the agent handler. Alfred cannot read the device list (it lives in the workbench's state), so it knows a computer only by its stream.
+- **The card.** `computer_access_propose {botId, computerId, profile}` is offered to Alfred's own attended main thread only: not to a bot's chat, a subagent (denied) or an unattended run. It refuses an unknown bot, and a computer that is not connected now (which also refuses a revoked device), before any card. The card (`电脑权限`) is built from the bot store's name, the hub's name for the computer and the profile; `operate` adds the fixed line `注意：operate 可以改动这台电脑`. Only a tap on 确认 writes the event; a computer that disconnects or is renamed while the card is open is refused. `computer_access_list` lists the grants with names.
+- **Inert.** Neither tool sends anything to a computer, and nothing reads a grant yet: the tools that use it come with `computer_exec`.
 
 ## Limits, together
 

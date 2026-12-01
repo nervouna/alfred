@@ -1,0 +1,11 @@
+{
+  "id": 50,
+  "at": "2026-12-02T08:45:00.000Z",
+  "type": "computer.access",
+  "data": {
+    "botId": "alfred",
+    "computerId": "dev-laptop-1",
+    "computerName": "书房的 Mac",
+    "profile": "observe"
+  }
+}

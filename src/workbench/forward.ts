@@ -164,8 +164,10 @@ export function forwardEvents(req: http.IncomingMessage, url: URL, socket: strin
  * as the event stream is. The role and the device id are the workbench's own: nothing
  * the client sent goes on.
  */
-export function forwardRunnerStream(socket: string | undefined, deviceId: string, gone: AbortSignal): Promise<Reply> {
-  return relayStream(socket, "/runner/stream", { "Alfred-Device-Role": "computer", "Alfred-Device-Id": deviceId }, "application/x-ndjson", gone);
+export function forwardRunnerStream(socket: string | undefined, deviceId: string, deviceName: string, gone: AbortSignal): Promise<Reply> {
+  // The name is the device's own, from the workbench's store; percent-encoded, as a header holds ASCII only.
+  const headers = { "Alfred-Device-Role": "computer", "Alfred-Device-Id": deviceId, "Alfred-Device-Name": encodeURIComponent(deviceName) };
+  return relayStream(socket, "/runner/stream", headers, "application/x-ndjson", gone);
 }
 
 /**
