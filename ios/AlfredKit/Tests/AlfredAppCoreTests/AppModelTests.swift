@@ -20,6 +20,12 @@ final class AppModelTests: XCTestCase {
                 let uc = ctx!.assumingMemoryBound(to: ucontext_t.self).pointee
                 let ms = uc.uc_mcontext.pointee
                 fputs("DIAG fault addr=\(String(describing: info?.pointee.si_addr)) code=\(info?.pointee.si_code ?? -1) pc=\(String(ms.__ss.__pc, radix: 16)) lr=\(String(ms.__ss.__lr, radix: 16)) sp=\(String(ms.__ss.__sp, radix: 16)) x0=\(String(ms.__ss.__x.0, radix: 16)) x1=\(String(ms.__ss.__x.1, radix: 16))\n", stderr)
+                var di = Dl_info()
+                for a in [UInt(ms.__ss.__pc), UInt(ms.__ss.__lr)] {
+                    if dladdr(UnsafeRawPointer(bitPattern: a), &di) != 0, let n = di.dli_sname {
+                        fputs("DIAG sym \(String(cString: n)) +\(a - UInt(bitPattern: di.dli_saddr))\n", stderr)
+                    }
+                }
                 var frames = [UnsafeMutableRawPointer?](repeating: nil, count: 100)
                 let n = backtrace(&frames, 100)
                 backtrace_symbols_fd(&frames, n, 2)
