@@ -13,9 +13,22 @@ struct MacDocumentScreen: View {
     var body: some View {
         Group {
             if let document = model.documentCatalog.document(id: documentId) {
-                MacFileScreen(path: document.path, title: document.title)
+                // The version keys the download: a new version at the same path is fetched, not the old file kept.
+                MacFileScreen(path: document.path, version: document.version, title: document.title)
             } else if model.documentCatalog.hasLoaded {
                 ContentUnavailableView("找不到这个文档", systemImage: "doc.questionmark")
+            } else if let failure = model.documentFailure {
+                ContentUnavailableView {
+                    Label("无法载入文档", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(failure)
+                        .accessibilityIdentifier("document.failure")
+                } actions: {
+                    Button("重试") {
+                        Task { await model.refreshDocuments() }
+                    }
+                    .accessibilityIdentifier("document.retry")
+                }
             } else {
                 ProgressView()
             }
@@ -28,14 +41,16 @@ struct MacDocumentScreen: View {
 /// reason and a retry.
 struct MacFileScreen: View {
     let path: String
+    /// The version to show; `nil` is the file as it is now.
+    var version: String?
     var title: String?
     @Environment(AppModel.self) private var model
     @State private var download = FileDownload()
 
     var body: some View {
         content
-            .task(id: FileDownload.Key(path: path, version: nil)) {
-                await download.ensureLoaded(path: path, using: model.client)
+            .task(id: FileDownload.Key(path: path, version: version)) {
+                await download.ensureLoaded(path: path, version: version, using: model.client)
             }
             .navigationTitle(title ?? DocumentPresentation.name(of: path))
             .toolbar {
@@ -65,7 +80,7 @@ struct MacFileScreen: View {
                     .accessibilityIdentifier("viewer.failure")
             } actions: {
                 Button("重试") {
-                    Task { await download.load(path: path, using: model.client) }
+                    Task { await download.load(path: path, version: version, using: model.client) }
                 }
                 .accessibilityIdentifier("viewer.retry")
             }
