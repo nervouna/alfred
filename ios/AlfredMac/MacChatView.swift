@@ -8,6 +8,7 @@ import SwiftUI
 struct MacChatView: View {
     @Bindable var model: AppModel
     let botId: String?
+    @Environment(MacChatSeen.self) private var seen
 
     private var timeline: Timeline { model.timeline(botId: botId) }
     private var bot: Bot? { model.bots.first { $0.id == botId } }
@@ -67,8 +68,8 @@ struct MacChatView: View {
             MacComposer(model: model, botId: botId)
         }
         .navigationTitle(bot?.name ?? "Alfred")
-        .onAppear { model.chatAppeared(botId) }
-        .onDisappear { model.chatDisappeared(botId) }
+        .onAppear { seen.chatMounted(botId) }
+        .onDisappear { seen.chatUnmounted(botId) }
     }
 
     private struct LivePart: Identifiable {

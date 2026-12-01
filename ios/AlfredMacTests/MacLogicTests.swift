@@ -151,3 +151,42 @@ final class LiveReplyIdentityTests: XCTestCase {
         XCTAssertEqual(identity.id(runId: "r1", index: 0), "r1.0")
     }
 }
+
+final class ChatSeenGateTests: XCTestCase {
+    func testAChatMountedWhileVisibleAppears() {
+        var gate = ChatSeenGate()
+        XCTAssertEqual(gate.chatMounted(nil), [.appeared(botId: nil)])
+        XCTAssertEqual(gate.chatUnmounted(nil), [.disappeared(botId: nil)])
+    }
+
+    func testHidingClearsTheChatAndShowingSetsItAgain() {
+        var gate = ChatSeenGate()
+        _ = gate.chatMounted("bot")
+        XCTAssertEqual(gate.windowVisibility(false), [.disappeared(botId: "bot")])
+        XCTAssertEqual(gate.windowVisibility(false), [])
+        XCTAssertEqual(gate.windowVisibility(true), [.appeared(botId: "bot")])
+    }
+
+    func testSelectionChangedWhileHiddenMarksNothingUntilShown() {
+        var gate = ChatSeenGate()
+        _ = gate.chatMounted(nil)
+        _ = gate.windowVisibility(false)
+        XCTAssertEqual(gate.chatUnmounted(nil), [])
+        XCTAssertEqual(gate.chatMounted("bot"), [])
+        XCTAssertEqual(gate.windowVisibility(true), [.appeared(botId: "bot")])
+    }
+
+    func testShowingWithoutAChatDoesNothing() {
+        var gate = ChatSeenGate()
+        _ = gate.windowVisibility(false)
+        XCTAssertEqual(gate.windowVisibility(true), [])
+    }
+
+    func testAnEarlierChatLeavingKeepsTheLaterOneMounted() {
+        var gate = ChatSeenGate()
+        _ = gate.chatMounted(nil)
+        _ = gate.chatMounted("bot")
+        _ = gate.chatUnmounted(nil)
+        XCTAssertEqual(gate.windowVisibility(false), [.disappeared(botId: "bot")])
+    }
+}

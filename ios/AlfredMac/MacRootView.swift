@@ -6,9 +6,19 @@ struct MacRootView: View {
     @Bindable var model: AppModel
     let selection: ChatSelectionState
     @Binding var confirmsUnpairing: Bool
+    @State private var seen: MacChatSeen
+
+    init(model: AppModel, selection: ChatSelectionState, confirmsUnpairing: Binding<Bool>) {
+        self.model = model
+        self.selection = selection
+        _confirmsUnpairing = confirmsUnpairing
+        _seen = State(initialValue: MacChatSeen(model: model))
+    }
 
     var body: some View {
         content
+            .environment(seen)
+            .background(WindowVisibilityReader { seen.windowVisibility($0) })
             .task {
                 // The window is the app: the stream runs as long as it does.
                 model.foreground()
