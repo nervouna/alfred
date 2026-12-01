@@ -9,13 +9,15 @@ import type http from "node:http";
 
 import { log } from "../log.ts";
 import { BatchSchema, CANCEL_GRACE_MS, ExecSchema, KEEP_ALIVE_MS, RECONNECT_WINDOW_MS } from "./protocol.ts";
-import type { DownMessage, StoppedBy, UpEvent } from "./protocol.ts";
+import type { DownMessage, ExecProfile, StoppedBy, UpEvent } from "./protocol.ts";
 
 /** A stream that lets this much pile up unread is dropped. */
 const MAX_UNREAD_BYTES = 1024 * 1024;
 
 /** What a job asks for: the `exec` message without its ids. */
 export interface JobSpec {
+  /** What the job may do on the computer; the runner confines it to this or refuses it. */
+  profile: ExecProfile;
   argv: string[];
   cwd?: string;
   timeoutMs: number;

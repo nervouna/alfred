@@ -1,6 +1,7 @@
 {
   "type": "exec",
   "jobId": "j-1",
+  "profile": "observe",
   "argv": [
     "ls",
     1

@@ -61,5 +61,6 @@ test("an invalid fixture is refused for the reason its name gives", () => {
   assert.match(why(ReportSchema.safeParse(event("up-report-job-ids-not-array.json"))), /jobIds/);
   assert.match(why(ExecSchema.safeParse(read("invalid", "down-exec-empty-argv.json"))), /argv/);
   assert.match(why(ExecSchema.safeParse(read("invalid", "down-exec-cap-too-large.json"))), /outputCapBytes/);
+  for (const name of ["down-exec-missing-profile.json", "down-exec-profile-unknown.json", "down-exec-profile-none.json"]) assert.match(why(ExecSchema.safeParse(read("invalid", name))), /profile/, name);
   assert.match(why(BatchSchema.safeParse(read("invalid", "up-seq-zero.json"))), /seq/);
 });

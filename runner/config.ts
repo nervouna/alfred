@@ -20,6 +20,8 @@ export interface RunnerConfig {
   /** The most output bytes queued across all jobs while results cannot be posted. */
   outageQueueBytes: number;
   backoffCeilingMs: number;
+  /** Run jobs under profiles the executor does not enforce. For local tests only: false unless the file says true. */
+  unenforcedProfiles: boolean;
 }
 
 export class ConfigError extends Error {
@@ -85,7 +87,7 @@ export function loadConfig(file: string): RunnerConfig {
     return fail(`config file ${file} is not valid JSON`);
   }
 
-  const top = object(json, "the config", ["pairing", "workRoot", "outageQueueBytes", "backoffCeilingMs"]);
+  const top = object(json, "the config", ["pairing", "workRoot", "outageQueueBytes", "backoffCeilingMs", "unenforcedProfiles"]);
   const pairing = object(top.pairing, "pairing", ["version", "server", "access", "device"]);
   if (pairing.version !== 1) fail("pairing.version must be 1");
   const server = serverOrigin(pairing.server);
@@ -105,6 +107,8 @@ export function loadConfig(file: string): RunnerConfig {
     fail("workRoot does not exist");
   }
 
+  if (top.unenforcedProfiles !== undefined && typeof top.unenforcedProfiles !== "boolean") fail("unenforcedProfiles must be true or false");
+
   return {
     server,
     accessClientId: access.clientId,
@@ -114,5 +118,6 @@ export function loadConfig(file: string): RunnerConfig {
     workRoot,
     outageQueueBytes: limit(top.outageQueueBytes, "outageQueueBytes", DEFAULT_OUTAGE_QUEUE_BYTES, 1024 ** 3),
     backoffCeilingMs: limit(top.backoffCeilingMs, "backoffCeilingMs", DEFAULT_BACKOFF_CEILING_MS, 3_600_000),
+    unenforcedProfiles: top.unenforcedProfiles === true,
   };
 }

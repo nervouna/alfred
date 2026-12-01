@@ -14,7 +14,7 @@ process.env.ALFRED_WORKSPACE = path.join(tmp, "workspace");
 const { startApi } = await import("../api/server.ts");
 const { FakeRunner } = await import("../computers/fake-runner.ts");
 const { JobHub } = await import("../computers/hub.ts");
-const { MAX_RESULTS_BYTES } = await import("../computers/protocol.ts");
+const { KEEP_ALIVE_MS, MAX_RESULTS_BYTES } = await import("../computers/protocol.ts");
 const { log } = await import("../log.ts");
 const { DeviceStore } = await import("./devices.ts");
 const { createHandler } = await import("./server.ts");
@@ -237,6 +237,28 @@ test("a revoked computer is refused 401 on its next request, and its open stream
   assert.equal(runner.streamClosed, true, "the stream that was open when the device was revoked ended");
 });
 
+test("a stream held open ends within one keep-alive interval of `devices revoke`, which runs in another process: the hub then holds no stream for the computer", async () => {
+  // The workbench as it runs, with its own revoke check; the revoke goes through a second store on the same file, as the CLI's does.
+  const held = await serve(createHandler({ workspace: path.join(tmp, "workspace"), devices, apiSocket: realSocket }));
+  const gone = devices.createDevice("held laptop", "computer");
+  const runner = new FakeRunner({ url: held, token: gone.token });
+  assert.equal(await runner.connect(), 200);
+  await runner.waitFor((m) => m.type === "hello", "the greeting");
+  for (let i = 0; i < 200 && !hub.online(gone.id); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(hub.online(gone.id), true, "the hub holds the computer's stream");
+
+  new DeviceStore(path.join(tmp, "app")).revokeDevice(gone.id);
+  const revokedAt = Date.now();
+  while (hub.online(gone.id) && Date.now() - revokedAt < KEEP_ALIVE_MS) await new Promise((r) => setTimeout(r, 25));
+  const took = Date.now() - revokedAt;
+  assert.equal(hub.online(gone.id), false, "the hub no longer holds a stream for the revoked computer");
+  assert.equal(runner.streamClosed, true);
+  assert.ok(took < KEEP_ALIVE_MS, `the stream ended ${took} ms after the revoke`);
+  // The runner is refused when it comes back, and a job for the computer is refused at once.
+  assert.equal(await new FakeRunner({ url: held, token: gone.token }).connect(), 401);
+  await assert.rejects(hub.run(gone.id, { profile: "observe", argv: ["true"], timeoutMs: 1000, outputCapBytes: 10 }, new AbortController().signal), { kind: "offline" });
+});
+
 // --- Through the workbench to a real hub -----------------------------------------------------
 
 test("a computer behind the workbench takes a job and returns its output and exit", async () => {
@@ -244,7 +266,7 @@ test("a computer behind the workbench takes a job and returns its output and exi
   assert.equal(await runner.connect(), 200);
   try {
     await runner.waitFor((m) => m.type === "hello", "the greeting");
-    const running = hub.run(computer.id, { argv: ["uname", "-a"], timeoutMs: 5000, outputCapBytes: 100 }, new AbortController().signal);
+    const running = hub.run(computer.id, { profile: "observe", argv: ["uname", "-a"], timeoutMs: 5000, outputCapBytes: 100 }, new AbortController().signal);
     const jobId = await runner.nextJob();
     assert.equal((await runner.report([jobId])).status, 200);
     assert.equal((await runner.post([FakeRunner.output(jobId, "Darwin ")])).status, 200);

@@ -3,7 +3,7 @@
 // current grant per bot and computer. A `none` event withdraws a grant. Nothing here reaches a computer: a grant is
 // inert until a tool reads it.
 
-import type { ComputerAccessChange, Event } from "../api/schema.ts";
+import type { ComputerAccessChange, ComputerExecRecord, Event } from "../api/schema.ts";
 import { type EventLog, sharedEventLog } from "../events.ts";
 
 /** A bot's current access to one computer, with the computer's name as it was when the owner decided. */
@@ -46,6 +46,11 @@ export class ComputerAccess {
     const event = this.events.append("computer.access", change);
     if (event) this.fold(event);
     return event;
+  }
+
+  /** Appends the record of one `computer_exec` call (no output, only its size) to the event log. Returns the event, or undefined when it could not be written. Grants are unaffected. */
+  recordExec(record: ComputerExecRecord): Event | undefined {
+    return this.events.append("computer.exec", record);
   }
 
   private fold(event: Event): void {

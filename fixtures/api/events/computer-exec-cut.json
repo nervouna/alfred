@@ -1,0 +1,25 @@
+{
+  "id": 56,
+  "at": "2026-12-02T10:15:00.000Z",
+  "type": "computer.exec",
+  "data": {
+    "botId": "alfred",
+    "computerId": "dev-laptop-1",
+    "computerName": "书房的 Mac",
+    "runId": "k4m9xq",
+    "argv": [
+      "sh",
+      "-c",
+      "echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…"
+    ],
+    "cut": true,
+    "profile": "observe",
+    "exitCode": 0,
+    "signal": null,
+    "error": null,
+    "stoppedBy": null,
+    "durationMs": 9,
+    "stdoutBytes": 90,
+    "stderrBytes": 0
+  }
+}

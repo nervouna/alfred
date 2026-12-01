@@ -85,6 +85,8 @@ export const MAX_BOT_TOOLS = 64;
 export const MAX_BOT_TOOL_NAME_CHARS = 128;
 /** The most characters a computer's name holds: a device name's limit (workbench/devices.ts). */
 export const MAX_COMPUTER_NAME_CHARS = 64;
+/** The most bytes of a computer call's `argv` and `cwd` together that a `computer.exec` event records; a longer call is recorded cut. */
+export const MAX_COMPUTER_EXEC_RECORDED_BYTES = 4096;
 export const MAX_WATCHER_TITLE_CHARS = 80;
 export const MAX_WATCHER_URL_CHARS = 2048;
 export const MAX_WATCHER_POINTER_CHARS = 256;
@@ -704,6 +706,35 @@ export const ComputerAccessSchema = z.object({
   profile: z.enum(COMPUTER_PROFILES),
 });
 
+/** What a job on a computer may do. A job is sent under one of these only: a withdrawn grant (`none`) sends nothing. */
+export const COMPUTER_EXEC_PROFILES = ["observe", "operate"] as const;
+/** Why a computer call ended with no exit: the computer had no stream, the job was lost, the runner gave no exit after a cancel, the hub closed, or the run's stop reached the call before the job started. */
+export const COMPUTER_EXEC_ERRORS = ["offline", "lost", "no-exit", "closed", "aborted"] as const;
+
+/**
+ * One call of a bot's `computer_exec`, as a `computer.exec` event records it: who, where, the command (cut to
+ * MAX_COMPUTER_EXEC_RECORDED_BYTES, `cut` says it was), the profile it was sent under, and how it ended. It never holds
+ * the output, only its size. `exitCode` and `signal` are null when the job gave no exit (`error` is then set) or when a
+ * signal ended it (`signal` is then set).
+ */
+export const ComputerExecSchema = z.object({
+  botId: BotIdSchema,
+  computerId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, "must be 1-64 letters, digits, _ or -"),
+  computerName: z.string().min(1, "must not be empty").max(MAX_COMPUTER_NAME_CHARS, `must be at most ${MAX_COMPUTER_NAME_CHARS} characters`),
+  runId: RunIdSchema.optional(),
+  argv: z.array(z.string()),
+  cwd: z.string().optional(),
+  cut: z.boolean(),
+  profile: z.enum(COMPUTER_EXEC_PROFILES),
+  exitCode: z.int().nullable(),
+  signal: z.string().nullable(),
+  error: z.enum(COMPUTER_EXEC_ERRORS).nullable(),
+  stoppedBy: z.enum(["timeout", "cancel", "output-cap"]).nullable(),
+  durationMs: z.int().min(0),
+  stdoutBytes: z.int().min(0),
+  stderrBytes: z.int().min(0),
+});
+
 const EventEnvelope = { id: z.int().positive(), at: IsoTimestampSchema };
 
 export const EventSchema = z.discriminatedUnion("type", [
@@ -721,6 +752,7 @@ export const EventSchema = z.discriminatedUnion("type", [
   z.object({ ...EventEnvelope, type: z.literal("watcher.updated"), data: WatcherSchema }),
   z.object({ ...EventEnvelope, type: z.literal("watcher.removed"), data: WatcherRemovedSchema }),
   z.object({ ...EventEnvelope, type: z.literal("computer.access"), data: ComputerAccessSchema }),
+  z.object({ ...EventEnvelope, type: z.literal("computer.exec"), data: ComputerExecSchema }),
 ]);
 
 const StreamIdSchema = z.string().regex(/^[A-Za-z0-9_.:-]{1,64}$/, "must be 1-64 letters, digits, _, ., : or -");
@@ -1256,6 +1288,7 @@ export type WatcherCondition = z.infer<typeof WatcherConditionSchema>;
 export type Watcher = z.infer<typeof WatcherSchema>;
 export type WatcherRemoved = z.infer<typeof WatcherRemovedSchema>;
 export type ComputerAccessChange = z.infer<typeof ComputerAccessSchema>;
+export type ComputerExecRecord = z.infer<typeof ComputerExecSchema>;
 export type WatcherList = z.infer<typeof WatcherListSchema>;
 export type WatcherUpdate = z.infer<typeof WatcherUpdateSchema>;
 export type WatcherDelete = z.infer<typeof WatcherDeleteSchema>;

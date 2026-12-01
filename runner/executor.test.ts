@@ -36,13 +36,14 @@ interface Collected {
 }
 
 /** A job manager over the real executor, with a sink that remembers what it was given. */
-function collect(opts: { killGraceMs?: number; bound?: number } = {}): Collected {
+function collect(opts: { killGraceMs?: number; bound?: number; enforcement?: "closed" } = {}): Collected {
   const outputs = new Map<string, Buffer[]>();
   const exits = new Map<string, Exit>();
   const waiters = new Map<string, (e: Exit) => void>();
   const lines: string[] = [];
   let held = 0;
   const executor = new ProcessGroupExecutor({ workRoot: work, killGraceMs: opts.killGraceMs ?? 500 });
+  // These tests run jobs on the generic executor, which enforces no profile: only the test-only setting lets them start.
   const manager = new JobManager(
     executor,
     {
@@ -59,6 +60,7 @@ function collect(opts: { killGraceMs?: number; bound?: number } = {}): Collected
       },
     },
     (line) => lines.push(line),
+    { unenforcedProfiles: opts.enforcement !== "closed" },
   );
   return {
     manager,
@@ -78,7 +80,7 @@ function collect(opts: { killGraceMs?: number; bound?: number } = {}): Collected
 }
 
 function exec(jobId: string, argv: string[], over: Partial<Exec> = {}): Exec {
-  return { type: "exec", jobId, argv, timeoutMs: 30_000, outputCapBytes: 1_048_576, ...over };
+  return { type: "exec", jobId, profile: "observe", argv, timeoutMs: 30_000, outputCapBytes: 1_048_576, ...over };
 }
 
 /** Whether the process still runs: a zombie (killed, not yet reaped, as under a PID 1 that reaps nothing) does not. */
@@ -281,4 +283,52 @@ test("output past the bound is dropped for good, with the exit marked truncated"
   assert.equal(exit.truncated, true);
   assert.equal(exit.stoppedBy, null);
   assert.equal(c.output("bound"), "aaaaaaaa");
+});
+
+test("the generic executor enforces no profile, and the runner refuses every observe and operate job with 126 unless the test-only setting is on", async () => {
+  assert.deepEqual(new ProcessGroupExecutor({ workRoot: work }).enforces, []);
+  const marker = path.join(work, "profile-marker");
+  for (const profile of ["observe", "operate"] as const) {
+    const closed = collect({ enforcement: "closed" });
+    const id = `closed-${profile}`;
+    closed.manager.exec(exec(id, ["sh", "-c", `touch ${marker}`], { profile }));
+    const exit = await closed.exit(id);
+    assert.equal(exit.code, 126, profile);
+    assert.equal(exit.signal, null, profile);
+    assert.equal(exit.stoppedBy, null, profile);
+    assert.match(closed.output(id, "stderr"), /^runner: not started: the (observe|operate) profile is not enforced on this runner\n$/, profile);
+    assert.equal(closed.output(id, "stderr").trim().split("\n").length, 1, `${profile}: one line`);
+    assert.equal(closed.output(id), "", `${profile}: no stdout`);
+  }
+  // Give a job that should not have started time to have run.
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(fs.existsSync(marker), false, "the marker command did not run");
+
+  // With the setting on, the same job runs.
+  const open = collect();
+  open.manager.exec(exec("open", ["sh", "-c", `touch ${marker}; echo ran`], { profile: "operate" }));
+  const exit = await open.exit("open");
+  assert.equal(exit.code, 0);
+  assert.equal(open.output("open"), "ran\n");
+  assert.equal(fs.existsSync(marker), true);
+});
+
+test("an executor that declares a profile runs a job under it with no setting, and the profile it does not declare is refused", async () => {
+  const started: string[] = [];
+  const exits: Exit[] = [];
+  const executor = {
+    enforces: ["observe"] as const,
+    start(spec: { profile: string }, cb: { exit(r: { code: number | null; signal: string | null }): void }) {
+      started.push(spec.profile);
+      queueMicrotask(() => cb.exit({ code: 0, signal: null }));
+      return { stop() {} };
+    },
+  };
+  const manager = new JobManager(executor, { output: () => true, exit: (e) => exits.push(e) }, () => {});
+  manager.exec(exec("a", ["x"], { profile: "observe" }));
+  manager.exec(exec("b", ["x"], { profile: "operate" }));
+  await until(() => exits.length === 2, "both exits");
+  assert.deepEqual(started, ["observe"]);
+  assert.equal(exits.find((e) => e.jobId === "a")?.code, 0);
+  assert.equal(exits.find((e) => e.jobId === "b")?.code, 126);
 });

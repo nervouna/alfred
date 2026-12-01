@@ -16,6 +16,9 @@ export const MAX_REPORTED_JOBS = 1000;
 export const STOPPED_BY = ["timeout", "cancel", "output-cap"] as const;
 export type StoppedBy = (typeof STOPPED_BY)[number];
 
+export const EXEC_PROFILES = ["observe", "operate"] as const;
+export type ExecProfile = (typeof EXEC_PROFILES)[number];
+
 export interface Hello {
   type: "hello";
   streamId: string;
@@ -24,6 +27,7 @@ export interface Hello {
 export interface Exec {
   type: "exec";
   jobId: string;
+  profile: ExecProfile;
   argv: string[];
   cwd?: string;
   timeoutMs: number;
@@ -117,13 +121,16 @@ function parseDownValue(json: unknown): DownMessage {
       return { type, streamId: id(o.streamId, "hello.streamId"), keepAliveMs: int(o.keepAliveMs, "hello.keepAliveMs", 1, Number.MAX_SAFE_INTEGER) };
     }
     case "exec": {
-      const o = object(json, "exec", ["type", "jobId", "argv", "timeoutMs", "outputCapBytes"], ["cwd"]);
+      const o = object(json, "exec", ["type", "jobId", "profile", "argv", "timeoutMs", "outputCapBytes"], ["cwd"]);
+      const profile = o.profile;
+      if (profile !== "observe" && profile !== "operate") fail("exec.profile: not observe or operate");
       if (!Array.isArray(o.argv) || o.argv.length < 1 || o.argv.length > MAX_ARGV_ITEMS) fail(`exec.argv: not a list of 1 to ${MAX_ARGV_ITEMS} strings`);
       const argv = o.argv.map((a, i) => string(a, `exec.argv.${i}`, MAX_ARG_CHARS));
       if (argv[0] === "") fail("exec.argv: the program is empty");
       const exec: Exec = {
         type,
         jobId: id(o.jobId, "exec.jobId"),
+        profile,
         argv,
         timeoutMs: int(o.timeoutMs, "exec.timeoutMs", 1, MAX_TIMEOUT_MS),
         outputCapBytes: int(o.outputCapBytes, "exec.outputCapBytes", 1, MAX_OUTPUT_CAP_BYTES),

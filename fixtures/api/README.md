@@ -142,6 +142,12 @@ The fixtures tell one story around `t4vq8n` and `h9rw2c`. `responses/watcher-lis
 
 The fixtures tell one story around the computer `dev-laptop-1`: `events/computer-access-observe.json` grants Alfred `observe`, `events/computer-access-operate.json` grants the bot `x` `operate`, and `events/computer-access-none.json` withdraws Alfred's grant. `invalid/computer-access-*.json` are data the schema rejects (an unknown profile, a computer id with a space).
 
+## Computer calls
+
+`computer.exec` records one call of a bot's `computer_exec` ([docs/computers.md](../../docs/computers.md#the-tools)). There is no command: only the tool writes it. `data` is `{botId, computerId, computerName, runId?, argv, cwd?, cut, profile, exitCode, signal, error, stoppedBy, durationMs, stdoutBytes, stderrBytes}`. `argv` and `cwd` hold at most 4096 bytes together, and `cut` is true when the command was longer and was cut. `profile` is the profile the job was sent under, `observe` or `operate` (never `none`). `exitCode` is null when the job gave no exit (`error` is then `offline`, `lost`, `no-exit`, `closed` or `aborted`) or a signal ended it (`signal` is then set). `stoppedBy` is `timeout`, `cancel`, `output-cap` or null. `stdoutBytes` and `stderrBytes` are the sizes of the output the hub kept; the output is never in the event. The app decodes the event and ignores it.
+
+The fixtures keep to the computer `dev-laptop-1` of the access story: `events/computer-exec-observe.json` is Alfred's `df -h /` that exited 0, `computer-exec-operate-timeout.json` is the bot `x`'s `npm test` under `operate` that a timeout stopped, `computer-exec-offline.json` is a call that found the computer disconnected, and `computer-exec-cut.json` is a command recorded cut. `invalid/computer-exec-*.json` are data the schema rejects (a `none` profile, an unknown error kind, a negative byte count, a missing `cut`).
+
 ## Compatibility rules
 
 - Clients skip events and live events whose `type` they do not know, and ignore fields they do not know.

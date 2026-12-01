@@ -33,9 +33,14 @@ const Base64 = z.string().regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-
 
 export const HelloSchema = z.strictObject({ type: z.literal("hello"), streamId: Id, keepAliveMs: z.number().int().min(1) });
 
+/** What a job may do: look at the machine, or also change it. A grant's `none` is no job at all. */
+export const EXEC_PROFILES = ["observe", "operate"] as const;
+export type ExecProfile = (typeof EXEC_PROFILES)[number];
+
 export const ExecSchema = z.strictObject({
   type: z.literal("exec"),
   jobId: Id,
+  profile: z.enum(EXEC_PROFILES),
   argv: z
     .array(z.string().max(MAX_ARG_CHARS).refine(noNul))
     .min(1)

@@ -19,6 +19,7 @@ import { BOT_PROPOSAL_TOOL_NAMES } from "./bot-proposal-tools.ts";
 import { TASK_TOOL_NAMES } from "./task-tools.ts";
 import { WATCHER_TOOL_NAMES } from "./watcher-tools.ts";
 import { COMPUTER_ACCESS_TOOL_NAMES } from "./computer-access-tools.ts";
+import { COMPUTER_EXEC_TOOL_NAMES } from "./computer-exec-tools.ts";
 import { QUIET_TOOL_NAMES, SPEND_TOOL_NAMES } from "./tools.ts";
 
 const AGENT_TOOL = "Agent";
@@ -115,6 +116,9 @@ export function checkSubagentTool(toolName: string): string | undefined {
   }
   if (COMPUTER_ACCESS_TOOL_NAMES.includes(toolName)) {
     return "Subagents may not propose computer access: only Alfred's own main agent does, with the owner's tap, and only when the owner asks. Do not try again; leave it out of your work.";
+  }
+  if (COMPUTER_EXEC_TOOL_NAMES.includes(toolName)) {
+    return "Subagents may not use the owner's computers: only a main agent the owner granted a computer does. Do not try again; report in your final message what you would have run instead.";
   }
   if (QUIET_TOOL_NAMES.includes(toolName)) return "Subagents may not end the run quietly: only Alfred decides what reaches the owner. Do not try again; report what you found in your final message instead.";
   if (SPEND_TOOL_NAMES.includes(toolName)) return "Subagents may not query Alfred's spend: only Alfred does, in the chat. Do not try again; leave it out of your work.";
