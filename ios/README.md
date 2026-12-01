@@ -75,13 +75,14 @@ The `app-test` skill (`.claude/skills/app-test/SKILL.md`) is how to run them: th
 
 ## Mac app
 
-`AlfredMac/` is a macOS app (target and scheme `AlfredMac`, deployment target macOS 27.0) on the same `AppModel`: a pairing window, then a `NavigationSplitView` with Alfred and the bots in the sidebar (unread counts as on the phone) and the selected chat beside it. 退出配对 (with a confirmation) is in the app menu, ⌘1 to ⌘9 select the first nine chats. Below the chats, two rows open 任务 (tasks, watchers and recent runs, each with its detail and actions, and a sheet to create or edit a task) and 文档 (the list, and a viewer for Markdown, PDF and images; any other file, HTML and SVG reports included, is opened in the default app). Settings, attachments and notifications are not there yet.
+`AlfredMac/` is a macOS app (target and scheme `AlfredMac`, deployment target macOS 27.0) on the same `AppModel`: a pairing window, then a `NavigationSplitView` with Alfred and the bots in the sidebar (unread counts as on the phone) and the selected chat beside it. 退出配对 (with a confirmation) is in the app menu, ⌘1 to ⌘9 select the first nine chats. Below the chats, two rows open 任务 (tasks, watchers and recent runs, each with its detail and actions, and a sheet to create or edit a task) and 文档 (the list, and a viewer for Markdown, PDF and images; any other file, HTML and SVG reports included, is opened in the default app). Notifications are not there yet.
 
 - **Shared views.** `SharedUI/` is listed by both targets: `BotMonogram`, `MessageText`, `MessageMarkdown`, `QuestionCard`, `BlockSurroundings`. A file with a platform difference is split instead of wrapped in `#if os`: the two fills it needs are `Surface` (`Alfred/Chat/Surface.swift` and `AlfredMac/Surface.swift`). Chat rows, the composer and the pairing screen are the Mac's own.
 - **Credentials.** One keychain item (service `alfred`, no access group, nothing else reads it). The app is signed ad hoc (`CODE_SIGN_IDENTITY "-"`), unsandboxed and without entitlements, so each rebuild is a new identity to the keychain, which asks once more for access.
 - **Pairing.** Paste the pairing JSON (the whole `[pairing]` line works), choose the `.json` file with 选择文件…, or drop it on the window. `node scripts/app-dev.ts` prints the line; on a deployed Alfred, `pair --json` prints the JSON.
 - **Composer.** Return sends, Shift-Return inserts a newline.
 - **Icon.** `Alfred/AppIcon.icon` is compiled for the Mac target too.
+- **Settings and attachments.** The Settings window (⌘,) has 通用, the iPhone's settings, and 档案, `ALFRED.md` and the memories (view, create, edit, delete). The composer's paperclip opens the file picker and the chat accepts dropped files, as chips above the field; `AppModel.attach` keeps the iPhone's limits and words, and `AttachmentIntake` (`AlfredMac/Logic/`) adds refusing a folder and a file already attached.
 
 ```bash
 xcodegen generate --spec ios/project.yml

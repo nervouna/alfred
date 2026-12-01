@@ -11,8 +11,8 @@ enum ComposerKey {
         shiftHeld ? .newline : .send
     }
 
-    /// Whether the typed text is worth sending: it is not blank.
-    static func canSend(_ text: String) -> Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    /// Whether there is something to send: the typed text is not blank, or files are attached.
+    static func canSend(_ text: String, hasAttachments: Bool = false) -> Bool {
+        hasAttachments || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }

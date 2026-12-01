@@ -31,6 +31,9 @@ struct AlfredMacApp: App {
                 }
             }
         }
+        Settings {
+            MacSettingsView(model: model)
+        }
     }
 
     private func name(of chatId: String) -> String {
