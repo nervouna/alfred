@@ -83,6 +83,7 @@ public final class AppModel {
     }
 
     /// Opens the event stream of a client from an event id. The app opens an `EventStream`; tests open streams they script.
+    /// It is not async: an async opener reached through the default argument crashed on its first resume under Swift 6.2.
     public typealias StreamOpener = @Sendable (AlfredClient, Int64) -> AsyncStream<EventStreamUpdate>
 
     /// The device's credentials; `nil` until it is paired.
