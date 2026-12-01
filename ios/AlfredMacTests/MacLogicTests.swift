@@ -78,3 +78,63 @@ final class ComposerKeyTests: XCTestCase {
         XCTAssertTrue(ComposerKey.canSend(" 你好 "))
     }
 }
+
+final class ChatFollowingTests: XCTestCase {
+    func testFollowsAtFirst() {
+        XCTAssertTrue(ChatFollowing().follows)
+        XCTAssertTrue(ChatFollowing().shouldScroll(readerScrolling: false))
+    }
+
+    func testNearTheEndIsWithinAThreshold() {
+        XCTAssertTrue(ChatFollowing.isNear(distanceFromEnd: -20))
+        XCTAssertTrue(ChatFollowing.isNear(distanceFromEnd: 0))
+        XCTAssertTrue(ChatFollowing.isNear(distanceFromEnd: ChatFollowing.nearEnd))
+        XCTAssertFalse(ChatFollowing.isNear(distanceFromEnd: ChatFollowing.nearEnd + 1))
+    }
+
+    func testScrollingUpStopsFollowing() {
+        var following = ChatFollowing()
+        following.scrolled(isNearEnd: false, byReader: true)
+        XCTAssertFalse(following.follows)
+        XCTAssertFalse(following.shouldScroll(readerScrolling: false))
+    }
+
+    func testScrollingBackToTheEndResumes() {
+        var following = ChatFollowing()
+        following.scrolled(isNearEnd: false, byReader: true)
+        following.scrolled(isNearEnd: true, byReader: true)
+        XCTAssertTrue(following.follows)
+    }
+
+    func testGrowingContentDoesNotStopFollowing() {
+        var following = ChatFollowing()
+        following.scrolled(isNearEnd: false, byReader: false)
+        XCTAssertTrue(following.follows)
+    }
+
+    func testReturningToTheEndWithoutTheReaderDoesNotResume() {
+        var following = ChatFollowing()
+        following.scrolled(isNearEnd: false, byReader: true)
+        following.scrolled(isNearEnd: true, byReader: false)
+        XCTAssertFalse(following.follows)
+    }
+
+    func testAReaderScrollEndingFarFromTheEndStops() {
+        var following = ChatFollowing()
+        following.readerScrollChanged(isNearEnd: false)
+        XCTAssertFalse(following.follows)
+        following.readerScrollChanged(isNearEnd: true)
+        XCTAssertTrue(following.follows)
+    }
+
+    func testSendingResumes() {
+        var following = ChatFollowing()
+        following.scrolled(isNearEnd: false, byReader: true)
+        following.readerSent()
+        XCTAssertTrue(following.follows)
+    }
+
+    func testDoesNotScrollWhileTheReaderScrolls() {
+        XCTAssertFalse(ChatFollowing().shouldScroll(readerScrolling: true))
+    }
+}

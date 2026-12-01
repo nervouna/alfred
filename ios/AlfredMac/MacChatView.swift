@@ -12,6 +12,11 @@ struct MacChatView: View {
     private var timeline: Timeline { model.timeline(botId: botId) }
     private var bot: Bot? { model.bots.first { $0.id == botId } }
     private let bottom = "bottom"
+    @State private var following = ChatFollowing()
+    /// Whether the list is near its end now; copied into `following` only when the reader scrolls.
+    @State private var isNearEnd = true
+    /// Whether the reader's hand, wheel or trackpad moves the list, or it coasts from a flick.
+    @State private var isReaderScrolling = false
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -40,8 +45,23 @@ struct MacChatView: View {
                 .padding(16)
             }
             .defaultScrollAnchor(.bottom)
-            .onChange(of: signature) {
-                proxy.scrollTo(bottom, anchor: .bottom)
+            .onScrollGeometryChange(for: Bool.self, of: Self.isNearEnd) { _, isNear in
+                isNearEnd = isNear
+                following.scrolled(isNearEnd: isNear, byReader: isReaderScrolling)
+            }
+            .onScrollPhaseChange { old, new, context in
+                let reader = Self.isReader(new)
+                isReaderScrolling = reader
+                if reader || Self.isReader(old) {
+                    following.readerScrollChanged(isNearEnd: Self.isNearEnd(context.geometry))
+                }
+            }
+            .onChange(of: signature) { old, new in
+                // The reader sent a message: it is shown, and what comes after it is followed.
+                if new.pending > old.pending { following.readerSent() }
+                if following.shouldScroll(readerScrolling: isReaderScrolling) {
+                    proxy.scrollTo(bottom, anchor: .bottom)
+                }
             }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -73,16 +93,34 @@ struct MacChatView: View {
         return replies.compactMap(\.stepText).first ?? ""
     }
 
-    /// Changes whenever something is added to the list or grows.
-    private var signature: [Int] {
+    /// What the list holds, which changes whenever something is added to it or grows.
+    private struct Signature: Equatable {
+        var pending: Int
+        var rest: [Int]
+    }
+
+    private var signature: Signature {
         let replies = model.liveReplies(botId: botId)
-        return [
-            timeline.messages.count,
-            timeline.questions.count,
-            timeline.pending.count,
-            model.answerFailures.count,
-            replies.reduce(0) { $0 + $1.parts.count + ($1.isTyping ? 1 : 0) + ($1.stepText?.utf8.count ?? 0) },
-        ]
+        return Signature(
+            pending: timeline.pending.count,
+            rest: [
+                timeline.messages.count,
+                timeline.questions.count,
+                model.answerFailures.count,
+                replies.reduce(0) { $0 + $1.parts.count + ($1.isTyping ? 1 : 0) + ($1.stepText?.utf8.count ?? 0) },
+            ]
+        )
+    }
+
+    private static func isNearEnd(_ geometry: ScrollGeometry) -> Bool {
+        let distance = geometry.contentSize.height + geometry.contentInsets.bottom
+            - (geometry.contentOffset.y + geometry.containerSize.height)
+        return ChatFollowing.isNear(distanceFromEnd: distance)
+    }
+
+    /// The reader moves the list: a drag, a wheel or trackpad scroll, or the coasting after one.
+    private static func isReader(_ phase: ScrollPhase) -> Bool {
+        phase == .tracking || phase == .interacting || phase == .decelerating
     }
 }
 

@@ -9,7 +9,9 @@ struct AlfredMacApp: App {
     @State private var confirmsUnpairing = false
 
     var body: some Scene {
-        WindowGroup {
+        // One window, on purpose: the model tracks one visible chat, so a second window sharing it would leave the
+        // surviving window's chat collecting unread badges once the other closed.
+        Window("Alfred", id: "main") {
             MacRootView(model: model, selection: selection, confirmsUnpairing: $confirmsUnpairing)
         }
         .commands {
