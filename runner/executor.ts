@@ -3,8 +3,10 @@
 // a container on the Mac); the rest of the runner only sees this interface.
 
 import { spawn } from "node:child_process";
+import type { ChildProcessByStdio } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import type { Readable } from "node:stream";
 
 export interface JobSpec {
   argv: string[];
@@ -98,12 +100,19 @@ export class ProcessGroupExecutor implements Executor {
     if (program === undefined) return refuse(EXIT_REFUSED, "runner: not started: no program");
 
     // No shell, a new process group (detached makes the child a session and group leader), and an environment of the runner's making.
-    const child = spawn(program, args, {
-      cwd: cwd.dir,
-      env: { PATH: JOB_PATH, HOME: this.workRoot, LANG: "C.UTF-8" },
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    // Some failures (E2BIG: arguments past the system's limit, which the protocol's own limits allow) throw here rather than
+    // emit 'error'; they become a refused exit like any job that could not start.
+    let child: ChildProcessByStdio<null, Readable, Readable>;
+    try {
+      child = spawn(program, args, {
+        cwd: cwd.dir,
+        env: { PATH: JOB_PATH, HOME: this.workRoot, LANG: "C.UTF-8" },
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (err) {
+      return refuse(EXIT_REFUSED, `runner: not started: ${(err as NodeJS.ErrnoException).code ?? "error"}`);
+    }
 
     let finished = false;
     let leaderGone = false;

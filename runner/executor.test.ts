@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -80,11 +81,21 @@ function exec(jobId: string, argv: string[], over: Partial<Exec> = {}): Exec {
   return { type: "exec", jobId, argv, timeoutMs: 30_000, outputCapBytes: 1_048_576, ...over };
 }
 
+/** Whether the process still runs: a zombie (killed, not yet reaped, as under a PID 1 that reaps nothing) does not. */
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return true;
   } catch {
+    return false;
+  }
+  try {
+    const state =
+      process.platform === "linux"
+        ? (fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").pop() ?? "").charAt(0)
+        : execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim().charAt(0);
+    return state !== "Z" && state !== "";
+  } catch {
+    // Gone between the two checks.
     return false;
   }
 }
@@ -149,6 +160,17 @@ test("a program that does not exist exits 127", async () => {
   const exit = await c.exit("nf");
   assert.equal(exit.code, 127);
   assert.match(c.output("nf", "stderr"), /not started/);
+});
+
+test("arguments past the system's limit, which the protocol allows, exit 126 and leave the runner working", async () => {
+  const c = collect();
+  // 256 arguments of 8192 characters: within the protocol's limits, past ARG_MAX (1 MiB on macOS, the stack's quarter on Linux).
+  assert.doesNotThrow(() => c.manager.exec(exec("big", ["true", ...Array.from({ length: 255 }, () => "x".repeat(8192))])));
+  const exit = await c.exit("big");
+  assert.equal(exit.code, 126);
+  assert.match(c.output("big", "stderr"), /not started: E2BIG/);
+  c.manager.exec(exec("after", ["sh", "-c", "exit 4"]));
+  assert.equal((await c.exit("after")).code, 4);
 });
 
 for (const [name, reason] of [["a timeout", "timeout"], ["a cancel", "cancel"], ["the output cap", "output-cap"]] as const) {
