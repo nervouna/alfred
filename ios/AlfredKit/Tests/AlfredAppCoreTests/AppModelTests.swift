@@ -2,11 +2,28 @@ import AlfredKit
 import Observation
 import Synchronization
 import XCTest
+import Darwin
 
 @testable import AlfredAppCore
 
 @MainActor
 final class AppModelTests: XCTestCase {
+    nonisolated(unsafe) static var diagInstalled = false
+    override class func setUp() {
+        super.setUp()
+        guard !diagInstalled else { return }
+        diagInstalled = true
+        for sig in [SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT] {
+            signal(sig) { s in
+                var frames = [UnsafeMutableRawPointer?](repeating: nil, count: 100)
+                let n = backtrace(&frames, 100)
+                backtrace_symbols_fd(&frames, n, 2)
+                signal(s, SIG_DFL)
+                raise(s)
+            }
+        }
+    }
+
     /// A model on a fake server. `replies` answers a path with its next reply; an event stream that stays open is the
     /// default for `/api/events`, `204` for `/api/ping` and `202` for `/api/commands`.
     private func makeModel(
@@ -301,20 +318,32 @@ final class AppModelTests: XCTestCase {
 
     func testARevokedDeviceStopsTheStreamAndRepairingDeletesTheCredentials() async throws {
         let (model, server, store) = try makeModel(credentials: true, replies: ["/api/events": [StubReply(status: 401)]])
+        fputs("DIAG step 1\n", stderr)
         model.foreground()
+        fputs("DIAG step 2\n", stderr)
         await eventually { model.streamFailure == .unauthorized }
+        fputs("DIAG step 3\n", stderr)
         XCTAssertFalse(model.isConnected)
+        fputs("DIAG step 4\n", stderr)
 
         // Coming back to the foreground does not retry a revoked device.
         model.background()
+        fputs("DIAG step 5\n", stderr)
         model.foreground()
+        fputs("DIAG step 6\n", stderr)
         try await Task.sleep(for: .milliseconds(50))
+        fputs("DIAG step 7\n", stderr)
         XCTAssertEqual(server.requests(to: "/api/events").count, 1)
+        fputs("DIAG step 8\n", stderr)
 
         model.unpair()
+        fputs("DIAG step 9\n", stderr)
         XCTAssertNil(try store.load())
+        fputs("DIAG step 10\n", stderr)
         XCTAssertNil(model.streamFailure)
+        fputs("DIAG step 11\n", stderr)
         XCTAssertFalse(model.isPaired)
+        fputs("DIAG step 12\n", stderr)
     }
 
     func testRefusedAccessOnTheStreamCanBeRetried() async throws {
