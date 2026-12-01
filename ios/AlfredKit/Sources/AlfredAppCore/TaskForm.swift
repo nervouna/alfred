@@ -1,4 +1,3 @@
-import AlfredAppCore
 import AlfredKit
 import Foundation
 
@@ -8,11 +7,11 @@ import Foundation
 ///
 /// A form can also accept an idea: it is filled in from the idea, and a one-off idea has a choice of its own among the
 /// kinds, `立即`, which sends no schedule (Alfred then runs the task a minute after it is accepted).
-struct TaskForm: Equatable {
-    enum Kind: Hashable {
+public struct TaskForm: Equatable {
+    public enum Kind: Hashable, Sendable {
         case now, daily, weekly, interval, once
 
-        var title: String {
+        public var title: String {
             switch self {
             case .now: "立即"
             case .daily: "每天"
@@ -24,14 +23,14 @@ struct TaskForm: Equatable {
     }
 
     /// Something the contract refuses, found before anything is sent.
-    enum Problem: Equatable {
+    public enum Problem: Equatable {
         case blankTitle
         case blankBrief
         case noWeekday
         case oncePassed
         case badBudget
 
-        var message: String {
+        public var message: String {
             switch self {
             case .blankTitle: "请填写标题"
             case .blankBrief: "请填写任务说明"
@@ -43,42 +42,42 @@ struct TaskForm: Equatable {
     }
 
     /// The most a run may be capped at, in USD (the contract's).
-    static let maxBudgetUsd = 20.0
+    public static let maxBudgetUsd = 20.0
     /// The range of hours between runs (the contract's).
-    static let hoursRange = 1...168
+    public static let hoursRange = 1...168
     /// The cap a form starts with, in USD.
-    static let defaultBudgetUsd = 2.0
+    public static let defaultBudgetUsd = 2.0
     /// The kinds every form offers.
-    static let ordinaryKinds: [Kind] = [.daily, .weekly, .interval, .once]
+    public static let ordinaryKinds: [Kind] = [.daily, .weekly, .interval, .once]
 
-    var title = ""
-    var brief = ""
-    var kind = Kind.daily
+    public var title = ""
+    public var brief = ""
+    public var kind = Kind.daily
     /// The time of day of a daily or weekly schedule, in the owner's zone.
-    var time = TimeOfDay(hour: 8, minute: 0)
+    public var time = TimeOfDay(hour: 8, minute: 0)
     /// The ISO weekdays of a weekly schedule, 1 for Monday to 7 for Sunday.
-    var days: Set<Int> = [1, 2, 3, 4, 5]
-    var hours = 6
-    var onceAt: Date
-    var model = TaskModel.haiku
+    public var days: Set<Int> = [1, 2, 3, 4, 5]
+    public var hours = 6
+    public var onceAt: Date
+    public var model = TaskModel.haiku
     /// The cap as typed, in USD.
-    var budgetText = "2"
+    public var budgetText = "2"
     /// The task being edited; `nil` when the form makes a new one.
     private let original: AlfredTask?
     /// Whether the form accepts an idea.
-    private(set) var isAccepting = false
+    public private(set) var isAccepting = false
     /// Whether a task can start `立即`: a one-off idea has no schedule of its own.
     private var offersNow = false
 
     /// A form for a new task.
-    init(now: Date = Date()) {
+    public init(now: Date = Date()) {
         original = nil
         onceAt = Self.defaultOnce(after: now)
     }
 
     /// A form that accepts `idea`: its title, brief and model, a recurring idea's schedule, and a cap of two dollars, or
     /// twice the estimate rounded up to a whole dollar when that is more, at most twenty. A one-off idea starts on `立即`.
-    init(accepting idea: AlfredIdea, now: Date = Date()) {
+    public init(accepting idea: AlfredIdea, now: Date = Date()) {
         original = nil
         isAccepting = true
         onceAt = Self.defaultOnce(after: now)
@@ -95,7 +94,7 @@ struct TaskForm: Equatable {
     }
 
     /// A form showing a task, to change.
-    init(editing task: AlfredTask) {
+    public init(editing task: AlfredTask) {
         original = task
         onceAt = Self.defaultOnce(after: Date())
         title = task.title
@@ -125,21 +124,21 @@ struct TaskForm: Equatable {
     }
 
     /// The cap an accepted idea starts with, in USD.
-    static func cap(forEstimate estimate: Double) -> Double {
+    public static func cap(forEstimate estimate: Double) -> Double {
         min(maxBudgetUsd, max(defaultBudgetUsd, (2 * estimate).rounded(.up)))
     }
 
-    var isEditing: Bool {
+    public var isEditing: Bool {
         original != nil
     }
 
     /// The kinds to choose from: `立即` leads for a one-off idea.
-    var kinds: [Kind] {
+    public var kinds: [Kind] {
         offersNow ? [.now] + Self.ordinaryKinds : Self.ordinaryKinds
     }
 
     /// The models to choose from: Alfred's three, Haiku first, and the task's own when it has another.
-    var models: [TaskModel] {
+    public var models: [TaskModel] {
         var models: [TaskModel] = [.haiku, .sonnet, .opus]
         for known in [original?.model, model] {
             if let known, !models.contains(known) { models.append(known) }
@@ -148,7 +147,7 @@ struct TaskForm: Equatable {
     }
 
     /// The schedule the form's fields describe. For `立即` that is the one-time fields', which are not sent.
-    var schedule: Schedule {
+    public var schedule: Schedule {
         switch kind {
         case .daily: .daily(time: time)
         case .weekly: .weekly(days: days.sorted(), time: time)
@@ -158,7 +157,7 @@ struct TaskForm: Equatable {
     }
 
     /// The cap as a number, when the text reads as one. A decimal comma counts as a point.
-    var budget: Double? {
+    public var budget: Double? {
         let text = budgetText.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
         guard let value = Double(text), value.isFinite else { return nil }
         return value
@@ -168,7 +167,7 @@ struct TaskForm: Equatable {
 
     /// What stops the form from being saved, in the order the form shows its fields. A one-time run is checked when the
     /// form sends it: a new task's, or a changed one. A task that keeps its time can be edited after the time has passed.
-    func problems(now: Date = Date()) -> [Problem] {
+    public func problems(now: Date = Date()) -> [Problem] {
         var problems: [Problem] = []
         if Self.trimmed(title).isEmpty { problems.append(.blankTitle) }
         if Self.trimmed(brief).isEmpty { problems.append(.blankBrief) }
@@ -181,12 +180,12 @@ struct TaskForm: Equatable {
     // MARK: Saving
 
     /// The task to create. The form is checked first.
-    func draft() -> TaskDraft {
+    public func draft() -> TaskDraft {
         TaskDraft(title: Self.trimmed(title), brief: Self.trimmed(brief), schedule: schedule, model: model, budgetUsd: budget)
     }
 
     /// The task an accepted idea becomes, as the owner confirmed it. The form is checked first. `立即` has no schedule.
-    func acceptance() -> IdeaAcceptance {
+    public func acceptance() -> IdeaAcceptance {
         IdeaAcceptance(
             title: Self.trimmed(title),
             brief: Self.trimmed(brief),
@@ -198,7 +197,7 @@ struct TaskForm: Equatable {
 
     /// The fields of the edited task that changed, or `nil` when none did. The status is never among them: pausing,
     /// resuming and ending are the detail's own actions.
-    func changes() -> TaskChanges? {
+    public func changes() -> TaskChanges? {
         guard let original else { return nil }
         let title = Self.trimmed(title)
         let brief = Self.trimmed(brief)
@@ -222,11 +221,11 @@ struct TaskForm: Equatable {
 
     /// A time of day as a date whose wall clock in UTC reads that time. A date picker set to UTC shows it as it is, so
     /// the owner's clock is picked whatever zone the device is in.
-    static func date(of time: TimeOfDay) -> Date {
+    public static func date(of time: TimeOfDay) -> Date {
         utc.date(from: DateComponents(year: 2000, month: 1, day: 1, hour: time.hour, minute: time.minute)) ?? Date(timeIntervalSince1970: 0)
     }
 
-    static func timeOfDay(of date: Date) -> TimeOfDay {
+    public static func timeOfDay(of date: Date) -> TimeOfDay {
         let parts = utc.dateComponents([.hour, .minute], from: date)
         return TimeOfDay(hour: parts.hour ?? 0, minute: parts.minute ?? 0)
     }

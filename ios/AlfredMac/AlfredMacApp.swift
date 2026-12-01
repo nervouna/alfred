@@ -22,12 +22,12 @@ struct AlfredMacApp: App {
             CommandMenu("对话") {
                 ForEach(1...ChatSelection.shortcutCount, id: \.self) { number in
                     let ids = ChatSelection.chatIds(botIds: model.bots.map(\.id))
-                    let chatId = ChatSelection.chatId(forShortcut: number, in: ids)
-                    Button(chatId.map { name(of: $0) } ?? "对话 \(number)") {
-                        if let chatId { selection.chatId = chatId }
+                    let item = SidebarItem.shortcut(number, chatIds: ids)
+                    Button(item?.chatId.map { name(of: $0) } ?? "对话 \(number)") {
+                        if let item { selection.item = item }
                     }
                     .keyboardShortcut(KeyEquivalent(Character(String(number))), modifiers: .command)
-                    .disabled(chatId == nil || !model.isPaired)
+                    .disabled(item == nil || !model.isPaired)
                 }
             }
         }
@@ -38,11 +38,11 @@ struct AlfredMacApp: App {
     }
 }
 
-/// The chat the main window shows, which the menu's shortcuts also set.
+/// What the main window's sidebar selects, which the menu's shortcuts also set.
 @MainActor
 @Observable
 final class ChatSelectionState {
-    var chatId = Bot.alfredId
+    var item = SidebarItem.alfred
 }
 
 extension AppModel {
