@@ -16,19 +16,27 @@ struct TasksView: View {
         RunPresentation.merged(loaded: loaded.runs, streamed: model.runs)
     }
 
+    /// Every failed read of the tab, in the order the tab reads them: the runs, the tasks, the watchers.
+    private var failures: [String] {
+        [loaded.failure, model.taskFailure, model.watcherFailure].compactMap { $0 }
+    }
+
     private var failure: String? {
-        loaded.failure ?? model.taskFailure
+        failures.first
     }
 
     var body: some View {
         let open = model.taskCatalog.open
         let ended = model.taskCatalog.ended
+        let watchers = model.watcherCatalog.all
         NavigationStack {
             List {
-                if let failure, !(open.isEmpty && ended.isEmpty && runs.isEmpty) {
-                    Label(failure, systemImage: "exclamationmark.triangle")
-                        .font(.footnote)
-                        .foregroundStyle(.red)
+                if !(open.isEmpty && ended.isEmpty && runs.isEmpty && watchers.isEmpty) {
+                    ForEach(Array(failures.enumerated()), id: \.offset) { _, failure in
+                        Label(failure, systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
                 }
                 if !open.isEmpty {
                     Section {
@@ -45,6 +53,14 @@ struct TasksView: View {
                                 row(task)
                             }
                         }
+                    }
+                }
+                if !watchers.isEmpty {
+                    Section {
+                        WatcherRows(watchers: watchers)
+                    } header: {
+                        Text("监视器")
+                            .accessibilityIdentifier("watchers.section")
                     }
                 }
                 if !runs.isEmpty {
@@ -65,7 +81,7 @@ struct TasksView: View {
                     }
                 }
             }
-            .overlay { placeholder(empty: open.isEmpty && ended.isEmpty && runs.isEmpty) }
+            .overlay { placeholder(empty: open.isEmpty && ended.isEmpty && runs.isEmpty && watchers.isEmpty) }
             .refreshable { await Task { await reload() }.value }
             .task { await reload() }
             .task(id: model.taskOpenRequest) {
@@ -124,8 +140,10 @@ struct TasksView: View {
 
     private func reload() async {
         async let tasks: Void = model.refreshTasks()
+        async let watchers: Void = model.refreshWatchers()
         await loaded.load(using: model.client)
         await tasks
+        await watchers
     }
 }
 

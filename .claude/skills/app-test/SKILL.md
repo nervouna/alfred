@@ -76,6 +76,7 @@ env -u CLAUDE_CODE_ENTRYPOINT ALFRED_STATE_DIR="$S/state" ALFRED_WORKSPACE="$S/w
 | `ChatScrollCollapsedUITests` | `--seed-long-chat` | none | needs a log with no other message: a new stack every run |
 | `MemoryUITests` | `--seed-memories` | none | renames, adds and deletes memories: a new stack every run; tests run in name order, and the last three change memories behind the app's back through the workbench API |
 | `BotsUITests` | `--seed-bot` | haiku, a fraction of a cent (under $0.05) | one message to 助手; an app still paired from an earlier run unpairs through Alfred's chat |
+| `WatchersUITests` | `--seed-bot --seed-watcher --watcher-fixture <file>` (a file with `{"price": 42}`) | none | deletes a watcher: a new stack every run |
 | `IdeasUITests` | `--seed-ideas` | none | uses up the seeded ideas: a new stack every run; tests run in name order |
 
 The plain groups can share one stack: each test starts from the pairing screen. `ChatHeaderUITests.testTheFirstMessageIsNotCoveredByTheAvatar` gives up after 120 s of swiping back, so run it against a short history (it sorts first in the plain group).
