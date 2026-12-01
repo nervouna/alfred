@@ -64,8 +64,16 @@ interface Stream {
   timer: NodeJS.Timeout;
 }
 
+/** A computer that has a stream open now: its device id and the name the workbench gave with the stream. */
+export interface ConnectedComputer {
+  id: string;
+  name: string;
+}
+
 interface Computer {
   stream?: Stream;
+  /** The name the workbench sent with the current stream (the device's own, from its store). */
+  name?: string;
   bootId?: string;
   /** The last sequence number applied for `bootId`. */
   seq: number;
@@ -104,9 +112,18 @@ export class JobHub {
     return this.computers.get(computerId)?.stream !== undefined;
   }
 
-  /** The computer's request stream: answers 200 on `res` and writes NDJSON to it until either side ends it. A stream the computer already had is closed. */
-  attach(computerId: string, res: http.ServerResponse): void {
+  /** The computers that have a stream open now, in the order they first connected: id and name. A name the workbench did not send is the id. */
+  connected(): ConnectedComputer[] {
+    return [...this.computers].flatMap(([id, computer]) => (computer.stream ? [{ id, name: computer.name ?? id }] : []));
+  }
+
+  /**
+   * The computer's request stream: answers 200 on `res` and writes NDJSON to it until either side ends it. A stream the
+   * computer already had is closed. `name` is the device's name as the workbench read it from its own store.
+   */
+  attach(computerId: string, res: http.ServerResponse, name?: string): void {
     const computer = this.computer(computerId);
+    computer.name = name;
     res.writeHead(200, { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store" });
     // The greeting goes out with the headers: a proxy in front holds them until the first body byte.
     const stream: Stream = { id: crypto.randomUUID(), res, timer: setInterval(() => this.write(computer, stream, { type: "ping" }), this.keepAliveMs) };

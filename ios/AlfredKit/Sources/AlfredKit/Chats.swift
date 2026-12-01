@@ -81,7 +81,7 @@ public struct Chats: Hashable, Sendable {
         case let .questionAnswered(answered):
             routeStored(stored, botId: answered.botId, runId: answered.runId)
         case .taskUpdated, .ideaUpdated, .settingsUpdated, .documentUpdated, .documentRemoved, .annotationUpdated,
-             .watcherUpdated, .watcherRemoved, .unknown:
+             .watcherUpdated, .watcherRemoved, .computerAccess, .unknown:
             // Tasks, ideas, settings, documents, watchers and unknown events are not part of any chat. Alfred's timeline still
             // takes them as it always did: they move its resume point and change nothing else.
             alfred.apply(.event(stored))

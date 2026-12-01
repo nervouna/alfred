@@ -11,6 +11,7 @@ import {
   BotIdSchema,
   BotListSchema,
   BotSchema,
+  ComputerAccessSchema,
   DEFAULT_BOT_ID,
   DocumentDetailSchema,
   DocumentListSchema,
@@ -107,6 +108,7 @@ const SCHEMAS_BY_NAME: Record<string, ZodType> = {
   "settings-detail": SettingsDetailSchema,
   watcher: WatcherSchema,
   "watcher-list": WatcherListSchema,
+  "computer-access": ComputerAccessSchema,
 };
 
 function schemaNamed(name: string): ZodType {
@@ -1063,7 +1065,7 @@ test("no other command takes a botId", () => {
 });
 
 test("every fixture that is not about a bot carries no botId, and parses to an object without one", () => {
-  const about = (name: string) => /(^|-)bot(-|\.)/.test(name);
+  const about = (name: string) => /(^|-)bot(-|\.)/.test(name) || name.startsWith("computer-access-");
   let checked = 0;
   for (const dir of ["commands", "events", "live", "responses"]) {
     for (const name of fixtureNames(dir).filter((n) => !about(n))) {

@@ -638,7 +638,7 @@ async function apiRoute(req: http.IncomingMessage, url: URL, ctx: ApiContext): P
   if (p === "/api/events") return only("GET", () => forwardEvents(req, url, ctx.alfred, ctx.gone));
   if (p === RUNNER_STREAM) {
     return only("GET", async () => {
-      const reply = await forwardRunnerStream(ctx.alfred, device.id, ctx.gone);
+      const reply = await forwardRunnerStream(ctx.alfred, device.id, device.name, ctx.gone);
       if (reply.body instanceof http.IncomingMessage) endWhenRevoked(reply.body, device.id, ctx);
       return reply;
     });

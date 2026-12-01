@@ -261,3 +261,31 @@ test("a computer behind the workbench takes a job and returns its output and exi
     runner.drop();
   }
 });
+
+test("the stream reaches Alfred with the device's own name, whatever name, role or id the client sent; an app device's name header never goes on", async () => {
+  const lines = devices.createDevice("书房 Mac", "computer");
+  const spoof = { "Alfred-Device-Name": "Evil%0AName", "Alfred-Device-Role": "app", "Alfred-Device-Id": "zzzzzz" };
+  const mark = seen.length;
+  const stream = await fetch(`${fake}/api/runner/stream`, { headers: { ...auth(lines.token), ...spoof } });
+  assert.equal(stream.status, 200);
+  await stream.body?.cancel();
+  const named = await fetch(`${fake}/api/runner/stream`, { headers: { ...auth(computer.token), "Alfred-Device-Name": "Evil" } });
+  await named.body?.cancel();
+  const [first, second] = seen.slice(mark);
+  assert.equal(first?.headers["alfred-device-name"], encodeURIComponent("书房 Mac"));
+  assert.equal(first?.headers["alfred-device-id"], lines.id);
+  assert.equal(first?.headers["alfred-device-role"], "computer");
+  assert.equal(second?.headers["alfred-device-name"], "laptop");
+
+  const events = await fetch(`${fake}/api/events`, { headers: { ...auth(app.token), "Alfred-Device-Name": "Evil" } });
+  await events.body?.cancel();
+  assert.equal(seen.at(-1)?.url, "/events");
+  assert.equal(seen.at(-1)?.headers["alfred-device-name"], undefined);
+});
+
+test("through the real hub the computer's name is the device's own", async () => {
+  const stream = await fetch(`${real}/api/runner/stream`, { headers: { ...auth(computer.token), "Alfred-Device-Name": "Evil" } });
+  assert.equal(stream.status, 200);
+  assert.deepEqual(hub.connected().filter((c) => c.id === computer.id), [{ id: computer.id, name: "laptop" }]);
+  await stream.body?.cancel();
+});

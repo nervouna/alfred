@@ -136,6 +136,12 @@ A watcher is a declarative rule Alfred's code polls: an `https` URL, a JSON poin
 
 The fixtures tell one story around `t4vq8n` and `h9rw2c`. `responses/watcher-list.json` is the list before the owner acts: `t4vq8n` is active and watches a price for changes, and `h9rw2c` is paused by five failures. `commands/watcher-update-pause.json` pauses `t4vq8n`, and `events/watcher-updated-changes.json` is the watcher as that pause leaves it (`pausedBy: owner`). `commands/watcher-update-resume.json` resumes `h9rw2c`, as `events/watcher-updated-paused-failures.json` shows it before. `commands/watcher-delete.json` deletes `t4vq8n`, and `events/watcher-removed.json` is the event. `events/watcher-updated-contains-bot.json` is a bot's watcher (`x`) that wakes the task `p3r8vx` on a hit, and `responses/watcher-list-empty.json` is the list before any watcher exists. The list holds Alfred's watchers only.
 
+## Computer access
+
+`computer.access` records the owner's decision, made by tapping a confirmation card, about a bot's access to a computer. There is no command: nothing but the tap writes it. `data` is `{botId, computerId, computerName, profile}`: `botId` is a bot's id or `alfred`; `computerId` is the computer's device id (1-64 letters, digits, `_`, `-`); `computerName` is 1 to 64 characters, as it was when the owner decided; `profile` is `observe`, `operate` or `none`, which withdraws the grant. The app decodes the event and ignores it.
+
+The fixtures tell one story around the computer `dev-laptop-1`: `events/computer-access-observe.json` grants Alfred `observe`, `events/computer-access-operate.json` grants the bot `x` `operate`, and `events/computer-access-none.json` withdraws Alfred's grant. `invalid/computer-access-*.json` are data the schema rejects (an unknown profile, a computer id with a space).
+
 ## Compatibility rules
 
 - Clients skip events and live events whose `type` they do not know, and ignore fields they do not know.
