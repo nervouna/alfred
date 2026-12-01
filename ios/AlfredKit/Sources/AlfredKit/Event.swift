@@ -29,6 +29,8 @@ public struct Event: Decodable, Hashable, Sendable {
         case watcherUpdated(Watcher)
         /// A watcher was deleted: its id, and its bot when it has one. Not part of the chat.
         case watcherRemoved(id: String, botId: String?)
+        /// The owner granted a bot a computer, changed or withdrew it. Not part of the chat, and the app has no screen for it.
+        case computerAccess(ComputerAccessChange)
         /// An event type this client does not know. Its `data` is not decoded.
         case unknown(type: String)
     }
@@ -74,6 +76,8 @@ public struct Event: Decodable, Hashable, Sendable {
         case "watcher.removed":
             let removed = try container.decode(WatcherRemoved.self, forKey: .data)
             payload = .watcherRemoved(id: removed.id, botId: removed.botId)
+        case "computer.access":
+            payload = .computerAccess(try container.decode(ComputerAccessChange.self, forKey: .data))
         default:
             payload = .unknown(type: type)
         }

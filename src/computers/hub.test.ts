@@ -426,3 +426,50 @@ test("closing the hub rejects pending jobs and ends the streams", async (t) => {
   for (let i = 0; i < 200 && !runner.streamClosed; i++) await new Promise((r) => setTimeout(r, 5));
   assert.equal(runner.streamClosed, true);
 });
+
+// --- Connected computers ---------------------------------------------------------
+
+/** Opens a runner stream on the socket with the headers the workbench would set; resolves with the open request once the greeting is in. */
+function openStream(socket: string, deviceId: string, name?: string): Promise<http.ClientRequest> {
+  return new Promise((resolve, reject) => {
+    const headers: http.OutgoingHttpHeaders = { "Alfred-Device-Role": "computer", "Alfred-Device-Id": deviceId };
+    if (name !== undefined) headers["Alfred-Device-Name"] = name;
+    const req = http.request({ socketPath: socket, method: "GET", path: "/runner/stream", headers, agent: false }, (res) => {
+      res.once("data", () => resolve(req));
+    });
+    req.on("error", () => {});
+    setTimeout(() => reject(new Error("no greeting")), 3000).unref();
+    req.end();
+  });
+}
+
+async function until(what: string, condition: () => boolean): Promise<void> {
+  for (let i = 0; i < 100; i++) {
+    if (condition()) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.fail(`timed out waiting for ${what}`);
+}
+
+test("connected() follows connect and disconnect, with the name the workbench sent (percent-encoded) and the id when none came", async (t) => {
+  const { socket, hub } = await start(t);
+  assert.deepEqual(hub.connected(), []);
+
+  const a = await openStream(socket, "aaaaaa", encodeURIComponent("书房的 Mac"));
+  assert.deepEqual(hub.connected(), [{ id: "aaaaaa", name: "书房的 Mac" }]);
+  const b = await openStream(socket, "bbbbbb");
+  assert.deepEqual(hub.connected(), [{ id: "aaaaaa", name: "书房的 Mac" }, { id: "bbbbbb", name: "bbbbbb" }]);
+  const bad = await openStream(socket, "cccccc", "%E0%A4%A");
+  assert.deepEqual(hub.connected().find((c) => c.id === "cccccc"), { id: "cccccc", name: "cccccc" }, "a malformed name is not used");
+
+  a.destroy();
+  await until("a to leave", () => !hub.online("aaaaaa"));
+  assert.deepEqual(hub.connected().map((c) => c.id), ["bbbbbb", "cccccc"]);
+  b.destroy();
+  bad.destroy();
+  await until("all to leave", () => hub.connected().length === 0);
+
+  const again = await openStream(socket, "aaaaaa", "Renamed");
+  assert.deepEqual(hub.connected(), [{ id: "aaaaaa", name: "Renamed" }]);
+  again.destroy();
+});

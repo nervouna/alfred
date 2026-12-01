@@ -331,3 +331,43 @@ test("tasks refuse fork subagents: the SDK's fork switch is off and the Agent to
   assert.ok(options.disallowedTools?.includes("Agent(fork)"));
   assert.ok(!options.allowedTools?.includes("Agent(fork)"));
 });
+
+test("the computer access tools are offered to Alfred's attended chat that has grants and a hub, and to no unattended run, no bot's chat and no run that cannot ask", async () => {
+  const { COMPUTER_ACCESS_TOOL_NAMES } = await import("./computer-access-tools.ts");
+  const { ComputerAccess } = await import("../computers/access.ts");
+  const { JobHub } = await import("../computers/hub.ts");
+  const { EventLog } = await import("../events.ts");
+  prepareWorkspace();
+  const computerAccess = { access: new ComputerAccess({ events: new EventLog(path.join(tmp, "events-computers.jsonl")) }), hub: new JobHub() };
+  const ask = async () => ({ cancelled: true as const });
+  const names = COMPUTER_ACCESS_TOOL_NAMES.map((name) => name.replace("mcp__alfred__", ""));
+  const named = {
+    id: "x",
+    name: "X",
+    description: "d",
+    instructions: "i",
+    model: "haiku" as const,
+    runBudgetUsd: 1,
+    tools: [...COMPUTER_ACCESS_TOOL_NAMES],
+    createdAt: "2026-12-01T00:00:00.000Z",
+    updatedAt: "2026-12-01T00:00:00.000Z",
+  };
+
+  const chat = agentOptions({ out: appOutbound(), model: "sonnet", ask, computerAccess });
+  assert.deepEqual(alfredTools(chat).filter((n) => n.startsWith("computer_access_")), names);
+  for (const name of COMPUTER_ACCESS_TOOL_NAMES) assert.ok(chat.allowedTools?.includes(name), name);
+  assert.match(String(chat.systemPrompt), /^# Computer access$/m);
+
+  const others = {
+    "a run of a task": agentOptions({ out: appOutbound(), model: "sonnet", ask, computerAccess, task: { budgetUsd: 1 } }),
+    "a revision run": agentOptions({ out: appOutbound(), model: "sonnet", ask, computerAccess, revision: { budgetUsd: 1 } }),
+    "a run without grants": agentOptions({ out: appOutbound(), model: "sonnet", ask }),
+    "a run that cannot ask": agentOptions({ out: appOutbound(), model: "sonnet", computerAccess }),
+    "a bot's chat, even one that names the tools": agentOptions({ out: appOutbound(), model: "sonnet", ask, computerAccess, bot: named }),
+  };
+  for (const [what, options] of Object.entries(others)) {
+    assert.deepEqual(alfredTools(options).filter((n) => n.startsWith("computer_access_")), [], what);
+    assert.ok(!options.allowedTools?.some((n) => n.includes("computer_access_")), what);
+    assert.doesNotMatch(String(options.systemPrompt), /^# Computer access$/m, what);
+  }
+});

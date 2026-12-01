@@ -83,6 +83,8 @@ export const MAX_BOT_INSTRUCTIONS_CHARS = 8000;
 export const MAX_BOT_TOOLS = 64;
 /** The most characters one of a bot's tool names holds. */
 export const MAX_BOT_TOOL_NAME_CHARS = 128;
+/** The most characters a computer's name holds: a device name's limit (workbench/devices.ts). */
+export const MAX_COMPUTER_NAME_CHARS = 64;
 export const MAX_WATCHER_TITLE_CHARS = 80;
 export const MAX_WATCHER_URL_CHARS = 2048;
 export const MAX_WATCHER_POINTER_CHARS = 256;
@@ -688,6 +690,20 @@ export const BotListSchema = z.object({ bots: z.array(BotSchema) });
 /** The body of GET /api/watchers: the watchers, oldest created first. */
 export const WatcherListSchema = z.object({ watchers: z.array(WatcherSchema) });
 
+/** What the owner lets a bot do on a computer: look, look and change, or nothing (a withdrawn grant). */
+export const COMPUTER_PROFILES = ["observe", "operate", "none"] as const;
+
+/**
+ * The owner's decision about a bot's access to a computer, as a `computer.access` event carries it: the bot (Alfred is
+ * "alfred"), the computer's device id and the name it had when the owner decided, and the profile. `none` withdraws.
+ */
+export const ComputerAccessSchema = z.object({
+  botId: BotIdSchema,
+  computerId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, "must be 1-64 letters, digits, _ or -"),
+  computerName: z.string().min(1, "must not be empty").max(MAX_COMPUTER_NAME_CHARS, `must be at most ${MAX_COMPUTER_NAME_CHARS} characters`),
+  profile: z.enum(COMPUTER_PROFILES),
+});
+
 const EventEnvelope = { id: z.int().positive(), at: IsoTimestampSchema };
 
 export const EventSchema = z.discriminatedUnion("type", [
@@ -704,6 +720,7 @@ export const EventSchema = z.discriminatedUnion("type", [
   z.object({ ...EventEnvelope, type: z.literal("bot.updated"), data: BotSchema }),
   z.object({ ...EventEnvelope, type: z.literal("watcher.updated"), data: WatcherSchema }),
   z.object({ ...EventEnvelope, type: z.literal("watcher.removed"), data: WatcherRemovedSchema }),
+  z.object({ ...EventEnvelope, type: z.literal("computer.access"), data: ComputerAccessSchema }),
 ]);
 
 const StreamIdSchema = z.string().regex(/^[A-Za-z0-9_.:-]{1,64}$/, "must be 1-64 letters, digits, _, ., : or -");
@@ -1238,6 +1255,7 @@ export type Bot = z.infer<typeof BotSchema>;
 export type WatcherCondition = z.infer<typeof WatcherConditionSchema>;
 export type Watcher = z.infer<typeof WatcherSchema>;
 export type WatcherRemoved = z.infer<typeof WatcherRemovedSchema>;
+export type ComputerAccessChange = z.infer<typeof ComputerAccessSchema>;
 export type WatcherList = z.infer<typeof WatcherListSchema>;
 export type WatcherUpdate = z.infer<typeof WatcherUpdateSchema>;
 export type WatcherDelete = z.infer<typeof WatcherDeleteSchema>;
