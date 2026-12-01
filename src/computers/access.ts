@@ -18,8 +18,6 @@ export interface ComputerAccessOptions {
   events?: EventLog;
 }
 
-const PAGE = 1000;
-
 export class ComputerAccess {
   private readonly events: EventLog;
   /** Keyed by bot and computer; the first grant of a pair keeps its place when the pair changes. */
@@ -28,14 +26,8 @@ export class ComputerAccess {
   /** Replays the log from event 0. */
   constructor({ events = sharedEventLog() }: ComputerAccessOptions = {}) {
     this.events = events;
-    let after = 0;
-    for (;;) {
-      const page = events.readSince(after, PAGE);
-      for (const event of page) this.fold(event);
-      const last = page.at(-1);
-      if (!last || page.length < PAGE) break;
-      after = last.id;
-    }
+    // One read: readSince parses the whole file whatever its limit, so paging would parse it once per page.
+    for (const event of events.readSince(0, Number.MAX_SAFE_INTEGER)) this.fold(event);
   }
 
   /** The current grants, oldest first. */
