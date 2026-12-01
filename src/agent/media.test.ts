@@ -35,6 +35,7 @@ const { subagentDefinitions } = await import("./config.ts");
 const { localDate } = await import("../files.ts");
 const { RunRecorder } = await import("../runs.ts");
 const { checkToolInput } = await import("./guard.ts");
+const { writeScope } = await import("./subagents.ts");
 
 const PNG = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
 
@@ -124,6 +125,29 @@ test("a file goes under images/, video/ or audio/ by its content type, with a na
   assert.equal(audio.contentType, "audio/mpeg");
   assert.deepEqual(fs.readFileSync(path.join(workspace, `images/${day}/cat.png`)), PNG);
   assert.deepEqual(leftovers(), [], "no temporary file is left");
+});
+
+test("with a base folder, a file without an output goes under it, by kind", async () => {
+  const day = localDate();
+  const saveUnder = (url: string) => saveMedia(url, undefined, { root: workspace, origins: prefix(), outputBase: "bots/tax" });
+  assert.equal((await saveUnder(`${origin}/media/image/cat.png`)).file, `bots/tax/images/${day}/cat.png`);
+  assert.equal((await saveUnder(`${origin}/media/video/clip.mp4`)).file, `bots/tax/video/${day}/clip.mp4`);
+  assert.equal((await saveUnder(`${origin}/media/audio/speech.mp3`)).file, `bots/tax/audio/${day}/speech.mp3`);
+  assert.deepEqual(tree().filter((f) => !f.startsWith("bots/tax/")), []);
+});
+
+test("a bot's run saves its media under its home by default, and its description says so", async () => {
+  const run = new RunRecorder({ kind: "task", title: "图片", botId: "tax" });
+  const defs = alfredToolDefinitions(appOutbound(), undefined, run, undefined, false, false, { mediaOrigins: prefix(), generateImage: false });
+  const def = defs.find((d) => d.name === "save_media")!;
+  assert.match(def.description, /bots\/tax\/images\//);
+  const saved = await (def.handler as unknown as Handler)({ url: `${origin}/media/image/cat.png` }, { signal: new AbortController().signal });
+  assert.notEqual(saved.isError, true, saved.content[0]?.text);
+  const rel = `bots/tax/images/${localDate()}/cat.png`;
+  assert.deepEqual(run.record.files, [{ path: rel, tool: "save_media" }]);
+  assert.equal(fs.existsSync(path.join(workspace, rel)), true);
+  // The old default, spelled out by hand, is refused for the bot by the guard.
+  assert.match(checkToolInput(workspace, "mcp__alfred__save_media", { url: "x", output: "images/x.png" }, writeScope({ botId: "tax" })) ?? "", /outside where this run may write/);
 });
 
 test("a URL outside the configured prefixes is refused without a request: another path, a sibling of the prefix, another host or scheme, credentials", async () => {

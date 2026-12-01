@@ -13,14 +13,14 @@ import { localDate } from "../files.ts";
 import { underMediaOrigin } from "./external.ts";
 import { resolveInside } from "./guard.ts";
 import { slugify } from "./image.ts";
+import { OUTPUT_DIRS, type OutputKind, defaultOutputDir } from "./outputs.ts";
 
 /** The largest file save_media saves, the same as deliver sends. */
 export const MEDIA_MAX_BYTES = 100 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const TIMEOUT_MS = 10 * 60_000;
 
-const KIND_DIRS = { image: "images", video: "video", audio: "audio" } as const;
-type Kind = keyof typeof KIND_DIRS;
+type Kind = OutputKind;
 
 /** File extension by content type, for the types media servers return; anything else takes the URL's extension or its subtype. */
 const EXTENSIONS: Record<string, string> = {
@@ -58,6 +58,8 @@ export interface SaveMediaOptions {
   signal?: AbortSignal;
   /** Default MEDIA_MAX_BYTES; a parameter so that tests need no 100 MB file. */
   maxBytes?: number;
+  /** Workspace-relative folder the defaults go under (a bot's home); the workspace root when unset. */
+  outputBase?: string;
 }
 
 /** A URL without its query, which may hold a signature: the form messages and logs use. */
@@ -76,7 +78,7 @@ function extensionFor(type: string, url: URL): string {
 
 /** Downloads `url` into the workspace. Throws an Error whose message is for the agent. */
 export async function saveMedia(rawUrl: string, output: string | undefined, opts: SaveMediaOptions): Promise<SavedMedia> {
-  const { root, origins, maxBytes = MEDIA_MAX_BYTES } = opts;
+  const { root, origins, maxBytes = MEDIA_MAX_BYTES, outputBase } = opts;
   let url: URL;
   try {
     url = new URL(rawUrl);
@@ -125,7 +127,7 @@ export async function saveMedia(rawUrl: string, output: string | undefined, opts
   }
   const contentType = (res.headers.get("content-type") ?? "").split(";")[0]!.trim().toLowerCase();
   const kind = contentType.split("/")[0] as Kind;
-  if (!Object.hasOwn(KIND_DIRS, kind)) {
+  if (!Object.hasOwn(OUTPUT_DIRS, kind)) {
     await res.body?.cancel().catch(() => undefined);
     throw new Error(`${shown(url)} is ${contentType || "of an unknown type"}: only images, video and audio are saved.`);
   }
@@ -160,7 +162,7 @@ export async function saveMedia(rawUrl: string, output: string | undefined, opts
     }
     if (!bytes) throw new Error(`${shown(url)} answered with an empty file.`);
 
-    const file = place(part, target, { root, kind, url, contentType });
+    const file = place(part, target, { root, kind, url, contentType, outputBase });
     return { file: path.relative(fs.realpathSync(root), file), bytes, contentType };
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -168,7 +170,7 @@ export async function saveMedia(rawUrl: string, output: string | undefined, opts
 }
 
 /** Copies the download to `target`, or to a new name under <kind dir>/<date>/ when there is none; never over a file that exists. */
-function place(part: string, target: string | undefined, { root, kind, url, contentType }: { root: string; kind: Kind; url: URL; contentType: string }): string {
+function place(part: string, target: string | undefined, { root, kind, url, contentType, outputBase }: { root: string; kind: Kind; url: URL; contentType: string; outputBase?: string }): string {
   const copy = (to: string): boolean => {
     fs.mkdirSync(path.dirname(to), { recursive: true });
     try {
@@ -193,7 +195,7 @@ function place(part: string, target: string | undefined, { root, kind, url, cont
   }
   const slug = stem ? slugify(stem) : kind;
   for (let i = 1; ; i++) {
-    const rel = path.join(KIND_DIRS[kind], localDate(), `${i === 1 ? slug : `${slug}-${i}`}${ext}`);
+    const rel = path.join(defaultOutputDir(kind, outputBase), localDate(), `${i === 1 ? slug : `${slug}-${i}`}${ext}`);
     const real = resolveInside(root, rel);
     if (!real) throw new Error(`${rel} is outside the workspace.`);
     if (copy(real)) return real;

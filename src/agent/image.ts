@@ -13,6 +13,7 @@ import path from "node:path";
 import { localDate } from "../files.ts";
 import { log } from "../log.ts";
 import { resolveInside } from "./guard.ts";
+import { defaultOutputDir } from "./outputs.ts";
 
 /** Ratios image-01 accepts. */
 export const ASPECT_RATIOS = ["1:1", "16:9", "4:3", "3:2", "2:3", "3:4", "9:16", "21:9"] as const;
@@ -151,8 +152,8 @@ const reserved = new Set<string>();
  * requested over the generator's lifetime. Aborting `signal`, the task's, kills a running call, and so does
  * aborting the signal of one call (given to generate).
  */
-export function createImageGenerator(opts: { root: string; bin?: string; run?: MmxRunner; maxPerTask?: number; signal?: AbortSignal }) {
-  const { root, bin = MMX_BIN, run = runMmx, maxPerTask = MAX_IMAGES_PER_TASK, signal } = opts;
+export function createImageGenerator(opts: { root: string; bin?: string; run?: MmxRunner; maxPerTask?: number; signal?: AbortSignal; outputBase?: string }) {
+  const { root, bin = MMX_BIN, run = runMmx, maxPerTask = MAX_IMAGES_PER_TASK, signal, outputBase } = opts;
   let used = 0;
 
   /** `base` is the path handed to mmx, `files` what mmx will write; undefined if any of them is taken. */
@@ -176,7 +177,7 @@ export function createImageGenerator(opts: { root: string; bin?: string; run?: M
     }
     const slug = slugify(req.prompt);
     for (let i = 1; ; i++) {
-      const planned = target(path.join("images", localDate(), `${i === 1 ? slug : `${slug}-${i}`}.jpg`), n);
+      const planned = target(path.join(defaultOutputDir("image", outputBase), localDate(), `${i === 1 ? slug : `${slug}-${i}`}.jpg`), n);
       if (planned) return planned;
     }
   }

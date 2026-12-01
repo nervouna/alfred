@@ -22,6 +22,7 @@ import { WORKSPACE_DIR } from "../store.ts";
 import { resolveInside } from "./guard.ts";
 import { ASPECT_RATIOS, MAX_IMAGES_PER_CALL, MAX_IMAGES_PER_TASK, createImageGenerator } from "./image.ts";
 import { saveMedia } from "./media.ts";
+import { defaultOutputDir } from "./outputs.ts";
 import { QUESTION_HOOK_TIMEOUT_SECONDS } from "./questions.ts";
 
 export const ALFRED_TOOL_NAMES = ["mcp__alfred__deliver", "mcp__alfred__move_file", "mcp__alfred__render_pdf", "mcp__alfred__generate_image"];
@@ -211,8 +212,12 @@ export function alfredToolDefinitions(
     },
   );
 
+  // A bot's run writes its default outputs under its home; Alfred's run keeps the workspace folders (outputs.ts).
+  const outputBase = run?.record.botId ? botHome(run.record.botId) : undefined;
+  const imageDefault = `${defaultOutputDir("image", outputBase)}/<date>/<slug>.jpg`;
+  const mediaDefaults = `${defaultOutputDir("image", outputBase)}/<date>/, ${defaultOutputDir("video", outputBase)}/<date>/ or ${defaultOutputDir("audio", outputBase)}/<date>/`;
   // One generator per task, so the image cap applies per task.
-  const generateImages = createImageGenerator({ root: WORKSPACE_DIR, signal });
+  const generateImages = createImageGenerator({ root: WORKSPACE_DIR, signal, outputBase });
   const generateImage = tool(
     "generate_image",
     `Generate images from a text prompt with MiniMax image-01 and save them as JPEG in the workspace. Use it when the user asks for an image, or for illustrative visuals such as a report cover; never for charts or data, which you draw as inline SVG. Every call is billed, even when it fails or times out, so never retry a failed call on your own. At most ${MAX_IMAGES_PER_CALL} images per call and ${MAX_IMAGES_PER_TASK} per task. Read each image to check it before using it; deliver sends .jpg files as images.`,
@@ -223,7 +228,7 @@ export function alfredToolDefinitions(
       output: z
         .string()
         .optional()
-        .describe("JPEG path relative to the workspace (.jpg). With n > 1 the files are <stem>_001.jpg and so on. Defaults to images/<date>/<slug>.jpg"),
+        .describe(`JPEG path relative to the workspace (.jpg). With n > 1 the files are <stem>_001.jpg and so on. Defaults to ${imageDefault}`),
     },
     async ({ prompt, aspect_ratio, n, output }, extra) => {
       try {
@@ -240,14 +245,14 @@ export function alfredToolDefinitions(
 
   const saveMediaTool = tool(
     "save_media",
-    "Save a file that a media tool (image, video or speech generation) returned as a URL into the workspace, so it can be read and delivered. Only URLs under the media origins the owner configured are accepted, redirects included; up to 100 MB; only images, video and audio. Without output the file goes to images/<date>/, video/<date>/ or audio/<date>/ by its type. An existing file is never overwritten. Deliver the saved file with deliver; the URL itself cannot be sent.",
+    `Save a file that a media tool (image, video or speech generation) returned as a URL into the workspace, so it can be read and delivered. Only URLs under the media origins the owner configured are accepted, redirects included; up to 100 MB; only images, video and audio. Without output the file goes to ${mediaDefaults} by its type. An existing file is never overwritten. Deliver the saved file with deliver; the URL itself cannot be sent.`,
     {
       url: z.string().min(1).describe("The URL a media tool returned"),
-      output: z.string().optional().describe("Workspace path to save to; default images/<date>/, video/<date>/ or audio/<date>/ by content type"),
+      output: z.string().optional().describe(`Workspace path to save to; default ${mediaDefaults} by content type`),
     },
     async ({ url, output }, extra) => {
       try {
-        const saved = await saveMedia(url, output, { root: WORKSPACE_DIR, origins: media.mediaOrigins ?? [], signal: anySignal(signal, callSignal(extra)), maxBytes: media.mediaMaxBytes });
+        const saved = await saveMedia(url, output, { root: WORKSPACE_DIR, origins: media.mediaOrigins ?? [], signal: anySignal(signal, callSignal(extra)), maxBytes: media.mediaMaxBytes, outputBase });
         run?.wrote(saved.file, "save_media");
         log.info(`agent saved ${saved.file} (${saved.bytes} bytes, ${saved.contentType})`);
         return ok(`Saved ${saved.file} (${humanSize(saved.bytes)}, ${saved.contentType}). Read it to check it, and deliver it with deliver if the owner should have it.`);

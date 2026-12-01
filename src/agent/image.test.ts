@@ -87,6 +87,15 @@ test("generate writes to images/<date>/<slug>.jpg by default and never overwrite
   assert.equal(fs.readFileSync(path.join(root, day, "report-cover.jpg")).equals(JPEG), true);
 });
 
+test("generate defaults under the run's base folder, not the workspace's images/", async () => {
+  const { run } = fakeMmx();
+  const generate = createImageGenerator({ root, bin, run, outputBase: "bots/tax" });
+  const day = path.join("bots", "tax", "images", localDate());
+  assert.deepEqual((await generate({ prompt: "Report cover", aspectRatio: "16:9" })).files, [path.join(day, "report-cover.jpg")]);
+  assert.equal(fs.existsSync(path.join(root, day, "report-cover.jpg")), true);
+  assert.equal(fs.existsSync(path.join(root, "images")), false);
+});
+
 test("generate honors an explicit output inside the workspace", async () => {
   const { run } = fakeMmx();
   const generate = createImageGenerator({ root, bin, run });
