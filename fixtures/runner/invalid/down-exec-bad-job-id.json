@@ -1,6 +1,7 @@
 {
   "type": "exec",
   "jobId": "has space",
+  "profile": "observe",
   "argv": [
     "ls"
   ],

@@ -78,6 +78,7 @@ export class Runner {
         },
       },
       (line) => this.log(line),
+      { unenforcedProfiles: opts.config.unenforcedProfiles },
     );
   }
 

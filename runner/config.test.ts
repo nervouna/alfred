@@ -37,6 +37,14 @@ function refusal(file: string): string {
   return assert.fail("the config was accepted");
 }
 
+test("unenforcedProfiles is false unless the file says true, and only a boolean is accepted", () => {
+  assert.equal(loadConfig(write({ pairing: pairing(), workRoot })).unenforcedProfiles, false);
+  assert.equal(loadConfig(write({ pairing: pairing(), workRoot, unenforcedProfiles: true })).unenforcedProfiles, true);
+  assert.equal(loadConfig(write({ pairing: pairing(), workRoot, unenforcedProfiles: false })).unenforcedProfiles, false);
+  assert.match(refusal(write({ pairing: pairing(), workRoot, unenforcedProfiles: "true" })), /unenforcedProfiles must be true or false/);
+  assert.match(refusal(write({ pairing: pairing(), workRoot, unenforcedProfiles: 1 })), /unenforcedProfiles must be true or false/);
+});
+
 test("a valid config loads with the default limits", () => {
   const config = loadConfig(write({ pairing: pairing(), workRoot }));
   assert.equal(config.server, "https://alfred.example.com");

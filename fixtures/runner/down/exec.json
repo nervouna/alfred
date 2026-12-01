@@ -1,6 +1,7 @@
 {
   "type": "exec",
   "jobId": "j-4c1d02",
+  "profile": "observe",
   "argv": [
     "git",
     "status",

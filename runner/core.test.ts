@@ -17,6 +17,7 @@ after(() => fs.rmSync(work, { recursive: true, force: true }));
 
 /** An executor that runs nothing: a test says what each job prints and when it ends. */
 class FakeExecutor implements Executor {
+  readonly enforces = ["observe", "operate"] as const;
   readonly jobs: { spec: JobSpec; cb: JobCallbacks; stopped: boolean }[] = [];
   start(spec: JobSpec, cb: JobCallbacks) {
     const job = { spec, cb, stopped: false };
@@ -71,7 +72,7 @@ function bodies(standin: StandIn): Batch[] {
 }
 
 test("a job's exit code and streamed output reach the stand-in, behind a report, with the device and Access credentials", async () => {
-  const { standin } = await rig({ fake: false });
+  const { standin } = await rig({ fake: false, config: { unenforcedProfiles: true } });
   assert.deepEqual(standin.applied[0]?.events, [{ type: "report", jobIds: [] }]);
   assert.equal(standin.applied[0]?.seq, 1);
   standin.exec("j1", ["sh", "-c", "echo hi; echo err >&2; exit 3"]);
@@ -258,7 +259,7 @@ test("a duplicate exec and a cancel for no job are ignored through the stream", 
 });
 
 test("a timeout, cancel or cap reaches the exit as its stoppedBy, through the stream", async () => {
-  const { standin } = await rig({ fake: false });
+  const { standin } = await rig({ fake: false, config: { unenforcedProfiles: true } });
   standin.exec("t", ["sleep", "30"], { timeoutMs: 300 });
   standin.exec("c", ["sleep", "30"]);
   standin.exec("o", ["sh", "-c", "yes"], { outputCapBytes: 2000 });

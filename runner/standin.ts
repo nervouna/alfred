@@ -86,7 +86,7 @@ export class StandIn {
   }
 
   exec(jobId: string, argv: string[], over: Record<string, unknown> = {}): void {
-    this.send({ type: "exec", jobId, argv, timeoutMs: 30_000, outputCapBytes: 1_048_576, ...over });
+    this.send({ type: "exec", jobId, profile: "observe", argv, timeoutMs: 30_000, outputCapBytes: 1_048_576, ...over });
   }
 
   /** The output of a job, joined, per stream. */
@@ -185,6 +185,7 @@ export function makeConfig(url: string, workRoot: string, over: Partial<RunnerCo
     workRoot,
     outageQueueBytes: 8 * 1024 * 1024,
     backoffCeilingMs: 100,
+    unenforcedProfiles: false,
     ...over,
   };
 }

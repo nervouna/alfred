@@ -1,6 +1,7 @@
 {
   "type": "exec",
   "jobId": "j-9b2e51",
+  "profile": "operate",
   "argv": [
     "npm",
     "test"

@@ -121,6 +121,7 @@ before(async () => {
       pairing: { version: 1, server: `http://127.0.0.1:${port}`, access: { clientId: "e2e.access", clientSecret: "e2e-secret" }, device: computer },
       workRoot,
       backoffCeilingMs: 400,
+      unenforcedProfiles: true,
     }),
     { mode: 0o600 },
   );
@@ -148,7 +149,7 @@ async function online(hub: InstanceType<typeof JobHub>): Promise<void> {
   }
 }
 
-const spec = (argv: string[]) => ({ argv, timeoutMs: 60_000, outputCapBytes: 100_000 });
+const spec = (argv: string[]) => ({ profile: "observe" as const, argv, timeoutMs: 60_000, outputCapBytes: 100_000 });
 
 test("a command's exit code and both outputs come back through the hub", async () => {
   const result = await stack.hub.run(computer.id, spec(["sh", "-c", "echo hi; echo err >&2; exit 3"]), new AbortController().signal);

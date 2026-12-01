@@ -8,7 +8,11 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Readable } from "node:stream";
 
+import type { ExecProfile } from "./protocol.ts";
+
 export interface JobSpec {
+  /** What the job may do; an executor that enforces a profile confines the job to it. */
+  profile: ExecProfile;
   argv: string[];
   /** Relative to the work root, or absolute; must resolve inside the work root. */
   cwd?: string;
@@ -27,6 +31,8 @@ export interface RunningJob {
 }
 
 export interface Executor {
+  /** The profiles this executor confines a job to. A job under another profile is refused by the runner (exit 126) unless its config sets `unenforcedProfiles`. */
+  readonly enforces: readonly ExecProfile[];
   start(spec: JobSpec, callbacks: JobCallbacks): RunningJob;
 }
 
@@ -74,6 +80,8 @@ function signalName(signal: NodeJS.Signals | null): string | null {
 }
 
 export class ProcessGroupExecutor implements Executor {
+  /** The generic executor confines a job to nothing: it enforces neither profile. */
+  readonly enforces: readonly ExecProfile[] = [];
   private readonly workRoot: string;
   private readonly killGraceMs: number;
   private readonly drainMs: number;

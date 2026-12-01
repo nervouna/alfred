@@ -1,6 +1,7 @@
 // What the runner does with a job whatever executes it: the timeout, the output
 // cap, `cancel`, and the exit event with its `stoppedBy` and `truncated`.
 
+import { EXIT_REFUSED } from "./executor.ts";
 import type { Executor, RunningJob } from "./executor.ts";
 import type { Exec, Exit, StoppedBy } from "./protocol.ts";
 
@@ -23,14 +24,21 @@ interface Job {
   over: boolean;
 }
 
+export interface JobManagerOptions {
+  /** Run a job under a profile the executor does not enforce. For local tests only: without it such a job is refused with exit 126. */
+  unenforcedProfiles?: boolean;
+}
+
 export class JobManager {
   private readonly executor: Executor;
+  private readonly unenforcedProfiles: boolean;
   private readonly sink: JobSink;
   private readonly log: (line: string) => void;
   private readonly jobs = new Map<string, Job>();
 
-  constructor(executor: Executor, sink: JobSink, log: (line: string) => void) {
+  constructor(executor: Executor, sink: JobSink, log: (line: string) => void, opts: JobManagerOptions = {}) {
     this.executor = executor;
+    this.unenforcedProfiles = opts.unenforcedProfiles === true;
     this.sink = sink;
     this.log = log;
   }
@@ -49,13 +57,21 @@ export class JobManager {
     const job: Job = { id: msg.jobId, startedAt: performance.now(), bytes: 0, truncated: false, dropping: false, stoppedBy: null, over: false };
     this.jobs.set(job.id, job);
     job.timer = setTimeout(() => this.stop(job, "timeout"), msg.timeoutMs);
-    job.running = this.executor.start(
-      { argv: msg.argv, ...(msg.cwd === undefined ? {} : { cwd: msg.cwd }) },
-      {
-        output: (stream, data) => this.onOutput(job, msg.outputCapBytes, stream, data),
-        exit: (result) => this.onExit(job, result),
-      },
-    );
+    const callbacks = {
+      output: (stream: "stdout" | "stderr", data: Buffer) => this.onOutput(job, msg.outputCapBytes, stream, data),
+      exit: (result: { code: number | null; signal: string | null }) => this.onExit(job, result),
+    };
+    if (!this.unenforcedProfiles && !this.executor.enforces.includes(msg.profile)) {
+      // Fail closed: a job the executor cannot confine to its profile never starts. The callbacks run after exec returns, as an executor's do.
+      this.log(`job ${msg.jobId} refused: the ${msg.profile} profile is not enforced`);
+      queueMicrotask(() => {
+        callbacks.output("stderr", Buffer.from(`runner: not started: the ${msg.profile} profile is not enforced on this runner\n`));
+        callbacks.exit({ code: EXIT_REFUSED, signal: null });
+      });
+      job.running = { stop() {} };
+      return;
+    }
+    job.running = this.executor.start({ profile: msg.profile, argv: msg.argv, ...(msg.cwd === undefined ? {} : { cwd: msg.cwd }) }, callbacks);
   }
 
   /** Stops a job on the server's word; one that is not live is ignored. */

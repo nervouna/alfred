@@ -48,7 +48,7 @@ async function runnerOn(t: TestContext, socket: string, deviceId = "aaaaaa") {
   return runner;
 }
 
-const SPEC: JobSpec = { argv: ["echo", "hi"], timeoutMs: 60_000, outputCapBytes: 1024 };
+const SPEC: JobSpec = { profile: "observe", argv: ["echo", "hi"], timeoutMs: 60_000, outputCapBytes: 1024 };
 
 function raw(socket: string, method: string, target: string, headers: http.OutgoingHttpHeaders = {}, body?: string): Promise<{ status: number; text: string }> {
   return new Promise((resolve, reject) => {
@@ -132,7 +132,7 @@ test("a results body over the limit is 413, a body that is not a batch is 400", 
 test("a job goes down the stream, its output arrives in several batches, and its exit resolves run", async (t) => {
   const { socket, hub } = await start(t);
   const runner = await runnerOn(t, socket);
-  const spec: JobSpec = { argv: ["git", "status"], cwd: "/work", timeoutMs: 5000, outputCapBytes: 1000 };
+  const spec: JobSpec = { profile: "operate", argv: ["git", "status"], cwd: "/work", timeoutMs: 5000, outputCapBytes: 1000 };
   const running = hub.run("aaaaaa", spec, new AbortController().signal);
   const jobId = await runner.nextJob();
   assert.deepEqual(runner.of("exec")[0], { type: "exec", jobId, ...spec });

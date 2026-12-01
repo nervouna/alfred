@@ -46,6 +46,17 @@ test("every invalid fixture is refused by the parser of the direction its name s
   }
 });
 
+test("an exec needs a profile of observe or operate, and keeps the one it has", () => {
+  for (const [name, profile] of [["exec.json", "observe"], ["exec-with-cwd.json", "operate"]]) {
+    const parsed = parseDown(read("down", name));
+    assert.ok(parsed.ok && parsed.value.type === "exec" && parsed.value.profile === profile, name);
+  }
+  for (const name of ["down-exec-missing-profile.json", "down-exec-profile-unknown.json", "down-exec-profile-none.json"]) {
+    const parsed = parseDown(read("invalid", name));
+    assert.ok(!parsed.ok && /profile/.test(parsed.error), name);
+  }
+});
+
 test("an exec with a cwd keeps it, and a batch of 1001 events is refused", () => {
   const parsed = parseDown(read("down", "exec-with-cwd.json"));
   assert.ok(parsed.ok && parsed.value.type === "exec" && parsed.value.cwd === "/home/me/project");
