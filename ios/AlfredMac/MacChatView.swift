@@ -56,9 +56,8 @@ struct MacChatView: View {
                     following.readerScrollChanged(isNearEnd: Self.isNearEnd(context.geometry))
                 }
             }
-            .onChange(of: signature) { old, new in
-                // The reader sent a message: it is shown, and what comes after it is followed.
-                if new.pending > old.pending { following.readerSent() }
+            .task { await followWhenTheReaderSends(using: proxy) }
+            .onChange(of: signature) {
                 if following.shouldScroll(readerScrolling: isReaderScrolling) {
                     proxy.scrollTo(bottom, anchor: .bottom)
                 }
@@ -77,12 +76,32 @@ struct MacChatView: View {
         let text: String
     }
 
-    /// The parts of the replies being written that are not stored messages yet: a part and the message that takes its
-    /// place are the same bubble, so the parts the run has stored already are left out.
+    /// The parts of the replies being written that are not stored messages yet. The draft holds only those, so every part
+    /// shows; the messages the run has stored only offset each part's identity, which a stored message keeps.
     private var liveParts: [LivePart] {
-        model.liveReplies(botId: botId).flatMap { reply in
-            let stored = timeline.messages.filter { $0.direction == .outbound && $0.runId == reply.runId }.count
-            return reply.parts.enumerated().dropFirst(stored).map { LivePart(id: "\(reply.runId).\($0.offset)", text: $0.element) }
+        let identity = LiveReplyIdentity(
+            storedRunIds: timeline.messages.filter { $0.direction == .outbound }.compactMap(\.runId)
+        )
+        return model.liveReplies(botId: botId).flatMap { reply in
+            reply.parts.enumerated().map {
+                LivePart(id: identity.id(runId: reply.runId, index: $0.offset), text: $0.element)
+            }
+        }
+    }
+
+    /// Resumes following when the reader sends a message. The pending message and its echo can both come before the list
+    /// draws again, so the pending messages are watched as the model changes, not when the list draws.
+    /// The list may have drawn what was sent already, so it scrolls here too.
+    private func followWhenTheReaderSends(using proxy: ScrollViewProxy) async {
+        var count = timeline.pending.count
+        for await now in Observations({ timeline.pending.count }) {
+            if now > count {
+                following.readerSent()
+                if following.shouldScroll(readerScrolling: isReaderScrolling) {
+                    proxy.scrollTo(bottom, anchor: .bottom)
+                }
+            }
+            count = now
         }
     }
 

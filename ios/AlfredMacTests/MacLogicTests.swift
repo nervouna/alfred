@@ -138,3 +138,16 @@ final class ChatFollowingTests: XCTestCase {
         XCTAssertFalse(ChatFollowing().shouldScroll(readerScrolling: true))
     }
 }
+
+final class LiveReplyIdentityTests: XCTestCase {
+    func testADraftPartAfterStoredMessagesTakesTheNextIndex() {
+        let identity = LiveReplyIdentity(storedRunIds: ["r1", "r1", "r2"])
+        XCTAssertEqual(identity.id(runId: "r1", index: 0), "r1.2")
+        XCTAssertEqual(identity.id(runId: "r1", index: 1), "r1.3")
+    }
+
+    func testARunWithNothingStoredStartsAtZero() {
+        let identity = LiveReplyIdentity(storedRunIds: ["r2"])
+        XCTAssertEqual(identity.id(runId: "r1", index: 0), "r1.0")
+    }
+}
