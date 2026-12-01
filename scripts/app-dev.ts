@@ -54,6 +54,7 @@ import { rulesCommands } from "../src/agent/rules.ts";
 import { describeEvent } from "../src/api/client.ts";
 import type { LiveEvent } from "../src/api/schema.ts";
 import { startApi } from "../src/api/server.ts";
+import { JobHub } from "../src/computers/hub.ts";
 import { documentCommands } from "../src/documents/commands.ts";
 import { startDocuments } from "../src/documents/startup.ts";
 import { BotStore } from "../src/bots/store.ts";
@@ -644,6 +645,9 @@ async function main(options: Options): Promise<void> {
     cleanups.push(startArchiving(ideas));
     // Read at each check, as in `run`. The app's button (idea.generate) works without a time.
     cleanups.push(startDailyIdeas({ at: () => settings.get().ideasAt, ideas, generate: (trigger) => handler.generateIdeas(trigger) }));
+    // The job hub, so a runner paired with `pair --computer` can dial in; it ends after the API, as in `run`.
+    const computers = new JobHub();
+    cleanups.push(() => computers.close());
     // Without documents the API answers every document command 503, as in `run`.
     cleanups.push(
       await startApi({
@@ -651,6 +655,7 @@ async function main(options: Options): Promise<void> {
         handler,
         events: sharedEventLog(),
         bots,
+        computers,
         settings: settingsCommands(settings, handler),
         tasks: taskCommands(tasks, handler),
         ideas: ideaCommands(ideas, tasks, { generate: (trigger) => handler.generateIdeas(trigger) }),
