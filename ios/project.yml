@@ -5,6 +5,7 @@ name: Alfred
 options:
   deploymentTarget:
     iOS: "27.0"
+    macOS: "27.0"
 
 configFiles:
   Debug: Config/Base.xcconfig
@@ -26,6 +27,8 @@ targets:
       - path: Alfred
         excludes: [CLAUDE.md]
       - path: Shared
+      # Views both apps draw (AlfredMac lists the folder too).
+      - path: SharedUI
     dependencies:
       - package: AlfredKit
       - package: AlfredKit
@@ -94,6 +97,58 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(ALFRED_BUNDLE_ID).uitests
         GENERATE_INFOPLIST_FILE: YES
 
+  AlfredMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: AlfredMac
+        excludes: [Info.plist]
+      - path: SharedUI
+      # The same icon as the iPhone app's.
+      - path: Alfred/AppIcon.icon
+    dependencies:
+      - package: AlfredKit
+      - package: AlfredKit
+        product: AlfredAppCore
+    info:
+      path: AlfredMac/Info.plist
+      properties:
+        CFBundleDisplayName: Alfred
+        CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleShortVersionString: "1.0"
+        AlfredCommit: $(ALFRED_COMMIT)
+        # Lets the app reach a local Alfred over http on 127.0.0.1.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(ALFRED_BUNDLE_ID).mac
+        PRODUCT_NAME: Alfred
+        # Signs to run on this Mac: no team, no entitlements, no sandbox.
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_APP_SANDBOX: NO
+
+  AlfredMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: AlfredMacTests
+      # The logic the Mac app adds; the views stay out, so there is no test host and no window.
+      - path: AlfredMac/Logic
+    dependencies:
+      - package: AlfredKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(ALFRED_BUNDLE_ID).mac.tests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+
   AlfredShare:
     type: app-extension
     platform: iOS
@@ -140,3 +195,10 @@ schemes:
       targets:
         - AlfredTests
         - AlfredUITests
+  AlfredMac:
+    build:
+      targets:
+        AlfredMac: all
+    test:
+      targets:
+        - AlfredMacTests

@@ -6,3 +6,4 @@ ios/**/.swiftpm/
 ios/Alfred.xcodeproj/
 ios/Config/Signing.xcconfig
 ios/build/
+ios/build-mac/

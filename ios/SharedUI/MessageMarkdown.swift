@@ -18,7 +18,7 @@ struct MessagePalette {
     }
 
     static var alfred: MessagePalette {
-        MessagePalette(text: .primary, link: .accentColor, underlinesLinks: false, quote: .secondary, fill: Color(.tertiarySystemBackground))
+        MessagePalette(text: .primary, link: .accentColor, underlinesLinks: false, quote: .secondary, fill: Surface.tertiary)
     }
 
     var surroundings: SurroundingsColors {

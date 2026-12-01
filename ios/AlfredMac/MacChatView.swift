@@ -1,0 +1,214 @@
+import AlfredAppCore
+import AlfredKit
+import AppKit
+import SwiftUI
+
+/// One chat: Alfred's (`botId` nil) or a bot's. The messages in timeline order, the owner's pending ones, then what
+/// Alfred is writing, and the composer under them.
+struct MacChatView: View {
+    @Bindable var model: AppModel
+    let botId: String?
+
+    private var timeline: Timeline { model.timeline(botId: botId) }
+    private var bot: Bot? { model.bots.first { $0.id == botId } }
+    private let bottom = "bottom"
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    ForEach(timeline.items) { item in
+                        switch item {
+                        case let .message(message):
+                            MacMessageRow(message: message, taskTitle: model.taskLabel(for: message))
+                        case let .question(record):
+                            QuestionCard(model: model, record: record)
+                        }
+                    }
+                    ForEach(liveParts) { part in
+                        MacBubble(text: part.text, isOwner: false, identifier: "message.draft")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    ForEach(timeline.pending, id: \.clientId) { pending in
+                        MacPendingRow(model: model, botId: botId, pending: pending)
+                    }
+                    if let status = typingStatus {
+                        MacTypingRow(step: status)
+                    }
+                    Color.clear.frame(height: 1).id(bottom)
+                }
+                .padding(16)
+            }
+            .defaultScrollAnchor(.bottom)
+            .onChange(of: signature) {
+                proxy.scrollTo(bottom, anchor: .bottom)
+            }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            MacComposer(model: model, botId: botId)
+        }
+        .navigationTitle(bot?.name ?? "Alfred")
+        .onAppear { model.chatAppeared(botId) }
+        .onDisappear { model.chatDisappeared(botId) }
+    }
+
+    private struct LivePart: Identifiable {
+        let id: String
+        let text: String
+    }
+
+    /// The parts of the replies being written that are not stored messages yet: a part and the message that takes its
+    /// place are the same bubble, so the parts the run has stored already are left out.
+    private var liveParts: [LivePart] {
+        model.liveReplies(botId: botId).flatMap { reply in
+            let stored = timeline.messages.filter { $0.direction == .outbound && $0.runId == reply.runId }.count
+            return reply.parts.enumerated().dropFirst(stored).map { LivePart(id: "\(reply.runId).\($0.offset)", text: $0.element) }
+        }
+    }
+
+    /// Whether Alfred is writing, with the step its run is on; nil when it is not.
+    private var typingStatus: String? {
+        let replies = model.liveReplies(botId: botId)
+        guard replies.contains(where: \.isTyping) else { return nil }
+        return replies.compactMap(\.stepText).first ?? ""
+    }
+
+    /// Changes whenever something is added to the list or grows.
+    private var signature: [Int] {
+        let replies = model.liveReplies(botId: botId)
+        return [
+            timeline.messages.count,
+            timeline.questions.count,
+            timeline.pending.count,
+            model.answerFailures.count,
+            replies.reduce(0) { $0 + $1.parts.count + ($1.isTyping ? 1 : 0) + ($1.stepText?.utf8.count ?? 0) },
+        ]
+    }
+}
+
+private struct MacMessageRow: View {
+    let message: Message
+    let taskTitle: String?
+
+    private var isOwner: Bool { message.direction == .inbound }
+
+    var body: some View {
+        VStack(alignment: isOwner ? .trailing : .leading, spacing: 4) {
+            if let taskTitle {
+                Label(taskTitle, systemImage: "checklist")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            if !message.text.isEmpty {
+                MacBubble(text: message.text, isOwner: isOwner, identifier: (isOwner ? "message.in." : "message.out.") + message.id)
+            }
+            ForEach(message.files, id: \.path) { file in
+                Label(URL(filePath: file.path).lastPathComponent, systemImage: "doc")
+                    .font(.footnote)
+                    .lineLimit(1)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Surface.tertiary, in: Capsule())
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: isOwner ? .trailing : .leading)
+    }
+}
+
+/// A message's text as Markdown in a bubble: the owner's in the accent colour, Alfred's on a veil.
+private struct MacBubble: View {
+    let text: String
+    let isOwner: Bool
+    let identifier: String
+
+    var body: some View {
+        let blocks = MessageText.blocks(text)
+        let palette = isOwner ? MessagePalette.owner : .alfred
+        HStack(spacing: 0) {
+            if isOwner { Spacer(minLength: 64) }
+            MessageMarkdown(blocks: blocks, palette: palette)
+                .textSelection(.enabled)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .foregroundStyle(palette.text)
+                .background(isOwner ? Color.accentColor : Surface.secondary, in: RoundedRectangle(cornerRadius: 16))
+                .contextMenu {
+                    Button("复制", systemImage: "doc.on.doc") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(MessageText.plainText(blocks), forType: .string)
+                    }
+                }
+                .accessibilityIdentifier(identifier)
+            if !isOwner { Spacer(minLength: 64) }
+        }
+    }
+}
+
+/// A message the server has not stored yet: dimmed, and clickable to send again once its send failed.
+private struct MacPendingRow: View {
+    let model: AppModel
+    let botId: String?
+    let pending: PendingMessage
+
+    private var failed: Bool { model.failedClientIds.contains(pending.clientId) }
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            if !pending.text.isEmpty {
+                MacBubble(text: pending.text, isOwner: true, identifier: "message.pending")
+                    .opacity(0.5)
+            }
+            if failed {
+                Text("发送失败，点按重试")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard failed else { return }
+            Task { await model.retry(clientId: pending.clientId, botId: botId) }
+        }
+    }
+}
+
+/// Alfred is writing: three dots, and the step the run is on under them.
+private struct MacTypingRow: View {
+    let step: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            TimelineView(.animation(minimumInterval: 1 / 30, paused: reduceMotion)) { context in
+                let time = context.date.timeIntervalSinceReferenceDate
+                HStack(spacing: 5) {
+                    ForEach(0..<3, id: \.self) { dot in
+                        let phase = (time / 1.2 - Double(dot) / 3).truncatingRemainder(dividingBy: 1)
+                        let level = reduceMotion ? 0.5 : max(0, sin(phase * 2 * .pi))
+                        Circle()
+                            .frame(width: 8, height: 8)
+                            .opacity(0.35 + 0.65 * level)
+                            .offset(y: -2 * level)
+                    }
+                }
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 13)
+            .background(Surface.secondary, in: RoundedRectangle(cornerRadius: 16))
+            .accessibilityElement()
+            .accessibilityLabel("Alfred 正在输入")
+            if !step.isEmpty {
+                Text(step)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .padding(.horizontal, 4)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
