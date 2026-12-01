@@ -1,0 +1,10 @@
+{
+  "bootId": "b-1a2b3c",
+  "seq": 1,
+  "events": [
+    {
+      "type": "report",
+      "jobIds": []
+    }
+  ]
+}

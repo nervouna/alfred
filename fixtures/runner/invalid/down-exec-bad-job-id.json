@@ -1,0 +1,9 @@
+{
+  "type": "exec",
+  "jobId": "has space",
+  "argv": [
+    "ls"
+  ],
+  "timeoutMs": 1000,
+  "outputCapBytes": 1000
+}

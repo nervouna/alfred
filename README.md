@@ -223,6 +223,7 @@ src/events.ts       the append-only event log clients read
 src/runs.ts         run ids and records, the heartbeat the workbench reads
 src/api/            the client API: schema, the Unix-socket server, the client behind `api`
 src/agent/          the Agent SDK handler (intake queue, routing, stop), questions, guard, rules, skills, tools, sessions, memory
+src/computers/      the computer channel: protocol, job hub, a fake runner for tests
 src/documents/      workspace versions in git, the document store, the document commands
 src/ideas/          the idea store, its commands, archiving, generation and its daily schedule
 src/settings/       the settings store (the owner's overrides over the environment) and its command
@@ -233,6 +234,7 @@ plugin/             the baked skills plugin `alfred`
 scripts/            app-dev, agent-smoke, handler-smoke, local-stack
 deploy/             Quadlet units, update.sh and the backup for the container host
 fixtures/api/       the client contract's examples
+fixtures/runner/    the computer channel's message examples
 ios/                the native client (ios/README.md)
 ```
 
@@ -251,7 +253,7 @@ node scripts/app-dev.ts --port 8787 # a local Alfred for the app in the simulato
 
 ## Docs
 
-[api](docs/api.md) (the app channel, command API, event stream, steering and stopping), [workbench](docs/workbench.md) (pages, device pairing, push, host setup), [agent](docs/agent.md) (sessions, memory, `ALFRED.md` rules, skills, sandbox, spend), [subagents](docs/subagents.md), [tasks](docs/tasks.md), [documents](docs/documents.md), [ideas](docs/ideas.md), [watchers](docs/watchers.md).
+[api](docs/api.md) (the app channel, command API, event stream, steering and stopping), [workbench](docs/workbench.md) (pages, device pairing, push, host setup), [agent](docs/agent.md) (sessions, memory, `ALFRED.md` rules, skills, sandbox, spend), [subagents](docs/subagents.md), [tasks](docs/tasks.md), [documents](docs/documents.md), [ideas](docs/ideas.md), [watchers](docs/watchers.md), [computers](docs/computers.md) (the channel a paired computer's runner holds open to Alfred).
 
 ## License
 

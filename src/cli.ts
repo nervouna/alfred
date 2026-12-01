@@ -17,6 +17,7 @@ import { rulesCommands } from "./agent/rules.ts";
 import { describeEvent, request, streamEvents } from "./api/client.ts";
 import { apiSocketPath, startApi } from "./api/server.ts";
 import { appOutbound } from "./channels.ts";
+import { JobHub } from "./computers/hub.ts";
 import { documentCommands } from "./documents/commands.ts";
 import { startDocuments } from "./documents/startup.ts";
 import { sharedEventLog } from "./events.ts";
@@ -58,6 +59,8 @@ const USAGE = `usage: node src/cli.ts <command>
                              pair the app: create a device and show a QR code to scan (--json: print the pairing instead)
   pair --trigger [--name <name>]
                              pair a trigger device for one of your tools: print its pairing JSON once, no QR code
+  pair --computer [--name <name>] [--json]
+                             pair a computer: print its pairing JSON once, no QR code
   devices                    list the paired devices and their roles
   devices revoke <id>        lock a device out
   api send [--file <inbox path>]… <text…>
@@ -109,6 +112,8 @@ async function cmdRun(args: string[]): Promise<void> {
   // The only watcher store: it is the only writer of watchers.json, and the watcher commands and the poller use it.
   const watchers = new WatcherStore();
   const agent = createAgentHandler({ out: appOutbound(), tasks, documents, ideas, settings, bots, watchers });
+  // The only job hub: the computers' streams end here. No agent tool reaches it yet.
+  const computers = new JobHub();
   let closeApi: () => Promise<void>;
   try {
     // Without documents the API answers every document command 503, and a saved ALFRED.md or an edited memory is not committed to the history.
@@ -117,6 +122,7 @@ async function cmdRun(args: string[]): Promise<void> {
       handler: agent,
       events: sharedEventLog(),
       bots,
+      computers,
       settings: settingsCommands(settings, agent),
       tasks: taskCommands(tasks, agent),
       ideas: ideaCommands(ideas, tasks, { generate: (trigger) => agent.generateIdeas(trigger) }),
@@ -154,6 +160,7 @@ async function cmdRun(args: string[]): Promise<void> {
   log.info("Shutting down...");
   // The API closes first, so no command reaches an agent that is stopping its runs.
   try {
+    computers.close();
     await closeApi();
   } finally {
     await stopWatchers();
@@ -289,27 +296,30 @@ async function cmdApnsTest(args: string[]): Promise<void> {
 
 /** Creates a device and shows the pairing the app scans: server, Access service token and the new device's token. */
 function cmdPair(args: string[]): void {
-  const usage = "usage: pair [--name <name>] [--json] | pair --trigger [--name <name>]";
+  const usage = "usage: pair [--name <name>] [--json] | pair --trigger [--name <name>] | pair --computer [--name <name>] [--json]";
   let name: string | undefined;
   let json = false;
   let trigger = false;
+  let computer = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     const value = args[i + 1];
     if (arg === "--json") json = true;
     else if (arg === "--trigger") trigger = true;
+    else if (arg === "--computer") computer = true;
     else if (arg === "--name" && value && !value.startsWith("--")) {
       name = value;
       i++;
     } else throw new Error(usage);
   }
+  if (trigger && computer) throw new Error(usage);
   // The settings come first, so a missing variable leaves no device behind.
   const settings = pairingSettings();
-  name ??= trigger ? "webhook" : "iPhone";
-  const device = new DeviceStore().createDevice(name, trigger ? "trigger" : undefined);
+  name ??= trigger ? "webhook" : computer ? "computer" : "iPhone";
+  const device = new DeviceStore().createDevice(name, trigger ? "trigger" : computer ? "computer" : undefined);
   const pairing = JSON.stringify(buildPairing(settings, device));
-  // A trigger device's pairing goes to a tool, not to the app, so there is no code to scan.
-  if (json || trigger) {
+  // A trigger or computer device's pairing goes to a tool, not to the app, so there is no code to scan.
+  if (json || trigger || computer) {
     console.log(pairing);
     return;
   }

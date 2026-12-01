@@ -1,0 +1,11 @@
+{
+  "type": "exec",
+  "jobId": "j-4c1d02",
+  "argv": [
+    "git",
+    "status",
+    "--short"
+  ],
+  "timeoutMs": 60000,
+  "outputCapBytes": 1048576
+}

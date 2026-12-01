@@ -1,0 +1,15 @@
+{
+  "bootId": "b-1",
+  "seq": 1,
+  "events": [
+    {
+      "type": "exit",
+      "jobId": "j-1",
+      "code": 0,
+      "signal": null,
+      "durationMs": -1,
+      "truncated": false,
+      "stoppedBy": null
+    }
+  ]
+}

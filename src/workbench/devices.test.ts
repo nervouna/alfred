@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -201,4 +202,43 @@ test("a revoked trigger device does not authenticate", () => {
   const hook = store.createDevice("ci", "trigger");
   store.revokeDevice(hook.id);
   assert.equal(store.authenticate(hook.token), undefined);
+});
+
+test("createDevice with the computer role stores it, and authenticate returns it", () => {
+  const dir = freshDir();
+  const store = new DeviceStore(dir);
+  const box = store.createDevice("build box", "computer");
+  assert.equal(store.authenticate(box.token)?.role, "computer");
+  assert.equal(new DeviceStore(dir).list().find((d) => d.id === box.id)?.role, "computer");
+  assert.equal(store.isActive(box.id), true);
+  store.revokeDevice(box.id);
+  assert.equal(store.authenticate(box.token), undefined);
+  assert.equal(store.isActive(box.id), false);
+  assert.equal(store.isActive("nobody"), false);
+});
+
+test("a devices.json with an app device (no role) and a trigger device loads unchanged, beside a computer", () => {
+  const dir = freshDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const digest = (token: string) => crypto.createHash("sha256").update(token).digest("hex");
+  const file = {
+    devices: [
+      { id: "aaaaaa", name: "iPhone", tokenSha256: digest("app-token"), createdAt: "2026-10-01T00:00:00.000Z" },
+      { id: "bbbbbb", name: "hook", tokenSha256: digest("hook-token"), createdAt: "2026-10-02T00:00:00.000Z", role: "trigger" },
+      { id: "cccccc", name: "old phone", tokenSha256: digest("old-token"), createdAt: "2026-10-03T00:00:00.000Z", revokedAt: "2026-10-04T00:00:00.000Z" },
+    ],
+  };
+  fs.writeFileSync(path.join(dir, "devices.json"), JSON.stringify(file));
+  const store = new DeviceStore(dir);
+  assert.deepEqual(store.list(), file.devices);
+  assert.equal(store.authenticate("app-token")?.role, undefined);
+  assert.equal(store.authenticate("hook-token")?.role, "trigger");
+  assert.equal(store.authenticate("old-token"), undefined);
+  // Adding a computer leaves the others as they were.
+  store.createDevice("laptop", "computer");
+  assert.deepEqual(store.list().slice(0, 3), file.devices);
+  assert.equal(store.list()[3]?.role, "computer");
+  // A role the file does not know makes the whole file unreadable, as before.
+  fs.writeFileSync(path.join(dir, "devices.json"), JSON.stringify({ devices: [{ ...file.devices[0], role: "admin" }] }));
+  assert.equal(new DeviceStore(dir).authenticate("app-token"), undefined);
 });

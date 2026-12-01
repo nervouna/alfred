@@ -1,0 +1,4 @@
+{
+  "type": "hello",
+  "keepAliveMs": 15000
+}
