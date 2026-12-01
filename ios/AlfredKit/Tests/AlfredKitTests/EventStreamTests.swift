@@ -143,7 +143,7 @@ final class EventStreamTests: XCTestCase {
     /// ends, so a test that fails early does not leave a stream reconnecting behind it.
     private func consume(_ stream: EventStream, into log: UpdateLog) -> Task<Void, Never> {
         let task = Task {
-            for await update in stream.updates() {
+            for await update in await stream.updates() {
                 log.append(update)
             }
             log.finish()

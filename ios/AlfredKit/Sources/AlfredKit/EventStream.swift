@@ -50,10 +50,8 @@ public actor EventStream {
         self.sleep = sleep
     }
 
-    /// The updates, starting with the first connection. It touches no state of the actor, so a caller takes the stream
-    /// without a hop onto it: a hop whose actor is a temporary, answered by a stream that ends at once, crashed the
-    /// caller's resume under the Swift 6.2 runtime.
-    public nonisolated func updates() -> AsyncStream<EventStreamUpdate> {
+    /// The updates, starting with the first connection.
+    public func updates() -> AsyncStream<EventStreamUpdate> {
         AsyncStream { continuation in
             let task = Task { await self.run(continuation) }
             continuation.onTermination = { _ in task.cancel() }

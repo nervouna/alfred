@@ -240,7 +240,7 @@ public final class AppModel {
         seenChats: SeenChats = SeenChats(),
         settingsCoalescing: Duration = .milliseconds(500),
         makeClientId: @escaping () -> String = { "c-" + UUID().uuidString.lowercased() },
-        openStream: @escaping StreamOpener = AppModel.openEventStream
+        openStream: @escaping StreamOpener = { client, after in await AppModel.openEventStream(client, after: after) }
     ) {
         self.store = store
         annotationDrafts = DraftStore(file: draftFile)
@@ -256,7 +256,7 @@ public final class AppModel {
     }
 
     nonisolated public static func openEventStream(_ client: AlfredClient, after lastEventId: Int64) async -> AsyncStream<EventStreamUpdate> {
-        EventStream(client: client, after: lastEventId).updates()
+        await EventStream(client: client, after: lastEventId).updates()
     }
 
     public var isPaired: Bool {
