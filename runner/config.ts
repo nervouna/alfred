@@ -1,0 +1,118 @@
+// The runner's configuration file: the pairing JSON as `pair --computer --json`
+// printed it, the directory jobs work in, and optional limits. A problem is named
+// by its field and never quotes a value, so no message can carry the token.
+
+import fs from "node:fs";
+import path from "node:path";
+
+export const DEFAULT_OUTAGE_QUEUE_BYTES = 8 * 1024 * 1024;
+export const DEFAULT_BACKOFF_CEILING_MS = 60_000;
+
+export interface RunnerConfig {
+  /** Alfred's workbench origin, `https:` (or `http:` on a loopback host). */
+  server: string;
+  accessClientId: string;
+  accessClientSecret: string;
+  deviceId: string;
+  deviceToken: string;
+  /** The directory job working directories resolve inside, as given. */
+  workRoot: string;
+  /** The most output bytes queued across all jobs while results cannot be posted. */
+  outageQueueBytes: number;
+  backoffCeilingMs: number;
+}
+
+export class ConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ConfigError";
+  }
+}
+
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "[::1]", "localhost"]);
+
+type Obj = Record<string, unknown>;
+
+function fail(message: string): never {
+  throw new ConfigError(message);
+}
+
+function object(value: unknown, where: string, keys: string[]): Obj {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) fail(`${where} must be an object`);
+  const obj = value as Obj;
+  for (const key of Object.keys(obj)) if (!keys.includes(key)) fail(`${where} has an unknown key ${JSON.stringify(key.slice(0, 40))}`);
+  return obj;
+}
+
+function serverOrigin(value: unknown): string {
+  if (typeof value !== "string") fail("pairing.server must be a string");
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return fail("pairing.server is not a URL");
+  }
+  if (url.origin !== value) fail("pairing.server must be an origin with no path, query or trailing slash");
+  if (url.protocol === "https:") return value;
+  if (url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname)) return value;
+  return fail("pairing.server must be https:, or http: on a loopback host (127.0.0.1, ::1, localhost)");
+}
+
+function limit(value: unknown, name: string, fallback: number, max: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > max) fail(`${name} must be an integer from 1 to ${max}`);
+  return value;
+}
+
+/** Reads and checks the file; throws `ConfigError` naming what is wrong. */
+export function loadConfig(file: string): RunnerConfig {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(file);
+  } catch {
+    return fail(`config file ${file} is missing or cannot be read`);
+  }
+  if (!stat.isFile()) fail(`config file ${file} is not a file`);
+  // As ssh refuses a key others can read: the file holds a token.
+  if ((process.platform === "linux" || process.platform === "darwin") && (stat.mode & 0o077) !== 0) {
+    fail(`config file ${file} is readable by group or others (mode ${(stat.mode & 0o777).toString(8).padStart(3, "0")}); run chmod 600 on it`);
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    // The parser's own message quotes the text around the error, which here may be a token.
+    return fail(`config file ${file} is not valid JSON`);
+  }
+
+  const top = object(json, "the config", ["pairing", "workRoot", "outageQueueBytes", "backoffCeilingMs"]);
+  const pairing = object(top.pairing, "pairing", ["version", "server", "access", "device"]);
+  if (pairing.version !== 1) fail("pairing.version must be 1");
+  const server = serverOrigin(pairing.server);
+  const access = object(pairing.access, "pairing.access", ["clientId", "clientSecret"]);
+  if (typeof access.clientId !== "string" || !/^[A-Za-z0-9_-]+\.access$/.test(access.clientId)) fail("pairing.access.clientId must be a Cloudflare Access client id ending in .access");
+  if (typeof access.clientSecret !== "string" || access.clientSecret.length < 1 || access.clientSecret.length > 256) fail("pairing.access.clientSecret must be a string of 1 to 256 characters");
+  const device = object(pairing.device, "pairing.device", ["id", "token"]);
+  if (typeof device.id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(device.id)) fail("pairing.device.id must be an id");
+  if (typeof device.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(device.token)) fail("pairing.device.token must be 43 characters of base64url");
+
+  const workRoot = top.workRoot;
+  if (typeof workRoot !== "string" || !path.isAbsolute(workRoot)) fail("workRoot must be an absolute path");
+  try {
+    if (!fs.statSync(workRoot).isDirectory()) fail("workRoot must be a directory");
+  } catch (err) {
+    if (err instanceof ConfigError) throw err;
+    fail("workRoot does not exist");
+  }
+
+  return {
+    server,
+    accessClientId: access.clientId,
+    accessClientSecret: access.clientSecret,
+    deviceId: device.id,
+    deviceToken: device.token,
+    workRoot,
+    outageQueueBytes: limit(top.outageQueueBytes, "outageQueueBytes", DEFAULT_OUTAGE_QUEUE_BYTES, 1024 ** 3),
+    backoffCeilingMs: limit(top.backoffCeilingMs, "backoffCeilingMs", DEFAULT_BACKOFF_CEILING_MS, 3_600_000),
+  };
+}
