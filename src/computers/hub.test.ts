@@ -244,6 +244,28 @@ test("output that fills the cap exactly is not truncated, and the runner's own t
   assert.equal(cutResult.stoppedBy, "output-cap");
 });
 
+test("empty output events are valid, acknowledged and retained as nothing, so a flood of them keeps no chunks", async (t) => {
+  const { socket, hub } = await start(t);
+  const runner = await runnerOn(t, socket);
+  // The hub's jobs are private; the test reads the retained chunks of this one through a cast.
+  const jobs = (hub as unknown as { jobs: Map<string, { stdout: Buffer[]; stderr: Buffer[] }> }).jobs;
+  const running = hub.run("aaaaaa", { ...SPEC, outputCapBytes: 10 }, new AbortController().signal);
+  const jobId = await runner.nextJob();
+  const empty = (stream: "stdout" | "stderr") => ({ type: "output", jobId, stream, data: "" }) as const;
+  for (let batch = 0; batch < 10; batch++) {
+    const events = Array.from({ length: 1000 }, (_, i) => empty(i % 2 ? "stderr" : "stdout"));
+    assert.equal((await runner.post(events)).status, 200, "the batch is acknowledged");
+  }
+  const retained = jobs.get(jobId);
+  assert.ok(retained, "the job is still held");
+  assert.equal(retained.stdout.length + retained.stderr.length, 0, "no empty chunk is retained");
+  await runner.post([FakeRunner.exit(jobId)]);
+  const result = await running;
+  assert.equal(result.stdout.length, 0);
+  assert.equal(result.stderr.length, 0);
+  assert.equal(result.truncated, false);
+});
+
 // --- Sequencing ---------------------------------------------------------------------
 
 test("a batch with a boot id and sequence number that was applied is acknowledged and applied once", async (t) => {

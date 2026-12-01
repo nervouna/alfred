@@ -265,6 +265,8 @@ export class JobHub {
     if (!job) return;
     if (event.type === "output") {
       const bytes = Buffer.from(event.data, "base64");
+      // An empty chunk carries nothing: it is not retained, so a runner cannot pile up empty objects past the cap.
+      if (bytes.length === 0) return;
       const room = job.capBytes - job.size;
       if (bytes.length > room) job.truncated = true;
       // Nothing past the cap is kept, and a cut chunk is copied so the rest of its buffer can go.
