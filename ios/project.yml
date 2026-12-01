@@ -141,6 +141,8 @@ targets:
       - path: AlfredMac/Logic
     dependencies:
       - package: AlfredKit
+      - package: AlfredKit
+        product: AlfredAppCore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(ALFRED_BUNDLE_ID).mac.tests

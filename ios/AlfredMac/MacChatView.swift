@@ -18,6 +18,8 @@ struct MacChatView: View {
     @State private var isNearEnd = true
     /// Whether the reader's hand, wheel or trackpad moves the list, or it coasts from a flick.
     @State private var isReaderScrolling = false
+    /// Whether files are being dragged over the chat.
+    @State private var isDropTarget = false
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -67,9 +69,23 @@ struct MacChatView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             MacComposer(model: model, botId: botId)
         }
+        .overlay { if isDropTarget { dropHint } }
+        .dropDestination(for: URL.self) { urls, _ in
+            Task { await model.attachChosen(urls) }
+            return true
+        } isTargeted: { isDropTarget = $0 }
         .navigationTitle(bot?.name ?? "Alfred")
         .onAppear { seen.chatMounted(botId) }
         .onDisappear { seen.chatUnmounted(botId) }
+    }
+
+    private var dropHint: some View {
+        RoundedRectangle(cornerRadius: 12)
+            .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6]))
+            .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            .padding(8)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 
     private struct LivePart: Identifiable {
@@ -216,6 +232,9 @@ private struct MacPendingRow: View {
             if !pending.text.isEmpty {
                 MacBubble(text: pending.text, isOwner: true, identifier: "message.pending")
                     .opacity(0.5)
+            }
+            ForEach(model.outgoingAttachments[pending.clientId] ?? []) { attachment in
+                MacAttachmentChip(attachment: attachment)
             }
             if failed {
                 Text("发送失败，点按重试")
