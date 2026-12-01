@@ -9,10 +9,10 @@ What the tests check is in each test file's header; how to write one is in `ios/
 
 ## What to run
 
-- CI runs none of the app's tests (`.github/workflows/ios.yml` runs `swift test` and a build), so a change under `ios/` is tested here or not at all.
+- CI runs the package tests (`AlfredKitTests` and `AlfredAppCoreTests`) and a build, not `AlfredTests` or the UI tests (`.github/workflows/ios.yml`), so a change to the app target is tested here or not at all.
 - While working: `AlfredTests` and the `AlfredUITests` classes of the screens the change touches.
 - Once before the PR merges: the whole suite, each group against its own stack (below). That holds one of simq's two slots for 30–54 minutes.
-- `swift test --package-path ios/AlfredKit` runs the package tests on macOS (Swift 6.0). It needs no simulator and no queue.
+- `swift test --package-path ios/AlfredKit` runs the package tests (`AlfredKitTests`, `AlfredAppCoreTests`) on macOS (Swift 6.0). It needs no simulator and no queue.
 
 ## The simulator
 

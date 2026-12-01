@@ -2,6 +2,7 @@ import AlfredKit
 import XCTest
 
 @testable import Alfred
+@testable import AlfredAppCore
 
 /// The app's ideas: kept current by `idea.updated` events, loaded from `GET /api/ideas`, counted for the badge until
 /// they are seen, changed by commands, and taken to the chat's composer or to a task.

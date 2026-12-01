@@ -1,3 +1,4 @@
+import AlfredAppCore
 import Foundation
 
 enum MessageText {

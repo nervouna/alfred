@@ -1,6 +1,7 @@
 import XCTest
 
 @testable import Alfred
+@testable import AlfredAppCore
 
 final class MarkdownChangesTests: XCTestCase {
     /// The text of the blocks of `markdown` that `changed` marks, in document order.

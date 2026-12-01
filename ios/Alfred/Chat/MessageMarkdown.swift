@@ -1,3 +1,4 @@
+import AlfredAppCore
 import SwiftUI
 
 /// The colours a message's Markdown is drawn in, by the bubble it is in.

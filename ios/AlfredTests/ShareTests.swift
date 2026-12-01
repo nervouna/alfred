@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 import XCTest
 
 @testable import Alfred
+@testable import AlfredAppCore
 
 /// What the Share Extension does with an item, up to the requests it makes. The sheet itself is thin SwiftUI over
 /// `ShareModel`, and the extension's keychain sharing is checked on the phone.

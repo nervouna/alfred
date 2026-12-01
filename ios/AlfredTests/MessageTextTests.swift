@@ -1,6 +1,7 @@
 import XCTest
 
 @testable import Alfred
+@testable import AlfredAppCore
 
 final class MessageTextTests: XCTestCase {
     private static let message = """

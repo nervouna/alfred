@@ -1,3 +1,4 @@
+import AlfredAppCore
 import Foundation
 
 /// What Alfred is doing in the chat: waiting for the owner, or working on a chat run.

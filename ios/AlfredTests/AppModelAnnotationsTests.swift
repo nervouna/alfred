@@ -2,6 +2,7 @@ import AlfredKit
 import XCTest
 
 @testable import Alfred
+@testable import AlfredAppCore
 
 /// Submitting a document's drafts as a revision, making a draft from an annotation that went back, and undoing a revision.
 @MainActor
