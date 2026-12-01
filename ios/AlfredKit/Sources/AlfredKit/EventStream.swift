@@ -51,7 +51,7 @@ public actor EventStream {
     }
 
     /// The updates, starting with the first connection.
-    public func updates() -> AsyncStream<EventStreamUpdate> {
+    public nonisolated func updates() -> AsyncStream<EventStreamUpdate> {
         AsyncStream { continuation in
             let task = Task { await self.run(continuation) }
             continuation.onTermination = { _ in task.cancel() }

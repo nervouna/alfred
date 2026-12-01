@@ -83,7 +83,7 @@ public final class AppModel {
     }
 
     /// Opens the event stream of a client from an event id. The app opens an `EventStream`; tests open streams they script.
-    public typealias StreamOpener = @Sendable (AlfredClient, Int64) async -> AsyncStream<EventStreamUpdate>
+    public typealias StreamOpener = @Sendable (AlfredClient, Int64) -> AsyncStream<EventStreamUpdate>
 
     /// The device's credentials; `nil` until it is paired.
     public private(set) var credentials: Credentials?
@@ -240,7 +240,7 @@ public final class AppModel {
         seenChats: SeenChats = SeenChats(),
         settingsCoalescing: Duration = .milliseconds(500),
         makeClientId: @escaping () -> String = { "c-" + UUID().uuidString.lowercased() },
-        openStream: @escaping StreamOpener = { client, after in await AppModel.openEventStream(client, after: after) }
+        openStream: @escaping StreamOpener = AppModel.openEventStream
     ) {
         self.store = store
         annotationDrafts = DraftStore(file: draftFile)
@@ -255,8 +255,8 @@ public final class AppModel {
         credentials = try? store.load()
     }
 
-    nonisolated public static func openEventStream(_ client: AlfredClient, after lastEventId: Int64) async -> AsyncStream<EventStreamUpdate> {
-        await EventStream(client: client, after: lastEventId).updates()
+    nonisolated public static func openEventStream(_ client: AlfredClient, after lastEventId: Int64) -> AsyncStream<EventStreamUpdate> {
+        EventStream(client: client, after: lastEventId).updates()
     }
 
     public var isPaired: Bool {
@@ -407,7 +407,7 @@ public final class AppModel {
         streamGeneration += 1
         let generation = streamGeneration
         streamTask = Task { [weak self] in
-            for await update in await open(client, after) {
+            for await update in open(client, after) {
                 guard let self, !Task.isCancelled else { return }
                 self.handle(update)
             }

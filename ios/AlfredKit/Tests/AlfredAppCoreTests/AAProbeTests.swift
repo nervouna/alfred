@@ -28,49 +28,9 @@ func installProbeHandler() {
     }
 }
 
-private func probeClient() throws -> (AlfredClient, StubServer) {
-    let server = StubServer { _ in StubReply(status: 404) }
-    return (AlfredClient(credentials: try server.credentials(), session: server.session), server)
-}
-
 @MainActor
 final class AAProbeTests: XCTestCase {
-    override class func setUp() {
-        super.setUp()
+    func testInstallsTheCrashHandler() {
         installProbeHandler()
-    }
-
-    func testP1CallsTheStaticDirectly() async throws {
-        let (client, server) = try probeClient()
-        fputs("DIAG P1 before\n", stderr)
-        let stream = await AppModel.openEventStream(client, after: 0)
-        fputs("DIAG P1 after\n", stderr)
-        withExtendedLifetime((stream, server)) {}
-    }
-
-    func testP3CallsItThroughAClosure() async throws {
-        let (client, server) = try probeClient()
-        let open: AppModel.StreamOpener = { client, after in await AppModel.openEventStream(client, after: after) }
-        fputs("DIAG P3 before\n", stderr)
-        let stream = await open(client, 0)
-        fputs("DIAG P3 after\n", stderr)
-        withExtendedLifetime((stream, server)) {}
-    }
-}
-
-@MainActor
-final class ZZProbeTests: XCTestCase {
-    override class func setUp() {
-        super.setUp()
-        installProbeHandler()
-    }
-
-    func testP2CallsItThroughAFunctionValue() async throws {
-        let (client, server) = try probeClient()
-        let open: AppModel.StreamOpener = AppModel.openEventStream
-        fputs("DIAG P2 before\n", stderr)
-        let stream = await open(client, 0)
-        fputs("DIAG P2 after\n", stderr)
-        withExtendedLifetime((stream, server)) {}
     }
 }
