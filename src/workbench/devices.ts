@@ -25,14 +25,15 @@ const DeviceSchema = z.object({
   tokenSha256: z.string().regex(/^[0-9a-f]{64}$/),
   createdAt: z.string(),
   revokedAt: z.string().optional(),
-  /** What the device may do: a trigger starts webhook tasks and nothing else. Without a role it is the app, with full access. */
-  role: z.literal("trigger").optional(),
+  /** What the device may do: a trigger starts webhook tasks and nothing else; a computer holds the runner routes and nothing else. Without a role it is the app, with full access. */
+  role: z.enum(["trigger", "computer"]).optional(),
   /** The app's APNs registration, set by POST /api/push and dropped when APNs reports its token dead. */
   push: PushRegistrationSchema.optional(),
 });
 const DevicesFileSchema = z.object({ devices: z.array(DeviceSchema) });
 
 export type Device = z.infer<typeof DeviceSchema>;
+export type DeviceRole = NonNullable<Device["role"]>;
 
 /** `ALFRED_WORKBENCH_STATE`, else `app/` under the state dir. */
 export function deviceStateDir(env: Record<string, string | undefined> = process.env): string {
@@ -61,7 +62,7 @@ export class DeviceStore {
   }
 
   /** Pairs a new device; the token is returned here and never stored. */
-  createDevice(name: string, role?: "trigger"): { id: string; token: string } {
+  createDevice(name: string, role?: DeviceRole):{ id: string; token: string } {
     const clean = name.trim();
     if (!clean || [...clean].length > MAX_NAME_CHARS || /\p{Cc}/u.test(clean)) {
       throw new Error(`a device name is 1-${MAX_NAME_CHARS} characters without control characters`);
@@ -103,6 +104,15 @@ export class DeviceStore {
     if (!device?.push || device.push.token !== token) return;
     delete device.push;
     this.save(devices);
+  }
+
+  /** Whether the device exists and is not revoked. An unreadable file counts as no, as it does for `authenticate`. */
+  isActive(id: string): boolean {
+    try {
+      return this.load().some((d) => d.id === id && !d.revokedAt);
+    } catch {
+      return false;
+    }
   }
 
   /** The unrevoked device holding this token, if any. An unreadable file refuses everyone. */

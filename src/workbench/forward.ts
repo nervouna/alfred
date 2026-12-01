@@ -8,6 +8,7 @@ import http from "node:http";
 
 import { MAX_COMMAND_BYTES, MAX_UPLOAD_BYTES, parseCommand } from "../api/schema.ts";
 import type { ErrorResponse } from "../api/schema.ts";
+import { MAX_RESULTS_BYTES } from "../computers/protocol.ts";
 import { log } from "../log.ts";
 
 /** What a request answers with: a body read in full, or Alfred's event stream as it arrives. */
@@ -22,6 +23,10 @@ export interface Reply {
 const JSON_TYPE = "application/json; charset=utf-8";
 /** What a trigger device is told for anything but running a task. */
 export const TRIGGER_REFUSAL = "This device may only run webhook tasks.";
+/** What a computer device is told for anything but the two runner routes. */
+export const COMPUTER_REFUSAL = "This device may only use the runner routes.";
+/** What an app or trigger device is told on a runner route. */
+export const RUNNER_REFUSAL = "The runner routes are for computer devices.";
 const UNREACHABLE = "Alfred is not reachable; try again.";
 
 export function jsonReply(status: number, body: unknown): Reply {
@@ -146,12 +151,45 @@ export async function forwardCommand(req: http.IncomingMessage, socket: string |
  * breaks ends the client's response.
  */
 export function forwardEvents(req: http.IncomingMessage, url: URL, socket: string | undefined, gone: AbortSignal): Promise<Reply> {
-  if (!socket) return Promise.resolve(unreachable());
   const after = url.searchParams.get("after");
   const query = after === null ? "" : `?${new URLSearchParams({ after })}`;
   const headers: http.OutgoingHttpHeaders = {};
   const lastEventId = req.headers["last-event-id"];
   if (lastEventId !== undefined) headers["Last-Event-ID"] = lastEventId;
+  return relayStream(socket, `/events${query}`, headers, "text/event-stream", gone);
+}
+
+/**
+ * GET /api/runner/stream, for a computer device. Alfred's request stream is relayed
+ * as the event stream is. The role and the device id are the workbench's own: nothing
+ * the client sent goes on.
+ */
+export function forwardRunnerStream(socket: string | undefined, deviceId: string, gone: AbortSignal): Promise<Reply> {
+  return relayStream(socket, "/runner/stream", { "Alfred-Device-Role": "computer", "Alfred-Device-Id": deviceId }, "application/x-ndjson", gone);
+}
+
+/**
+ * POST /api/runner/results, for a computer device. A body over MAX_RESULTS_BYTES is
+ * 413 and a body that is not application/json is 400, before anything is sent;
+ * Alfred checks the batch itself.
+ */
+export async function forwardRunnerResults(req: http.IncomingMessage, socket: string | undefined, deviceId: string, gone: AbortSignal): Promise<Reply> {
+  const body = await readBody(req, MAX_RESULTS_BYTES);
+  if (body === undefined) return tooLarge(`results are over ${MAX_RESULTS_BYTES} bytes`);
+  if (!isJson(req.headers["content-type"])) return jsonError(400, "content type must be application/json");
+  if (!socket) return unreachable();
+  const headers: http.OutgoingHttpHeaders = {
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(body),
+    "Alfred-Device-Role": "computer",
+    "Alfred-Device-Id": deviceId,
+  };
+  return exchange(socket, "POST", "/runner/results", headers, body, gone);
+}
+
+/** A GET on Alfred's socket whose 200 body is relayed as it arrives; any other answer is read and passed on. */
+function relayStream(socket: string | undefined, target: string, headers: http.OutgoingHttpHeaders, contentType: string, gone: AbortSignal): Promise<Reply> {
+  if (!socket) return Promise.resolve(unreachable());
   return new Promise((resolve) => {
     let answered = false;
     const answer = (reply: Reply) => {
@@ -159,10 +197,10 @@ export function forwardEvents(req: http.IncomingMessage, url: URL, socket: strin
       answered = true;
       resolve(reply);
     };
-    const up = http.request({ socketPath: socket, method: "GET", path: `/events${query}`, headers, agent: false });
+    const up = http.request({ socketPath: socket, method: "GET", path: target, headers, agent: false });
     up.on("error", () => answer(unreachable()));
     up.on("response", (res) => {
-      if (res.statusCode === 200) return answer({ status: 200, headers: { "Content-Type": "text/event-stream" }, body: res });
+      if (res.statusCode === 200) return answer({ status: 200, headers: { "Content-Type": contentType }, body: res });
       collect(res).then(
         (text) => answer({ status: res.statusCode ?? 502, headers: { "Content-Type": contentTypeOf(res) }, body: text }),
         () => answer(unreachable()),

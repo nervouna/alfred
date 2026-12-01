@@ -43,7 +43,7 @@ import {
   tailLog,
 } from "./data.ts";
 import { DeviceStore } from "./devices.ts";
-import { TRIGGER_REFUSAL, forwardCommand, forwardEvents, forwardUpload, jsonError, jsonReply, readBody } from "./forward.ts";
+import { COMPUTER_REFUSAL, RUNNER_REFUSAL, TRIGGER_REFUSAL, forwardCommand, forwardEvents, forwardRunnerResults, forwardRunnerStream, forwardUpload, jsonError, jsonReply, readBody } from "./forward.ts";
 import { html, trusted } from "./html.ts";
 import type { Html } from "./html.ts";
 import { renderMarkdown } from "./markdown.ts";
@@ -231,9 +231,14 @@ export interface HandlerOptions {
   apiSocket?: string;
   /** Collects the event streams this handler opens, so that closing the workbench can end them. A new set when omitted. */
   streams?: Set<http.ServerResponse>;
+  /** How often an open runner stream checks that its device is still unrevoked; 2 s when omitted. */
+  revokeCheckMs?: number;
 }
 
 const API_PREFIX = "/api/";
+const RUNNER_STREAM = "/api/runner/stream";
+const RUNNER_RESULTS = "/api/runner/results";
+const REVOKE_CHECK_MS = 2000;
 const BEARER = /^Bearer ([A-Za-z0-9_-]{1,256})$/i;
 const RUN_PATH = /^\/api\/runs\/([2-9a-hjkmnp-z]{6})$/;
 const TASK_PREFIX = "/api/tasks/";
@@ -336,6 +341,18 @@ interface ApiContext {
   alfred?: string;
   /** Aborted when the client goes away. */
   gone: AbortSignal;
+  revokeCheckMs: number;
+}
+
+/** Ends a runner stream once its device is revoked, so a revoked computer gets no more jobs without having to reconnect. */
+function endWhenRevoked(stream: http.IncomingMessage, deviceId: string, ctx: ApiContext): void {
+  const timer = setInterval(() => {
+    if (ctx.devices.isActive(deviceId)) return;
+    log.warn(`workbench closed the runner stream of revoked device ${deviceId}`);
+    stream.destroy();
+  }, ctx.revokeCheckMs);
+  timer.unref();
+  stream.once("close", () => clearInterval(timer));
 }
 
 /** GET /api/runs: the newest runs, each through RunSchema so that only the client's fields go out. A record that does not fit is left out and logged. */
@@ -602,15 +619,31 @@ async function apiRoute(req: http.IncomingMessage, url: URL, ctx: ApiContext): P
   const method = req.method ?? "";
   // A trigger device may only POST /api/commands, and there only to run a task; the rest of the gate is in forwardCommand.
   if (device.role === "trigger" && !(method === "POST" && url.pathname === "/api/commands")) return refuse(403, `trigger device ${device.id} asked for something else`, TRIGGER_REFUSAL);
+  // A computer device may only hold its request stream and post its results; the runner routes are for it alone.
+  const runnerRoute = url.pathname === RUNNER_STREAM || url.pathname === RUNNER_RESULTS;
+  if (device.role === "computer") {
+    const allowed = (method === "GET" && url.pathname === RUNNER_STREAM) || (method === "POST" && url.pathname === RUNNER_RESULTS);
+    if (!allowed) return refuse(403, `computer device ${device.id} asked for something else`, COMPUTER_REFUSAL);
+  } else if (runnerRoute) {
+    return refuse(403, `${device.role ?? "app"} device ${device.id} asked for a runner route`, RUNNER_REFUSAL);
+  }
   if (method !== "GET" && method !== "POST") return jsonError(405, "Only GET and POST are allowed.", { Allow: "GET, POST" });
   // A route takes one method; any other gets 405 naming it.
   const only = (want: "GET" | "POST", handle: () => Response | Promise<Response>) =>
     method === want ? handle() : jsonError(405, `Only ${want} is allowed here.`, { Allow: want });
   const p = url.pathname;
   if (p === "/api/ping") return only("GET", () => ({ status: 204, headers: {}, body: "" }));
-  if (p === "/api/commands") return only("POST", () => forwardCommand(req, ctx.alfred, ctx.gone, device.role));
+  if (p === "/api/commands") return only("POST", () => forwardCommand(req, ctx.alfred, ctx.gone, device.role === "trigger" ? "trigger" : undefined));
   if (p === "/api/uploads") return only("POST", () => forwardUpload(req, url.searchParams.get("name"), ctx.alfred, ctx.gone));
   if (p === "/api/events") return only("GET", () => forwardEvents(req, url, ctx.alfred, ctx.gone));
+  if (p === RUNNER_STREAM) {
+    return only("GET", async () => {
+      const reply = await forwardRunnerStream(ctx.alfred, device.id, ctx.gone);
+      if (reply.body instanceof http.IncomingMessage) endWhenRevoked(reply.body, device.id, ctx);
+      return reply;
+    });
+  }
+  if (p === RUNNER_RESULTS) return only("POST", () => forwardRunnerResults(req, ctx.alfred, device.id, ctx.gone));
   if (p === "/api/runs") return only("GET", () => runList());
   if (p === "/api/tasks") return only("GET", () => taskListReply());
   if (p.startsWith(TASK_PREFIX)) return only("GET", () => taskDetailReply(p.slice(TASK_PREFIX.length)));
@@ -668,7 +701,7 @@ export function createHandler(opts: HandlerOptions): (req: http.IncomingMessage,
     }
     try {
       if (url?.pathname.startsWith(API_PREFIX)) {
-        return send(await apiRoute(req, url, { access: opts.access, devices, workspace: opts.workspace, alfred, gone: gone.signal }));
+        return send(await apiRoute(req, url, { access: opts.access, devices, workspace: opts.workspace, alfred, gone: gone.signal, revokeCheckMs: opts.revokeCheckMs ?? REVOKE_CHECK_MS }));
       }
       if (req.method !== "GET") {
         res.writeHead(405, { ...BASE_HEADERS, Allow: "GET", "Content-Type": "text/plain; charset=utf-8" });

@@ -1,0 +1,11 @@
+{
+  "type": "exec",
+  "jobId": "j-9b2e51",
+  "argv": [
+    "npm",
+    "test"
+  ],
+  "cwd": "/home/me/project",
+  "timeoutMs": 600000,
+  "outputCapBytes": 4194304
+}

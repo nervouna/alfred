@@ -18,6 +18,8 @@ import type { Intake } from "../channels.ts";
 import { type EventLog, isLiveEvent } from "../events.ts";
 import { localDate, localTime, sanitizeFileName, uniquePath } from "../files.ts";
 import { describeError, log } from "../log.ts";
+import type { JobHub } from "../computers/hub.ts";
+import { MAX_RESULTS_BYTES } from "../computers/protocol.ts";
 import { STATE_DIR, WORKSPACE_DIR } from "../store.ts";
 import { DEFAULT_BOT_ID, MAX_COMMAND_BYTES, MAX_UPLOAD_BYTES, parseCommand } from "./schema.ts";
 import type {
@@ -91,6 +93,10 @@ const TRIGGER_ONLY_RUNS = "This device may only run webhook tasks.";
 const NOT_WEBHOOK = "This task cannot be started by a webhook.";
 /** Set by the workbench, never by a client, on a command from a trigger device. */
 const DEVICE_ROLE_HEADER = "alfred-device-role";
+/** Set by the workbench, with the role, on a request from a computer: the device's id. */
+const DEVICE_ID_HEADER = "alfred-device-id";
+const RUNNER_ROUTES = new Set(["/runner/stream", "/runner/results"]);
+const DEVICE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 /** A document command's answer: the body to send, or the status and the reason it was refused. */
 export type DocumentReply<T> = { ok: true; body: T } | { ok: false; status: 400 | 404 | 409 | 500; error: string };
@@ -174,6 +180,8 @@ export interface ApiOptions {
   settings?: SettingsCommands;
   /** Where watcher commands go, once the watcher store is wired in; without it every watcher command answers 503. */
   watchers?: WatcherCommands;
+  /** The computer channel's job hub; without it the runner routes answer 503. */
+  computers?: Pick<JobHub, "attach" | "receive">;
   /** Interval between pings on an event stream; 30 s by default. */
   heartbeatMs?: number;
   /** Events read per page of a stream's backlog. */
@@ -201,16 +209,16 @@ function isJson(contentType: string | undefined): boolean {
 }
 
 /** The request body as text; undefined as soon as it is known to be over the limit, with the rest left unread. */
-function readBody(req: http.IncomingMessage): Promise<string | undefined> {
+function readBody(req: http.IncomingMessage, limit = MAX_COMMAND_BYTES): Promise<string | undefined> {
   return new Promise((resolve, reject) => {
-    if (Number(req.headers["content-length"]) > MAX_COMMAND_BYTES) return resolve(undefined);
+    if (Number(req.headers["content-length"]) > limit) return resolve(undefined);
     const chunks: Buffer[] = [];
     let size = 0;
     // Over the limit, the data listener comes off and what is left is dropped by the caller as it arrives
     // (the request is neither destroyed nor buffered: the 413 still has to go out on its connection).
     const onData = (chunk: Buffer) => {
       size += chunk.length;
-      if (size <= MAX_COMMAND_BYTES) return void chunks.push(chunk);
+      if (size <= limit) return void chunks.push(chunk);
       chunks.length = 0;
       req.off("data", onData);
       resolve(undefined);
@@ -313,7 +321,7 @@ function receiveUpload(req: http.IncomingMessage, file: string): Promise<number 
 
 /** Start the API; resolves to a function that closes it. */
 export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
-  const { socket, handler, events, bots, tasks, documents, ideas, rules, memory, settings, watchers } = opts;
+  const { socket, handler, events, bots, tasks, documents, ideas, rules, memory, settings, watchers, computers } = opts;
   const heartbeatMs = opts.heartbeatMs ?? HEARTBEAT_MS;
   const pageSize = opts.pageSize ?? BACKLOG_PAGE;
 
@@ -604,12 +612,47 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
     write(CAUGHT_UP);
   }
 
+  /** GET /runner/stream: the computer's request stream, held by the hub. */
+  function getRunnerStream(res: http.ServerResponse, computerId: string): void {
+    if (!computers) return sendJson(res, 503, { error: "computers are not available" });
+    computers.attach(computerId, res);
+  }
+
+  /** POST /runner/results: a batch of the runner's events, applied by the hub. */
+  async function postRunnerResults(req: http.IncomingMessage, res: http.ServerResponse, computerId: string): Promise<void> {
+    if (!computers) return sendJson(res, 503, { error: "computers are not available" });
+    const body = await readBody(req, MAX_RESULTS_BYTES);
+    if (body === undefined) {
+      sendJson(res, 413, { error: `results are over ${MAX_RESULTS_BYTES} bytes` });
+      req.resume();
+      return;
+    }
+    if (!isJson(req.headers["content-type"])) return sendJson(res, 400, { error: "content type must be application/json" });
+    let json: unknown;
+    try {
+      json = JSON.parse(body);
+    } catch {
+      return sendJson(res, 400, { error: "body is not valid JSON" });
+    }
+    const reply = computers.receive(computerId, json);
+    sendJson(res, reply.status, reply.body);
+  }
+
   async function route(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const target = req.url ?? "/";
     const query = target.indexOf("?");
     const pathname = query < 0 ? target : target.slice(0, query);
     const params = new URLSearchParams(query < 0 ? "" : target.slice(query + 1));
     const method = req.method ?? "";
+    // A computer reaches the runner routes and nothing else, and the runner routes serve nothing but a computer. The workbench sets both headers.
+    const computer = req.headers[DEVICE_ROLE_HEADER] === "computer";
+    if (RUNNER_ROUTES.has(pathname)) {
+      const id = req.headers[DEVICE_ID_HEADER];
+      if (!computer || typeof id !== "string" || !DEVICE_ID.test(id)) return sendJson(res, 403, { error: "the runner routes are for a computer device" });
+      if (pathname === "/runner/stream") return method === "GET" ? getRunnerStream(res, id) : methodNotAllowed(res, "GET");
+      return method === "POST" ? postRunnerResults(req, res, id) : methodNotAllowed(res, "POST");
+    }
+    if (computer) return sendJson(res, 403, { error: "a computer device may only use the runner routes" });
     switch (pathname) {
       case "/commands":
         return method === "POST" ? postCommand(req, res) : methodNotAllowed(res, "POST");

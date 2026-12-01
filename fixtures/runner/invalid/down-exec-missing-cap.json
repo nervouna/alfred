@@ -1,0 +1,8 @@
+{
+  "type": "exec",
+  "jobId": "j-1",
+  "argv": [
+    "ls"
+  ],
+  "timeoutMs": 1000
+}

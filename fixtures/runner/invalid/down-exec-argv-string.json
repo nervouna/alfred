@@ -1,0 +1,7 @@
+{
+  "type": "exec",
+  "jobId": "j-1",
+  "argv": "ls -l",
+  "timeoutMs": 1000,
+  "outputCapBytes": 1000
+}

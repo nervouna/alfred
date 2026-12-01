@@ -1,0 +1,12 @@
+{
+  "bootId": "b-1",
+  "seq": 1,
+  "events": [
+    {
+      "type": "output",
+      "jobId": "j-1",
+      "stream": "stdout",
+      "data": "hello"
+    }
+  ]
+}

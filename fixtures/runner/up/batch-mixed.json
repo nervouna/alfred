@@ -1,0 +1,21 @@
+{
+  "bootId": "b-1a2b3c",
+  "seq": 7,
+  "events": [
+    {
+      "type": "output",
+      "jobId": "j-4c1d02",
+      "stream": "stdout",
+      "data": ""
+    },
+    {
+      "type": "exit",
+      "jobId": "j-4c1d02",
+      "code": 2,
+      "signal": null,
+      "durationMs": 9,
+      "truncated": false,
+      "stoppedBy": null
+    }
+  ]
+}

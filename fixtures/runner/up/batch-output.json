@@ -1,0 +1,18 @@
+{
+  "bootId": "b-1a2b3c",
+  "seq": 2,
+  "events": [
+    {
+      "type": "output",
+      "jobId": "j-4c1d02",
+      "stream": "stdout",
+      "data": "aGVsbG8K"
+    },
+    {
+      "type": "output",
+      "jobId": "j-4c1d02",
+      "stream": "stderr",
+      "data": "d2Fybgo="
+    }
+  ]
+}
