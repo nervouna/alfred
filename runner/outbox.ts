@@ -5,7 +5,7 @@
 
 import crypto from "node:crypto";
 
-import { MAX_EVENTS_PER_BATCH, MAX_RESULTS_BYTES } from "./protocol.ts";
+import { MAX_EVENTS_PER_BATCH, MAX_REPORTED_JOBS, MAX_RESULTS_BYTES } from "./protocol.ts";
 import type { Exit, UpEvent } from "./protocol.ts";
 
 /** Raw output bytes in one event: base64 grows them by a third, and a batch stays far below the body limit. */
@@ -61,10 +61,17 @@ export class Outbox {
     this.events.push(event);
   }
 
-  /** Puts a report first among what is waiting, in place of any earlier one that was not sent. */
+  /**
+   * Puts a report first among what is waiting, in place of any earlier one that was not sent. More live jobs than one report
+   * may name go in several reports, in a row; the hub answers each id on its own, so the split changes nothing for it.
+   */
   report(jobIds: string[]): void {
     this.events = this.events.filter((e) => e.type !== "report");
-    this.events.unshift({ type: "report", jobIds });
+    const reports: UpEvent[] = [];
+    for (let at = 0; at === 0 || at < jobIds.length; at += MAX_REPORTED_JOBS) {
+      reports.push({ type: "report", jobIds: jobIds.slice(at, at + MAX_REPORTED_JOBS) });
+    }
+    this.events.unshift(...reports);
   }
 
   /** The batch to send now: the one in flight, or a new one from the waiting events; undefined when there is nothing. */

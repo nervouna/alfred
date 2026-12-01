@@ -162,18 +162,26 @@ test("a program that does not exist exits 127", async () => {
   assert.match(c.output("nf", "stderr"), /not started/);
 });
 
-// 256 arguments of 8192 characters: within the protocol's limits, and past ARG_MAX where it is 1 MiB (macOS). Linux runners
-// with an 8 MiB stack allow 2 MiB, so the test runs only where the arguments do not fit.
-const ARG_MAX = Number(execFileSync("getconf", ["ARG_MAX"], { encoding: "utf8" }).trim());
-const BIG_ARGV_BYTES = 256 * 8193;
-test("arguments past the system's limit, which the protocol allows, exit 126 and leave the runner working", { skip: BIG_ARGV_BYTES <= ARG_MAX ? `ARG_MAX ${ARG_MAX} fits the arguments` : false }, async () => {
-  const c = collect();
-  assert.doesNotThrow(() => c.manager.exec(exec("big", ["true", ...Array.from({ length: 255 }, () => "x".repeat(8192))])));
-  const exit = await c.exit("big");
-  assert.equal(exit.code, 126);
-  assert.match(c.output("big", "stderr"), /not started: E2BIG/);
-  c.manager.exec(exec("after", ["sh", "-c", "exit 4"]));
-  assert.equal((await c.exit("after")).code, 4);
+test("arguments past the system's limit, which the protocol allows, exit 126 and leave the executor working", () => {
+  // 256 arguments of 8192 characters fit the protocol and are past ARG_MAX once the stack is 2 MiB: Linux allows a quarter of
+  // the stack (512 KiB), macOS 1 MiB whatever the stack. The case runs in a child under that limit, so it does not depend on the host.
+  const executor = new URL("./executor.ts", import.meta.url).href;
+  const script = `
+    const { ProcessGroupExecutor } = await import(${JSON.stringify(executor)});
+    const ex = new ProcessGroupExecutor({ workRoot: ${JSON.stringify(work)} });
+    const run = (argv) => new Promise((done) => {
+      let err = "";
+      ex.start({ argv, timeoutMs: 10000, outputCapBytes: 1 << 20 }, { output: (_s, d) => { err += d; }, exit: (r) => done({ code: r.code, err }) });
+    });
+    const big = await run(["true", ...Array.from({ length: 255 }, () => "x".repeat(8192))]);
+    const after = await run(["sh", "-c", "exit 4"]);
+    console.log(JSON.stringify({ big, after }));
+  `;
+  const out = execFileSync("sh", ["-c", 'ulimit -s 2048 && exec "$0" --input-type=module -e "$1"', process.execPath, script], { encoding: "utf8" });
+  const { big, after } = JSON.parse(out) as { big: { code: number; err: string }; after: { code: number } };
+  assert.equal(big.code, 126);
+  assert.match(big.err, /not started: E2BIG/);
+  assert.equal(after.code, 4);
 });
 
 for (const [name, reason] of [["a timeout", "timeout"], ["a cancel", "cancel"], ["the output cap", "output-cap"]] as const) {

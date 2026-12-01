@@ -11,7 +11,7 @@ export const MAX_EVENTS_PER_BATCH = 1000;
 const MAX_ARGV_ITEMS = 256;
 const MAX_ARG_CHARS = 8192;
 const MAX_CWD_CHARS = 4096;
-const MAX_REPORTED_JOBS = 1000;
+export const MAX_REPORTED_JOBS = 1000;
 
 export const STOPPED_BY = ["timeout", "cancel", "output-cap"] as const;
 export type StoppedBy = (typeof STOPPED_BY)[number];
