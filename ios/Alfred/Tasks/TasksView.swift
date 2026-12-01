@@ -16,8 +16,13 @@ struct TasksView: View {
         RunPresentation.merged(loaded: loaded.runs, streamed: model.runs)
     }
 
+    /// Every failed read of the tab, in the order the tab reads them: the runs, the tasks, the watchers.
+    private var failures: [String] {
+        [loaded.failure, model.taskFailure, model.watcherFailure].compactMap { $0 }
+    }
+
     private var failure: String? {
-        loaded.failure ?? model.taskFailure
+        failures.first
     }
 
     var body: some View {
@@ -26,10 +31,12 @@ struct TasksView: View {
         let watchers = model.watcherCatalog.all
         NavigationStack {
             List {
-                if let failure, !(open.isEmpty && ended.isEmpty && runs.isEmpty) {
-                    Label(failure, systemImage: "exclamationmark.triangle")
-                        .font(.footnote)
-                        .foregroundStyle(.red)
+                if !(open.isEmpty && ended.isEmpty && runs.isEmpty && watchers.isEmpty) {
+                    ForEach(Array(failures.enumerated()), id: \.offset) { _, failure in
+                        Label(failure, systemImage: "exclamationmark.triangle")
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
                 }
                 if !open.isEmpty {
                     Section {

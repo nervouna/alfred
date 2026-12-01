@@ -55,12 +55,19 @@ struct WatcherDetailView: View {
 
     var body: some View {
         List {
+            if let failure = model.watcherFailure {
+                Text(verbatim: failure)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
             if let watcher = model.watcherCatalog.watcher(id: watcherId) {
                 header(watcher)
                 actions(watcher)
                 details(watcher)
             }
         }
+        .task { await model.refreshWatchers() }
+        .refreshable { await model.refreshWatchers() }
         .overlay {
             if model.watcherCatalog.watcher(id: watcherId) == nil {
                 ContentUnavailableView("这个监视器已删除", systemImage: "eye.slash")
