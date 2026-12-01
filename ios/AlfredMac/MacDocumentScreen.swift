@@ -53,18 +53,6 @@ struct MacFileScreen: View {
                 await download.ensureLoaded(path: path, version: version, using: model.client)
             }
             .navigationTitle(title ?? DocumentPresentation.name(of: path))
-            .toolbar {
-                if let url = download.loadedURL {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button {
-                            NSWorkspace.shared.open(url)
-                        } label: {
-                            Label("用默认应用打开", systemImage: "arrow.up.forward.app")
-                        }
-                        .accessibilityIdentifier("viewer.open")
-                    }
-                }
-            }
     }
 
     @ViewBuilder
@@ -92,8 +80,9 @@ struct MacFileScreen: View {
     }
 }
 
-/// The viewer for a downloaded file: Markdown, PDF and images in place; every other kind (text, HTML and SVG reports, and
-/// the rest) is opened in the default app, so a report never runs inside Alfred.
+/// The viewer for a downloaded file: Markdown, PDF and images in place; text, and HTML and SVG reports, as plain text.
+/// Nothing is handed to another app or to Launch Services: a file the agent wrote (a `.terminal`, an `.app`, a script)
+/// would run outside every boundary Alfred keeps, so the rest is not opened at all.
 private struct MacFileContent: View {
     let url: URL
     let kind: FileViewerKind
@@ -107,8 +96,10 @@ private struct MacFileContent: View {
                 .accessibilityIdentifier("viewer.pdf")
         case .image:
             MacImageFile(url: url)
-        case .text, .report, .quickLook:
-            MacExternalFile(url: url)
+        case .text, .report:
+            MacTextFile(url: url)
+        case .quickLook:
+            MacUnshownFile(url: url)
         }
     }
 }
@@ -183,19 +174,55 @@ private struct MacImageFile: View {
     }
 }
 
-/// A file the app does not show itself: a button to open it in the default app.
-private struct MacExternalFile: View {
+/// How much of a text file the viewer reads: the start of a larger one.
+private let textLimit = 1024 * 1024
+
+/// A text file, or a report's source, as inert monospaced text.
+private struct MacTextFile: View {
+    let url: URL
+    @State private var text: String?
+    @State private var failure: String?
+
+    var body: some View {
+        Group {
+            if let text {
+                ScrollView([.horizontal, .vertical]) {
+                    Text(verbatim: text)
+                        .font(.system(.body, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(24)
+                }
+                .accessibilityIdentifier("viewer.text")
+            } else if let failure {
+                ContentUnavailableView("无法读取文件", systemImage: "exclamationmark.triangle", description: Text(failure))
+            } else {
+                ProgressView()
+            }
+        }
+        .task(id: url) {
+            do {
+                let handle = try FileHandle(forReadingFrom: url)
+                defer { try? handle.close() }
+                let data = try handle.read(upToCount: textLimit) ?? Data()
+                text = String(decoding: data, as: UTF8.self)
+            } catch {
+                failure = error.localizedDescription
+            }
+        }
+    }
+}
+
+/// A file the Mac app does not show, and never hands to another app.
+private struct MacUnshownFile: View {
     let url: URL
 
     var body: some View {
         ContentUnavailableView {
             Label(url.lastPathComponent, systemImage: FileViewerKind(path: url.lastPathComponent).symbol)
         } description: {
-            Text("这种文件在应用里不预览")
-        } actions: {
-            Button("用默认应用打开") { NSWorkspace.shared.open(url) }
-                .buttonStyle(.borderedProminent)
-                .accessibilityIdentifier("viewer.openExternal")
+            Text("Mac 应用不预览这种文件")
         }
+        .accessibilityIdentifier("viewer.unshown")
     }
 }
