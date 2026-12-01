@@ -162,9 +162,12 @@ test("a program that does not exist exits 127", async () => {
   assert.match(c.output("nf", "stderr"), /not started/);
 });
 
-test("arguments past the system's limit, which the protocol allows, exit 126 and leave the runner working", async () => {
+// 256 arguments of 8192 characters: within the protocol's limits, and past ARG_MAX where it is 1 MiB (macOS). Linux runners
+// with an 8 MiB stack allow 2 MiB, so the test runs only where the arguments do not fit.
+const ARG_MAX = Number(execFileSync("getconf", ["ARG_MAX"], { encoding: "utf8" }).trim());
+const BIG_ARGV_BYTES = 256 * 8193;
+test("arguments past the system's limit, which the protocol allows, exit 126 and leave the runner working", { skip: BIG_ARGV_BYTES <= ARG_MAX ? `ARG_MAX ${ARG_MAX} fits the arguments` : false }, async () => {
   const c = collect();
-  // 256 arguments of 8192 characters: within the protocol's limits, past ARG_MAX (1 MiB on macOS, the stack's quarter on Linux).
   assert.doesNotThrow(() => c.manager.exec(exec("big", ["true", ...Array.from({ length: 255 }, () => "x".repeat(8192))])));
   const exit = await c.exit("big");
   assert.equal(exit.code, 126);
