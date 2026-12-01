@@ -147,10 +147,15 @@ test("asking for what the bot already has asks nobody", async () => {
 
 test("computer_access_list shows the grants with both names and whether the computer is connected", async () => {
   const s = setup([{ tap: "确认" }]);
-  assert.match(textOf(await s.call("computer_access_list", {})), /No grants/);
+  // Before any grant, the connected computers are listed with the id the propose tool takes.
+  const first = textOf(await s.call("computer_access_list", {}));
+  assert.match(first, /No grants/);
+  assert.match(first, /1 computer connected now:\n- "书房的 Mac" \(c1\)/);
   await s.call("computer_access_propose", { botId: "x", computerId: "c1", profile: "operate" });
   const text = textOf(await s.call("computer_access_list", {}));
   assert.match(text, /"X" \(x\) on "书房的 Mac" \(c1\): operate, connected now/);
   s.hub.computers = [];
-  assert.match(textOf(await s.call("computer_access_list", {})), /not connected now/);
+  const offline = textOf(await s.call("computer_access_list", {}));
+  assert.match(offline, /not connected now/);
+  assert.match(offline, /No computer connected now/);
 });

@@ -56,16 +56,19 @@ export function computerAccessToolDefinitions(
 
   const accessList = tool(
     "computer_access_list",
-    "List which bots (Alfred included) the owner has let use which computer, and with which profile (observe or operate), with the names of both. A computer with no entry here is not usable by any bot. Nothing is sent to a computer.",
+    "List the owner's computers that are connected now (name and id, the id computer_access_propose takes), and which bots (Alfred included) the owner has let use which computer, with which profile (observe or operate), with the names of both. A computer with no grant is not usable by any bot. Nothing is sent to a computer.",
     {},
     async () => {
-      const online = new Set(hub.connected().map((computer) => computer.id));
+      const computers = hub.connected();
+      const online = new Set(computers.map((computer) => computer.id));
       const grants = access.list();
+      const connectedHeader = computers.length ? `${computers.length} computer${computers.length === 1 ? "" : "s"} connected now:` : "No computer connected now.";
+      const connectedLines = computers.map((c) => `- ${JSON.stringify(c.name)} (${c.id})`);
       const header = grants.length ? `${grants.length} grant${grants.length === 1 ? "" : "s"}:` : "No grants.";
       const lines = grants.map(
         (g) => `- ${JSON.stringify(botName(g.botId) ?? g.botId)} (${g.botId}) on ${JSON.stringify(g.computerName)} (${g.computerId}): ${g.profile}${online.has(g.computerId) ? ", connected now" : ", not connected now"}`,
       );
-      return ok([header, ...lines].join("\n"));
+      return ok([connectedHeader, ...connectedLines, header, ...lines].join("\n"));
     },
   );
 
