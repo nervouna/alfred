@@ -14,13 +14,19 @@ final class AppModelTests: XCTestCase {
         guard !diagInstalled else { return }
         diagInstalled = true
         for sig in [SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT] {
-            signal(sig) { s in
+            var sa = sigaction()
+            sa.sa_flags = SA_SIGINFO
+            sa.__sigaction_u.__sa_sigaction = { s, info, ctx in
+                let uc = ctx!.assumingMemoryBound(to: ucontext_t.self).pointee
+                let ms = uc.uc_mcontext.pointee
+                fputs("DIAG fault addr=\(String(describing: info?.pointee.si_addr)) code=\(info?.pointee.si_code ?? -1) pc=\(String(ms.__ss.__pc, radix: 16)) lr=\(String(ms.__ss.__lr, radix: 16)) sp=\(String(ms.__ss.__sp, radix: 16)) x0=\(String(ms.__ss.__x.0, radix: 16)) x1=\(String(ms.__ss.__x.1, radix: 16))\n", stderr)
                 var frames = [UnsafeMutableRawPointer?](repeating: nil, count: 100)
                 let n = backtrace(&frames, 100)
                 backtrace_symbols_fd(&frames, n, 2)
                 signal(s, SIG_DFL)
                 raise(s)
             }
+            sigaction(sig, &sa, nil)
         }
     }
 
@@ -321,7 +327,11 @@ final class AppModelTests: XCTestCase {
         fputs("DIAG step 1\n", stderr)
         model.foreground()
         fputs("DIAG step 2\n", stderr)
-        await eventually { model.streamFailure == .unauthorized }
+        for i in 0..<1000 {
+            if model.streamFailure == .unauthorized { break }
+            fputs("DIAG poll \(i) failure=\(String(describing: model.streamFailure)) connected=\(model.isConnected)\n", stderr)
+            try await Task.sleep(for: .milliseconds(5))
+        }
         fputs("DIAG step 3\n", stderr)
         XCTAssertFalse(model.isConnected)
         fputs("DIAG step 4\n", stderr)

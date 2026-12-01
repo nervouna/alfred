@@ -422,6 +422,7 @@ public final class AppModel {
     }
 
     private func streamEnded(_ generation: Int) {
+        fputs("DIAG streamEnded \(generation)\n", stderr)
         guard generation == streamGeneration else { return }
         streamTask = nil
         isConnected = false
@@ -451,6 +452,7 @@ public final class AppModel {
         case .disconnected:
             isConnected = false
         case let .stopped(error):
+            fputs("DIAG handle stopped\n", stderr)
             isConnected = false
             streamFailure = error
         }
