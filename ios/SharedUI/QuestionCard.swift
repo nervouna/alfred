@@ -61,7 +61,7 @@ struct QuestionCard: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
+        .background(Surface.secondary, in: RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.accentColor.opacity(isOpen ? 0.6 : 0), lineWidth: 1))
         .opacity(record.state == .cancelled || record.state == .ended ? 0.7 : 1)
         .accessibilityElement(children: .contain)
@@ -145,7 +145,7 @@ private struct OptionButton: View {
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                picks?.isPicked == true ? Color.accentColor.opacity(0.14) : Color(.tertiarySystemBackground),
+                picks?.isPicked == true ? Color.accentColor.opacity(0.14) : Surface.tertiary,
                 in: RoundedRectangle(cornerRadius: 10)
             )
             .contentShape(RoundedRectangle(cornerRadius: 10))

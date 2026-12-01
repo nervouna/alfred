@@ -54,6 +54,12 @@ jobs:
             echo "iOS $sdk SDK is older than 27: CI builds with IPHONEOS_DEPLOYMENT_TARGET=${major}.0"
             echo "IOS_DEPLOYMENT_OVERRIDE=IPHONEOS_DEPLOYMENT_TARGET=${major}.0" >> "$GITHUB_ENV"
           fi
+          macsdk=$(DEVELOPER_DIR="$app/Contents/Developer" xcrun --sdk macosx --show-sdk-version)
+          macmajor=${macsdk%%.*}
+          if [ "$macmajor" -lt 27 ]; then
+            echo "macOS $macsdk SDK is older than 27: CI builds with MACOSX_DEPLOYMENT_TARGET=${macmajor}.0"
+            echo "MACOS_DEPLOYMENT_OVERRIDE=MACOSX_DEPLOYMENT_TARGET=${macmajor}.0" >> "$GITHUB_ENV"
+          fi
       - run: xcodebuild -version && xcrun --sdk iphonesimulator --show-sdk-version
       - name: Install XcodeGen
         run: |
@@ -65,3 +71,8 @@ jobs:
       # Remove the variable from this command once a runner has Xcode 27.
       - name: Build the Alfred scheme for the simulator
         run: xcodebuild -project ios/Alfred.xcodeproj -scheme Alfred -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build CODE_SIGNING_ALLOWED=NO ${IOS_DEPLOYMENT_OVERRIDE:-} build
+      # TEMPORARY, CI only, like the step above: MACOS_DEPLOYMENT_OVERRIDE is set while the macOS SDK is older than 27.
+      - name: Build the AlfredMac scheme
+        run: xcodebuild -project ios/Alfred.xcodeproj -scheme AlfredMac -destination 'generic/platform=macOS' -derivedDataPath ios/build-mac CODE_SIGNING_ALLOWED=NO ${MACOS_DEPLOYMENT_OVERRIDE:-} build
+      - name: Test AlfredMacTests
+        run: xcodebuild -project ios/Alfred.xcodeproj -scheme AlfredMac -destination 'platform=macOS' -derivedDataPath ios/build-mac ${MACOS_DEPLOYMENT_OVERRIDE:-} test -only-testing:AlfredMacTests

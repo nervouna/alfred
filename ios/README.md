@@ -1,6 +1,6 @@
 # iOS client
 
-`AlfredKit/` is a Swift package with two libraries. `AlfredKit` is the client's Codable model of the API, tested on the shared fixtures in `fixtures/api/`. `AlfredAppCore` is the app's logic without views (`AppModel`, the catalogs and the plain types they use); it imports only Foundation and Observation, and builds for macOS and iOS. `Alfred/` is the app, `AlfredShare/` its Share Extension, `Shared/` the code both compile, `Config/` the build settings. `project.yml` is the XcodeGen spec; the `.xcodeproj` is generated and not committed. Needs Xcode 27 and XcodeGen (`brew install xcodegen`). Gotchas from working here are in `CLAUDE.md`.
+`AlfredKit/` is a Swift package with two libraries. `AlfredKit` is the client's Codable model of the API, tested on the shared fixtures in `fixtures/api/`. `AlfredAppCore` is the app's logic without views (`AppModel`, the catalogs and the plain types they use); it imports only Foundation and Observation, and builds for macOS and iOS. `Alfred/` is the app, `AlfredShare/` its Share Extension, `Shared/` the code both compile, `AlfredMac/` the Mac app (below), `SharedUI/` the views the iPhone and the Mac app both compile, `Config/` the build settings. `project.yml` is the XcodeGen spec; the `.xcodeproj` is generated and not committed. Needs Xcode 27 and XcodeGen (`brew install xcodegen`). Gotchas from working here are in `CLAUDE.md`.
 
 ## The app
 
@@ -73,6 +73,24 @@ For the phone, the `phone-install` skill (`.claude/skills/phone-install/SKILL.md
 
 The `app-test` skill (`.claude/skills/app-test/SKILL.md`) is how to run them: the package tests (`AlfredKitTests` and `AlfredAppCoreTests`), `AlfredTests` (what needs the app host: its views' presentation, `Bundle.main`, the Share Extension's code), and each `AlfredUITests` group against its `app-dev` stack.
 
+## Mac app
+
+`AlfredMac/` is a macOS app (target and scheme `AlfredMac`, deployment target macOS 27.0) on the same `AppModel`: a pairing window, then a `NavigationSplitView` with Alfred and the bots in the sidebar (unread counts as on the phone) and the selected chat beside it. 退出配对 (with a confirmation) is in the app menu, ⌘1 to ⌘9 select the first nine chats. Tasks, documents, settings, attachments and notifications are not there yet.
+
+- **Shared views.** `SharedUI/` is listed by both targets: `BotMonogram`, `MessageText`, `MessageMarkdown`, `QuestionCard`, `BlockSurroundings`. A file with a platform difference is split instead of wrapped in `#if os`: the two fills it needs are `Surface` (`Alfred/Chat/Surface.swift` and `AlfredMac/Surface.swift`). Chat rows, the composer and the pairing screen are the Mac's own.
+- **Credentials.** One keychain item (service `alfred`, no access group, nothing else reads it). The app is signed ad hoc (`CODE_SIGN_IDENTITY "-"`), unsandboxed and without entitlements, so each rebuild is a new identity to the keychain, which asks once more for access.
+- **Pairing.** Paste the pairing JSON (the whole `[pairing]` line works), choose the `.json` file with 选择文件…, or drop it on the window. `node scripts/app-dev.ts` prints the line; on a deployed Alfred, `pair --json` prints the JSON.
+- **Composer.** Return sends, Shift-Return inserts a newline.
+- **Icon.** `Alfred/AppIcon.icon` is compiled for the Mac target too.
+
+```bash
+xcodegen generate --spec ios/project.yml
+xcodebuild -project ios/Alfred.xcodeproj -scheme AlfredMac -destination 'generic/platform=macOS' -derivedDataPath ios/build-mac CODE_SIGNING_ALLOWED=NO build
+open ios/build-mac/Build/Products/Debug/Alfred.app
+```
+
+`xcodebuild ... -destination 'platform=macOS' test -only-testing:AlfredMacTests` runs the Mac logic's tests: they have no test host, so no window opens. There are no macOS UI tests (they would drive the real desktop).
+
 ## Continuous integration
 
-`.github/workflows/ios.yml` runs on changes to `ios/` and `fixtures/`: an `alfredkit` job runs `swift test` (both libraries' tests), and an `app` job builds the simulator target on `macos-26`. No runner has Xcode 27 yet, so it picks the newest installed one and overrides `IPHONEOS_DEPLOYMENT_TARGET` (`project.yml` stays at 27.0); remove the override once a runner has Xcode 27. CI does not run `AlfredTests` or the UI tests.
+`.github/workflows/ios.yml` runs on changes to `ios/` and `fixtures/`: an `alfredkit` job runs `swift test` (both libraries' tests), and an `app` job builds the simulator target, then builds the `AlfredMac` scheme and runs `AlfredMacTests`, on `macos-26`. No runner has Xcode 27 yet, so it picks the newest installed one and overrides `IPHONEOS_DEPLOYMENT_TARGET` and `MACOSX_DEPLOYMENT_TARGET` (`project.yml` stays at 27.0); remove the override once a runner has Xcode 27. CI does not run `AlfredTests` or the UI tests.
