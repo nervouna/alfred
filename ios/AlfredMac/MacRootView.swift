@@ -18,6 +18,8 @@ struct MacRootView: View {
     var body: some View {
         content
             .environment(seen)
+            // Every link the app shows was written by the agent: only web addresses reach the system.
+            .environment(\.openURL, OpenURLAction { WebLink.opens($0) ? .systemAction : .discarded })
             .background(WindowVisibilityReader { seen.windowVisibility($0) })
             .task {
                 // The window is the app: the stream runs as long as it does.
