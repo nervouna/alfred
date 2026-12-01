@@ -332,14 +332,13 @@ test("after Alfred restarts, a report of live jobs gets a cancel for each, and a
 });
 
 test("a stream that drops keeps its job within the reconnect window, and the job's exit still arrives", async (t) => {
-  const { socket, hub } = await start(t, { reconnectWindowMs: 2000 });
+  const { socket, hub } = await start(t, { reconnectWindowMs: 150 });
   const first = await runnerOn(t, socket);
   const running = hub.run("aaaaaa", SPEC, new AbortController().signal);
   const jobId = await first.nextJob();
   first.drop();
   for (let i = 0; i < 200 && hub.online("aaaaaa"); i++) await new Promise((r) => setTimeout(r, 5));
-  await new Promise((r) => setTimeout(r, 50));
-  assert.equal(await settled(running), "pending");
+  assert.equal(await settled(running), "pending", "inside the window");
 
   // The runner reconnects, reports the job, and finishes it; its output had gone in a batch posted while the stream was down.
   assert.equal((await first.post([FakeRunner.output(jobId, "during the gap")])).status, 200);
@@ -349,8 +348,9 @@ test("a stream that drops keeps its job within the reconnect window, and the job
   assert.equal((await first.report([jobId])).status, 200);
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(first.of("cancel").length, 0, "a job the hub holds is not cancelled");
-  // The window's timer was cleared by the reconnect: waiting past it changes nothing.
-  await new Promise((r) => setTimeout(r, 50));
+  // The reconnect cleared the window's timer: the job is still pending well past the end of the window.
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(await settled(running), "pending", "past the window");
   await first.post([FakeRunner.exit(jobId)]);
   const result = await running;
   assert.equal(result.stdout.toString(), "during the gap");

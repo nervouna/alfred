@@ -91,7 +91,7 @@ export interface TaskCommands {
 const TRIGGER_ONLY_RUNS = "This device may only run webhook tasks.";
 /** The same answer for an unknown task and a task that is not a webhook, so a trigger cannot probe which ids exist. */
 const NOT_WEBHOOK = "This task cannot be started by a webhook.";
-/** Set by the workbench, never by a client, on a command from a trigger device. */
+/** Set by the workbench, never by a client, on a command from a trigger device (`trigger`) and on a request from a computer device (`computer`). */
 const DEVICE_ROLE_HEADER = "alfred-device-role";
 /** Set by the workbench, with the role, on a request from a computer: the device's id. */
 const DEVICE_ID_HEADER = "alfred-device-id";

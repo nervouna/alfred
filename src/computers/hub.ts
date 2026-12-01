@@ -164,8 +164,6 @@ export class JobHub {
         this.sendTo(computerId, { type: "cancel", jobId: job.id });
         timers.push(setTimeout(() => job.settle({ error: new JobError("no-exit", `job ${job.id} gave no exit ${this.cancelGraceMs} ms after cancel`) }), this.cancelGraceMs).unref());
       };
-      // A backstop: a job that outlives its timeout and a cancel's grace without an exit is lost (a runner that restarted reports nothing for it).
-      timers.push(setTimeout(() => job.settle({ error: new JobError("lost", `job ${job.id} gave no exit`) }), exec.timeoutMs + this.cancelGraceMs).unref());
       this.jobs.set(job.id, job);
       signal.addEventListener("abort", onAbort, { once: true });
       this.sendTo(computerId, exec);
@@ -269,7 +267,9 @@ export class JobHub {
       const bytes = Buffer.from(event.data, "base64");
       const room = job.capBytes - job.size;
       if (bytes.length > room) job.truncated = true;
-      const kept = bytes.subarray(0, Math.max(room, 0));
+      // Nothing past the cap is kept, and a cut chunk is copied so the rest of its buffer can go.
+      if (room <= 0) return;
+      const kept = bytes.length > room ? Buffer.from(bytes.subarray(0, room)) : bytes;
       (event.stream === "stdout" ? job.stdout : job.stderr).push(kept);
       job.size += kept.length;
       return;
