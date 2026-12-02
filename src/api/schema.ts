@@ -987,6 +987,8 @@ export const PairingSchema = z.strictObject({
 export const PushRegistrationSchema = z.strictObject({
   token: z.string().regex(/^[0-9a-f]{64,200}$/, "must be a lowercase hex APNs device token"),
   environment: z.enum(["development", "production"]),
+  /** Which app the token is for: the server picks the APNs topic from it. Absent means the iPhone app. */
+  app: z.enum(["ios", "mac"]).optional(),
 });
 
 // A file the owner attaches names no document: a delivery registers those, so a command's file has no documentId or version.

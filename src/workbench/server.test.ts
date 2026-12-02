@@ -1349,6 +1349,10 @@ test("POST /api/push stores the registration on the device, replacing an earlier
   assert.equal((await post({ token: "d".repeat(64), environment: "production" })).status, 204);
   assert.deepEqual(pushOf(phone.id), { token: "d".repeat(64), environment: "production" });
   assert.equal((await fetch(`${open}/api/ping`, { headers: bearer(phone.token) })).status, 204, "the token still works");
+  assert.equal((await post({ ...registration, app: "mac" })).status, 204);
+  assert.deepEqual(pushOf(phone.id), { ...registration, app: "mac" });
+  assert.equal((await post({ ...registration, app: "ios" })).status, 204);
+  assert.deepEqual(pushOf(phone.id), { ...registration, app: "ios" });
 });
 
 test("POST /api/push answers 400 for a body that is not a registration, and stores nothing", async () => {
@@ -1361,6 +1365,8 @@ test("POST /api/push answers 400 for a body that is not a registration, and stor
     JSON.stringify({ token: "ab", environment: "development" }),
     JSON.stringify({ token: "e".repeat(64), environment: "staging" }),
     JSON.stringify({ token: "e".repeat(64), environment: "development", extra: 1 }),
+    JSON.stringify({ token: "e".repeat(64), environment: "development", app: "watch" }),
+    JSON.stringify({ token: "e".repeat(64), environment: "development", app: "com.example.alfred.mac" }), // a device never names a topic
   ];
   for (const body of bodies) {
     await assertApiError(await fetch(`${open}/api/push`, { method: "POST", headers: bearer(phone.token), body }), 400, body || "empty body");

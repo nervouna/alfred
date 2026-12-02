@@ -207,6 +207,8 @@ public final class AppModel {
     @ObservationIgnored private let push: any PushSystem
     /// The APNs environment this build registers with; `nil` registers nothing.
     @ObservationIgnored private let pushEnvironment: PushEnvironment?
+    /// Which app the token is registered for; `nil` is the iPhone app, which the server takes for an absent value.
+    @ObservationIgnored private let pushApp: PushApp?
     /// The APNs device token the system last handed over.
     @ObservationIgnored private var pushToken: Data?
     /// The registration Alfred accepted for these credentials, so the same token is not sent again.
@@ -236,6 +238,7 @@ public final class AppModel {
         session: URLSession = .shared,
         push: any PushSystem = NoPushSystem(),
         pushEnvironment: PushEnvironment? = nil,
+        pushApp: PushApp? = nil,
         draftFile: DraftFile? = nil,
         seenIdeas: SeenIdeas = SeenIdeas(),
         seenChats: SeenChats = SeenChats(),
@@ -251,6 +254,7 @@ public final class AppModel {
         self.session = session
         self.push = push
         self.pushEnvironment = pushEnvironment
+        self.pushApp = pushApp
         self.makeClientId = makeClientId
         self.openStream = openStream
         credentials = try? store.load()
@@ -549,7 +553,7 @@ public final class AppModel {
 
     private func registerPushIfPossible() async {
         guard let client, let credentials, let pushToken, let pushEnvironment else { return }
-        let registration = PushRegistration(token: PushToken.hex(pushToken), environment: pushEnvironment)
+        let registration = PushRegistration(token: PushToken.hex(pushToken), environment: pushEnvironment, app: pushApp)
         guard registration != registeredPush else { return }
         do {
             try await client.registerPush(registration)

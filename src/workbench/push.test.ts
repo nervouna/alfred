@@ -52,11 +52,11 @@ function runEvent(id: number): Event {
 
 /** Stands in for the APNs client: records what it was asked to send, and answers by device token. */
 function fakeApns(answer: (token: string) => ApnsResult = () => ({ status: 200 })) {
-  const sent: { token: string; environment: string; payload: object }[] = [];
+  const sent: { token: string; environment: string; app?: string; payload: object }[] = [];
   return {
     sent,
     async send(to: PushRegistration, payload: object): Promise<ApnsResult> {
-      sent.push({ token: to.token, environment: to.environment, payload });
+      sent.push({ token: to.token, environment: to.environment, app: to.app, payload });
       return answer(to.token);
     },
   };
@@ -183,6 +183,36 @@ test("a token APNs reports dead is removed from its device; other refusals keep 
   assert.equal(pushOf(badToken.id), undefined);
   assert.deepEqual(pushOf(tooLarge.id), { token: TOKEN_C, environment: "development" });
   assert.deepEqual(pushOf(throttled.id), { token: TOKEN_D, environment: "development" });
+});
+
+test("a Mac token's BadDeviceToken forgets only that device's registration, and a topic refusal forgets nothing", async () => {
+  const store = freshDevices();
+  const mac = store.createDevice("mac");
+  const phone = store.createDevice("phone");
+  const wrongTopic = store.createDevice("mac of another build");
+  store.setPush(mac.id, { token: TOKEN_A, environment: "development", app: "mac" });
+  store.setPush(phone.id, { token: TOKEN_B, environment: "development" });
+  store.setPush(wrongTopic.id, { token: TOKEN_C, environment: "development", app: "mac" });
+  const apns = fakeApns((token) =>
+    token === TOKEN_A ? { status: 400, reason: "BadDeviceToken" } : token === TOKEN_C ? { status: 400, reason: "DeviceTokenNotForTopic" } : { status: 200 },
+  );
+  await pushToDevices(notify("hi"), store, apns);
+  const pushOf = (id: string) => store.list().find((d) => d.id === id)?.push;
+  assert.equal(pushOf(mac.id), undefined);
+  assert.deepEqual(pushOf(phone.id), { token: TOKEN_B, environment: "development" });
+  assert.deepEqual(pushOf(wrongTopic.id), { token: TOKEN_C, environment: "development", app: "mac" });
+});
+
+test("a device file written before the app field loads, and its registration pushes as the iPhone app", async () => {
+  const dir = path.join(tmp, `app-${stores++}`);
+  fs.mkdirSync(dir, { recursive: true });
+  const legacy = { id: "abc123", name: "old phone", tokenSha256: "0".repeat(64), createdAt: AT, push: { token: TOKEN_A, environment: "production" } };
+  fs.writeFileSync(path.join(dir, "devices.json"), JSON.stringify({ devices: [legacy] }));
+  const store = new DeviceStore(dir);
+  assert.equal(store.list()[0]?.push?.app, undefined);
+  const apns = fakeApns();
+  await pushToDevices(notify("hi"), store, apns);
+  assert.deepEqual(apns.sent.map((s) => [s.token, s.app]), [[TOKEN_A, undefined]]);
 });
 
 test("with no registered device nothing is sent", async () => {

@@ -101,6 +101,22 @@ function clientFor(dev: Gateway, prod: Gateway, now: () => number, timeoutMs?: n
 
 // --- Tests -------------------------------------------------------------------
 
+test("the topic follows the registration's app: ios or absent is the configured topic, mac adds .mac", async () => {
+  const dev = await gateway();
+  const prod = await gateway();
+  const apns = clientFor(dev, prod, () => Date.now());
+  try {
+    await apns.send({ token: TOKEN, environment: "development", app: "mac" }, { aps: {} });
+    await apns.send({ token: TOKEN, environment: "development", app: "ios" }, { aps: {} });
+    await apns.send({ token: TOKEN, environment: "development" }, { aps: {} });
+    assert.deepEqual(dev.sent.map((sent) => sent.headers["apns-topic"]), [`${TOPIC}.mac`, TOPIC, TOPIC]);
+  } finally {
+    apns.close();
+    await dev.close();
+    await prod.close();
+  }
+});
+
 test("the provider token is ES256 over the key id and team id, its signature is raw r||s, and it verifies", async () => {
   const at = Date.UTC(2026, 9, 26, 12, 0, 0);
   const dev = await gateway();

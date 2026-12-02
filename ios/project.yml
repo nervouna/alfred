@@ -102,7 +102,7 @@ targets:
     platform: macOS
     sources:
       - path: AlfredMac
-        excludes: [Info.plist]
+        excludes: [Info.plist, AlfredMac.entitlements]
       - path: SharedUI
       # The same icon as the iPhone app's.
       - path: Alfred/AppIcon.icon
@@ -121,14 +121,20 @@ targets:
         # Lets the app reach a local Alfred over http on 127.0.0.1.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        # The APNs gateway the app's device token belongs to; the aps-environment entitlement (AlfredMac.entitlements)
+        # is development too, as the iPhone app's.
+        AlfredAPNsEnvironment: development
+    entitlements:
+      path: AlfredMac/AlfredMac.entitlements
+      properties:
+        com.apple.developer.aps-environment: development
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(ALFRED_BUNDLE_ID).mac
         PRODUCT_NAME: Alfred
-        # Signs to run on this Mac: no team, no entitlements, no sandbox.
-        CODE_SIGN_IDENTITY: "-"
-        CODE_SIGN_STYLE: Manual
-        DEVELOPMENT_TEAM: ""
+        # Signed with the owner's team as the iPhone app is (DEVELOPMENT_TEAM and CODE_SIGN_STYLE come from
+        # Config/Signing.xcconfig), because a push token needs the entitlement. CI builds with CODE_SIGNING_ALLOWED=NO.
+        # No sandbox.
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ENABLE_APP_SANDBOX: NO
 

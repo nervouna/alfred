@@ -11,4 +11,15 @@ final class RequestFixtureTests: XCTestCase {
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: String])
         XCTAssertEqual(json, fixture)
     }
+
+    func testPushRegistrationsForEachAppEncodeToTheirFixtures() throws {
+        for (name, app) in [("mac", PushApp.mac), ("ios", PushApp.ios)] {
+            let file = Fixtures.directory.appending(path: "requests/push-registration-\(name).json")
+            let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: String])
+            XCTAssertEqual(fixture["app"], app.rawValue)
+            let registration = PushRegistration(token: try XCTUnwrap(fixture["token"]), environment: .development, app: app)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(registration)) as? [String: String])
+            XCTAssertEqual(json, fixture)
+        }
+    }
 }

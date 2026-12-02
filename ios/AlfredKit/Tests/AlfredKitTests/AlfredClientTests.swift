@@ -144,6 +144,17 @@ final class AlfredClientTests: XCTestCase {
         assertCredentials(entry.request)
     }
 
+    func testRegisterPushSendsTheMacApp() async throws {
+        let (client, log) = try makeClient { _ in StubReply(status: 204) }
+        try await client.registerPush(PushRegistration(
+            token: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            environment: .development,
+            app: .mac
+        ))
+        let entry = try XCTUnwrap(log.entries.first)
+        try assertSameJSON(entry.body, fixture("requests/push-registration-mac.json"))
+    }
+
     func testErrorsMapToTheirCases() async throws {
         let (unauthorized, _) = try makeClient { _ in StubReply(status: 401) }
         await assertFails(with: .unauthorized) { _ = try await unauthorized.runs() }

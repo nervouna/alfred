@@ -6,7 +6,7 @@ JSON examples of the client API defined in `src/api/schema.ts`. Alfred's tests (
 - `live/`: live events, streamed as they happen and never stored. Each file is a whole `LiveEvent`.
 - `commands/`: at least one valid command per command shape.
 - `responses/`: bodies of the app API, each named after the schema it parses with (`settings-detail.json`), with `-<case>` for a variant.
-- `requests/`: bodies the client sends outside the command API.
+- `requests/`: bodies the client sends outside the command API. `push-registration*.json` is the APNs token: `app` is `ios` or `mac` and names which app the token is for, so the server sends to that app's topic; absent means `ios`.
 - `pairing/`: the payload of the pairing QR code, a `Pairing`. Its values are made up.
 - `invalid-commands/`: commands that `parseCommand` must reject.
 - `invalid/`: off-schema files that the schema their name starts with must reject, named `<schema>-<case>.json`.
