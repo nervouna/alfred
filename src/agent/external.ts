@@ -157,8 +157,10 @@ function spendMap(name: string, value: unknown, tools: readonly string[]): Recor
         if (!RESULT_PATH.test(path)) throw bad(`perResult for ${tool} has the path ${JSON.stringify(path.slice(0, 40))}, which is not names joined by dots`);
         if (typeof price !== "number" || !Number.isFinite(price) || price < 0) throw bad(`perResult for ${tool} must price ${path} at a number of at least 0`);
       }
-      if (reserveUsd === undefined) throw bad(`perResult for ${tool} needs reserveUsd, what one call is assumed to cost at most`);
+      if (reserveUsd === undefined || reserveUsd === 0) throw bad(`perResult for ${tool} needs reserveUsd above 0, what one call is assumed to cost at most`);
     }
+    // A reserve below the fixed price would let a call pass a cap it does not fit under.
+    if (reserveUsd !== undefined && priceUsd !== undefined && reserveUsd < priceUsd) throw bad(`reserveUsd for ${tool} must be at least its priceUsd`);
     if (maxArg !== undefined) {
       if (!isRecord(maxArg) || !Object.keys(maxArg).length) throw bad(`maxArg for ${tool} must be an object from an argument name to its ceiling`);
       for (const [argument, ceiling] of Object.entries(maxArg)) {
@@ -568,8 +570,8 @@ export function externalSpendHooks(servers: readonly ExternalServer[], runId: st
           if (input.hook_event_name !== "PostToolUse") return {};
           const found = spendOf(servers, input.tool_name);
           if (!found) return {};
+          if (settledByRunEnd(runId, input.tool_use_id)) return {};
           const reservation = reservationOf(runId, input.tool_use_id);
-          if (!reservation && settledByRunEnd(runId, input.tool_use_id)) return {};
           if ((input.tool_response as { isError?: unknown } | null)?.isError === true) {
             releaseCall(runId, input.tool_name);
             if (reservation) releaseReservation(reservation);
@@ -606,7 +608,7 @@ export function externalSpendHooks(servers: readonly ExternalServer[], runId: st
     postToolUseFailure: {
       hooks: [
         async (input) => {
-          if (input.hook_event_name !== "PostToolUseFailure" || !spendOf(servers, input.tool_name)) return {};
+          if (input.hook_event_name !== "PostToolUseFailure" || !spendOf(servers, input.tool_name) || settledByRunEnd(runId, input.tool_use_id)) return {};
           releaseCall(runId, input.tool_name);
           const reservation = reservationOf(runId, input.tool_use_id);
           if (reservation) releaseReservation(reservation);

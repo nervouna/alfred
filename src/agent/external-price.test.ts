@@ -25,7 +25,7 @@ Object.assign(process.env, {
 });
 
 const { EXTERNAL_SERVERS_FILE, InvalidExternalServers, externalSpendHooks, externalToolGuard, loadExternalServers, parseExternalServers } = await import("./external.ts");
-const { EXTERNAL_SPEND_LOG, heldUsd, readExternalSpend } = await import("../spend.ts");
+const { EXTERNAL_SPEND_LOG, heldUsd, readExternalSpend, settleRun } = await import("../spend.ts");
 const { RunRecorder } = await import("../runs.ts");
 const { createAgentHandler } = await import("./handler.ts");
 const { EventLog } = await import("../events.ts");
@@ -226,6 +226,9 @@ test("a tap lets the call through as a reservation that a run's end records; 不
   assert.equal((allowed as Decision).hookSpecificOutput?.permissionDecision, "allow");
   assert.equal(heldUsd(name), 0.5);
   assert.ok(denied(await pre(externalToolGuard(confirm, { unattended: false, runId: run, ask: answering("确认") }), "post", { text: "again" }, id())), "0.5 and 0.5 pass the run's 0.6");
+  settleRun(run);
+  assert.deepEqual(readExternalSpend().map((e) => e.usd), [0.5], "confirmed and never answered: recorded at its reserve");
+  assert.equal(heldUsd(name), 0);
 });
 
 test("the end of a run is where every kind of run settles: a RunRecorder of each kind calls it", async () => {
@@ -424,6 +427,29 @@ test("an entry that cannot be appended keeps its reservation, and the run's end 
   assert.equal(heldUsd(name), 0);
 });
 
+test("a run that ends while its entries cannot be written keeps what they cost under the month's cap", async () => {
+  const capped = servers({ maxUsdPerMonth: 1.2 });
+  const recorder = new RunRecorder({ kind: "task", title: "no disk" });
+  const hooks = externalSpendHooks(capped, recorder.id);
+  await pre(externalToolGuard(capped, { unattended: false, runId: recorder.id }), "search", { max_results: 5 }, "n1");
+  const real = fs.appendFileSync;
+  mock.method(fs, "appendFileSync", (...args: Parameters<typeof fs.appendFileSync>) => {
+    if (args[0] === EXTERNAL_SPEND_LOG) throw new Error("disk full");
+    real(...args);
+  });
+  recorder.finish("stopped");
+  mock.restoreAll();
+  assert.equal(heldUsd(name), 1, "what could not be written stays held");
+  assert.ok(denied(await pre(externalToolGuard(capped, { unattended: false, runId: runName() }), "search", { max_results: 5 }, id())));
+  await answer(hooks, "search", asContent(json({ data: [{}] })), "n1");
+  await failed(hooks, "search", "n1");
+  assert.equal(heldUsd(name), 1, "a late answer changes nothing");
+  assert.deepEqual(readExternalSpend(), []);
+  settleRun(recorder.id);
+  assert.equal(heldUsd(name), 0);
+  assert.deepEqual(readExternalSpend().map((e) => e.usd), [1]);
+});
+
 test("the checks run in one order, and a call refused at a later step gives back what an earlier one took", async () => {
   const both = servers({ maxUsdPerRun: 1.5 }, spendOf({ search: { priceUsd: 0.01, perResult: PRICES, reserveUsd: 1, maxArg: { max_results: 25 }, maxPerRun: 2 } }));
   const run = runName();
@@ -431,6 +457,7 @@ test("the checks run in one order, and a call refused at a later step gives back
   assert.ok(!denied(await pre(guard, "search", { max_results: 5 }, "o1")));
   const capRefused = await pre(guard, "search", { max_results: 5 }, "o2");
   assert.match(reasonOf(capRefused), /cap of \$1\.50/, "the call limit of 2 still has room, the cap does not");
+  assert.match(reasonOf(await pre(guard, "search", { max_results: 5 }, "o2b")), /cap of \$1\.50/, "and the call the cap refused was not counted against the limit");
   const hooks = externalSpendHooks(both, run);
   await failed(hooks, "search", "o1");
   assert.ok(!denied(await pre(guard, "search", { max_results: 5 }, "o3")), "the refused call gave its count back, so the two calls left fit the limit");
@@ -440,6 +467,8 @@ test("the checks run in one order, and a call refused at a later step gives back
 test("the file is refused for perResult without reserveUsd, a negative price, a bad path, caps that are not positive and an unpriced tool under a cap", () => {
   const bad = (entry: object, spend: object, message: RegExp) => assert.throws(() => servers(entry, spend), (err) => err instanceof InvalidExternalServers && message.test(err.message));
   bad({}, { search: { perResult: { data: 0.1 } } }, /spend perResult for search needs reserveUsd/);
+  bad({}, { search: { perResult: { data: 0.1 }, reserveUsd: 0 } }, /needs reserveUsd above 0/);
+  bad({}, { search: { priceUsd: 10, reserveUsd: 1 } }, /reserveUsd for search must be at least its priceUsd/);
   bad({}, { search: { perResult: { data: -0.1 }, reserveUsd: 1 } }, /perResult for search must price data at a number of at least 0/);
   bad({}, { search: { priceUsd: -1 } }, /priceUsd for search/);
   bad({}, { search: { reserveUsd: -1 } }, /reserveUsd for search/);
