@@ -1,0 +1,41 @@
+{
+  "x": {
+    "type": "http",
+    "url": "https://api.x.com/mcp",
+    "oauth": { "clientId": "YOUR_CLIENT_ID", "authorizeUrl": "https://x.com/i/oauth2/authorize", "tokenUrl": "https://api.x.com/2/oauth2/token", "redirectUri": "http://127.0.0.1:8080/callback", "scopes": ["tweet.read", "users.read", "follows.read", "list.read", "list.write", "bookmark.read", "bookmark.write", "tweet.write", "offline.access"] },
+    "tools": ["get_users_me", "get_users_me_following", "get_users_me_followers", "get_users_by_username", "get_users_by_usernames", "get_users_posts", "get_users_timeline", "get_users_mentions", "get_posts_by_id", "get_posts_by_ids", "search_posts_all", "get_users_owned_lists", "get_lists_by_id", "get_lists_members", "get_lists_posts", "get_users_bookmarks", "get_users_bookmark_folders", "get_users_bookmarks_by_folder_id", "get_usage_credits", "create_users_bookmark", "create_users_bookmark_folder", "delete_users_bookmark", "add_lists_member", "remove_lists_member_by_user_id", "create_lists", "update_lists", "create_posts"],
+    "unattended": ["get_users_me", "get_users_me_following", "get_users_me_followers", "get_users_by_username", "get_users_by_usernames", "get_users_posts", "get_users_timeline", "get_users_mentions", "get_posts_by_id", "get_posts_by_ids", "search_posts_all", "get_users_owned_lists", "get_lists_by_id", "get_lists_members", "get_lists_posts", "get_users_bookmarks", "get_users_bookmark_folders", "get_users_bookmarks_by_folder_id", "get_usage_credits", "create_users_bookmark", "create_users_bookmark_folder"],
+    "confirm": { "create_lists": ["name", "description", "private"], "update_lists": ["id", "name", "description", "private"], "create_posts": ["text", "quote_tweet_id"] },
+    "spend": {
+      "get_users_me": { "priceUsd": 0.01 },
+      "get_users_me_following": { "perResult": { "data": 0.001, "includes.tweets": 0.005, "includes.posts": 0.005 }, "reserveUsd": 0.55, "maxArg": { "max_results": 50 } },
+      "get_users_me_followers": { "perResult": { "data": 0.001, "includes.tweets": 0.005, "includes.posts": 0.005 }, "reserveUsd": 0.55, "maxArg": { "max_results": 50 } },
+      "get_users_by_username": { "priceUsd": 0.01 },
+      "get_users_by_usernames": { "perResult": { "data": 0.01, "includes.users": 0.01, "includes.tweets": 0.005, "includes.posts": 0.005 }, "reserveUsd": 0.75, "maxArg": { "usernames": 25 } },
+      "get_users_posts": { "perResult": { "data": 0.005, "includes.users": 0.01, "includes.tweets": 0.005, "includes.posts": 0.005 }, "reserveUsd": 0.625, "maxArg": { "max_results": 25 } },
+      "get_users_timeline": { "perResult": { "data": 0.005, "includes.users": 0.01, "includes.tweets": 0.005, "includes.posts": 0.005 }, "reserveUsd": 0.625, "maxArg": { "max_results": 25 } },
+      "get_users_mentions": { "perResult": { "data": 0.005, "includes.users": 0.01, "includes.tweets": 0.005, "includes.posts": 0.005 }, "reserveUsd": 0.625, "maxArg": { "max_results": 25 } },
+      "get_posts_by_id": { "perResult": { "data": 0.005, "includes.users": 0.01, "includes.tweets": 0.005, "includes.posts": 0.005 }, "reserveUsd": 0.05 },
+      "get_posts_by_ids": { "perResult": { "data": 0.005, "includes.users": 0.01, "includes.tweets": 0.005, "includes.posts": 0.005 }, "reserveUsd": 0.625, "maxArg": { "ids": 25 } },
+      "search_posts_all": { "perResult": { "data": 0.005, "includes.users": 0.01, "includes.tweets": 0.005, "includes.posts": 0.005 }, "reserveUsd": 0.625, "maxArg": { "max_results": 25 } },
+      "get_users_owned_lists": { "perResult": { "data": 0.005, "includes.users": 0.01, "includes.tweets": 0.005, "includes.posts": 0.005 }, "reserveUsd": 0.625, "maxArg": { "max_results": 25 } },
+      "get_lists_by_id": { "priceUsd": 0.015 },
+      "get_lists_members": { "perResult": { "data": 0.01, "includes.users": 0.01, "includes.tweets": 0.005, "includes.posts": 0.005 }, "reserveUsd": 0.75, "maxArg": { "max_results": 25 } },
+      "get_lists_posts": { "perResult": { "data": 0.005, "includes.users": 0.01, "includes.tweets": 0.005, "includes.posts": 0.005 }, "reserveUsd": 0.625, "maxArg": { "max_results": 25 } },
+      "get_users_bookmarks": { "perResult": { "data": 0.001, "includes.users": 0.01, "includes.tweets": 0.005, "includes.posts": 0.005 }, "reserveUsd": 0.525, "maxArg": { "max_results": 25 } },
+      "get_users_bookmark_folders": { "perResult": { "data": 0.001 }, "reserveUsd": 0.025, "maxArg": { "max_results": 25 } },
+      "get_users_bookmarks_by_folder_id": { "perResult": { "data": 0.001 }, "reserveUsd": 0.025, "maxArg": { "max_results": 25 } },
+      "get_usage_credits": { "priceUsd": 0 },
+      "create_users_bookmark": { "priceUsd": 0.005, "maxPerRun": 20 },
+      "create_users_bookmark_folder": { "priceUsd": 0.005, "maxPerRun": 5 },
+      "delete_users_bookmark": { "priceUsd": 0.005, "maxPerRun": 20 },
+      "add_lists_member": { "priceUsd": 0.005, "maxPerRun": 50 },
+      "remove_lists_member_by_user_id": { "priceUsd": 0.005, "maxPerRun": 50 },
+      "create_lists": { "priceUsd": 0.01 },
+      "update_lists": { "priceUsd": 0.005 },
+      "create_posts": { "priceUsd": 0.2, "maxPerRun": 3 }
+    },
+    "maxUsdPerRun": 1.5,
+    "maxUsdPerMonth": 10
+  }
+}
