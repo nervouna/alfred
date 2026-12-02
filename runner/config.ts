@@ -89,9 +89,11 @@ function limit(value: unknown, name: string, fallback: number, max: number): num
 
 const FOLDER_NAME = /^[a-z0-9-]{1,32}$/;
 
+// The system's own resolution (`.native`), which also gives a path the letter case it is stored with: on a case-insensitive
+// volume `home/library` and `home/Library` are the same directory, and the checks below compare spellings.
 function realOrResolved(target: string): string {
   try {
-    return fs.realpathSync(target);
+    return fs.realpathSync.native(target);
   } catch {
     return path.resolve(target);
   }
@@ -119,7 +121,7 @@ function folderList(value: unknown, file: string, places: ConfigPlaces): FolderC
     if (typeof entry.path !== "string" || !path.isAbsolute(entry.path)) fail(`${where}.path must be an absolute path`);
     let real: string;
     try {
-      real = fs.realpathSync(entry.path);
+      real = fs.realpathSync.native(entry.path);
       if (!fs.statSync(real).isDirectory()) fail(`${where}.path must be a directory`);
     } catch (err) {
       if (err instanceof ConfigError) throw err;

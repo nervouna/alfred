@@ -1,10 +1,6 @@
-// The LaunchAgent's property list. The install script asks this module for it, so the
-// text is written in one place, a path with a space or an ampersand is escaped, and a
-// test pins every setting.
-//
-//   node agent-plist.ts <node> <install dir> <log file>
-
-import { fileURLToPath } from "node:url";
+// The LaunchAgent's property list. The install script gets it from print-agent-plist.ts,
+// so the text is written in one place, a path with a space or an ampersand is escaped,
+// and a test pins every setting.
 
 export const AGENT_LABEL = "io.damao.alfred.runner";
 
@@ -51,13 +47,4 @@ export function agentPlist({ node, installDir, logFile }: AgentPlistInput): stri
 </dict>
 </plist>
 `;
-}
-
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const [node, installDir, logFile, ...extra] = process.argv.slice(2);
-  if (!node || !installDir || !logFile || extra.length > 0) {
-    console.error("usage: node agent-plist.ts <node> <install dir> <log file>");
-    process.exit(2);
-  }
-  process.stdout.write(agentPlist({ node, installDir, logFile }));
 }

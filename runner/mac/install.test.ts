@@ -17,6 +17,7 @@ import { JOB_IMAGE, JOB_LAUNCHER, JOB_USER } from "./executor.ts";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.resolve(HERE, "../../deploy/runner/install-mac.sh");
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "install-mac-")));
+const node = process.execPath;
 after(() => fs.rmSync(root, { recursive: true, force: true }));
 
 // --- The image and the property list, as text -----------------------------------------------------
@@ -38,7 +39,7 @@ test("the image is a pinned Debian slim with the tools and an unprivileged user,
 test("the install script builds and removes the image under the executor's tag, and names the containers the executor names", () => {
   const script = fs.readFileSync(SCRIPT, "utf8");
   assert.ok(script.includes(`IMAGE=${JOB_IMAGE}`));
-  assert.ok(script.includes("agent-plist.ts") && script.includes("write-config.ts"));
+  assert.ok(script.includes("print-agent-plist.ts") && script.includes("write-config.ts"));
   // The container names of runner/mac/executor.ts: alfred-<12 hex>-<16 hex>.
   assert.ok(script.includes("'^alfred-[0-9a-f]{12}-[0-9a-f]{16}$'"));
   assert.ok(!/\bsudo\b/.test(script));
@@ -71,6 +72,16 @@ test("the agent runs at load, is kept alive, is not a background process, and lo
     "<array> <string>/opt/node 24/bin/node</string> <string>/Users/o/Library/Application Support/Alfred Runner/runner/runner.ts</string> <string>--config</string> <string>/Users/o/Library/Application Support/Alfred Runner/config.json</string> </array>",
   );
   assert.match(text, /^<\?xml version="1\.0" encoding="UTF-8"\?>\n<!DOCTYPE plist/);
+});
+
+test("the printed property list is the same through a symlinked checkout, and never empty", () => {
+  const link = path.join(root, "checkout-link");
+  fs.symlinkSync(path.resolve(HERE, ".."), link);
+  const direct = spawnSync(node, [path.join(HERE, "print-agent-plist.ts"), "/n", "/a b", "/l"], { encoding: "utf8" });
+  const linked = spawnSync(node, [path.join(link, "mac", "print-agent-plist.ts"), "/n", "/a b", "/l"], { encoding: "utf8" });
+  assert.equal(direct.stdout, agentPlist({ node: "/n", installDir: "/a b", logFile: "/l" }));
+  assert.equal(linked.stdout, direct.stdout);
+  assert.equal(spawnSync(node, [path.join(HERE, "print-agent-plist.ts"), "/n"], { encoding: "utf8" }).status, 2);
 });
 
 test("a path with markup characters is escaped in the property list", () => {
@@ -130,8 +141,6 @@ const listing = (dir: string): string[] =>
         .filter((entry) => !fs.statSync(path.join(dir, entry)).isDirectory())
         .sort()
     : [];
-const node = process.execPath;
-
 test("the script's refusals name the reason and change nothing", () => {
   const cases: { name: string; args: string[]; env?: Record<string, string>; prepare?: (f: Fake) => void; line: RegExp; input?: string }[] = [
     { name: "not macOS", args: ["--node", node], env: { FAKE_UNAME: "Linux" }, line: /for macOS/ },

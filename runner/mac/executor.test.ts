@@ -475,6 +475,43 @@ test("a container that cannot be removed is reported as SIGKILL with one line, a
   assert.deepEqual(r.containers(), []);
 });
 
+test("after a job's client was ended by a stop, the next job sweeps the runner's prefix before it starts", async () => {
+  const r = rig();
+  const first = collect(r);
+  const running = r.executor.start(observe(["hold"]), first.callbacks);
+  await eventually("the container", () => own(r).length === 1);
+  running.stop();
+  await first.done;
+  // A container the service registered late, after the list that said none was left.
+  const late = `${containerPrefix("dev-1")}${"e".repeat(16)}`;
+  r.seed(late, "hold");
+  const next = collect(r);
+  r.executor.start(observe(["echo", "swept"]), next.callbacks);
+  assert.deepEqual(await next.done, { code: 0, signal: null });
+  assert.ok(r.commands().includes(`stop ${late}`));
+  assert.deepEqual(r.containers(), []);
+  // A job that ended on its own leaves nothing to sweep: no stop is issued for the one after it.
+  const before = r.commands().length;
+  const third = collect(r);
+  r.executor.start(observe(["echo", "plain"]), third.callbacks);
+  await third.done;
+  assert.equal(r.commands().length, before);
+});
+
+test("a job that starts while a sweep is running waits for it", async () => {
+  const r = rig();
+  const leftover = `${containerPrefix("dev-1")}${"f".repeat(16)}`;
+  r.seed(leftover, "hold-slow");
+  const sweep = r.executor.prepare();
+  const c = collect(r);
+  r.executor.start(observe(["echo", "after"]), c.callbacks);
+  assert.deepEqual(await c.done, { code: 0, signal: null });
+  await sweep;
+  const calls = r.calls().map((call) => call[0]);
+  assert.ok(calls.indexOf("run") > calls.lastIndexOf("stop"), "the job started before the sweep had stopped the leftover");
+  assert.deepEqual(r.containers(), []);
+});
+
 test("a stop that arrives before the container exists starts nothing", async () => {
   const r = rig();
   const c = collect(r);

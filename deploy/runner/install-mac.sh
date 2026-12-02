@@ -79,9 +79,9 @@ if [ "$uninstall" = 0 ]; then
 fi
 
 agent_stopped() {
-  # `bootout` returns before the agent has gone: wait until launchd no longer knows it.
+  # `bootout` returns before the agent has gone, and the agent is given 30 s (ExitTimeOut) to stop its jobs: wait until launchd no longer knows it.
   local waited=0
-  while launchctl print "gui/$uid/$LABEL" > /dev/null 2>&1 && [ "$waited" -lt 100 ]; do
+  while launchctl print "gui/$uid/$LABEL" > /dev/null 2>&1 && [ "$waited" -lt 450 ]; do
     sleep 0.1
     waited=$((waited + 1))
   done
@@ -150,7 +150,8 @@ if [ -d "$APP/runner" ]; then mv "$APP/runner" "$APP/runner.old"; fi
 mv "$staged/runner" "$APP/runner"
 rm -rf "$APP/runner.old"
 
-"$node" "$REPO/runner/mac/agent-plist.ts" "$node" "$APP" "$LOG_FILE" > "$PLIST.new"
+"$node" "$REPO/runner/mac/print-agent-plist.ts" "$node" "$APP" "$LOG_FILE" > "$PLIST.new"
+[ -s "$PLIST.new" ] || { rm -f "$PLIST.new"; die "the agent's property list came out empty"; }
 mv "$PLIST.new" "$PLIST"
 
 if [ -f "$CONFIG_FILE" ]; then

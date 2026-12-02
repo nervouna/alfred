@@ -202,6 +202,16 @@ check("a job that ignores signals is ended by its timeout and by a cancel, with 
   assert.deepEqual(mine(), []);
 });
 
+check("a cancel soon after a job is sent, while its container is still being made, leaves no container", async () => {
+  for (const afterMs of [0, 100, 300, 700, 1500]) {
+    const result = await run(["sleep", "60"], { cancelAfterMs: afterMs });
+    assert.equal(result.stoppedBy, "cancel", `after ${afterMs} ms`);
+  }
+  // The next job sweeps before it starts; give the service time to settle first.
+  await new Promise((resolve) => setTimeout(resolve, 3000));
+  assert.deepEqual(mine(), []);
+});
+
 check("reaching the output cap ends the job, with no container left", async () => {
   const result = await run(["yes", "31342"], { capBytes: 100_000 });
   assert.equal(result.stoppedBy, "output-cap");

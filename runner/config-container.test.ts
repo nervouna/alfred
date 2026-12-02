@@ -14,7 +14,7 @@ after(() => fs.rmSync(places, { recursive: true, force: true }));
 
 const home = path.join(places, "home");
 const installDir = path.join(places, "install");
-for (const sub of ["config", "home/.ssh/keys", "home/Library/Caches", "home/Projects/notes", "home/Projects/more", "install/runner", "data", "with,comma"]) {
+for (const sub of ["config", "home/.ssh/keys", "home/Library/Caches", "home/Projects/notes", "home/Projects/more", "install/runner", "config/sub", "data", "with,comma"]) {
   fs.mkdirSync(path.join(places, sub), { recursive: true });
 }
 fs.writeFileSync(path.join(places, "a-file"), "x");
@@ -106,6 +106,10 @@ test("the root, the home directory and what holds it, ~/.ssh, ~/Library and the 
     path.join(places, "link-to-library"),
   ];
   for (const target of refused) assert.match(folderError([{ name: "x", path: target }]), /no folder may be mounted from/, target);
+  // Where the volume ignores letter case, `library` is `Library`: the same directory is refused whatever it is spelled.
+  const lowered = path.join(home, "library", "Caches");
+  assert.match(folderError([{ name: "x", path: lowered }]), fs.existsSync(lowered) ? /no folder may be mounted from/ : /does not exist/);
+  assert.match(folderError([{ name: "x", path: path.join(configDir, "sub") }]), /no folder may be mounted from/);
   // What lies next to them is fine.
   assert.equal(load(containerConfig({ folders: [{ name: "x", path: path.join(home, "Projects", "more") }] })).folders.length, 1);
 });

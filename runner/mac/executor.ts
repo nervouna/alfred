@@ -208,7 +208,8 @@ export class ContainerExecutor implements Executor {
     };
     try {
       await this.ready;
-      if (this.dirty) await this.reconcile();
+      // A sweep that is running is waited for, so no job starts beside a container it is about to remove.
+      if (this.dirty || this.reconciling) await this.reconcile();
       if (job.stopRequested) return refuse("the job was stopped first");
       if ((await this.cli(["system", "status"])).code !== 0) return refuse("the container system service is not running (the owner starts it with: container system start)");
       if (job.stopRequested) return refuse("the job was stopped first");
@@ -286,6 +287,9 @@ export class ContainerExecutor implements Executor {
     job.teardown ??= (async () => {
       const child = job.child;
       if (child && job.closed && child.exitCode === null && child.signalCode === null) {
+        // A client ended while it may still be asking for its container: whether one can appear after the list is read is not known,
+        // so the next job sweeps the prefix first.
+        this.dirty = true;
         child.kill("SIGTERM");
         await Promise.race([job.closed, sleep(this.clientWaitMs)]);
         if (child.exitCode === null && child.signalCode === null) {
