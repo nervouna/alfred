@@ -6,4 +6,6 @@ JSON examples of the messages in [docs/computers.md](../../docs/computers.md). A
 - `up/`: batches the runner POSTs to `/runner/results`. Each file is a whole body.
 - `invalid/`: off-schema files named `down-<case>.json` or `up-<case>.json`; the parser of that direction must refuse each.
 
+`down/exec-with-stdin.json` carries a base64 `stdin`; `down/exec-long.json` asks for the longest timeout (6 h). The invalid `stdin` cases are a string that is not base64 and one that decodes to 1 MiB and one byte (a file of about 1.4 MB), and a timeout past 6 h.
+
 Files are pretty-printed JSON with a 2-space indent and a trailing newline.

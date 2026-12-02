@@ -1,0 +1,12 @@
+{
+  "type": "exec",
+  "jobId": "j-4c7d22",
+  "profile": "observe",
+  "argv": [
+    "make",
+    "all"
+  ],
+  "cwd": "/home/me/project",
+  "timeoutMs": 21600000,
+  "outputCapBytes": 16777216
+}

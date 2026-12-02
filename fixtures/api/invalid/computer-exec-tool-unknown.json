@@ -1,0 +1,19 @@
+{
+  "botId": "alfred",
+  "computerId": "dev-laptop-1",
+  "computerName": "书房的 Mac",
+  "runId": "k4m9xq",
+  "cut": false,
+  "profile": "observe",
+  "signal": null,
+  "error": null,
+  "stoppedBy": null,
+  "argv": [
+    "df"
+  ],
+  "exitCode": 0,
+  "durationMs": 1,
+  "stdoutBytes": 1,
+  "stderrBytes": 0,
+  "tool": "delete"
+}

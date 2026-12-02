@@ -332,3 +332,44 @@ test("an executor that declares a profile runs a job under it with no setting, a
   assert.equal(exits.find((e) => e.jobId === "a")?.code, 0);
   assert.equal(exits.find((e) => e.jobId === "b")?.code, 126);
 });
+
+test("a job's stdin reaches the process and is then closed; without stdin the process reads an empty input", async () => {
+  const c = collect();
+  const text = "héllo\nsecond line, no newline at the end";
+  c.manager.exec(exec("in1", ["cat"], { stdin: Buffer.from(text).toString("base64") }));
+  const exit = await c.exit("in1");
+  assert.equal(exit.code, 0, "cat only ends because the input was closed");
+  assert.equal(c.output("in1"), text);
+
+  c.manager.exec(exec("in2", ["cat"], { stdin: "" }));
+  assert.equal((await c.exit("in2")).code, 0);
+  assert.equal(c.output("in2"), "");
+
+  c.manager.exec(exec("in3", ["cat"]));
+  assert.equal((await c.exit("in3")).code, 0, "no stdin: the input is empty, not open");
+  assert.equal(c.output("in3"), "");
+
+  // The largest input goes through whole.
+  const big = Buffer.alloc(1024 * 1024, "x");
+  c.manager.exec(exec("in4", ["wc", "-c"], { stdin: big.toString("base64") }));
+  await c.exit("in4");
+  assert.equal(Number.parseInt(c.output("in4").trim(), 10), big.length);
+});
+
+test("a process that never reads its stdin still exits normally, whatever the input", async () => {
+  const c = collect();
+  c.manager.exec(exec("deaf", ["sh", "-c", "exit 4"], { stdin: Buffer.alloc(512 * 1024, "y").toString("base64") }));
+  const exit = await c.exit("deaf");
+  assert.equal(exit.code, 4);
+  assert.equal(exit.signal, null);
+});
+
+test("a job refused for its profile never has its stdin written: the command does not start", async () => {
+  const marker = path.join(work, "stdin-marker");
+  const closed = collect({ enforcement: "closed" });
+  closed.manager.exec(exec("refused-in", ["sh", "-c", `cat > ${marker}`], { profile: "operate", stdin: Buffer.from("secret").toString("base64") }));
+  const exit = await closed.exit("refused-in");
+  assert.equal(exit.code, 126);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(fs.existsSync(marker), false, "nothing was written");
+});

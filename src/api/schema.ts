@@ -711,8 +711,14 @@ export const COMPUTER_EXEC_PROFILES = ["observe", "operate"] as const;
 /** Why a computer call ended with no exit: the computer had no stream, the job was lost, the runner gave no exit after a cancel, the hub closed, or the run's stop reached the call before the job started. */
 export const COMPUTER_EXEC_ERRORS = ["offline", "lost", "no-exit", "closed", "aborted"] as const;
 
+/** Which computer tool a `computer.exec` event records. A record without `tool` is an older one: a `computer_exec`. */
+export const COMPUTER_EXEC_TOOLS = ["exec", "read", "write", "job"] as const;
+/** A long job's id, as the hub issues it (a UUID) and the runner's protocol allows. */
+const ComputerJobIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, "must be 1-64 letters, digits, _ or -");
+
 /**
- * One call of a bot's `computer_exec`, as a `computer.exec` event records it: who, where, the command (cut to
+ * One call of a bot's computer tool (`computer_exec`, `computer_read`, `computer_write`, or a long job started with
+ * `computer_start`), as a `computer.exec` event records it: who, where, the command (cut to
  * MAX_COMPUTER_EXEC_RECORDED_BYTES, `cut` says it was), the profile it was sent under, and how it ended. It never holds
  * the output, only its size. `exitCode` and `signal` are null when the job gave no exit (`error` is then set) or when a
  * signal ended it (`signal` is then set).
@@ -733,6 +739,14 @@ export const ComputerExecSchema = z.object({
   durationMs: z.int().min(0),
   stdoutBytes: z.int().min(0),
   stderrBytes: z.int().min(0),
+  /** Which tool made the call; absent in a record written before the file and job tools existed (an `exec`). */
+  tool: z.enum(COMPUTER_EXEC_TOOLS).optional(),
+  /** A long job's id, on both of its records. */
+  jobId: ComputerJobIdSchema.optional(),
+  /** True on the record a long job writes when it starts: the job is then running, and a second record with the same `jobId` says how it ended. */
+  started: z.literal(true).optional(),
+  /** The bytes a `computer_write` sent as the file's content; the content itself is never recorded. */
+  stdinBytes: z.int().min(0).optional(),
 });
 
 const EventEnvelope = { id: z.int().positive(), at: IsoTimestampSchema };
