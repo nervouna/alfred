@@ -215,3 +215,27 @@ test("any agent type runs in the background, with the model its call asks for, a
   assert.equal(released[0]?.role, "researcher");
   assert.equal(released[0]?.model, "haiku", "the handed-back brief keeps the model it asked for");
 });
+
+test("a subagent's record holds the tokens of its transcript by model, also while a model has no price, and placeholders are left out", () => {
+  const { bg, call } = setup();
+  bg.admit(call(1));
+  bg.started("tu1", "agent-tokens");
+  const run = bg.running[0];
+  assert.ok(run);
+  const transcript = path.join(tmp, "transcripts", "agent-agent-tokens.jsonl");
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  const model = "claude-tokens-test";
+  const placeholder = JSON.stringify({ type: "assistant", message: { id: "msg_e", model: "<synthetic>", usage: { input_tokens: 1, output_tokens: 1 } } });
+  fs.writeFileSync(transcript, response("msg_1", model, { input: 2, output: 1000, cacheRead: 5, cacheWrite: 10_000 }) + `${placeholder}\n`);
+
+  bg.progressed(run);
+  assert.equal(run.recorder.record.costUsd, 0, "no price for the model yet");
+  assert.deepEqual(run.recorder.record.modelTokens, { [model]: { input: 2, output: 1000, cacheRead: 5, cacheWrite: 10_000, webSearches: 0 } });
+
+  fs.appendFileSync(transcript, response("msg_2", model, { input: 3, output: 500, cacheRead: 11_000, cacheWrite: 0 }));
+  bg.notified("agent-tokens", "completed");
+  bg.settleEnded({});
+  const file = readRunFile(run.recorder.id);
+  assert.equal(file?.status, "done");
+  assert.deepEqual(file?.modelTokens, { [model]: { input: 5, output: 1500, cacheRead: 11_005, cacheWrite: 10_000, webSearches: 0 } });
+});

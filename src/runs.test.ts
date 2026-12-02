@@ -399,3 +399,20 @@ test("without cgroup v2 the log uses rssBytes and says source=rss", () => {
 
   assert.deepEqual(h.lines, [`run memory run=${run.id} kind=task start=80 peak=90 live=1 source=rss`]);
 });
+
+test("a run's tokens by model are on its file and its line in runs.jsonl; a record without them still loads", () => {
+  const run = new RunRecorder({ kind: "task", title: "记 token" });
+  const modelTokens = { "claude-sonnet-5-5": { input: 1200, output: 300, cacheRead: 40_000, cacheWrite: 2000, webSearches: 1, thinking: 80 } };
+  run.update({ costUsd: 0.2, modelCostUsd: { "claude-sonnet-5-5": 0.2 }, modelTokens });
+  run.finish("done");
+  assert.deepEqual(readRunFile(run.id)?.modelTokens, modelTokens);
+
+  assert.deepEqual(readRunLog().find((r) => r.id === run.id)?.modelTokens, modelTokens);
+
+  // A run that does not know them (an older record, or a run whose first result could not tell) has no such key.
+  const unknown = new RunRecorder({ kind: "task", title: "不知道" });
+  unknown.update({ costUsd: 0.1, modelTokens: undefined });
+  unknown.finish("done");
+  assert.equal(readRunLog().find((r) => r.id === unknown.id)?.modelTokens, undefined);
+  assert.equal("modelTokens" in (readRunLog().find((r) => r.id === unknown.id) ?? {}), false);
+});

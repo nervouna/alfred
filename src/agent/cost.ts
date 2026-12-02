@@ -13,6 +13,8 @@ import path from "node:path";
 
 import type { ModelUsage, SDKPartialAssistantMessage } from "@anthropic-ai/claude-agent-sdk";
 
+import type { ModelTokens } from "../runs.ts";
+
 /**
  * Anthropic's prices relative to the input-token price: output 5×, cache writes 1.25× with the 5-minute TTL and 2× with the
  * 1-hour TTL. Cache reads are 0.1×, except on Opus 5.5 and Sonnet 5.5, where they are 0.05× (see cacheReadWeight).
@@ -64,6 +66,58 @@ export function unitPrices(modelUsage: Record<string, ModelUsage>): Record<strin
     if (tokens > 0) prices[model] = Math.max(0, u.costUSD - u.webSearchRequests * WEB_SEARCH_USD) / tokens;
   }
   return prices;
+}
+
+/** A count as a whole non-negative number; anything else is zero. */
+export const whole = (n: unknown): number => (typeof n === "number" && Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0);
+
+/** The tokens a result's modelUsage reports for one model, as a running total. */
+export function tokensOf(u: ModelUsage): ModelTokens {
+  return {
+    input: whole(u.inputTokens),
+    output: whole(u.outputTokens),
+    cacheRead: whole(u.cacheReadInputTokens),
+    cacheWrite: whole(u.cacheCreationInputTokens),
+    webSearches: whole(u.webSearchRequests),
+    ...(typeof u.thinkingTokens === "number" ? { thinking: whole(u.thinkingTokens) } : {}),
+  };
+}
+
+/** What one result's modelUsage reports, by model: the cost of each and its tokens. */
+export interface ModelSpend {
+  modelCostUsd: Record<string, number>;
+  modelTokens: Record<string, ModelTokens>;
+}
+
+/** The cost and tokens of a modelUsage that is the whole of a call (a query that was not resumed, so its totals start at zero). */
+export function modelSpend(modelUsage: Record<string, ModelUsage> | undefined): ModelSpend {
+  const spend: ModelSpend = { modelCostUsd: {}, modelTokens: {} };
+  for (const [model, u] of Object.entries(modelUsage ?? {})) {
+    spend.modelCostUsd[model] = u.costUSD;
+    spend.modelTokens[model] = tokensOf(u);
+  }
+  return spend;
+}
+
+/** `add` onto `total`, model by model. `thinking` is carried only when one of the two has it. */
+export function addTokens(total: Map<string, ModelTokens>, add: Readonly<Record<string, ModelTokens>>): void {
+  for (const [model, t] of Object.entries(add)) {
+    const had = total.get(model);
+    const thinking = had?.thinking === undefined && t.thinking === undefined ? undefined : (had?.thinking ?? 0) + (t.thinking ?? 0);
+    total.set(model, {
+      input: (had?.input ?? 0) + t.input,
+      output: (had?.output ?? 0) + t.output,
+      cacheRead: (had?.cacheRead ?? 0) + t.cacheRead,
+      cacheWrite: (had?.cacheWrite ?? 0) + t.cacheWrite,
+      webSearches: (had?.webSearches ?? 0) + t.webSearches,
+      ...(thinking === undefined ? {} : { thinking }),
+    });
+  }
+}
+
+/** The tokens of a usage, its two cache-write lifetimes together. */
+function tokensOfUsage(u: Usage): ModelTokens {
+  return { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite + u.cacheWrite1h, webSearches: u.webSearches };
 }
 
 /** A response's usage as the API gives it, in a stream or a transcript. A count that is not a number is zero. */
@@ -162,6 +216,16 @@ export class TranscriptUsage {
     }
     return usd;
   }
+
+  /** The tokens of the responses read so far, by model; Claude Code's placeholder replies are left out, a model without a price is not. */
+  tokens(): Record<string, ModelTokens> {
+    const total = new Map<string, ModelTokens>();
+    for (const { model, usage } of this.responses.values()) {
+      if (model.startsWith("<")) continue;
+      addTokens(total, { [model]: tokensOfUsage(usage) });
+    }
+    return Object.fromEntries(total);
+  }
 }
 
 /**
@@ -200,16 +264,19 @@ export class ResponseLedger {
   }
 
   /**
-   * What the unreported responses cost at `prices` (see unitPrices), in total and by model. A model with no price adds nothing
-   * and is listed in `unpriced`. Claude Code's placeholder replies (model "<synthetic>") cost nothing, as in TranscriptUsage.
+   * What the unreported responses cost at `prices` (see unitPrices), in total and by model, and their tokens by model. A model with no price adds no cost
+   * and is listed in `unpriced`; its tokens count. Claude Code's placeholder replies (model "<synthetic>") cost nothing, as in TranscriptUsage.
    */
-  estimate(prices: Readonly<Record<string, number>>): { usd: number; byModel: Record<string, number>; unpriced: string[] } {
+  estimate(prices: Readonly<Record<string, number>>): { usd: number; byModel: Record<string, number>; tokens: Record<string, ModelTokens>; unpriced: string[] } {
     let usd = 0;
     const byModel: Record<string, number> = {};
+    const tokens = new Map<string, ModelTokens>();
     const unpriced = new Set<string>();
     for (const { model, usage } of this.responses.values()) {
       // A response without a model cannot be priced; it is skipped rather than failing the run's cleanup.
       if (!model || model.startsWith("<")) continue;
+      // Tokens are counted whether or not the model has a price.
+      addTokens(tokens, { [model]: tokensOfUsage(usage) });
       const price = prices[model];
       if (price === undefined) {
         unpriced.add(model);
@@ -219,6 +286,6 @@ export class ResponseLedger {
       usd += spent;
       byModel[model] = (byModel[model] ?? 0) + spent;
     }
-    return { usd, byModel, unpriced: [...unpriced] };
+    return { usd, byModel, tokens: Object.fromEntries(tokens), unpriced: [...unpriced] };
   }
 }

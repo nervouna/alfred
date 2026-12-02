@@ -2,6 +2,7 @@
 // transitions are pure functions of the stored state so they can be unit-tested;
 // the handler applies the patches they return.
 
+import type { ModelTokens } from "../runs.ts";
 import type { AgentUserState } from "./state.ts";
 
 const HOUR_MS = 3_600_000;
@@ -35,14 +36,15 @@ export const NO_SESSION = {
   sessionId: undefined,
   sessionCostUsd: 0,
   sessionModelCostUsd: undefined,
+  sessionModelTokens: undefined,
   sessionStartedAt: undefined,
 } as const;
 
 /** Patch that retires the active session and keeps it as the one /resume returns to. */
 export function retire(state: AgentUserState): Partial<AgentUserState> {
   if (!state.sessionId) return {};
-  const { sessionId, sessionCostUsd, sessionModelCostUsd, sessionStartedAt } = state;
-  return { ...NO_SESSION, previousSession: { sessionId, sessionCostUsd, sessionModelCostUsd, sessionStartedAt } };
+  const { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionStartedAt } = state;
+  return { ...NO_SESSION, previousSession: { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionStartedAt } };
 }
 
 /**
@@ -53,13 +55,14 @@ export function retire(state: AgentUserState): Partial<AgentUserState> {
 export function resumePrevious(state: AgentUserState, now: number): Partial<AgentUserState> | undefined {
   const prev = state.previousSession;
   if (!prev) return undefined;
-  const { sessionId, sessionCostUsd, sessionModelCostUsd, sessionStartedAt } = state;
+  const { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionStartedAt } = state;
   return {
     sessionId: prev.sessionId,
     sessionCostUsd: prev.sessionCostUsd,
     sessionModelCostUsd: prev.sessionModelCostUsd,
+    sessionModelTokens: prev.sessionModelTokens,
     sessionStartedAt: prev.sessionStartedAt,
-    previousSession: sessionId ? { sessionId, sessionCostUsd, sessionModelCostUsd, sessionStartedAt } : undefined,
+    previousSession: sessionId ? { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionStartedAt } : undefined,
     lastRunAt: new Date(now).toISOString(),
   };
 }
@@ -83,17 +86,62 @@ export function accountRun(
  * id to running total), accounted like accountRun: the totals cover the whole
  * session, subagents included, so each model's increment since the last result
  * is what this result added.
+ *
+ * The tokens (`reportedTokens`, from the same modelUsage) are accounted with the cost, so that the two cannot disagree.
+ * Whether a model's running total started again is decided once, from its cost going down, and then all its counters are
+ * new whole; a model whose cost did not change but whose tokens did still gets its tokens; no increment is negative.
+ *
+ * `tokensKnown` is false when the result cannot say which tokens are new: the session has a cost baseline and no token
+ * baseline (it was live before tokens were recorded) and a model's total did not start again. The new baseline is stored
+ * all the same, so the next result is known. Without `reportedTokens` the token baseline stays as it is.
  */
 export function accountModels(
   state: AgentUserState,
   reportedUsd: Record<string, number>,
-): { sessionModelCostUsd: Record<string, number>; deltaUsd: Record<string, number> } {
+  reportedTokens?: Record<string, ModelTokens>,
+): {
+  sessionModelCostUsd: Record<string, number>;
+  sessionModelTokens: Record<string, ModelTokens> | undefined;
+  deltaUsd: Record<string, number>;
+  deltaTokens: Record<string, ModelTokens>;
+  tokensKnown: boolean;
+} {
   const before = state.sessionModelCostUsd ?? {};
+  const tokensBefore = state.sessionModelTokens;
+  const unbased = tokensBefore === undefined && (state.sessionModelCostUsd !== undefined || state.sessionCostUsd > 0);
   const deltaUsd: Record<string, number> = {};
-  for (const [model, usd] of Object.entries(reportedUsd)) {
+  const deltaTokens: Record<string, ModelTokens> = {};
+  let tokensKnown = true;
+  for (const model of new Set([...Object.keys(reportedUsd), ...Object.keys(reportedTokens ?? {})])) {
+    const usd = reportedUsd[model] ?? 0;
     const prev = before[model] ?? 0;
-    const delta = usd >= prev ? usd - prev : usd;
+    const restarted = usd < prev;
+    const delta = restarted ? usd : usd - prev;
     if (delta > 0) deltaUsd[model] = delta;
+    const reported = reportedTokens?.[model];
+    if (!reported) continue;
+    // A model the cost baseline does not list is new to the session, so all of it is new; any other model's earlier tokens are unknown.
+    if (unbased && !restarted && (model in before || state.sessionModelCostUsd === undefined)) {
+      tokensKnown = false;
+      continue;
+    }
+    const was = restarted ? undefined : tokensBefore?.[model];
+    const grew = (now: number, then = 0) => Math.max(0, now - then);
+    const d: ModelTokens = {
+      input: grew(reported.input, was?.input),
+      output: grew(reported.output, was?.output),
+      cacheRead: grew(reported.cacheRead, was?.cacheRead),
+      cacheWrite: grew(reported.cacheWrite, was?.cacheWrite),
+      webSearches: grew(reported.webSearches, was?.webSearches),
+      ...(reported.thinking === undefined ? {} : { thinking: grew(reported.thinking, was?.thinking) }),
+    };
+    if (d.input || d.output || d.cacheRead || d.cacheWrite || d.webSearches || d.thinking) deltaTokens[model] = d;
   }
-  return { sessionModelCostUsd: { ...reportedUsd }, deltaUsd };
+  return {
+    sessionModelCostUsd: { ...reportedUsd },
+    sessionModelTokens: reportedTokens ? { ...reportedTokens } : tokensBefore,
+    deltaUsd,
+    deltaTokens,
+    tokensKnown,
+  };
 }

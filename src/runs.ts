@@ -73,6 +73,8 @@ export interface RunRecord {
   endedAt?: string;
   costUsd: number;
   modelCostUsd?: Record<string, number>;
+  /** The tokens the run used, by model id; absent on a record that does not know them (older ones, and a run whose first result could not tell them). */
+  modelTokens?: Record<string, ModelTokens>;
   toolCalls: number;
   files: RunFileChange[];
   /** Set only on a run that ended quietly: its one-line note for the owner. */
@@ -80,6 +82,19 @@ export interface RunRecord {
   /** Failed sends recorded by an earlier version. Nothing writes it any more, but old records still carry it and still load. */
   undelivered?: Undelivered[];
   error?: string;
+}
+
+/**
+ * What a run used of one model, whole non-negative numbers. `input` is the uncached input, `cacheWrite` every cache write
+ * whatever its lifetime. `thinking` is already inside `output` and is present only when the SDK reported it.
+ */
+export interface ModelTokens {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  webSearches: number;
+  thinking?: number;
 }
 
 export interface RunStep {
@@ -461,7 +476,7 @@ export class RunRecorder {
     else this.wrote(toRel, "move_file");
   }
 
-  update(patch: Partial<Pick<RunRecord, "title" | "model" | "role" | "sessionId" | "costUsd" | "modelCostUsd" | "agentId" | "costEstimated">>): void {
+  update(patch: Partial<Pick<RunRecord, "title" | "model" | "role" | "sessionId" | "costUsd" | "modelCostUsd" | "modelTokens" | "agentId" | "costEstimated">>): void {
     Object.assign(this.file, patch);
     this.schedule();
   }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { accountModels, accountRun, resumePrevious, retire, rotationDueAt, shouldRotate } from "./session.ts";
+import type { ModelTokens } from "../runs.ts";
 import type { AgentUserState } from "./state.ts";
 
 const HOUR = 3_600_000;
@@ -56,6 +57,7 @@ test("retire keeps the session for /resume and resets session spend only", () =>
     sessionId: "session-a",
     sessionCostUsd: 1.5,
     sessionModelCostUsd,
+    sessionModelTokens: undefined,
     sessionStartedAt: "2026-10-10T07:00:00.000Z",
   });
   assert.deepEqual(retire(state({ sessionId: undefined })), {});
@@ -134,4 +136,113 @@ test("accountModels charges each model its increment since the last result", () 
 test("accountModels charges the whole reported total when a model's total went down", () => {
   const s = state({ sessionModelCostUsd: { "claude-sonnet-5-5": 2 } });
   assert.deepEqual(accountModels(s, { "claude-sonnet-5-5": 0.3 }).deltaUsd, { "claude-sonnet-5-5": 0.3 });
+});
+
+// Tokens: booked with the cost, by the same function.
+
+const SONNET = "claude-sonnet-5-5";
+const HAIKU = "claude-haiku-5-5";
+const tokens = (input: number, output = 0, cacheRead = 0, cacheWrite = 0, webSearches = 0, thinking?: number): ModelTokens => ({
+  input,
+  output,
+  cacheRead,
+  cacheWrite,
+  webSearches,
+  ...(thinking === undefined ? {} : { thinking }),
+});
+
+/** What the handler stores after a result. */
+function booked(s: AgentUserState, usd: Record<string, number>, reported: Record<string, ModelTokens>) {
+  const models = accountModels(s, usd, reported);
+  return { models, next: apply(s, { sessionModelCostUsd: models.sessionModelCostUsd, sessionModelTokens: models.sessionModelTokens }) };
+}
+
+test("accountModels books each model's tokens as the increment since the last result, also for a model whose cost did not change", () => {
+  const first = booked(state(), { [SONNET]: 0.4, [HAIKU]: 0.05 }, { [SONNET]: tokens(1000, 200, 5000, 300, 1), [HAIKU]: tokens(50, 10) });
+  assert.equal(first.models.tokensKnown, true);
+  assert.deepEqual(first.models.deltaTokens, { [SONNET]: tokens(1000, 200, 5000, 300, 1), [HAIKU]: tokens(50, 10) }, "a fresh session: all of it is new");
+
+  // Haiku's cost is the same, its tokens grew (a cost too small to show); opus is new; sonnet grew in some counters only.
+  const second = booked(first.next, { [SONNET]: 0.5, [HAIKU]: 0.05, "claude-opus-5-5": 1 }, { [SONNET]: tokens(1500, 200, 5000, 300, 1), [HAIKU]: tokens(60, 10), "claude-opus-5-5": tokens(7) });
+  assert.deepEqual(second.models.deltaTokens, { [SONNET]: tokens(500), [HAIKU]: tokens(10), "claude-opus-5-5": tokens(7) });
+  assert.deepEqual(second.models.deltaUsd, { [SONNET]: 0.5 - 0.4, "claude-opus-5-5": 1 }, "the cost is as before");
+
+  const third = booked(second.next, { [SONNET]: 0.5, [HAIKU]: 0.05, "claude-opus-5-5": 1 }, { [SONNET]: tokens(1500, 200, 5000, 300, 1), [HAIKU]: tokens(60, 10), "claude-opus-5-5": tokens(7) });
+  assert.deepEqual(third.models.deltaTokens, {}, "nothing new, nothing booked");
+  assert.equal(third.models.tokensKnown, true);
+});
+
+test("accountModels reads the thinking tokens only when the SDK reported them, and books their increment", () => {
+  const first = booked(state(), { [SONNET]: 0.1 }, { [SONNET]: tokens(10, 100, 0, 0, 0, 40) });
+  assert.deepEqual(first.models.deltaTokens, { [SONNET]: tokens(10, 100, 0, 0, 0, 40) });
+  const second = booked(first.next, { [SONNET]: 0.2 }, { [SONNET]: tokens(10, 150, 0, 0, 0, 60) });
+  assert.deepEqual(second.models.deltaTokens, { [SONNET]: tokens(0, 50, 0, 0, 0, 20) });
+  const without = booked(state(), { [SONNET]: 0.1 }, { [SONNET]: tokens(10, 100) });
+  assert.equal("thinking" in (without.models.deltaTokens[SONNET] ?? {}), false);
+});
+
+test("accountModels takes the whole reported usage when a model's running total started again, also when a token counter is higher than before", () => {
+  const s = state({ sessionCostUsd: 2, sessionModelCostUsd: { [SONNET]: 2 }, sessionModelTokens: { [SONNET]: tokens(100, 9000, 0, 50) } });
+  // The cost went down, so the total started again: output 300 is below the old 9000, input 400 above the old 100, and both are new.
+  const { deltaTokens, deltaUsd, tokensKnown } = accountModels(s, { [SONNET]: 0.3 }, { [SONNET]: tokens(400, 300) });
+  assert.deepEqual(deltaTokens, { [SONNET]: tokens(400, 300) });
+  assert.deepEqual(deltaUsd, { [SONNET]: 0.3 });
+  assert.equal(tokensKnown, true);
+});
+
+test("accountModels never books a negative increment: a counter that went down while the cost grew counts nothing", () => {
+  const s = state({ sessionCostUsd: 1, sessionModelCostUsd: { [SONNET]: 1 }, sessionModelTokens: { [SONNET]: tokens(100, 500, 20, 0, 2) } });
+  const { deltaTokens } = accountModels(s, { [SONNET]: 1.1 }, { [SONNET]: tokens(150, 400, 20, 0, 1) });
+  assert.deepEqual(deltaTokens, { [SONNET]: tokens(50) });
+});
+
+test("a session with a cost baseline and no token baseline cannot say which tokens are new: it stores the baseline, and the next result is known", () => {
+  const live = state({ sessionCostUsd: 1, sessionModelCostUsd: { [SONNET]: 1 } });
+  const first = booked(live, { [SONNET]: 1.2 }, { [SONNET]: tokens(5000, 800) });
+  assert.equal(first.models.tokensKnown, false);
+  assert.deepEqual(first.models.deltaTokens, {});
+  assert.deepEqual(first.next.sessionModelTokens, { [SONNET]: tokens(5000, 800) }, "the baseline is stored all the same");
+  // Even a second result of the same run is known to the function (the run drops its tokens, see the handler tests).
+  const second = booked(first.next, { [SONNET]: 1.3 }, { [SONNET]: tokens(5100, 900) });
+  assert.equal(second.models.tokensKnown, true);
+  assert.deepEqual(second.models.deltaTokens, { [SONNET]: tokens(100, 100) });
+
+  // A cost baseline known only as a total is the same.
+  assert.equal(accountModels(state({ sessionCostUsd: 3 }), { [SONNET]: 3.1 }, { [SONNET]: tokens(1) }).tokensKnown, false);
+});
+
+test("without a token baseline, a total that started again is known and whole, and a model new to the session is too", () => {
+  const live = state({ sessionCostUsd: 1, sessionModelCostUsd: { [SONNET]: 1 } });
+  const restarted = accountModels(live, { [SONNET]: 0.2 }, { [SONNET]: tokens(300, 20) });
+  assert.equal(restarted.tokensKnown, true);
+  assert.deepEqual(restarted.deltaTokens, { [SONNET]: tokens(300, 20) });
+
+  const added = accountModels(live, { [HAIKU]: 0.05 }, { [HAIKU]: tokens(40, 4) });
+  assert.equal(added.tokensKnown, true, "the cost baseline does not list haiku, so none of its usage is old");
+  assert.deepEqual(added.deltaTokens, { [HAIKU]: tokens(40, 4) });
+});
+
+test("a fresh session, with no baseline at all, has every token new; no token argument leaves the token baseline alone", () => {
+  assert.equal(accountModels(state(), { [SONNET]: 0.1 }, { [SONNET]: tokens(9) }).tokensKnown, true);
+  const s = state({ sessionCostUsd: 1, sessionModelCostUsd: { [SONNET]: 1 }, sessionModelTokens: { [SONNET]: tokens(5) } });
+  const out = accountModels(s, { [SONNET]: 1.5 });
+  assert.deepEqual(out.sessionModelTokens, { [SONNET]: tokens(5) });
+  assert.deepEqual(out.deltaTokens, {});
+});
+
+test("the token baseline travels with its session: retire, /resume there and back", () => {
+  const baseline = { [SONNET]: tokens(1000, 200, 5000, 300, 1, 40) };
+  const first = state({ sessionCostUsd: 1.5, sessionModelCostUsd: { [SONNET]: 1.5 }, sessionModelTokens: baseline });
+  const retired = apply(first, retire(first));
+  assert.equal(retired.sessionModelTokens, undefined, "a new session starts with none");
+  assert.deepEqual(retired.previousSession?.sessionModelTokens, baseline);
+
+  const current = apply(retired, { sessionId: "session-b", sessionCostUsd: 0.25, sessionModelCostUsd: { [SONNET]: 0.25 }, sessionModelTokens: { [SONNET]: tokens(7) } });
+  const resumed = apply(current, resumePrevious(current, lastRun) ?? {});
+  assert.deepEqual(resumed.sessionModelTokens, baseline);
+  assert.deepEqual(resumed.previousSession?.sessionModelTokens, { [SONNET]: tokens(7) });
+
+  const back = apply(resumed, resumePrevious(resumed, lastRun) ?? {});
+  assert.deepEqual(back.sessionModelTokens, { [SONNET]: tokens(7) });
+  assert.deepEqual(back.previousSession?.sessionModelTokens, baseline);
 });

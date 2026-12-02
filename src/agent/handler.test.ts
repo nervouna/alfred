@@ -2180,3 +2180,242 @@ test("the task deliveries and the lost-run note wait for Alfred's next message: 
   assert.ok(seeded.agent.prompts[1]?.includes("晨报"));
   assert.ok(seeded.app.texts.some((text) => text.includes("旧运行")));
 });
+
+// Tokens: a run records the tokens of its own results, by model, beside its cost.
+
+const HAIKU = "claude-haiku-5-5";
+interface Totals {
+  input: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+}
+
+/** A result carrying the session's running total for sonnet, as the SDK's does: these tokens, at this cost. */
+function running(text: string, t: Totals, costUsd: number): Priced {
+  return {
+    result: text,
+    total_cost_usd: costUsd,
+    modelUsage: {
+      [SONNET]: {
+        inputTokens: t.input,
+        outputTokens: t.output ?? 0,
+        cacheReadInputTokens: t.cacheRead ?? 0,
+        cacheCreationInputTokens: t.cacheWrite ?? 0,
+        webSearchRequests: 0,
+        costUSD: costUsd,
+        contextWindow: 200_000,
+        maxOutputTokens: 64_000,
+      },
+    },
+  };
+}
+
+const tokensOf = (input: number, output = 0, cacheRead = 0, cacheWrite = 0) => ({ [SONNET]: { input, output, cacheRead, cacheWrite, webSearches: 0 } });
+
+/** A run of two turns, the second a follow-up taken into the run: it ends with two results, the second the running total of the first plus its own. */
+async function twoResultRun(stateFile: string, totals: [Priced, Priced]) {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  let n = 0;
+  const t = setup({
+    stateFile,
+    turn: async () => {
+      if (n === 0) await gate;
+      return totals[n++] ?? assert.fail("a third turn");
+    },
+  });
+  await t.send("第一句");
+  await until("the first turn to start", () => t.agent.prompts.length === 1);
+  await t.send("第二句");
+  await until("the follow-up to be taken into the run", () => t.app.texts.includes(STEERED));
+  release();
+  await until("the run to finish", () => t.finished());
+  return t;
+}
+
+function stateAt(stateFile: string): Record<string, unknown> {
+  return (JSON.parse(fs.readFileSync(stateFile, "utf8")) as Record<string, Record<string, unknown>>).owner ?? {};
+}
+
+test("each run records only its own tokens: two results in one run, and two runs of one resumed session with the state read back from disk between them", async () => {
+  const stateFile = path.join(tmp, `state-${states++}`, "agent-state.json");
+  const first = await twoResultRun(stateFile, [running("好", { input: 1000, output: 100 }, 0.002), running("好", { input: 1500, output: 150, cacheRead: 400, cacheWrite: 20 }, 0.003)]);
+  const firstRun = readRunFile(first.taskId());
+  assert.deepEqual(firstRun?.modelTokens, tokensOf(1500, 150, 400, 20), "the run's two results are the session's running total, which started at zero");
+  assert.equal(firstRun?.costUsd, 0.003);
+  assert.deepEqual(stateAt(stateFile).sessionModelTokens, tokensOf(1500, 150, 400, 20), "the baseline is the last result's total");
+  await first.handler.shutdown();
+
+  // A new handler reads the state from disk and resumes the session: its total goes on from the first run's.
+  const second = setup({ stateFile, turn: async () => running("好", { input: 1700, output: 180, cacheRead: 400, cacheWrite: 20 }, 0.0034) });
+  await second.send("第三句");
+  await until("the second run to finish", () => second.finished());
+  const secondRun = readRunFile(second.taskId());
+  assert.deepEqual(secondRun?.modelTokens, tokensOf(200, 30));
+  assert.ok(Math.abs((secondRun?.costUsd ?? 0) - 0.0004) < 1e-9, "the cost as before");
+  assert.deepEqual(secondRun?.modelCostUsd && Object.keys(secondRun.modelCostUsd), [SONNET]);
+});
+
+test("a session live before tokens were recorded: its first run has no modelTokens, also with a second result, and the next run has exactly its own", async () => {
+  const stateFile = path.join(tmp, `state-${states++}`, "agent-state.json");
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+  // The state file of an older version: a cost baseline, no token baseline.
+  fs.writeFileSync(
+    stateFile,
+    JSON.stringify({ owner: { sessionId: SESSION, model: "sonnet", sessionCostUsd: 0.01, sessionModelCostUsd: { [SONNET]: 0.01 }, totalCostUsd: 0.01, lastRunAt: new Date().toISOString() } }),
+  );
+  const first = await twoResultRun(stateFile, [running("好", { input: 5000, output: 500 }, 0.012), running("好", { input: 5400, output: 560 }, 0.0125)]);
+  const firstFile = readRunFile(first.taskId());
+  assert.equal("modelTokens" in (firstFile ?? {}), false, "unknown is not zero");
+  assert.ok(Math.abs((firstFile?.costUsd ?? 0) - 0.0025) < 1e-9, "the cost is booked as before");
+  assert.ok(Math.abs((firstFile?.modelCostUsd?.[SONNET] ?? 0) - 0.0025) < 1e-9);
+  assert.deepEqual(stateAt(stateFile).sessionModelTokens, tokensOf(5400, 560), "the baseline is stored for the next run");
+  await first.handler.shutdown();
+
+  const second = setup({ stateFile, turn: async () => running("好", { input: 5700, output: 600 }, 0.0129) });
+  await second.send("第三句");
+  await until("the second run to finish", () => second.finished());
+  assert.deepEqual(readRunFile(second.taskId())?.modelTokens, tokensOf(300, 40));
+});
+
+test("a running total that started again is all new, also when one token counter is higher than it was", async () => {
+  const stateFile = path.join(tmp, `state-${states++}`, "agent-state.json");
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+  const before = { input: 100, output: 9000, cacheRead: 0, cacheWrite: 50, webSearches: 0 };
+  fs.writeFileSync(
+    stateFile,
+    JSON.stringify({ owner: { sessionId: SESSION, model: "sonnet", sessionCostUsd: 2, sessionModelCostUsd: { [SONNET]: 2 }, sessionModelTokens: { [SONNET]: before }, totalCostUsd: 2, lastRunAt: new Date().toISOString() } }),
+  );
+  // The transcript saved no total, so the SDK starts from zero: 0.3 is less than the 2 the baseline holds, and 400 input is more than its 100.
+  const t = setup({ stateFile, turn: async () => running("好", { input: 400, output: 300 }, 0.3) });
+  await t.send("一句");
+  await until("the run to finish", () => t.finished());
+  const run = readRunFile(t.taskId());
+  assert.deepEqual(run?.modelTokens, tokensOf(400, 300));
+  assert.equal(run?.costUsd, 0.3);
+});
+
+test("a stopped chat run whose last turn had no result keeps the tokens of its responses, for a model with no remembered price too", async () => {
+  const stateFile = path.join(tmp, `state-${states++}`, "agent-state.json");
+  const stall = streamThenStall([...response("r1", SONNET, FIRST, 50), ...response("h1", HAIKU, { input_tokens: 500, output_tokens: 1 }, 100)]);
+  const t = setup({ turn: (prompt, signal, live) => (prompt === "第一句" ? Promise.resolve(priced("好")) : stall.turn(prompt, signal, live)), interruptMs: 20, stateFile });
+  await t.send("第一句");
+  await until("the first run to finish", () => t.finished());
+  await t.send("第二句");
+  await stall.taken;
+  await t.send("/stop");
+  const runId = t.taskId();
+  await until("the run to stop", () => t.statusOf(runId) === "stopped");
+
+  const run = readRunFile(runId);
+  assert.deepEqual(run?.modelTokens, {
+    [SONNET]: { input: 100, output: 50, cacheRead: 1000, cacheWrite: 200, webSearches: 0 },
+    [HAIKU]: { input: 500, output: 100, cacheRead: 0, cacheWrite: 0, webSearches: 0 },
+  });
+  assert.ok(Math.abs((run?.costUsd ?? 0) - 0.0008) < 1e-9, "only sonnet has a price, so only it adds cost");
+  assert.equal(run?.costEstimated, true, "set by the cost, as before");
+});
+
+test("a stopped run with a model that has no price and nothing else is not marked estimated, and still has its tokens", async () => {
+  const stall = streamThenStall(response("h1", HAIKU, { input_tokens: 500, output_tokens: 1 }, 100));
+  const t = setup({ turn: (prompt, signal, live) => (prompt === "第一句" ? Promise.resolve(priced("好")) : stall.turn(prompt, signal, live)), interruptMs: 20 });
+  await t.send("第一句");
+  await until("the first run to finish", () => t.finished());
+  await t.send("第二句");
+  await stall.taken;
+  await t.send("/stop");
+  const runId = t.taskId();
+  await until("the run to stop", () => t.statusOf(runId) === "stopped");
+
+  const run = readRunFile(runId);
+  assert.equal(run?.costUsd, 0);
+  assert.notEqual(run?.costEstimated, true);
+  assert.deepEqual(run?.modelTokens, { [HAIKU]: { input: 500, output: 100, cacheRead: 0, cacheWrite: 0, webSearches: 0 } });
+});
+
+test("a run whose first result could not say its tokens takes none from the responses it had no result for either", async () => {
+  const stateFile = path.join(tmp, `state-${states++}`, "agent-state.json");
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+  fs.writeFileSync(
+    stateFile,
+    JSON.stringify({ owner: { sessionId: SESSION, model: "sonnet", sessionCostUsd: 0.01, sessionModelCostUsd: { [SONNET]: 0.01 }, totalCostUsd: 0.01, lastRunAt: new Date().toISOString() } }),
+  );
+  const stall = streamThenStall(response("r2", SONNET, SECOND, 20, 2));
+  let finishFirst!: () => void;
+  const firstEnds = new Promise<void>((resolve) => (finishFirst = resolve));
+  const t = setup({
+    stateFile,
+    interruptMs: 20,
+    turn: async (prompt, signal, live) => {
+      if (prompt !== "第一句") return stall.turn(prompt, signal, live);
+      await firstEnds;
+      return running("好", { input: 5000 }, 0.012);
+    },
+  });
+  await t.send("第一句");
+  await until("the first turn to start", () => t.agent.prompts.length === 1);
+  await t.send("第二句");
+  await until("the follow-up to be taken into the run", () => t.app.texts.includes(STEERED));
+  finishFirst();
+  await stall.taken;
+  await t.send("/stop");
+  const runId = t.taskId();
+  await until("the run to stop", () => t.statusOf(runId) === "stopped");
+
+  const run = readRunFile(runId);
+  assert.equal("modelTokens" in (run ?? {}), false);
+  assert.equal(run?.costEstimated, true, "the estimate of the cost is as before");
+});
+
+test("a background subagent's record holds the tokens of its transcript, and the parent's record holds them too, being inside its result's modelUsage", async () => {
+  const { AGENT_CONFIG_DIR } = await import("./config.ts");
+  const { subagentTranscript } = await import("./cost.ts");
+  const projectDir = path.join(AGENT_CONFIG_DIR, "projects", path.join(tmp, "workspace").replace(/[^a-zA-Z0-9]/g, "-"));
+  fs.mkdirSync(projectDir, { recursive: true });
+  const t = setup({
+    turn: async (_prompt, _signal, turn) => {
+      const background = await startBackground(turn, 1);
+      const file = subagentTranscript(projectDir, SESSION, background.agentId);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const usage = { input_tokens: 500, output_tokens: 40, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+      fs.writeFileSync(file, `${JSON.stringify({ type: "assistant", message: { id: "msg_sub", model: SONNET, usage } })}\n`);
+      turn.emit(taskNotification(background.agentId));
+      // The result's usage counts the main agent's own response (200 in, 50 out) and the subagent's.
+      return running("好", { input: 700, output: 90 }, 0.0013);
+    },
+  });
+  await t.send("派活");
+  await until("the run to finish", () => t.finished());
+  await until("the subagent's run to finish", () => t.subagentIds().every((id) => t.statusOf(id) === "done"));
+
+  const [subId] = t.subagentIds();
+  assert.deepEqual(readRunFile(subId ?? "")?.modelTokens, tokensOf(500, 40));
+  assert.deepEqual(readRunFile(t.taskId())?.modelTokens, tokensOf(700, 90), "the parent's tokens include the subagent's");
+});
+
+test("a bot's chat records its tokens against the bot's own baseline, and Alfred's against Alfred's", async () => {
+  const t = botSetup({
+    turn: async (prompt) => {
+      if (prompt.includes("A1")) return running("好", { input: 1000, output: 100 }, 0.01);
+      if (prompt.includes("B1")) return running("好", { input: 300, output: 30 }, 0.003);
+      if (prompt.includes("A2")) return running("好", { input: 1300, output: 140 }, 0.013);
+      return running("好", { input: 800, output: 80 }, 0.008);
+    },
+  });
+  const runIds: string[] = [];
+  const ask = async (text: string, bot: boolean, n: number) => {
+    await (bot ? t.sendBot(text) : t.send(text));
+    await until(`run ${n}`, () => t.finished(n));
+    runIds.push(t.taskId());
+  };
+  await ask("A1", false, 1);
+  await ask("B1", true, 2);
+  await ask("A2", false, 3);
+  await ask("B2", true, 4);
+
+  assert.deepEqual(runIds.map((id) => readRunFile(id)?.modelTokens), [tokensOf(1000, 100), tokensOf(300, 30), tokensOf(300, 40), tokensOf(500, 50)]);
+  const state = t.state();
+  assert.deepEqual(state.owner?.sessionModelTokens, tokensOf(1300, 140));
+  assert.deepEqual(state["bot:tax"]?.sessionModelTokens, tokensOf(800, 80));
+});

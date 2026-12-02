@@ -10,6 +10,8 @@ import { z } from "zod";
 
 import { AGENT_SETTINGS, IDEAS_BUDGET_USD, MODELS, agentEnv } from "../agent/config.ts";
 import type { ModelKey } from "../agent/config.ts";
+import { modelSpend } from "../agent/cost.ts";
+import type { ModelSpend } from "../agent/cost.ts";
 import { capIndex, indexLine, loadMemories } from "../agent/memory.ts";
 import { describeSchedule } from "../agent/task-tools.ts";
 import {
@@ -452,15 +454,19 @@ export interface Generation {
   /** The model's sentence for the owner on what the generation found, as one line of at most MAX_IDEA_WHY_CHARS characters. */
   note: string;
   costUsd: number;
+  /** What the call cost and used, by model. */
+  models: ModelSpend;
 }
 
-/** A generation that gave no ideas: it did not succeed, or its answer was not an answer. `costUsd` is what the call cost. */
+/** A generation that gave no ideas: it did not succeed, or its answer was not an answer. `costUsd` is what the call cost, `models` its cost and tokens by model. */
 export class IdeaGenerationFailed extends Error {
   readonly costUsd: number;
-  constructor(message: string, costUsd: number) {
+  readonly models?: ModelSpend;
+  constructor(message: string, costUsd: number, models?: ModelSpend) {
     super(message);
     this.name = "IdeaGenerationFailed";
     this.costUsd = costUsd;
+    this.models = models;
   }
 }
 
@@ -527,11 +533,13 @@ export async function generateIdeas(inputs: IdeaInputs, { runId, trigger, abortC
   }
   if (!result) throw new IdeaGenerationFailed("the call ended without a result", 0);
   const costUsd = result.total_cost_usd;
+  // The query is not resumed, so its modelUsage is the whole of the call.
+  const models = modelSpend(result.modelUsage);
   if (result.subtype !== "success" || result.is_error) {
     const detail = result.subtype === "success" ? result.result : result.errors.join("; ") || result.subtype;
-    throw new IdeaGenerationFailed(`the call failed: ${detail}`, costUsd);
+    throw new IdeaGenerationFailed(`the call failed: ${detail}`, costUsd, models);
   }
   const answer = GenerationSchema.safeParse(result.structured_output);
-  if (!answer.success) throw new IdeaGenerationFailed(`the call returned a malformed answer: ${problem(answer.error, "")}`, costUsd);
-  return { ideas: draftsFrom(answer.data.ideas, runId), note: oneLine(answer.data.note, MAX_IDEA_WHY_CHARS), costUsd };
+  if (!answer.success) throw new IdeaGenerationFailed(`the call returned a malformed answer: ${problem(answer.error, "")}`, costUsd, models);
+  return { ideas: draftsFrom(answer.data.ideas, runId), note: oneLine(answer.data.note, MAX_IDEA_WHY_CHARS), costUsd, models };
 }

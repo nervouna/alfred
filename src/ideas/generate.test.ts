@@ -551,6 +551,7 @@ test("no ideas is a result: zero ideas, and the cost", async () => {
     ideas: [],
     note: "最近的对话多是在测试功能，暂时没有值得提的。",
     costUsd: 0.04,
+    models: { modelCostUsd: {}, modelTokens: {} },
   });
 });
 

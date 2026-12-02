@@ -82,7 +82,7 @@ import { IdeaGenerationFailed, collectInputs, generateIdeas as askForIdeas, inpu
 import type { IdeaStore } from "../ideas/store.ts";
 import { describeError, log } from "../log.ts";
 import { RunRecorder, findRun, markLostRuns, newRunId, pruneRunFiles, runIdCandidates, stepDetail } from "../runs.ts";
-import type { RunRecord, RunStatus } from "../runs.ts";
+import type { ModelTokens, RunRecord, RunStatus } from "../runs.ts";
 import type { SettingsStore } from "../settings/store.ts";
 import { externalSpendOfMonth, writeSpendMirror } from "../spend.ts";
 import { WORKSPACE_DIR } from "../store.ts";
@@ -121,12 +121,13 @@ import type { ModelKey } from "./config.ts";
 import { BackgroundRuns } from "./background.ts";
 import { botToolOffer } from "./bot-tools.ts";
 import type { QueuedBrief } from "./background.ts";
-import { ResponseLedger, subagentTranscript, unitPrices } from "./cost.ts";
+import { ResponseLedger, addTokens, modelSpend, subagentTranscript, unitPrices } from "./cost.ts";
+import type { ModelSpend } from "./cost.ts";
 import { externalOffer, externalServersForRun, externalSpendHooks, externalToolGuard, mediaOffer, subagentExternalTools } from "./external.ts";
 import { withOAuthTokens } from "./mcp-oauth.ts";
 import { resolveInside, workspaceGuard } from "./guard.ts";
 import { TaskInput, answeredBy } from "./input.ts";
-import { EXTRACT_MODEL, MEMORY_LOCK_FILE, MEMORY_SCAN_LOCK_FILE, MemoryScanScheduler, failedScanCost, scanTranscripts, transcriptDirs } from "./memory-scan.ts";
+import { EXTRACT_MODEL, MEMORY_LOCK_FILE, MEMORY_SCAN_LOCK_FILE, MemoryScanScheduler, failedScanCost, failedScanModels, scanTranscripts, transcriptDirs } from "./memory-scan.ts";
 import type { ScanReport } from "./memory-scan.ts";
 import { type Locked, MemoryLock, capIndex, loadMemories, syncMemoryIndex } from "./memory.ts";
 import { QUESTION_TOOL, answersFromReply, denyPermissionPrompts, questionHook } from "./questions.ts";
@@ -800,11 +801,11 @@ export function agentOptions(params: {
 type Cap = "day" | "month";
 
 /** Runs a memory scan and records it as a run when it called the model or failed; idle scans leave no record. */
-async function recordScan(scan: () => Promise<ScanReport>): Promise<ScanReport> {
+export async function recordScan(scan: () => Promise<ScanReport>): Promise<ScanReport> {
   const startedAt = new Date().toISOString();
-  const record = (status: "done" | "failed", report: Pick<ScanReport, "costUsd" | "applied">, error?: string) => {
+  const record = (status: "done" | "failed", report: Pick<ScanReport, "costUsd" | "applied" | "models">, error?: string) => {
     const run = new RunRecorder({ kind: "scan", title: "记忆扫描", model: EXTRACT_MODEL, startedAt });
-    run.update({ costUsd: report.costUsd });
+    run.update({ costUsd: report.costUsd, ...(report.models ? report.models : {}) });
     for (const a of report.applied) run.wrote(`memory/${a.file}`, a.action === "create" ? "Write" : "Edit");
     run.finish(status, error);
   };
@@ -813,7 +814,7 @@ async function recordScan(scan: () => Promise<ScanReport>): Promise<ScanReport> 
     if (!report.skipped) record("done", report);
     return report;
   } catch (err) {
-    record("failed", { costUsd: failedScanCost(err), applied: [] }, describeError(err));
+    record("failed", { costUsd: failedScanCost(err), models: failedScanModels(err), applied: [] }, describeError(err));
     throw err;
   }
 }
@@ -1100,7 +1101,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
    * SDK keeps it and the next result continues from it. A model with no remembered price adds nothing and is logged. Returns what
    * was estimated, by model. It never throws, so the run's cleanup goes on after it.
    */
-  function estimateUnsettled(run: Run): { usd: number; byModel: Record<string, number> } {
+  function estimateUnsettled(run: Run): { usd: number; byModel: Record<string, number>; tokens: Record<string, ModelTokens> } {
     const estimate = run.ledger.estimate(store.get(owner).unitPrices ?? {});
     for (const model of estimate.unpriced) {
       log.warn(`run ${run.recorder.id}: no unit price remembered for ${model}, so its unreported responses are not estimated`);
@@ -1429,16 +1430,22 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     let replies = 0;
     let cost = 0;
     const modelCosts = new Map<string, number>();
+    const modelTokens = new Map<string, ModelTokens>();
+    // False once a result could not say which of its tokens are new: the run then records none (see accountModels).
+    let tokensKnown = true;
+    const tokensOnRecord = () => (tokensKnown ? { modelTokens: Object.fromEntries(modelTokens) } : { modelTokens: undefined });
     const onResult = async (result: SDKResultMessage, notification: boolean): Promise<void> => {
       // total_cost_usd and modelUsage are cumulative across the turns of this query, so each result is accounted on its own.
       const user = store.get(userId);
       const { deltaUsd, ...spend } = accountRun(user, result.total_cost_usd);
-      const reported = Object.fromEntries(Object.entries(result.modelUsage ?? {}).map(([model, u]) => [model, u.costUSD]));
-      const models = accountModels(user, reported);
-      chargeSpend(userId, deltaUsd, { ...spend, sessionModelCostUsd: models.sessionModelCostUsd });
+      const reported = modelSpend(result.modelUsage);
+      const models = accountModels(user, reported.modelCostUsd, reported.modelTokens);
+      chargeSpend(userId, deltaUsd, { ...spend, sessionModelCostUsd: models.sessionModelCostUsd, sessionModelTokens: models.sessionModelTokens });
       for (const [model, usd] of Object.entries(models.deltaUsd)) modelCosts.set(model, (modelCosts.get(model) ?? 0) + usd);
+      if (models.tokensKnown) addTokens(modelTokens, models.deltaTokens);
+      else tokensKnown = false;
       cost += deltaUsd;
-      recorder.update({ costUsd: cost, modelCostUsd: Object.fromEntries(modelCosts) });
+      recorder.update({ costUsd: cost, modelCostUsd: Object.fromEntries(modelCosts), ...tokensOnRecord() });
       const interrupted = interruptedTurn(result);
       log.info(
         `agent turn done run=${recorder.id} subtype=${result.subtype} turns=${result.num_turns} cost=${usd(deltaUsd)}` +
@@ -1564,7 +1571,12 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       if (estimate.usd > 0) {
         cost += estimate.usd;
         for (const [model, spent] of Object.entries(estimate.byModel)) modelCosts.set(model, (modelCosts.get(model) ?? 0) + spent);
-        recorder.update({ costUsd: cost, modelCostUsd: Object.fromEntries(modelCosts), costEstimated: true });
+      }
+      // The tokens of those responses count also for a model with no price, which adds no cost.
+      const estimatedTokens = tokensKnown && Object.keys(estimate.tokens).length > 0;
+      if (estimatedTokens) addTokens(modelTokens, estimate.tokens);
+      if (estimate.usd > 0 || estimatedTokens) {
+        recorder.update({ costUsd: cost, modelCostUsd: Object.fromEntries(modelCosts), ...tokensOnRecord(), ...(estimate.usd > 0 ? { costEstimated: true } : {}) });
       }
       recorder.finish(status, failure);
       try {
@@ -1624,19 +1636,22 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     let reply: string | undefined;
     let cost = 0;
     const modelCosts = new Map<string, number>();
-    // The query reports running totals; this run's baseline is its own, so the chat session's figures are never touched.
-    let seen: Pick<AgentUserState, "sessionCostUsd" | "sessionModelCostUsd"> = { sessionCostUsd: 0 };
+    const modelTokens = new Map<string, ModelTokens>();
+    // The query reports running totals; this run's baseline is its own, so the chat session's figures are never touched. It starts
+    // empty, not absent, so that the chat's is never read in its place: all that the first result reports is this run's.
+    let seen: Required<Pick<AgentUserState, "sessionCostUsd" | "sessionModelCostUsd" | "sessionModelTokens">> = { sessionCostUsd: 0, sessionModelCostUsd: {}, sessionModelTokens: {} };
     const onResult = async (result: SDKResultMessage): Promise<void> => {
       const user = store.get(owner);
       const { deltaUsd, sessionCostUsd } = accountRun({ ...user, ...seen }, result.total_cost_usd);
-      const reported = Object.fromEntries(Object.entries(result.modelUsage ?? {}).map(([model, u]) => [model, u.costUSD]));
-      const models = accountModels({ ...user, ...seen }, reported);
-      seen = { sessionCostUsd, sessionModelCostUsd: models.sessionModelCostUsd };
+      const reported = modelSpend(result.modelUsage);
+      const models = accountModels({ ...user, ...seen }, reported.modelCostUsd, reported.modelTokens);
+      seen = { sessionCostUsd, sessionModelCostUsd: models.sessionModelCostUsd, sessionModelTokens: reported.modelTokens };
       // The run's spend counts toward the owner's day and total, so toward the daily cap.
       chargeSpend(owner, deltaUsd);
       for (const [model, spent] of Object.entries(models.deltaUsd)) modelCosts.set(model, (modelCosts.get(model) ?? 0) + spent);
+      addTokens(modelTokens, models.deltaTokens);
       cost += deltaUsd;
-      recorder.update({ costUsd: cost, modelCostUsd: Object.fromEntries(modelCosts) });
+      recorder.update({ costUsd: cost, modelCostUsd: Object.fromEntries(modelCosts), modelTokens: Object.fromEntries(modelTokens) });
       log.info(`unattended turn done run=${recorder.id} ${hooks.label} subtype=${result.subtype} turns=${result.num_turns} cost=${usd(deltaUsd)}`);
       if (interruptedTurn(result)) return;
       if (result.subtype === "success" && !result.is_error) {
@@ -1672,7 +1687,11 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       if (estimate.usd > 0) {
         cost += estimate.usd;
         for (const [model, spent] of Object.entries(estimate.byModel)) modelCosts.set(model, (modelCosts.get(model) ?? 0) + spent);
-        recorder.update({ costUsd: cost, modelCostUsd: Object.fromEntries(modelCosts), costEstimated: true });
+      }
+      const estimatedTokens = Object.keys(estimate.tokens).length > 0;
+      if (estimatedTokens) addTokens(modelTokens, estimate.tokens);
+      if (estimate.usd > 0 || estimatedTokens) {
+        recorder.update({ costUsd: cost, modelCostUsd: Object.fromEntries(modelCosts), modelTokens: Object.fromEntries(modelTokens), ...(estimate.usd > 0 ? { costEstimated: true } : {}) });
       }
     }
     log.info(`unattended run done run=${recorder.id} ${hooks.label} status=${status} cost=${usd(cost)} time=${humanAge(Date.now() - run.startedAt)} tools=[${toolSummary(run.toolCounts)}]`);
@@ -2073,6 +2092,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     let status: SideEnd["status"] = "done";
     let failure: string | undefined;
     let cost = 0;
+    let models: ModelSpend | undefined;
     let added = 0;
     let note: string | undefined;
     try {
@@ -2080,6 +2100,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       log.info(inputsLine(recorder.id, inputs));
       const generation = await askForIdeas(inputs, { runId: recorder.id, trigger, abortController: run.abort, runQuery });
       cost = generation.costUsd;
+      models = generation.models;
       note = generation.note;
       // A call that answers after the shutdown began adds nothing: the run is lost.
       if (!run.shutdown) {
@@ -2098,7 +2119,10 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
         }
       }
     } catch (err) {
-      if (err instanceof IdeaGenerationFailed) cost = err.costUsd;
+      if (err instanceof IdeaGenerationFailed) {
+        cost = err.costUsd;
+        models = err.models;
+      }
       status = "failed";
       failure = describeError(err);
     } finally {
@@ -2111,7 +2135,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       } catch (err) {
         log.error(`saving the cost of run ${recorder.id} failed: ${describeError(err)}`);
       }
-      recorder.update({ costUsd: cost });
+      recorder.update({ costUsd: cost, ...(models ? models : {}) });
       try {
         // A lost run records no outcome, only the end of its generation.
         const outcome = status === "done" ? { status, trigger, added, note } : status === "failed" ? { status, trigger, added: 0 } : undefined;

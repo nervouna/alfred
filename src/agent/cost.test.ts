@@ -6,7 +6,7 @@ import { after, test } from "node:test";
 
 import type { SDKPartialAssistantMessage } from "@anthropic-ai/claude-agent-sdk";
 
-import { ResponseLedger, TranscriptUsage, cacheReadWeight, subagentTranscript, unitPrices } from "./cost.ts";
+import { ResponseLedger, TranscriptUsage, addTokens, cacheReadWeight, modelSpend, subagentTranscript, unitPrices } from "./cost.ts";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "alfred-cost-"));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -140,7 +140,7 @@ test("a ledger prices the responses no result reported, from each response's fin
   assert.deepEqual(Object.keys(estimate.byModel), ["sonnet"]);
 
   ledger.settle();
-  assert.deepEqual(ledger.estimate({ sonnet: 1e-6 }), { usd: 0, byModel: {}, unpriced: [] });
+  assert.deepEqual(ledger.estimate({ sonnet: 1e-6 }), { usd: 0, byModel: {}, tokens: {}, unpriced: [] });
 });
 
 test("a ledger counts a cache write whose TTL the usage does not give as a 1-hour one", () => {
@@ -179,4 +179,60 @@ test("unit prices and transcript pricing use each model's own cache-read weight"
     ledger.observe(stream({ type: "message_stop" }));
   }
   assert.ok(Math.abs(ledger.estimate(prices).usd - 0.0035) < 1e-12);
+});
+
+test("a ledger's tokens are counted by model, for a model with no price too, cache writes of both lifetimes together and placeholders left out", () => {
+  const ledger = new ResponseLedger();
+  ledger.observe(
+    stream({
+      type: "message_start",
+      message: { id: "r1", model: "sonnet", usage: { input_tokens: 100, output_tokens: 1, cache_read_input_tokens: 1000, cache_creation_input_tokens: 300, cache_creation: { ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 200 } } },
+    }),
+  );
+  ledger.observe(stream({ type: "message_delta", delta: {}, usage: { output_tokens: 50, server_tool_use: { web_search_requests: 2, web_fetch_requests: 0 } } }));
+  ledger.observe(stream({ type: "message_stop" }));
+  ledger.observe(stream({ type: "message_start", message: { id: "h1", model: "haiku", usage: { input_tokens: 5, output_tokens: 1 } } }));
+  ledger.observe(stream({ type: "message_delta", delta: {}, usage: { output_tokens: 9, server_tool_use: null } }));
+  ledger.observe(stream({ type: "message_stop" }));
+  ledger.observe(stream({ type: "message_start", message: { id: "e1", model: "<synthetic>", usage: { input_tokens: 0, output_tokens: 0 } } }));
+  ledger.observe(stream({ type: "message_stop" }));
+
+  const estimate = ledger.estimate({ sonnet: 1e-6 });
+  assert.deepEqual(estimate.tokens, {
+    sonnet: { input: 100, output: 50, cacheRead: 1000, cacheWrite: 300, webSearches: 2 },
+    haiku: { input: 5, output: 9, cacheRead: 0, cacheWrite: 0, webSearches: 0 },
+  });
+  assert.deepEqual(estimate.unpriced, ["haiku"], "the cost still skips it");
+  assert.deepEqual(Object.keys(estimate.byModel), ["sonnet"]);
+});
+
+test("a transcript's tokens are by model whether or not it has a price, a response counted once, placeholders left out", () => {
+  const file = subagentTranscript(tmp, "session-3", "a3");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const partial = { input_tokens: 10, output_tokens: 2, cache_read_input_tokens: 7, cache_creation_input_tokens: 300, cache_creation: { ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 200 } };
+  const final = { ...partial, output_tokens: 400, server_tool_use: { web_search_requests: 1 } };
+  fs.writeFileSync(file, [line("m1", "sonnet", partial), line("m1", "sonnet", final), line("m2", "haiku", { input_tokens: 3, output_tokens: 4 }), line("e1", "<synthetic>", { input_tokens: 1, output_tokens: 1 }), ""].join("\n"));
+  const usage = new TranscriptUsage(file);
+  assert.deepEqual(usage.tokens(), {});
+  usage.read();
+  assert.equal(usage.cost({ sonnet: 1e-6 }), undefined, "haiku has no price");
+  assert.deepEqual(usage.tokens(), {
+    sonnet: { input: 10, output: 400, cacheRead: 7, cacheWrite: 300, webSearches: 1 },
+    haiku: { input: 3, output: 4, cacheRead: 0, cacheWrite: 0, webSearches: 0 },
+  });
+});
+
+test("modelSpend reads a result's modelUsage into cost and tokens by model, and addTokens sums them", () => {
+  const usage = { ...modelUsage(0.5, { input: 10, output: 20, cacheRead: 30, cacheWrite: 40, webSearches: 1 }), thinkingTokens: 5 };
+  const spend = modelSpend({ sonnet: usage, haiku: modelUsage(0.1, { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 }) });
+  assert.deepEqual(spend.modelCostUsd, { sonnet: 0.5, haiku: 0.1 });
+  assert.deepEqual(spend.modelTokens.sonnet, { input: 10, output: 20, cacheRead: 30, cacheWrite: 40, webSearches: 1, thinking: 5 });
+  assert.equal("thinking" in (spend.modelTokens.haiku ?? {}), false);
+  assert.deepEqual(modelSpend(undefined), { modelCostUsd: {}, modelTokens: {} });
+
+  const total = new Map();
+  addTokens(total, spend.modelTokens);
+  addTokens(total, { sonnet: { input: 1, output: 1, cacheRead: 1, cacheWrite: 1, webSearches: 1 } });
+  assert.deepEqual(total.get("sonnet"), { input: 11, output: 21, cacheRead: 31, cacheWrite: 41, webSearches: 2, thinking: 5 });
+  assert.equal(modelSpend({ x: { ...usage, inputTokens: -3, outputTokens: Number.NaN } }).modelTokens.x?.input, 0, "a count that is not a whole number counts zero");
 });

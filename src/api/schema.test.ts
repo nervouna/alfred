@@ -1201,3 +1201,9 @@ test("the computer.exec fixtures tell the file and job tools' story: a record wi
     assert.equal(ComputerExecSchema.safeParse(JSON.parse(readFixture("invalid", `computer-exec-${name}.json`))).success, false, name);
   }
 });
+
+test("a run's tokens by model are not part of the contract: RunSchema drops them, as it drops modelCostUsd", () => {
+  const record = { id: "h6w4tz", kind: "task", title: "t", status: "done", startedAt: "2026-10-25T08:30:05.000Z", costUsd: 0.1, toolCalls: 0, files: [] };
+  const withTokens = { ...record, modelTokens: { "claude-sonnet-5-5": { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, webSearches: 0 } } };
+  assert.deepEqual(RunSchema.parse(withTokens), RunSchema.parse(record));
+});

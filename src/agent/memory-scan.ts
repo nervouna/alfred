@@ -16,6 +16,8 @@ import { z } from "zod";
 import { localDate, uniquePath } from "../files.ts";
 import { describeError, log } from "../log.ts";
 import { STATE_DIR, readJson, writeJson } from "../store.ts";
+import { modelSpend } from "./cost.ts";
+import type { ModelSpend } from "./cost.ts";
 import { AGENT_CONFIG_DIR, AGENT_SETTINGS, MODELS, agentEnv, setting } from "./config.ts";
 import {
   MEMORY_DIR,
@@ -384,14 +386,28 @@ export function extractionOptions(budgetUsd: number, abortController: AbortContr
   };
 }
 
-/** A scan that failed after the model was called: `costUsd` is what it spent, which still counts toward the caps. */
+/** What an extraction cost; `models` is its cost and tokens by model (a replaced call may leave it out). */
+interface Extraction {
+  candidates: Candidate[];
+  costUsd: number;
+  models?: ModelSpend;
+}
+
+/** A scan that failed after the model was called: `costUsd` is what it spent, which still counts toward the caps, and `models` what it spent and used by model. */
 export class ScanFailure extends Error {
   readonly costUsd: number;
-  constructor(message: string, costUsd: number) {
+  readonly models?: ModelSpend;
+  constructor(message: string, costUsd: number, models?: ModelSpend) {
     super(message);
     this.name = "ScanFailure";
     this.costUsd = costUsd;
+    this.models = models;
   }
+}
+
+/** What a failed scan spent and used by model, when it failed after a result arrived. */
+export function failedScanModels(err: unknown): ModelSpend | undefined {
+  return err instanceof ScanFailure ? err.models : undefined;
 }
 
 /** What a failed scan spent: 0 unless it failed after calling the model. */
@@ -399,7 +415,7 @@ export function failedScanCost(err: unknown): number {
   return err instanceof ScanFailure ? err.costUsd : 0;
 }
 
-async function extract(prompt: string, budgetUsd: number, signal: AbortSignal): Promise<{ candidates: Candidate[]; costUsd: number }> {
+async function extract(prompt: string, budgetUsd: number, signal: AbortSignal): Promise<Extraction> {
   const abortController = new AbortController();
   if (signal.aborted) abortController.abort();
   else signal.addEventListener("abort", () => abortController.abort(), { once: true });
@@ -410,11 +426,11 @@ async function extract(prompt: string, budgetUsd: number, signal: AbortSignal): 
   if (!result) throw new Error("extraction ended without a result");
   if (result.subtype !== "success" || result.is_error) {
     const detail = result.subtype === "success" ? result.result : result.errors.join("; ") || result.subtype;
-    throw new ScanFailure(`extraction failed (cost $${result.total_cost_usd.toFixed(4)}): ${detail}`, result.total_cost_usd);
+    throw new ScanFailure(`extraction failed (cost $${result.total_cost_usd.toFixed(4)}): ${detail}`, result.total_cost_usd, modelSpend(result.modelUsage));
   }
   const parsed = ExtractionSchema.safeParse(result.structured_output);
-  if (!parsed.success) throw new ScanFailure(`extraction returned malformed output: ${parsed.error.message}`, result.total_cost_usd);
-  return { candidates: parsed.data.memories.slice(0, MAX_CANDIDATES), costUsd: result.total_cost_usd };
+  if (!parsed.success) throw new ScanFailure(`extraction returned malformed output: ${parsed.error.message}`, result.total_cost_usd, modelSpend(result.modelUsage));
+  return { candidates: parsed.data.memories.slice(0, MAX_CANDIDATES), costUsd: result.total_cost_usd, models: modelSpend(result.modelUsage) };
 }
 
 export interface AppliedMemory {
@@ -497,6 +513,8 @@ export interface ScanReport {
   /** Candidates dropped because their file was changed after extraction read it; 0 when none. */
   conflicts: number;
   costUsd: number;
+  /** The cost and tokens of the call by model; absent when no model was called. */
+  models?: ModelSpend;
   /** Set when no model call was made. */
   skipped?: string;
 }
@@ -512,7 +530,7 @@ export interface ScanOptions {
   budgetUsd?: number;
   signal?: AbortSignal;
   /** Replaces the model call, and is told the budget the call would have had; for tests. */
-  extractFn?: (prompt: string, budgetUsd: number) => Promise<{ candidates: Candidate[]; costUsd: number }>;
+  extractFn?: (prompt: string, budgetUsd: number) => Promise<Extraction>;
 }
 
 /**
@@ -578,7 +596,7 @@ export async function scanTranscripts(opts: ScanOptions): Promise<ScanReport> {
   const signal = opts.signal ?? AbortSignal.timeout(SCAN_TIMEOUT_MS);
   // Read now, so a change of the owner's applies to the next scan.
   const budgetUsd = opts.budgetUsd ?? setting("memoryScanBudgetUsd");
-  let extracted: { candidates: Candidate[]; costUsd: number };
+  let extracted: Extraction;
   try {
     extracted = opts.extractFn ? await opts.extractFn(prompt, budgetUsd) : await extract(prompt, budgetUsd, signal);
   } catch (err) {
@@ -587,12 +605,12 @@ export async function scanTranscripts(opts: ScanOptions): Promise<ScanReport> {
     const spent = failedScanCost(err);
     if (count >= MAX_FAILURES) {
       save(spent);
-      throw new ScanFailure(`${describeError(err)}; this batch failed ${count} times in a row, skipping it`, spent);
+      throw new ScanFailure(`${describeError(err)}; this batch failed ${count} times in a row, skipping it`, spent, failedScanModels(err));
     }
     save(spent, { ends: offsets, count });
     throw err;
   }
-  const { candidates, costUsd } = extracted;
+  const { candidates, costUsd, models } = extracted;
   let merged: ReturnType<typeof mergeCandidates>;
   try {
     const waitMs = opts.writeWaitMs ?? SCAN_WRITE_WAIT_MS;
@@ -609,10 +627,10 @@ export async function scanTranscripts(opts: ScanOptions): Promise<ScanReport> {
     }
   } catch (err) {
     // The batch is retried, as before; what the extraction spent still counts.
-    throw new ScanFailure(describeError(err), costUsd);
+    throw new ScanFailure(describeError(err), costUsd, models);
   }
   save(costUsd);
-  return { files: scannedFiles, messages: messages.length, applied: merged.applied, conflicts: merged.conflicts, costUsd };
+  return { files: scannedFiles, messages: messages.length, applied: merged.applied, conflicts: merged.conflicts, costUsd, ...(models ? { models } : {}) };
 }
 
 export function describeScan(r: ScanReport): string {
