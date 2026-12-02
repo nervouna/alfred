@@ -160,14 +160,18 @@ export class HostOps {
     const step = (i: number): void => {
       const next = op.steps[i];
       if (stopped || next === undefined) {
-        if (op.filter) cb.output("stdout", Buffer.from(op.filter(Buffer.concat(held).toString("utf8"))));
-        cb.exit(outcome ?? { code: 0, signal: null });
+        // A filter reads whole output: on a part of it, it could say something untrue.
+        if (op.filter && !stopped) cb.output("stdout", Buffer.from(op.filter(Buffer.concat(held).toString("utf8"))));
+        // Stopped before a command ran: never a success.
+        cb.exit(outcome ?? (next === undefined ? { code: 0, signal: null } : { code: null, signal: "SIGTERM" }));
         return;
       }
       if (op.steps.length > 1) {
         const line = Buffer.from(`$ ${[next.command, ...next.args].join(" ")}\n`);
         if (op.filter) hold(line);
         else cb.output("stdout", line);
+        // The line itself may have stopped the job.
+        if (stopped) return step(i);
       }
       current = this.commands.start(
         { profile: "observe", argv: [next.command, ...next.args] },
@@ -184,7 +188,8 @@ export class HostOps {
         },
       );
     };
-    step(0);
+    // After start returns, as every callback of an executor: the first line may reach the job's output cap, and its stop needs the handle.
+    queueMicrotask(() => step(0));
     return {
       stop: () => {
         stopped = true;

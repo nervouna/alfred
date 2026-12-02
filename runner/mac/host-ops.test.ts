@@ -2,10 +2,14 @@
 // machinery run against stand-in commands that are node itself.
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import type { JobCallbacks, JobSpec } from "../executor.ts";
+import type { JobCallbacks, JobSpec, RunningJob } from "../executor.ts";
+import { JobManager } from "../jobs.ts";
+import type { Exit } from "../protocol.ts";
 import { HOST_OPS, HostOps, failedLaunchdJobs, hostEnv, lastLines } from "./host-ops.ts";
 import type { HostOp } from "./host-ops.ts";
 
@@ -186,4 +190,27 @@ test("the output held for a filter is bounded, and the oldest goes first", async
   const [length, ...last] = c.out.join("").split(" ");
   assert.ok(Number(length) <= 256 * 1024, length);
   assert.equal(last.join(" "), "line 199999");
+});
+
+test("through the job manager, a first line that reaches the output cap ends the operation before its command runs", async () => {
+  const marker = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "host-ops-")), "ran");
+  const step = script(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, ""); setTimeout(() => {}, 30000)`);
+  const host = new HostOps({ table: new Map([["long", { summary: "two steps", steps: [step, step] }]]), killGraceMs: 200 });
+  const executor = { enforces: ["observe"] as const, start: (spec: JobSpec, cb: JobCallbacks) => host.start(spec, cb) as RunningJob };
+  const exit = await new Promise<Exit>((resolve) => {
+    const manager = new JobManager(executor, { output: () => true, exit: resolve }, () => {});
+    const submit = manager.exec.bind(manager);
+    submit({ type: "exec", jobId: "cap", profile: "observe", argv: ["@host", "long"], timeoutMs: 20_000, outputCapBytes: 1 });
+  });
+  assert.equal(exit.stoppedBy, "output-cap");
+  assert.notEqual(exit.code, 0);
+  assert.equal(fs.existsSync(marker), false);
+  fs.rmSync(path.dirname(marker), { recursive: true });
+});
+
+test("an operation stopped before its command starts never runs it and is not a success", async () => {
+  const c = collect();
+  ops().start(observe(["@host", "hello"]), c.callbacks)?.stop();
+  assert.deepEqual(await c.done, { code: null, signal: "SIGTERM" });
+  assert.deepEqual(c.out, []);
 });
