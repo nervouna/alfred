@@ -250,6 +250,12 @@ const WEB_TOOLS = ["WebSearch", "WebFetch"];
 export const BUILTIN_TOOLS = [...FILE_TOOLS, ...WEB_TOOLS, "Skill", "Agent", "TaskStop"];
 
 /**
+ * Claude Code's tool search: with it offered, the tools of an MCP server are loaded when needed instead of all being in the prompt
+ * (a server with alwaysLoad is the exception). A run gets it only with an external server attached; it grants no call.
+ */
+export const SEARCH_TOOL = "ToolSearch";
+
+/**
  * A subagent role tuned for Alfred's work: an SDK agent definition with a
  * default model, tools and turn budget. The delegation rules recommend the
  * roles, but any agent type and a per-call model may be used.
@@ -327,7 +333,8 @@ export function subagentDefinitions(options: { external?: readonly string[]; gen
       // An unattended run (a task's, a revision's) has its roles on their unattended model where the role names one.
       model: MODELS[unattended && "unattendedModel" in role ? role.unattendedModel : role.model],
       // An external tool is listed only when the owner's file names it for subagents; Alfred's own image tool is left out when a configured server offers one.
-      tools: [...role.tools.filter((t) => generateImage || t !== "mcp__alfred__generate_image"), ...external],
+      // A role that may call an external tool also gets ToolSearch to load it; one that may not has none, since `tools` is its whole list.
+      tools: [...role.tools.filter((t) => generateImage || t !== "mcp__alfred__generate_image"), ...(external.length ? [SEARCH_TOOL] : []), ...external],
       disallowedTools: SUBAGENT_DISALLOWED_TOOLS,
       maxTurns: role.maxTurns,
       ...("skills" in role ? { skills: [...role.skills] } : {}),
@@ -518,6 +525,8 @@ export interface PromptContext {
   questions?: boolean;
   /** Whether a media tool is offered (an external server with mediaOrigins), so the prompt says how its results are saved; default false. */
   media?: boolean;
+  /** Whether an external MCP server is attached, so the prompt says its tools are loaded with ToolSearch; default false. */
+  externalTools?: boolean;
   /** Whether the task tools are offered, so the prompt says how to use them; default false. */
   tasks?: boolean;
   /** Which bot tools are offered (bot-proposal-tools.ts), so the prompt says how to use them; true is "propose", default none. */
@@ -593,6 +602,10 @@ const MEDIA_SECTION = `# Media
 - A video call that returned a task id is still running: fetch it with get_video, and never start the video again.
 - Every media call is billed, even when it fails, so never retry a failed call on your own.`;
 
+/** One sentence for the runs that have an external server attached, whose tools are deferred (docs/agent.md). */
+const EXTERNAL_TOOLS_SECTION = `# External tools
+The tools of an external server are loaded with ToolSearch before their first use, and a tool that ToolSearch lists may still not be offered to you in this run, in which case a call of it is refused.`;
+
 /** When to use the AskUserQuestion tool, as the last bullet of the reply rules. */
 const ASK_LINE =
   "- The AskUserQuestion tool asks the owner a question with a few options and waits for the answer, however long it takes. Use it when a choice between a few options blocks progress and you cannot decide it yourself; never for things you can decide.";
@@ -649,6 +662,7 @@ ${workspace}
   if (context.computers) sections.push(COMPUTERS_SECTION);
   if (context.computerExec) sections.push(COMPUTER_EXEC_SECTION);
   if (context.media) sections.push(MEDIA_SECTION);
+  if (context.externalTools) sections.push(EXTERNAL_TOOLS_SECTION);
   sections.push(rulesPromptSection(context.rootRules, context.botRules), memorySection(context.memory ?? { lines: [], total: 0 }));
   return sections.join("\n\n");
 }

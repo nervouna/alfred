@@ -379,6 +379,8 @@ export function externalOffer(servers: readonly ExternalServer[], unattended: bo
     mcpServers[server.name] = {
       type: "http",
       url: server.url,
+      // Deferred behind ToolSearch: the server's definitions are loaded when needed, not all in every prompt (docs/agent.md).
+      alwaysLoad: false,
       ...(Object.keys(server.headers).length ? { headers: server.headers } : {}),
       ...(server.timeoutMs === undefined ? {} : { timeout: server.timeoutMs }),
     };

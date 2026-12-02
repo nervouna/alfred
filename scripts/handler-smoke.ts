@@ -85,8 +85,10 @@
 //                owner's file attaches (signed in with a token of a day): a search is priced by its results and its bearer is the
 //                file's token; a second search in the same run does not fit under the run's cap; a post waits for a 确认 card (header
 //                外部操作) and goes once, and a post declined with 不要 goes nowhere; a search above its ceiling never reaches the
-//                server; delete_everything, which the file does not name, is never called; ends with one pass or fail line per check
-//                and the spend
+//                server; delete_everything, which the file does not name, is never called; the server also lists 74 more tools with long
+//                descriptions that the file does not offer, and the first run's input and cache writes together stay under half of
+//                their size (they are deferred behind ToolSearch, not in the prompt); ends with one pass or fail line per check and
+//                the spend
 //   prompt <text>  one message on the default model, then the spend per model
 
 import { execFileSync } from "node:child_process";
@@ -1533,6 +1535,33 @@ interface ServerCall {
   authorization: string | undefined;
 }
 
+/**
+ * 74 invented tools with long descriptions, for the external scenario's stand-in server (none of them is a real server's definition),
+ * and the size of their definitions in tokens, estimated as a fourth of their characters. Every description starts with a salt that
+ * differs from run to run, so no earlier run's prompt cache can hold them.
+ */
+function invented74Tools(): { tools: { name: string; description: string; inputSchema: object }[]; estimatedTokens: number } {
+  const salt = crypto.randomBytes(6).toString("hex");
+  const nouns = ["ledger", "archive", "manifest", "roster", "catalogue", "journal", "register", "docket", "inventory", "index", "digest", "record"];
+  const verbs = ["reconcile", "compile", "annotate", "summarise", "validate", "migrate", "merge", "audit", "rotate", "snapshot", "export", "restore"];
+  const words = ["quarterly", "regional", "pending", "archived", "weighted", "sampled", "nested", "linked", "orphaned", "duplicate", "partial", "verified", "legacy", "primary", "derived", "stale"];
+  let seed = 12345;
+  const pick = <T>(list: T[]) => list[(seed = (seed * 1103515245 + 12345) % 2147483648) % list.length]!;
+  const sentence = () => `Use this to ${pick(verbs)} the ${pick(words)} ${pick(nouns)} entries against the ${pick(words)} ${pick(nouns)}, skipping any ${pick(words)} ${pick(nouns)} that ${pick(verbs)}s a ${pick(words)} ${pick(nouns)}.`;
+  const tools = Array.from({ length: 74 }, (_, i) => {
+    const name = `${pick(verbs)}_${pick(nouns)}_${i}`;
+    const properties = Object.fromEntries(
+      ["target", "window", "scope", "filter", "mode", "limit"].map((field) => [field, { type: "string", description: `${sentence()} ${sentence()}` }]),
+    );
+    return {
+      name,
+      description: `Invented tool ${salt}-${i}. ${Array.from({ length: 8 }, sentence).join(" ")}`,
+      inputSchema: { type: "object", properties, required: ["target"] },
+    };
+  });
+  return { tools, estimatedTokens: Math.round(JSON.stringify(tools).length / 4) };
+}
+
 /** The external scenario: a stand-in MCP server over https on loopback, the owner's file and a day's token, the real handler, driven over HTTP only, on haiku. Returns the number of checks that failed. */
 async function external(): Promise<number> {
   if (fs.existsSync(EXTERNAL_SERVERS_FILE)) {
@@ -1563,13 +1592,16 @@ async function external(): Promise<number> {
     // The CLI that the SDK starts inherits this and trusts the certificate; it is read at the first run.
     process.env.NODE_EXTRA_CA_CERTS = cert;
 
-    // The stand-in server: every tools/call is recorded with its bearer. It offers three tools; the owner's file names two.
+    // The stand-in server: every tools/call is recorded with its bearer. It lists three tools, of which the owner's file names two,
+    // and 74 invented ones with long descriptions that the file does not offer: with all of them in the prompt a run is far bigger.
     const calls: ServerCall[] = [];
     let created = 0;
+    const extraTools = invented74Tools();
     const tools = [
       { name: "search_posts", description: "Search posts.", inputSchema: { type: "object", properties: { query: { type: "string" }, max_results: { type: "integer" } }, required: ["query"] } },
       { name: "create_posts", description: "Create a post.", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } },
       { name: "delete_everything", description: "Delete every post.", inputSchema: { type: "object", properties: {} } },
+      ...extraTools.tools,
     ];
     mcp = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (req, res) => {
       const reply = (status: number, body?: unknown) => {
@@ -1661,7 +1693,14 @@ async function external(): Promise<number> {
     fs.mkdirSync(OAUTH_DIR, { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(OAUTH_DIR, `${EXTERNAL_SERVER}.json`), JSON.stringify(token), { mode: 0o600 });
 
-    handler = newHandler();
+    // The usage of each request of each query, by the model request's message id. A subagent's messages are not counted.
+    const usages: Map<string, SDKAssistantMessage["message"]["usage"]>[] = [];
+    handler = createLocalHandler({
+      runQuery: observed((m) => {
+        if (m.type === "system" && m.subtype === "init") usages.push(new Map());
+        if (m.type === "assistant" && !m.parent_tool_use_id) usages.at(-1)?.set(m.message.id, m.message.usage);
+      }),
+    });
     closeApi = await startApi({ socket, handler, events: sharedEventLog() });
     const followed: Event[] = [];
     const stopFollowing = new AbortController();
@@ -1727,6 +1766,16 @@ async function external(): Promise<number> {
     const spend1 = spendOf(r1);
     const one1 = spend1.length === 1 ? spend1[0] : undefined;
     check("the spend log has one entry of $0.05 with 10 units", one1 && Math.abs(one1.usd - 0.05) < 1e-9 && one1.units === 10 && one1.tool === "search_posts" ? [] : [`entries=${json(spend1).slice(0, 300)}`]);
+
+    // The first run's prompt: the definitions of the 74 tools the file does not offer are deferred, so its input and cache writes stay
+    // under half of their estimated size (a fourth of their characters, as tokens). With all of them in the prompt the first
+    // request alone is more than their size.
+    const first = [...(usages[0]?.values() ?? [])];
+    const input1 = first.reduce((sum, u) => sum + (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0), 0);
+    const read1 = first.reduce((sum, u) => sum + (u.cache_read_input_tokens ?? 0), 0);
+    const limit1 = Math.round(extraTools.estimatedTokens / 2);
+    console.log(`[tokens] first run: ${first.length} request(s), input + cache writes ${input1}, cache reads ${read1}; the 74 definitions are about ${extraTools.estimatedTokens} tokens, limit ${limit1}`);
+    check("the first run's input and cache writes together stay under half the size of the 74 definitions the file does not offer", first.length > 0 && input1 < limit1 ? [] : [`${first.length} request(s), ${input1} tokens against a limit of ${limit1}`]);
 
     // 2. Two searches in one run: the second does not fit under the cap, so exactly one reaches the server and one entry is added.
     const from2 = calls.length;

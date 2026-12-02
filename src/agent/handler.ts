@@ -95,6 +95,7 @@ import {
   AGENT_CONFIG_DIR,
   AGENT_SETTINGS,
   BUILTIN_TOOLS,
+  SEARCH_TOOL,
   MAX_BACKGROUND_RUNS,
   MAX_LIVE_RUNS,
   MAX_TURNS,
@@ -178,6 +179,7 @@ const TOOL_LABELS: Record<string, string> = {
   Skill: "用技能",
   Agent: "派子任务",
   AskUserQuestion: "提问",
+  ToolSearch: "找工具",
 };
 
 /** The /help text. Built at each use, since the idle hours it names can change while Alfred runs. */
@@ -697,7 +699,7 @@ export function agentOptions(params: {
   const builtinOffer = offered ? offered.builtin : BUILTIN_TOOLS;
   const builtin = subagents ? builtinOffer : builtinOffer.filter((t) => t !== "Agent");
   // AskUserQuestion is offered but not allowed: dontAsk denies it, except where the hook answers it.
-  const tools = params.ask ? [...builtin, QUESTION_TOOL] : builtin;
+  const baseTools = params.ask ? [...builtin, QUESTION_TOOL] : builtin;
   const postToolUse = params.run ? [disclosure, runFilesHook(params.run, params.subagentRun)] : [disclosure];
   if (params.subagentRunId) postToolUse.push(runIdHook(params.subagentRunId));
   const unattended = params.task ?? params.revision;
@@ -719,6 +721,10 @@ export function agentOptions(params: {
       ? computerExecToolDefinitions({ access: params.computerAccess.access, hub: params.computerAccess.hub, botId: grantee, unattended: Boolean(unattended), runId: params.run?.id, signal: params.abortController?.signal })
       : undefined;
   const offer = externalOffer(external, Boolean(unattended), Boolean(params.ask));
+  // An attached external server's tools are deferred and loaded through ToolSearch, not all put into the prompt (docs/agent.md).
+  // ToolSearch gives no right to call anything: externalToolGuard and the subagent guard decide each call as before.
+  const search = Object.keys(offer.mcpServers).length > 0;
+  const tools = search ? [...baseTools, SEARCH_TOOL] : baseTools;
   // Media: save_media only for a run that is offered a media tool, and Alfred's own image tool only when no configured server offers one.
   const media = mediaOffer(external, Boolean(unattended), Boolean(params.ask));
   const alfredTools = (offered ? offered.alfred : ALFRED_TOOL_NAMES).filter((name) => !media.externalImage || name !== "mcp__alfred__generate_image");
@@ -750,10 +756,11 @@ export function agentOptions(params: {
       computerExec: Boolean(execTools),
       botProposals: botTools ? (botProposals === "list" ? "list" : "propose") : false,
       media: media.main,
+      externalTools: search,
       ...(bot ? { bot: { id: bot.id, name: bot.name, description: bot.description, instructions: bot.instructions }, botRules: rules.loadHome(botHome(bot.id)), unattended: Boolean(unattended) } : {}),
     }),
     tools,
-    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(watcherTools ? WATCHER_TOOL_NAMES : []), ...(computerTools ? COMPUTER_ACCESS_TOOL_NAMES : []), ...(execTools ? COMPUTER_EXEC_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES.filter((n) => botProposals === "propose" || n.endsWith("bot_list")) : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...(quiet ? QUIET_TOOL_NAMES : []), ...offer.allowedTools],
+    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(watcherTools ? WATCHER_TOOL_NAMES : []), ...(computerTools ? COMPUTER_ACCESS_TOOL_NAMES : []), ...(execTools ? COMPUTER_EXEC_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES.filter((n) => botProposals === "propose" || n.endsWith("bot_list")) : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...(quiet ? QUIET_TOOL_NAMES : []), ...(search ? [SEARCH_TOOL] : []), ...offer.allowedTools],
     plugins: skillPlugins(),
     skills: "all",
     agents: subagents ? subagentDefinitions({ external: subagentExternalTools(external, Boolean(unattended)), generateImage, unattended: Boolean(unattended) }) : undefined,
