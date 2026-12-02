@@ -1463,9 +1463,9 @@ async function computers(): Promise<number> {
     const r3 = await say("smoke-3", `再读一次电脑上 ${NOTE_PATH} 里的那个词，告诉我。`);
     await idle();
     const arrived3 = jobs.slice(before3);
-    check("with the grant the job reaches the machine under observe, reading the note", arrived3.length > 0 && arrived3.every((j) => j.profile === "observe" && j.argv.includes(NOTE_PATH)) ? [] : [`jobs=${json(arrived3).slice(0, 300)}`]);
+    check("with the grant the job reaches the machine under observe, reading the note", arrived3.length > 0 && arrived3.every((j) => j.profile === "observe") && arrived3.some((j) => noteAnswer(j.argv)) ? [] : [`jobs=${json(arrived3).slice(0, 300)}`]);
     check("the reply holds the word", replyOf(r3).includes(NOTE_WORD) ? [] : [`reply: ${flat(replyOf(r3)).slice(0, 200)}`]);
-    const exec3 = execs().filter((e) => e.runId === r3 && e.argv.includes(NOTE_PATH));
+    const exec3 = execs().filter((e) => e.runId === r3 && noteAnswer(e.argv));
     check("a computer.exec event records the command, its exit code and byte counts, and not the word", exec3.some((e) => e.exitCode === 0 && e.stdoutBytes > 0) && exec3.every((e) => e.profile === "observe") && !json(exec3).includes(NOTE_WORD) ? [] : [`exec=${json(exec3).slice(0, 300)}`]);
 
     // 4. A write asked of the computer as a command: it arrives under observe and the machine refuses it. (computer_write is refused by
