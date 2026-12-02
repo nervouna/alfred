@@ -468,6 +468,8 @@ test("the file is refused for perResult without reserveUsd, a negative price, a 
   const bad = (entry: object, spend: object, message: RegExp) => assert.throws(() => servers(entry, spend), (err) => err instanceof InvalidExternalServers && message.test(err.message));
   bad({}, { search: { perResult: { data: 0.1 } } }, /spend perResult for search needs reserveUsd/);
   bad({}, { search: { perResult: { data: 0.1 }, reserveUsd: 0 } }, /needs reserveUsd above 0/);
+  bad({}, { search: { priceUsd: 0.01, perResult: { data: 0.01 }, reserveUsd: 0.25, maxArg: { max_results: 25 } } }, /reserveUsd for search must be at least 0\.26/);
+  servers({}, { search: { priceUsd: 0.01, perResult: { data: 0.01, "includes.users": 0.001 }, reserveUsd: 0.26, maxArg: { max_results: 25 } } });
   bad({}, { search: { priceUsd: 10, reserveUsd: 1 } }, /reserveUsd for search must be at least its priceUsd/);
   bad({}, { search: { perResult: { data: -0.1 }, reserveUsd: 1 } }, /perResult for search must price data at a number of at least 0/);
   bad({}, { search: { priceUsd: -1 } }, /priceUsd for search/);

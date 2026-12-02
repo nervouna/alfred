@@ -92,6 +92,8 @@ export class InvalidExternalServers extends Error {}
 
 type Env = Record<string, string | undefined>;
 
+/** Sums of prices are floats: what fits exactly must not be refused for the last bit. */
+const EPSILON = 1e-9;
 const NAME = /^[A-Za-z0-9_-]+$/;
 const ENV_REF = /^env:([A-Za-z_][A-Za-z0-9_]*)$/;
 /** An argument name on a `confirm` list: it is printed on the card, so it holds nothing but name characters. */
@@ -167,6 +169,11 @@ function spendMap(name: string, value: unknown, tools: readonly string[]): Recor
         if (!ARGUMENT_NAME.test(argument)) throw bad(`maxArg for ${tool} has an argument name that is not a name`);
         if (typeof ceiling !== "number" || !Number.isInteger(ceiling) || ceiling < 1) throw bad(`maxArg for ${tool} must give ${argument} a whole number of at least 1`);
       }
+    }
+    if (perResult !== undefined && maxArg !== undefined) {
+      // A full page at the dearest path's price is known beforehand, so a reserve below it would let one call pass the cap.
+      const page = (priceUsd ?? 0) + Math.max(...Object.values(perResult as Record<string, number>)) * Math.max(...Object.values(maxArg as Record<string, number>));
+      if ((reserveUsd ?? 0) + EPSILON < page) throw bad(`reserveUsd for ${tool} must be at least ${Number(page.toFixed(6))}, what as many results as maxArg lets through cost`);
     }
     spend[tool] = {
       ...(priceUsd === undefined ? {} : { priceUsd }),
@@ -510,8 +517,6 @@ function reserveRunCall(servers: readonly ExternalServer[], toolName: string, ru
 }
 
 const dollars = (n: number): string => `$${n.toFixed(n < 1 ? 3 : 2)}`;
-// Sums of prices are floats: a call that fits exactly must not be refused for the last bit.
-const EPSILON = 1e-9;
 
 /**
  * Checks the server's caps for a call and holds what the call may cost, in one step with nothing awaited in between so that two
