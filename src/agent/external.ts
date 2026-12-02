@@ -171,9 +171,10 @@ function spendMap(name: string, value: unknown, tools: readonly string[]): Recor
       }
     }
     if (perResult !== undefined && maxArg !== undefined) {
-      // A full page at the dearest path's price is known beforehand, so a reserve below it would let one call pass the cap.
-      const page = (priceUsd ?? 0) + Math.max(...Object.values(perResult as Record<string, number>)) * Math.max(...Object.values(maxArg as Record<string, number>));
-      if ((reserveUsd ?? 0) + EPSILON < page) throw bad(`reserveUsd for ${tool} must be at least ${Number(page.toFixed(6))}, what as many results as maxArg lets through cost`);
+      // A full page at every path is known beforehand, so a reserve below it would let one call pass the cap. An answer can still hold
+      // more than a page at a path that expands each result: that is the owner's to add, and it is recorded at its count all the same.
+      const page = (priceUsd ?? 0) + Object.values(perResult as Record<string, number>).reduce((sum, price) => sum + price, 0) * Math.max(...Object.values(maxArg as Record<string, number>));
+      if ((reserveUsd ?? 0) + EPSILON < page) throw bad(`reserveUsd for ${tool} must be at least ${Number(page.toFixed(6))}, what a full page of maxArg costs at every path`);
     }
     spend[tool] = {
       ...(priceUsd === undefined ? {} : { priceUsd }),
