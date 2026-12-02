@@ -1,6 +1,7 @@
 // The executor interface and the generic one: a job is a process in its own
-// process group. Items 4 and 5 of B5 replace it per platform (a cgroup on Linux,
-// a container on the Mac); the rest of the runner only sees this interface.
+// process group, which enforces no profile. An enforcing executor replaces it per
+// platform (linux/executor.ts: a systemd unit per job; a container on the Mac comes
+// later); the rest of the runner only sees this interface.
 
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
