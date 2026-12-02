@@ -1,0 +1,21 @@
+{
+  "botId": "alfred",
+  "computerId": "dev-laptop-1",
+  "computerName": "书房的 Mac",
+  "runId": "k4m9xq",
+  "cut": false,
+  "profile": "observe",
+  "signal": null,
+  "error": null,
+  "stoppedBy": null,
+  "argv": [
+    "make"
+  ],
+  "exitCode": null,
+  "durationMs": 0,
+  "stdoutBytes": 0,
+  "stderrBytes": 0,
+  "tool": "job",
+  "jobId": "5b1c1f0e-7a8e-4d6c-9a52-2f1d3c4b5a69",
+  "started": false
+}

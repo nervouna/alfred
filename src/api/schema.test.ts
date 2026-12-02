@@ -1180,3 +1180,24 @@ test("a watcher's limits, its pausedBy rule and its https URL", () => {
   assert.equal(parse({ status: "paused", pausedBy: "owner" }), true);
   assert.equal(parse({ pausedBy: "owner", status: "active" }), false, "pausedBy while active");
 });
+
+test("the computer.exec fixtures tell the file and job tools' story: a record without a tool is an exec, a job has a start record and an end record, a write holds a byte count", () => {
+  const record = (name: string) => EventSchema.parse(JSON.parse(readFixture("events", name))).data as ReturnType<typeof ComputerExecSchema.parse>;
+  assert.equal(record("computer-exec-observe.json").tool, undefined, "an older record keeps decoding");
+  assert.equal(record("computer-exec-read.json").tool, "read");
+  const write = record("computer-exec-write.json");
+  assert.equal(write.tool, "write");
+  assert.equal(write.stdinBytes, 2048);
+  assert.equal(JSON.stringify(write).includes("content"), false, "a write holds its size, never its content");
+  const started = record("computer-exec-job-started.json");
+  const ended = record("computer-exec-job-ended.json");
+  assert.equal(started.started, true);
+  assert.equal(ended.started, undefined);
+  assert.equal(started.jobId, ended.jobId, "the two records of a job share its id");
+  assert.deepEqual(started.argv, ended.argv);
+  assert.equal(started.exitCode, null);
+  assert.equal(ended.exitCode, 0);
+  for (const name of ["tool-unknown", "started-false", "job-id-space", "negative-stdin-bytes"]) {
+    assert.equal(ComputerExecSchema.safeParse(JSON.parse(readFixture("invalid", `computer-exec-${name}.json`))).success, false, name);
+  }
+});

@@ -63,4 +63,24 @@ test("an invalid fixture is refused for the reason its name gives", () => {
   assert.match(why(ExecSchema.safeParse(read("invalid", "down-exec-cap-too-large.json"))), /outputCapBytes/);
   for (const name of ["down-exec-missing-profile.json", "down-exec-profile-unknown.json", "down-exec-profile-none.json"]) assert.match(why(ExecSchema.safeParse(read("invalid", name))), /profile/, name);
   assert.match(why(BatchSchema.safeParse(read("invalid", "up-seq-zero.json"))), /seq/);
+  assert.match(why(ExecSchema.safeParse(read("invalid", "down-exec-stdin-not-base64.json"))), /stdin/);
+  assert.match(why(ExecSchema.safeParse(read("invalid", "down-exec-stdin-over-cap.json"))), /stdin/);
+  assert.match(why(ExecSchema.safeParse(read("invalid", "down-exec-timeout-over-six-hours.json"))), /timeoutMs/);
+});
+
+test("an exec carries an optional stdin of at most 1 MiB decoded, and a timeout of at most 6 hours", () => {
+  const exec = { type: "exec", jobId: "j-1", profile: "operate", argv: ["cat"], timeoutMs: 1000, outputCapBytes: 1024 };
+  const withStdin = ExecSchema.parse(read("down", "exec-with-stdin.json"));
+  assert.equal(Buffer.from(withStdin.stdin ?? "", "base64").toString(), "hello, notes\n");
+  assert.equal(ExecSchema.parse(read("down", "exec-long.json")).timeoutMs, 6 * 60 * 60 * 1000);
+  assert.equal(ExecSchema.safeParse(exec).success, true, "stdin is optional");
+  assert.equal(ExecSchema.safeParse({ ...exec, stdin: "" }).success, true, "an empty stdin is a closed pipe");
+  // The cap is on the decoded bytes, not the characters: 1 MiB and one byte encode to the same length as 1 MiB.
+  assert.equal(ExecSchema.safeParse({ ...exec, stdin: Buffer.alloc(1024 * 1024).toString("base64") }).success, true);
+  assert.equal(ExecSchema.safeParse({ ...exec, stdin: Buffer.alloc(1024 * 1024 + 1).toString("base64") }).success, false);
+  assert.equal(Buffer.alloc(1024 * 1024).toString("base64").length, Buffer.alloc(1024 * 1024 + 1).toString("base64").length);
+  assert.equal(ExecSchema.safeParse({ ...exec, stdin: Buffer.alloc(3 * 1024 * 1024).toString("base64") }).success, false);
+  for (const bad of ["not base64!", "abc", "ab=c", "a b c d", 12, null]) assert.equal(ExecSchema.safeParse({ ...exec, stdin: bad }).success, false, String(bad));
+  assert.equal(ExecSchema.safeParse({ ...exec, timeoutMs: 6 * 60 * 60 * 1000 }).success, true);
+  assert.equal(ExecSchema.safeParse({ ...exec, timeoutMs: 6 * 60 * 60 * 1000 + 1 }).success, false);
 });

@@ -71,7 +71,10 @@ export class JobManager {
       job.running = { stop() {} };
       return;
     }
-    job.running = this.executor.start({ profile: msg.profile, argv: msg.argv, ...(msg.cwd === undefined ? {} : { cwd: msg.cwd }) }, callbacks);
+    job.running = this.executor.start(
+      { profile: msg.profile, argv: msg.argv, ...(msg.cwd === undefined ? {} : { cwd: msg.cwd }), ...(msg.stdin === undefined ? {} : { stdin: Buffer.from(msg.stdin, "base64") }) },
+      callbacks,
+    );
   }
 
   /** Stops a job on the server's word; one that is not live is ignored. */

@@ -30,6 +30,8 @@ export class FakeRunner {
   /** The HTTP status of the last stream request, and its body when it was not 200. */
   streamStatus = 0;
   streamBody = "";
+  /** Called with each down message as it arrives, after it is kept in `messages`: for a test that wires the runner to something that acts on it. */
+  onMessage?: (message: DownMessage) => void;
   private response?: http.IncomingMessage;
   private request?: http.ClientRequest;
   private ended = false;
@@ -70,7 +72,9 @@ export class FakeRunner {
           for (let nl = pending.indexOf("\n"); nl >= 0; nl = pending.indexOf("\n")) {
             const line = pending.slice(0, nl);
             pending = pending.slice(nl + 1);
-            this.messages.push(DownMessageSchema.parse(JSON.parse(line)));
+            const message = DownMessageSchema.parse(JSON.parse(line));
+            this.messages.push(message);
+            this.onMessage?.(message);
           }
         });
         res.on("close", () => (this.ended = true));

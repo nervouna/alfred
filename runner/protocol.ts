@@ -5,7 +5,8 @@
 
 export const MAX_RESULTS_BYTES = 1024 * 1024;
 export const KEEP_ALIVE_MS = 15_000;
-export const MAX_TIMEOUT_MS = 60 * 60 * 1000;
+export const MAX_TIMEOUT_MS = 6 * 60 * 60 * 1000;
+export const MAX_STDIN_BYTES = 1024 * 1024;
 export const MAX_OUTPUT_CAP_BYTES = 16 * 1024 * 1024;
 export const MAX_EVENTS_PER_BATCH = 1000;
 const MAX_ARGV_ITEMS = 256;
@@ -30,6 +31,8 @@ export interface Exec {
   profile: ExecProfile;
   argv: string[];
   cwd?: string;
+  /** Base64, at most 1 MiB decoded: the job's standard input, closed after it. */
+  stdin?: string;
   timeoutMs: number;
   outputCapBytes: number;
 }
@@ -108,6 +111,14 @@ function string(value: unknown, where: string, max: number, min = 0): string {
   return value;
 }
 
+/** Base64 that decodes to at most 1 MiB; the length is checked before the pattern. */
+function stdin(value: unknown): string {
+  if (typeof value !== "string" || value.length > Math.ceil(MAX_STDIN_BYTES / 3) * 4 || !BASE64.test(value)) fail("exec.stdin: not base64 of at most 1 MiB");
+  const bytes = (value.length / 4) * 3 - (value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0);
+  if (bytes > MAX_STDIN_BYTES) fail("exec.stdin: over 1 MiB decoded");
+  return value;
+}
+
 function bool(value: unknown, where: string): boolean {
   if (typeof value !== "boolean") fail(`${where}: not a boolean`);
   return value;
@@ -121,7 +132,7 @@ function parseDownValue(json: unknown): DownMessage {
       return { type, streamId: id(o.streamId, "hello.streamId"), keepAliveMs: int(o.keepAliveMs, "hello.keepAliveMs", 1, Number.MAX_SAFE_INTEGER) };
     }
     case "exec": {
-      const o = object(json, "exec", ["type", "jobId", "profile", "argv", "timeoutMs", "outputCapBytes"], ["cwd"]);
+      const o = object(json, "exec", ["type", "jobId", "profile", "argv", "timeoutMs", "outputCapBytes"], ["cwd", "stdin"]);
       const profile = o.profile;
       if (profile !== "observe" && profile !== "operate") fail("exec.profile: not observe or operate");
       if (!Array.isArray(o.argv) || o.argv.length < 1 || o.argv.length > MAX_ARGV_ITEMS) fail(`exec.argv: not a list of 1 to ${MAX_ARGV_ITEMS} strings`);
@@ -136,6 +147,7 @@ function parseDownValue(json: unknown): DownMessage {
         outputCapBytes: int(o.outputCapBytes, "exec.outputCapBytes", 1, MAX_OUTPUT_CAP_BYTES),
       };
       if (o.cwd !== undefined) exec.cwd = string(o.cwd, "exec.cwd", MAX_CWD_CHARS, 1);
+      if (o.stdin !== undefined) exec.stdin = stdin(o.stdin);
       return exec;
     }
     case "cancel": {

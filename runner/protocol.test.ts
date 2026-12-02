@@ -65,6 +65,24 @@ test("an exec with a cwd keeps it, and a batch of 1001 events is refused", () =>
   assert.equal(parseBatch({ bootId: "b-1", seq: 1, events: events.slice(0, 1000) }).ok, true);
 });
 
+test("an exec carries an optional stdin of at most 1 MiB decoded, and a timeout of at most 6 hours", () => {
+  const exec = { type: "exec", jobId: "j-1", profile: "operate", argv: ["cat"], timeoutMs: 1000, outputCapBytes: 1024 };
+  const withStdin = parseDown(read("down", "exec-with-stdin.json"));
+  assert.ok(withStdin.ok && withStdin.value.type === "exec" && Buffer.from(withStdin.value.stdin ?? "", "base64").toString() === "hello, notes\n");
+  const long = parseDown(read("down", "exec-long.json"));
+  assert.ok(long.ok && long.value.type === "exec" && long.value.timeoutMs === 6 * 60 * 60 * 1000);
+  assert.equal(parseDown(exec).ok, true, "stdin is optional");
+  assert.equal(parseDown({ ...exec, stdin: "" }).ok, true, "an empty stdin is a closed pipe");
+  assert.equal(parseDown({ ...exec, stdin: Buffer.alloc(1024 * 1024).toString("base64") }).ok, true);
+  assert.equal(parseDown({ ...exec, stdin: Buffer.alloc(1024 * 1024 + 1).toString("base64") }).ok, false);
+  assert.equal(parseDown({ ...exec, stdin: Buffer.alloc(3 * 1024 * 1024).toString("base64") }).ok, false);
+  for (const bad of ["not base64!", "abc", "ab=c", "a b c d", 12, null]) assert.equal(parseDown({ ...exec, stdin: bad }).ok, false, String(bad));
+  assert.equal(parseDown({ ...exec, timeoutMs: 6 * 60 * 60 * 1000 }).ok, true);
+  assert.equal(parseDown({ ...exec, timeoutMs: 6 * 60 * 60 * 1000 + 1 }).ok, false);
+  const over = parseDown(read("invalid", "down-exec-stdin-over-cap.json"));
+  assert.ok(!over.ok && /stdin/.test(over.error));
+});
+
 // --- The runner's imports ------------------------------------------------------------
 
 function sources(dir: string): string[] {

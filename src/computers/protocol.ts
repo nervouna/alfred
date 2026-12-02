@@ -15,8 +15,10 @@ export const RECONNECT_WINDOW_MS = 60_000;
 /** After `cancel`, a job gets this long to report its exit; then it rejects. */
 export const CANCEL_GRACE_MS = 10_000;
 
-/** The longest wall time a job may ask for. */
-export const MAX_TIMEOUT_MS = 60 * 60 * 1000;
+/** The longest wall time a job may ask for (a long job's; `computer_exec` asks for less). */
+export const MAX_TIMEOUT_MS = 6 * 60 * 60 * 1000;
+/** The most a job's `stdin` holds, decoded. */
+export const MAX_STDIN_BYTES = 1024 * 1024;
 /** The largest output cap a job may ask for, stdout and stderr together. */
 export const MAX_OUTPUT_CAP_BYTES = 16 * 1024 * 1024;
 const MAX_ARGV_ITEMS = 256;
@@ -28,6 +30,14 @@ const MAX_REPORTED_JOBS = 1000;
 const Id = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 const noNul = (s: string) => !s.includes("\0");
 const Base64 = z.string().regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/);
+/** The bytes a well-formed base64 string decodes to. */
+const decodedBytes = (s: string) => (s.length / 4) * 3 - (s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0);
+// The length check comes first: nothing longer than the cap's own encoding goes through the pattern.
+const Stdin = z
+  .string()
+  .max(Math.ceil(MAX_STDIN_BYTES / 3) * 4)
+  .pipe(Base64)
+  .refine((s) => decodedBytes(s) <= MAX_STDIN_BYTES, { message: "stdin is over 1 MiB decoded" });
 
 // --- Down: Alfred to the runner ---------------------------------------------
 
@@ -47,6 +57,8 @@ export const ExecSchema = z.strictObject({
     .max(MAX_ARGV_ITEMS)
     .refine((a) => a[0] !== "", { message: "the program is empty" }),
   cwd: z.string().min(1).max(MAX_CWD_CHARS).refine(noNul).optional(),
+  /** Base64, at most 1 MiB decoded: written to the process's standard input, which is then closed. Without it standard input is empty. */
+  stdin: Stdin.optional(),
   timeoutMs: z.number().int().min(1).max(MAX_TIMEOUT_MS),
   outputCapBytes: z.number().int().min(1).max(MAX_OUTPUT_CAP_BYTES),
 });

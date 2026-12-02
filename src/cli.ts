@@ -18,6 +18,7 @@ import { describeEvent, request, streamEvents } from "./api/client.ts";
 import { apiSocketPath, startApi } from "./api/server.ts";
 import { appOutbound } from "./channels.ts";
 import { ComputerAccess } from "./computers/access.ts";
+import { cancelJobsOnReducedAccess } from "./computers/revoke.ts";
 import { JobHub } from "./computers/hub.ts";
 import { documentCommands } from "./documents/commands.ts";
 import { startDocuments } from "./documents/startup.ts";
@@ -116,6 +117,8 @@ async function cmdRun(args: string[]): Promise<void> {
   const computers = new JobHub();
   // The only grant store: it folds the owner's computer.access events, and only the handler's tools write them.
   const computerAccess = new ComputerAccess();
+  // A grant the owner withdraws or lowers stops that bot's long jobs on that computer at once: they outlive their runs.
+  cancelJobsOnReducedAccess(computerAccess, computers);
   const agent = createAgentHandler({ out: appOutbound(), tasks, documents, ideas, settings, bots, watchers, computerAccess: { access: computerAccess, hub: computers } });
   let closeApi: () => Promise<void>;
   try {

@@ -1,0 +1,28 @@
+{
+  "id": 59,
+  "at": "2026-12-02T10:12:00.000Z",
+  "type": "computer.exec",
+  "data": {
+    "botId": "x",
+    "computerId": "dev-laptop-1",
+    "computerName": "书房的 Mac",
+    "runId": "k4m9xq",
+    "argv": [
+      "make",
+      "all"
+    ],
+    "cwd": "/home/me/project",
+    "cut": false,
+    "profile": "observe",
+    "exitCode": null,
+    "signal": null,
+    "error": null,
+    "stoppedBy": null,
+    "durationMs": 0,
+    "stdoutBytes": 0,
+    "stderrBytes": 0,
+    "tool": "job",
+    "jobId": "5b1c1f0e-7a8e-4d6c-9a52-2f1d3c4b5a69",
+    "started": true
+  }
+}

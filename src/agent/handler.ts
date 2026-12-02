@@ -345,7 +345,7 @@ export interface AgentHandlerOptions {
    * The owner's computer grants and the job hub that knows which computers are connected: with both, Alfred's attended
    * chat is offered the computer access tools (computer-access-tools.ts). Never a bot's chat or an unattended run.
    */
-  computerAccess?: { access: ComputerAccess; hub: Pick<JobHub, "connected" | "run"> };
+  computerAccess?: { access: ComputerAccess; hub: Pick<JobHub, "connected" | "run" | "startLong" | "longStatus" | "cancelLong"> };
   /** How often the tasks are asked which are due; 30 s by default. Tests drive it. */
   taskPollMs?: number;
   /**
@@ -657,7 +657,7 @@ export function agentOptions(params: {
    */
   watchers?: WatcherStore;
   /** The grants and the hub: with `ask`, Alfred's own attended main thread is offered the computer access tools. A bot's chat and an unattended run never are. */
-  computerAccess?: { access: ComputerAccess; hub: Pick<JobHub, "connected" | "run"> };
+  computerAccess?: { access: ComputerAccess; hub: Pick<JobHub, "connected" | "run" | "startLong" | "longStatus" | "cancelLong"> };
   /**
    * Set for a run nobody watches, such as a scheduled task's, with its own budget in place of the runBudgetUsd setting. Its session
    * is not kept, so it can be neither resumed nor memory-scanned; memory/, skills/ and the ALFRED.md files are read-only

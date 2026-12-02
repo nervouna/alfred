@@ -11,8 +11,17 @@ import { log } from "../log.ts";
 import { BatchSchema, CANCEL_GRACE_MS, ExecSchema, KEEP_ALIVE_MS, RECONNECT_WINDOW_MS } from "./protocol.ts";
 import type { DownMessage, ExecProfile, StoppedBy, UpEvent } from "./protocol.ts";
 
-/** A stream that lets this much pile up unread is dropped. */
-const MAX_UNREAD_BYTES = 1024 * 1024;
+/** A stream that lets this much pile up unread is dropped; room for the largest `exec` (1 MiB of stdin is 1.4 MiB of base64) and a few more. */
+const MAX_UNREAD_BYTES = 4 * 1024 * 1024;
+
+/** A bot may have this many long jobs live at once; a fifth is refused. */
+export const MAX_LIVE_LONG_JOBS = 4;
+/** An ended long job stays readable this long, then is dropped. */
+export const ENDED_JOB_RETENTION_MS = 60 * 60 * 1000;
+/** Alfred keeps at most this much output of a long job, stdout and stderr together, cut from the front. */
+export const LONG_JOB_OUTPUT_KEEP_BYTES = 1024 * 1024;
+/** The output cap a long job is sent with: the runner stops the job past it. */
+export const LONG_JOB_OUTPUT_CAP_BYTES = 16 * 1024 * 1024;
 
 /** What a job asks for: the `exec` message without its ids. */
 export interface JobSpec {
@@ -23,6 +32,14 @@ export interface JobSpec {
   timeoutMs: number;
   /** Alfred keeps at most this many bytes of stdout and stderr together, whatever the runner sends. */
   outputCapBytes: number;
+  /** Written to the process's standard input, which is then closed; at most 1 MiB. */
+  stdin?: Buffer;
+}
+
+/** What `JobSpec` becomes on the wire. */
+function wire(spec: JobSpec) {
+  const { stdin, ...rest } = spec;
+  return { ...rest, ...(stdin === undefined ? {} : { stdin: stdin.toString("base64") }) };
 }
 
 export interface JobResult {
@@ -48,10 +65,44 @@ export class JobError extends Error {
   }
 }
 
+/** A long job was refused because its bot already has the most live ones. */
+export class LongJobLimitError extends Error {
+  constructor() {
+    super(`a bot may have at most ${MAX_LIVE_LONG_JOBS} long jobs running`);
+    this.name = "LongJobLimitError";
+  }
+}
+
+/** How a long job ended, as `onEnd` and the status give it. */
+export interface LongOutcome {
+  /** The runner's exit; absent when the job gave none (`error` is then set). */
+  exit?: { code: number | null; signal: string | null; stoppedBy: StoppedBy | null; truncated: boolean };
+  error?: JobErrorKind;
+  durationMs: number;
+  /** Everything the job wrote, not only what Alfred still holds. */
+  stdoutBytes: number;
+  stderrBytes: number;
+}
+
+export interface LongStatus extends LongOutcome {
+  jobId: string;
+  computerId: string;
+  state: "running" | "ended";
+  /** A cancel was requested and the exit has not come yet. */
+  cancelRequested: boolean;
+  /** The most recent output Alfred holds, at most LONG_JOB_OUTPUT_KEEP_BYTES together. */
+  stdout: Buffer;
+  stderr: Buffer;
+  /** Bytes dropped from the front of the output to stay within that. */
+  cutBytes: number;
+}
+
 export interface HubOptions {
   keepAliveMs?: number;
   reconnectWindowMs?: number;
   cancelGraceMs?: number;
+  /** The clock of long jobs' durations and retention, in ms; Date.now when omitted. */
+  now?: () => number;
 }
 
 /** The answer to a results POST: the status and the JSON body. */
@@ -92,14 +143,36 @@ interface Job {
   size: number;
   truncated: boolean;
   cancelRequested: boolean;
+  /** The grace a cancelled long job gets to report its exit. */
+  graceTimer?: NodeJS.Timeout;
   /** Settles the job and forgets it. */
   settle: (outcome: { result: JobResult } | { error: JobError }) => void;
+  /** Set for a long job: its output and who owns it. */
+  long?: Long;
+}
+
+/** A long job as the hub holds it, live or ended. */
+interface Long {
+  jobId: string;
+  computerId: string;
+  owner: string;
+  startedAt: number;
+  chunks: { stream: "stdout" | "stderr"; data: Buffer }[];
+  kept: number;
+  cut: number;
+  totals: { stdout: number; stderr: number };
+  endedAt?: number;
+  outcome?: LongOutcome;
+  /** The Job while it is live. */
+  job?: Job;
 }
 
 export class JobHub {
   private readonly keepAliveMs: number;
   private readonly reconnectWindowMs: number;
   private readonly cancelGraceMs: number;
+  private readonly now: () => number;
+  private readonly longs = new Map<string, Long>();
   private readonly computers = new Map<string, Computer>();
   private readonly jobs = new Map<string, Job>();
 
@@ -107,6 +180,7 @@ export class JobHub {
     this.keepAliveMs = opts.keepAliveMs ?? KEEP_ALIVE_MS;
     this.reconnectWindowMs = opts.reconnectWindowMs ?? RECONNECT_WINDOW_MS;
     this.cancelGraceMs = opts.cancelGraceMs ?? CANCEL_GRACE_MS;
+    this.now = opts.now ?? Date.now;
   }
 
   /** Whether the computer has a stream open now. */
@@ -153,7 +227,7 @@ export class JobHub {
    * when none comes within the grace period.
    */
   async run(computerId: string, spec: JobSpec, signal: AbortSignal): Promise<JobResult> {
-    const exec = ExecSchema.parse({ type: "exec", jobId: crypto.randomUUID(), ...spec });
+    const exec = ExecSchema.parse({ type: "exec", jobId: crypto.randomUUID(), ...wire(spec) });
     signal.throwIfAborted();
     const computer = this.computers.get(computerId);
     if (!computer?.stream) throw new JobError("offline", `computer ${computerId} has no open stream`);
@@ -187,6 +261,113 @@ export class JobHub {
       signal.addEventListener("abort", onAbort, { once: true });
       this.sendTo(computerId, exec);
     });
+  }
+
+  /**
+   * Starts a long job on the computer for `owner` (a bot id) and returns its id at once. The hub holds the job until it
+   * ends: by its own exit, a cancel, the runner's timeout, a computer that does not come back, or `close()`. `onEnd`
+   * is called once when it ends, never for a job the hub forgot by restarting. Rejects when the computer has no stream
+   * (nothing is queued) and with LongJobLimitError when the owner already has MAX_LIVE_LONG_JOBS live ones.
+   */
+  startLong(computerId: string, owner: string, spec: JobSpec, onEnd: (jobId: string, outcome: LongOutcome) => void = () => {}): { jobId: string } {
+    this.prune();
+    const exec = ExecSchema.parse({ type: "exec", jobId: crypto.randomUUID(), ...wire(spec) });
+    if (!this.computers.get(computerId)?.stream) throw new JobError("offline", `computer ${computerId} has no open stream`);
+    if ([...this.longs.values()].filter((l) => l.owner === owner && l.endedAt === undefined).length >= MAX_LIVE_LONG_JOBS) throw new LongJobLimitError();
+
+    const long: Long = { jobId: exec.jobId, computerId, owner, startedAt: this.now(), chunks: [], kept: 0, cut: 0, totals: { stdout: 0, stderr: 0 } };
+    let deadline: NodeJS.Timeout | undefined;
+    const job: Job = {
+      id: exec.jobId,
+      computerId,
+      capBytes: exec.outputCapBytes,
+      stdout: [],
+      stderr: [],
+      size: 0,
+      truncated: false,
+      cancelRequested: false,
+      long,
+      settle: (outcome) => {
+        this.jobs.delete(job.id);
+        clearTimeout(deadline);
+        clearTimeout(job.graceTimer);
+        long.job = undefined;
+        const endedAt = this.now();
+        long.endedAt = endedAt;
+        const sizes = { stdoutBytes: long.totals.stdout, stderrBytes: long.totals.stderr };
+        long.outcome =
+          "result" in outcome
+            ? { exit: { code: outcome.result.code, signal: outcome.result.signal, stoppedBy: outcome.result.stoppedBy, truncated: outcome.result.truncated || long.cut > 0 }, durationMs: outcome.result.durationMs, ...sizes }
+            : { error: outcome.error.kind, durationMs: Math.max(0, endedAt - long.startedAt), ...sizes };
+        try {
+          onEnd(long.jobId, long.outcome);
+        } catch (err) {
+          log.error(`computers: the end of long job ${long.jobId} was not handled: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      },
+    };
+    long.job = job;
+    this.longs.set(long.jobId, long);
+    this.jobs.set(job.id, job);
+    // The runner enforces the timeout; this is for a runner that lost the job without telling us.
+    deadline = setTimeout(() => job.settle({ error: new JobError("no-exit", `job ${job.id} gave no exit ${this.cancelGraceMs} ms after its timeout`) }), exec.timeoutMs + this.cancelGraceMs);
+    deadline.unref();
+    this.sendTo(computerId, exec);
+    return { jobId: job.id };
+  }
+
+  /** A long job of `owner` that is running or ended less than an hour ago; undefined for an id that is unknown or another owner's. */
+  longStatus(jobId: string, owner: string): LongStatus | undefined {
+    this.prune();
+    const long = this.longs.get(jobId);
+    if (!long || long.owner !== owner) return undefined;
+    const outcome: LongOutcome = long.outcome ?? { durationMs: Math.max(0, this.now() - long.startedAt), stdoutBytes: long.totals.stdout, stderrBytes: long.totals.stderr };
+    return {
+      ...outcome,
+      jobId,
+      computerId: long.computerId,
+      state: long.endedAt === undefined ? "running" : "ended",
+      cancelRequested: long.job?.cancelRequested ?? false,
+      stdout: Buffer.concat(long.chunks.filter((c) => c.stream === "stdout").map((c) => c.data)),
+      stderr: Buffer.concat(long.chunks.filter((c) => c.stream === "stderr").map((c) => c.data)),
+      cutBytes: long.cut,
+    };
+  }
+
+  /**
+   * Asks the runner to stop a long job of `owner`. The job ends when the runner reports its exit, with `stoppedBy:
+   * "cancel"`, or as no-exit after the cancel grace. `unknown` is an id that is not held or not the owner's; `ended` a
+   * job that is over.
+   */
+  cancelLong(jobId: string, owner: string): "sent" | "ended" | "unknown" {
+    this.prune();
+    const long = this.longs.get(jobId);
+    if (!long || long.owner !== owner) return "unknown";
+    const job = long.job;
+    if (!job) return "ended";
+    if (job.cancelRequested) return "sent";
+    job.cancelRequested = true;
+    // A computer that is offline is told when it reports the job after it reconnects.
+    this.sendTo(job.computerId, { type: "cancel", jobId });
+    job.graceTimer = setTimeout(() => job.settle({ error: new JobError("no-exit", `job ${jobId} gave no exit ${this.cancelGraceMs} ms after cancel`) }), this.cancelGraceMs);
+    job.graceTimer.unref();
+    return "sent";
+  }
+
+  /** Asks the runner to stop every live long job of `owner` on the computer, as `cancelLong` does for one. Returns how many it asked. */
+  cancelLongOf(owner: string, computerId: string): number {
+    let asked = 0;
+    for (const long of [...this.longs.values()]) {
+      if (long.owner !== owner || long.computerId !== computerId || long.endedAt !== undefined) continue;
+      if (this.cancelLong(long.jobId, owner) === "sent") asked++;
+    }
+    return asked;
+  }
+
+  /** Drops the long jobs that ended more than ENDED_JOB_RETENTION_MS ago. */
+  private prune(): void {
+    const now = this.now();
+    for (const [id, long] of this.longs) if (long.endedAt !== undefined && now - long.endedAt >= ENDED_JOB_RETENTION_MS) this.longs.delete(id);
   }
 
   /** Applies a results POST of the computer. A batch seen before is acknowledged and ignored; a gap in the sequence is refused. */
@@ -286,6 +467,10 @@ export class JobHub {
       const bytes = Buffer.from(event.data, "base64");
       // An empty chunk carries nothing: it is not retained, so a runner cannot pile up empty objects past the cap.
       if (bytes.length === 0) return;
+      if (job.long) {
+        appendLong(job.long, event.stream, bytes);
+        return;
+      }
       const room = job.capBytes - job.size;
       if (bytes.length > room) job.truncated = true;
       // Nothing past the cap is kept, and a cut chunk is copied so the rest of its buffer can go.
@@ -306,5 +491,26 @@ export class JobHub {
         stderr: Buffer.concat(job.stderr),
       },
     });
+  }
+}
+
+/** Keeps the output of a long job within LONG_JOB_OUTPUT_KEEP_BYTES by dropping from the front. */
+function appendLong(long: Long, stream: "stdout" | "stderr", data: Buffer): void {
+  long.totals[stream] += data.length;
+  long.chunks.push({ stream, data });
+  long.kept += data.length;
+  while (long.kept > LONG_JOB_OUTPUT_KEEP_BYTES) {
+    const excess = long.kept - LONG_JOB_OUTPUT_KEEP_BYTES;
+    const first = long.chunks[0] as { stream: "stdout" | "stderr"; data: Buffer };
+    if (first.data.length <= excess) {
+      long.chunks.shift();
+      long.kept -= first.data.length;
+      long.cut += first.data.length;
+    } else {
+      // A copy, so the rest of the original buffer can go.
+      first.data = Buffer.from(first.data.subarray(excess));
+      long.kept -= excess;
+      long.cut += excess;
+    }
   }
 }
