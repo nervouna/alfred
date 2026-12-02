@@ -20,3 +20,55 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm test
+
+  # The Linux runner on a real systemd: the install, the confinement of an observe job
+  # (runner/linux/check.ts), the installed service end to end, and the removal.
+  runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: The machine
+        run: |
+          systemctl --version | head -1
+          stat -fc %T /sys/fs/cgroup
+          uname -r
+          setpriv --version
+      - name: Syntax of the installer
+        run: bash -n deploy/runner/install.sh
+      - name: Install, without a config
+        run: sudo bash deploy/runner/install.sh --node "$(command -v node)"
+      - name: Verify the units
+        run: |
+          cd /etc/systemd/system
+          systemd-analyze verify alfred-runner.service alfred-job-observe.socket alfred-job-observe@.service alfred-jobs.slice
+      - name: Install again
+        run: sudo bash deploy/runner/install.sh --node "$(command -v node)"
+      - name: Confinement check
+        run: cd / && sudo -u alfred-runner /opt/alfred-runner/node /opt/alfred-runner/runner/linux/check.ts
+      - name: End to end through the installed service
+        run: node runner/linux/e2e.ts --node "$(command -v node)"
+      - name: Uninstall and purge
+        run: sudo bash deploy/runner/install.sh --uninstall --purge
+      - name: Nothing is left
+        run: |
+          left=0
+          systemctl list-unit-files 'alfred-*' --no-legend | grep . && left=1
+          systemctl list-units 'alfred-*' --all --no-legend | grep . && left=1
+          for user in alfred-runner alfred-observe; do
+            id "$user" 2> /dev/null && left=1
+            getent group "$user" && left=1
+            pgrep -u "$user" && left=1
+          done
+          ls -d /opt/alfred-runner /etc/alfred-runner /var/lib/alfred-runner /var/lib/alfred-work /run/alfred-runner 2> /dev/null && left=1
+          ls /etc/systemd/system | grep alfred && left=1
+          exit "$left"
+      - name: The units' log, on failure
+        if: failure()
+        run: |
+          sudo systemctl list-units 'alfred-*' --all --no-pager || true
+          sudo systemctl status 'alfred-*' --no-pager -l || true
+          sudo journalctl -u 'alfred-*' --no-pager | tail -200 || true

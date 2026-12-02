@@ -30,7 +30,10 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     if (stopping) return;
     stopping = true;
-    // Jobs are stopped with the runner; the exit waits for their process groups to go.
-    void runner.stop().then(() => setTimeout(() => process.exit(0), 3000).unref());
+    // Jobs are stopped with the runner, and the exit waits until each has reported that nothing of it is left.
+    void runner
+      .stop()
+      .then(() => runner.jobsEnded(10_000))
+      .then(() => process.exit(0));
   });
 }

@@ -74,7 +74,37 @@ Which bot may use which computer is the owner's decision, kept as events, never 
 
 ## Profiles and failing closed
 
-A job is sent under a profile, `observe` (look, read-only, unprivileged) or `operate` (may change the machine). The runner's executor declares which profiles it enforces; the generic process-group executor enforces none. A runner therefore refuses every job with exit 126 and one line on stderr saying the profile is not enforced, and the command never starts, unless its config sets `unenforcedProfiles: true`, which is for local tests only ([runner README](../runner/README.md)). Until the enforcing executors of items 4 and 5 of B5 exist, nothing an agent calls runs on a real machine. There is no other bypass.
+A job is sent under a profile, `observe` (look, read-only, unprivileged) or `operate` (may change the machine). The runner's executor declares which profiles it enforces, and the runner refuses a job under any other profile with exit 126 and one line on stderr saying the profile is not enforced; the command never starts. The generic process-group executor enforces none, so a runner that has only it refuses every job unless its config sets `unenforcedProfiles: true`, which is for local tests only ([runner README](../runner/README.md)). There is no other bypass.
+
+What is enforced where:
+
+| Executor | Config | `observe` | `operate` |
+|---|---|---|---|
+| process group | `executor: "process-group"` (default) | no | no |
+| systemd units (Linux) | `executor: "systemd"` | yes, while its job socket exists | no: there is no unit for it |
+| container (Mac) | not built yet | not yet | not yet |
+
+`executor: "systemd"` is refused at start on any other platform and together with `unenforcedProfiles`. The set of enforced profiles is read at each job: with the socket gone, jobs are refused as above.
+
+### `observe` on Linux
+
+An unprivileged, read-only look at the machine that ends as a whole. A job runs as the user `alfred-observe`, with the supplementary group `systemd-journal` and no other, so it reads what any unprivileged user reads plus the system journal. Everything below is written in the job's unit (`deploy/runner/alfred-job-observe@.service`), not chosen by the runner:
+
+- the system and all homes are read-only; a job can write only in `/tmp`, `/var/tmp` and `/dev/shm`, which are its own, in memory, bounded and gone with it; System V and POSIX message objects are its own; devices are private; no new privileges, no set-user-ID files; kernel tunables, modules and the clock are protected; no new namespaces;
+- the runner's configuration and state directories are not visible;
+- the network is outbound and the machine's own services; the addresses where cloud providers serve instance metadata are filtered: link-local (`169.254.0.0/16`, `fe80::/10`) and the few known ones outside it, listed in the unit; check the list against the provider before installing on one it does not name (a datagram to it fails at once; a TCP connection never completes, because the kernel retries a dropped first packet);
+- `MemoryMax=1G` and `TasksMax=512` per job, all jobs in one slice limited to half the machine's memory, and a `RuntimeMaxSec` a little above the protocol's 6 hours as a last resort.
+
+Every `observe` job on a machine runs as the same user, so two jobs at once can see each other's processes. Bots already share one workspace; one user keeps the machine's side simple.
+
+### The Linux runner
+
+- **Users.** The runner is a system service under `alfred-runner`, with no sudo, no polkit rule, no capability and `NoNewPrivileges`. Jobs run as `alfred-observe`, a different user, so a job cannot signal or trace the runner. The runner has `MemoryMax=512M`; its stop waits until its jobs have ended.
+- **One unit per job.** `alfred-job-observe.socket` is a Unix socket (`Accept=yes`, mode 0600, owned by `alfred-runner`, in a root-owned directory under `/run`). Each connection starts an instance of `alfred-job-observe@.service`, whose standard input and output are that connection. There is no socket for `operate`. The runner's only way to influence a job is the job description it sends, and nothing in it can change the unit.
+- **Why a job host.** A job needs another user than the runner's and a cgroup that is killed as a whole. The unit's main process is the job host (`runner/linux/job-host.ts`), root inside the unit with only `CAP_SETUID`, `CAP_SETGID`, `CAP_SETPCAP` and `CAP_KILL`: it drops the job to its user and to no capability (`setpriv`), creates a cgroup of its own for the job below the unit's (`Delegate=yes`), and starts the command in it, so every descendant is in that cgroup whatever session or process group it moves to. When the command exits, is stopped (SIGTERM, then after 2 s a kill of the whole cgroup) or the connection closes, it kills the cgroup, waits until it is empty and only then reports the exit. The command inherits no descriptor but its own three.
+- **If the host dies,** the unit ends and systemd kills everything in its cgroup, the job's included (`KillMode=control-group`, `OOMPolicy=kill`); the runner sees the connection end without an exit and reports `SIGKILL`, never success.
+- **The framing** between the executor and the host (`runner/linux/frames.ts`) is one JSON object per line in both directions, with bounded lines; the host stops reading the command's pipes while the runner is slow to read.
+- **Install and check.** `deploy/runner/install.sh` and `runner/linux/check.ts`, described in the [runner README](../runner/README.md). CI runs both on a real systemd, as the job `runner`.
 
 ## The tools
 

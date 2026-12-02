@@ -1,0 +1,29 @@
+[Unit]
+Description=Alfred runner
+After=network-online.target alfred-job-observe.socket
+Wants=network-online.target alfred-job-observe.socket
+# Without a config (install.sh without --config-stdin) the service stays down.
+ConditionPathExists=/etc/alfred-runner/config.json
+
+[Service]
+User=alfred-runner
+Group=alfred-runner
+ExecStart=/opt/alfred-runner/node /opt/alfred-runner/runner/runner.ts --config /etc/alfred-runner/config.json
+Restart=always
+RestartSec=2
+# The runner stops its jobs and exits once each has reported that nothing of it is left.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+MemoryMax=512M
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+StateDirectory=alfred-runner
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

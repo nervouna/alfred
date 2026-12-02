@@ -1,0 +1,44 @@
+[Unit]
+Description=Alfred runner: observe job %i
+
+[Service]
+# The job host (root, with only the capabilities it needs) runs the job as alfred-observe.
+# Its confinement is this file; nothing the runner sends changes it.
+ExecStart=/opt/alfred-runner/node /opt/alfred-runner/runner/linux/job-host.ts
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+Slice=alfred-jobs.slice
+
+# The host creates the job's cgroup below the unit's.
+Delegate=yes
+KillMode=control-group
+# A process the kernel kills for memory takes the whole unit with it.
+OOMPolicy=kill
+TimeoutStopSec=5
+RuntimeMaxSec=21900
+MemoryMax=1G
+TasksMax=512
+
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_KILL
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+ProtectSystem=strict
+# /run has directories any user may write in. The sockets of services in it still answer.
+ReadOnlyPaths=/run
+ProtectHome=read-only
+# The only places a job can write: in memory, bounded, its own, and gone with it.
+TemporaryFileSystem=/tmp:mode=1777,size=256M,nosuid,nodev /var/tmp:mode=1777,size=64M,nosuid,nodev /dev/shm:mode=1777,size=64M,nosuid,nodev
+PrivateIPC=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+
+# Not readable: the runner's configuration and state.
+InaccessiblePaths=/etc/alfred-runner /var/lib/alfred-runner
+
+# Outbound and the machine's own services; not the addresses where cloud providers serve instance metadata:
+# link-local, and the ones outside it (Alibaba Cloud, Azure, and over IPv6 AWS, Google Cloud and Scaleway).
+IPAddressDeny=169.254.0.0/16 fe80::/10 100.100.100.200 168.63.129.16 fd00:ec2::254 fd20:ce::254 fd00:42::42

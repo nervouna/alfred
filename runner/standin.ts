@@ -186,6 +186,7 @@ export function makeConfig(url: string, workRoot: string, over: Partial<RunnerCo
     outageQueueBytes: 8 * 1024 * 1024,
     backoffCeilingMs: 100,
     unenforcedProfiles: false,
+    executor: "process-group",
     ...over,
   };
 }
