@@ -1,7 +1,7 @@
 // The executor interface and the generic one: a job is a process in its own
 // process group, which enforces no profile. An enforcing executor replaces it per
-// platform (linux/executor.ts: a systemd unit per job; a container on the Mac comes
-// later); the rest of the runner only sees this interface.
+// platform (linux/executor.ts: a systemd unit per job; mac/executor.ts: a container
+// per job); the rest of the runner only sees this interface.
 
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
@@ -37,6 +37,8 @@ export interface Executor {
   /** The profiles this executor confines a job to. A job under another profile is refused by the runner (exit 126) unless its config sets `unenforcedProfiles`. */
   readonly enforces: readonly ExecProfile[];
   start(spec: JobSpec, callbacks: JobCallbacks): RunningJob;
+  /** Run once when the runner starts, before it takes a job (an executor with leftovers of an earlier run clears them here). Never rejects. */
+  prepare?(): Promise<void>;
 }
 
 /** A job that could not be started: the shell's code for "found but cannot run". */
@@ -52,6 +54,8 @@ export interface ProcessGroupOptions {
   killGraceMs?: number;
   /** How long to wait for a job's pipes to close after its leader exited; 1000 ms when omitted. */
   drainMs?: number;
+  /** The environment of every job, instead of `PATH`, `HOME` (the work root) and `LANG`. */
+  env?: Readonly<Record<string, string>>;
 }
 
 function inside(root: string, target: string): boolean {
@@ -88,9 +92,11 @@ export class ProcessGroupExecutor implements Executor {
   private readonly workRoot: string;
   private readonly killGraceMs: number;
   private readonly drainMs: number;
+  private readonly env: Readonly<Record<string, string>>;
 
   constructor(opts: ProcessGroupOptions) {
     this.workRoot = opts.workRoot;
+    this.env = opts.env ?? { PATH: JOB_PATH, HOME: opts.workRoot, LANG: "C.UTF-8" };
     this.killGraceMs = opts.killGraceMs ?? 2000;
     this.drainMs = opts.drainMs ?? 1000;
   }
@@ -117,7 +123,7 @@ export class ProcessGroupExecutor implements Executor {
     try {
       child = spawn(program, args, {
         cwd: cwd.dir,
-        env: { PATH: JOB_PATH, HOME: this.workRoot, LANG: "C.UTF-8" },
+        env: { ...this.env },
         detached: true,
         stdio: [spec.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
       }) as ChildProcess & { stdout: Readable; stderr: Readable };

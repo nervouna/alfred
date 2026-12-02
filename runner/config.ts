@@ -3,7 +3,9 @@
 // by its field and never quotes a value, so no message can carry the token.
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const DEFAULT_OUTAGE_QUEUE_BYTES = 8 * 1024 * 1024;
 export const DEFAULT_BACKOFF_CEILING_MS = 60_000;
@@ -22,8 +24,25 @@ export interface RunnerConfig {
   backoffCeilingMs: number;
   /** Run jobs under profiles the executor does not enforce. For local tests only: false unless the file says true. */
   unenforcedProfiles: boolean;
-  /** What runs a job: a process group of the runner (enforces no profile), or a systemd unit per job (Linux; docs/computers.md). */
-  executor: "process-group" | "systemd";
+  /** What runs a job: a process group of the runner (enforces no profile), a systemd unit per job (Linux) or a container per job (Mac; docs/computers.md). */
+  executor: "process-group" | "systemd" | "container";
+  /** Folders of the machine mounted read-only into every container job, at `/mnt/<name>`; the owner's to write, none by default. Only with the container executor. */
+  folders: FolderConfig[];
+}
+
+export interface FolderConfig {
+  /** 1 to 32 of `[a-z0-9-]`, unique; the mount point is `/mnt/<name>`. */
+  name: string;
+  /** The folder's real path, symlinks resolved: what is mounted. */
+  path: string;
+}
+
+/** Where the machine's own places are, for the folders a container job may never see. */
+export interface ConfigPlaces {
+  /** The owner's home directory; `os.homedir()` when omitted. */
+  home?: string;
+  /** The directory the runner's program is installed in (the parent of `runner/`); the parent of this module's directory when omitted. */
+  installDir?: string;
 }
 
 export class ConfigError extends Error {
@@ -68,8 +87,59 @@ function limit(value: unknown, name: string, fallback: number, max: number): num
   return value;
 }
 
-/** Reads and checks the file; throws `ConfigError` naming what is wrong. `platform` is the machine's, for the one setting only Linux can honour. */
-export function loadConfig(file: string, platform: NodeJS.Platform = process.platform): RunnerConfig {
+const FOLDER_NAME = /^[a-z0-9-]{1,32}$/;
+
+function realOrResolved(target: string): string {
+  try {
+    return fs.realpathSync(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+/** `target` is `root` or lies inside it. */
+function isWithin(root: string, target: string): boolean {
+  const rel = path.relative(root, target);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+/** The folders the owner wrote, checked; each path is replaced by its real path. */
+function folderList(value: unknown, file: string, places: ConfigPlaces): FolderConfig[] {
+  if (!Array.isArray(value)) return fail("folders must be a list");
+  const home = realOrResolved(places.home ?? os.homedir());
+  const configDir = realOrResolved(path.dirname(path.resolve(file)));
+  const installDir = realOrResolved(places.installDir ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
+  const names = new Set<string>();
+  return value.map((item, i) => {
+    const where = `folders[${i}]`;
+    const entry = object(item, where, ["name", "path"]);
+    if (typeof entry.name !== "string" || !FOLDER_NAME.test(entry.name)) fail(`${where}.name must be 1 to 32 of a-z, 0-9 and -`);
+    if (names.has(entry.name)) fail(`${where}.name is used twice`);
+    names.add(entry.name);
+    if (typeof entry.path !== "string" || !path.isAbsolute(entry.path)) fail(`${where}.path must be an absolute path`);
+    let real: string;
+    try {
+      real = fs.realpathSync(entry.path);
+      if (!fs.statSync(real).isDirectory()) fail(`${where}.path must be a directory`);
+    } catch (err) {
+      if (err instanceof ConfigError) throw err;
+      return fail(`${where}.path does not exist`);
+    }
+    // The mount option is a comma-separated list: a path with a comma or a control character cannot be written in it.
+    if (/[,\u0000-\u001f\u007f]/.test(real)) fail(`${where}.path has a comma or a control character, which a mount cannot carry`);
+    // Never mounted: the home directory and everything that holds it, the keys and the library (and what is inside them), the runner's own files (and what holds them).
+    const refused =
+      isWithin(real, home) ||
+      isWithin(path.join(home, ".ssh"), real) ||
+      isWithin(path.join(home, "Library"), real) ||
+      [configDir, installDir].some((dir) => isWithin(dir, real) || isWithin(real, dir));
+    if (refused) fail(`${where}.path is a place no folder may be mounted from (the home directory or what holds it, ~/.ssh, ~/Library, the runner's own files)`);
+    return { name: entry.name, path: real };
+  });
+}
+
+/** Reads and checks the file; throws `ConfigError` naming what is wrong. `platform` is the machine's, for the settings only one system can honour; `places` is where its home and install directories are. */
+export function loadConfig(file: string, platform: NodeJS.Platform = process.platform, places: ConfigPlaces = {}): RunnerConfig {
   let stat: fs.Stats;
   try {
     stat = fs.statSync(file);
@@ -89,7 +159,7 @@ export function loadConfig(file: string, platform: NodeJS.Platform = process.pla
     return fail(`config file ${file} is not valid JSON`);
   }
 
-  const top = object(json, "the config", ["pairing", "workRoot", "outageQueueBytes", "backoffCeilingMs", "unenforcedProfiles", "executor"]);
+  const top = object(json, "the config", ["pairing", "workRoot", "outageQueueBytes", "backoffCeilingMs", "unenforcedProfiles", "executor", "folders"]);
   const pairing = object(top.pairing, "pairing", ["version", "server", "access", "device"]);
   if (pairing.version !== 1) fail("pairing.version must be 1");
   const server = serverOrigin(pairing.server);
@@ -111,12 +181,18 @@ export function loadConfig(file: string, platform: NodeJS.Platform = process.pla
 
   if (top.unenforcedProfiles !== undefined && typeof top.unenforcedProfiles !== "boolean") fail("unenforcedProfiles must be true or false");
 
-  if (top.executor !== undefined && top.executor !== "process-group" && top.executor !== "systemd") fail('executor must be "process-group" or "systemd"');
+  if (top.executor !== undefined && top.executor !== "process-group" && top.executor !== "systemd" && top.executor !== "container") fail('executor must be "process-group", "systemd" or "container"');
   const executor = top.executor ?? "process-group";
   if (executor === "systemd") {
     if (platform !== "linux") fail('executor "systemd" needs Linux');
     if (top.unenforcedProfiles === true) fail('executor "systemd" cannot be combined with unenforcedProfiles');
   }
+  if (executor === "container") {
+    if (platform !== "darwin") fail('executor "container" needs macOS');
+    if (top.unenforcedProfiles === true) fail('executor "container" cannot be combined with unenforcedProfiles');
+  }
+  if (top.folders !== undefined && executor !== "container") fail('folders needs executor "container"');
+  const folders = top.folders === undefined ? [] : folderList(top.folders, file, places);
 
   return {
     server,
@@ -129,5 +205,6 @@ export function loadConfig(file: string, platform: NodeJS.Platform = process.pla
     backoffCeilingMs: limit(top.backoffCeilingMs, "backoffCeilingMs", DEFAULT_BACKOFF_CEILING_MS, 3_600_000),
     unenforcedProfiles: top.unenforcedProfiles === true,
     executor,
+    folders,
   };
 }

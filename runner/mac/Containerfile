@@ -1,0 +1,18 @@
+# The image every `observe` job on a Mac runs in. The install script builds it
+# locally under the tag in executor.ts (JOB_IMAGE); the runner never builds or pulls it.
+# The build context is this directory.
+FROM docker.io/library/debian:13.8-slim
+
+# A small set of tools for looking around a network and a folder.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl dnsutils file iputils-ping jq netcat-openbsd python3 ripgrep \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid 10001 alfred \
+ && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /work --shell /usr/sbin/nologin alfred
+
+COPY alfred-job /usr/local/bin/alfred-job
+RUN chmod 0755 /usr/local/bin/alfred-job
+
+ENV LANG=C.UTF-8
+USER 10001:10001
+WORKDIR /work

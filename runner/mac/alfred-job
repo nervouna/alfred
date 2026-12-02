@@ -1,0 +1,13 @@
+#!/bin/sh
+# The job image's launcher. `container run` passes it the words of a job's argv with
+# one letter in front of each, so no word can be read as an option of `container`
+# whatever it starts with, an empty one included. It takes the letter off and runs the words.
+[ "$#" -gt 0 ] || { echo "alfred-job: no program" >&2; exit 126; }
+n=$#
+while [ "$n" -gt 0 ]; do
+  word=$1
+  shift
+  set -- "$@" "${word#?}"
+  n=$((n - 1))
+done
+exec "$@"

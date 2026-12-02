@@ -187,6 +187,7 @@ export function makeConfig(url: string, workRoot: string, over: Partial<RunnerCo
     backoffCeilingMs: 100,
     unenforcedProfiles: false,
     executor: "process-group",
+    folders: [],
     ...over,
   };
 }
