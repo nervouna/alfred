@@ -60,6 +60,17 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNU
         let target = NotificationTarget(userInfo: response.notification.request.content.userInfo)
         selection.item = MacNotifications.item(for: target)
         model.openChat(for: target)
-        NSApplication.shared.activate()
+        showMainWindow()
+    }
+
+    /// Brings the main window forward. Activating the app alone leaves a minimized window in the Dock.
+    private func showMainWindow() {
+        let app = NSApplication.shared
+        app.activate()
+        let main = app.windows.filter { $0.identifier?.rawValue.hasPrefix("main") == true }
+        for window in main.isEmpty ? app.windows.filter(\.isMiniaturized) : main {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        }
     }
 }
