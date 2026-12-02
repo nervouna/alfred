@@ -79,7 +79,7 @@ env -u CLAUDE_CODE_ENTRYPOINT ALFRED_STATE_DIR="$S/state" ALFRED_WORKSPACE="$S/w
 | `WatchersUITests` | `--seed-bot --seed-watcher --watcher-fixture <file>` (a file with `{"price": 42}`) | none | deletes a watcher: a new stack every run |
 | `IdeasUITests` | `--seed-ideas` | none | uses up the seeded ideas: a new stack every run; tests run in name order |
 
-The plain groups can share one stack: each test starts from the pairing screen. `ChatHeaderUITests.testTheFirstMessageIsNotCoveredByTheAvatar` gives up after 120 s of swiping back, so run it against a short history (it sorts first in the plain group).
+The plain groups can share one stack: each test starts from the pairing screen. When each group gets its own stack instead, the app may still be paired with the last one, which is gone: `ChatScrollUITests` then fails on `no menu button` with 这台设备已被撤销或未配对 on screen. Uninstall the app before that group (`xcrun simctl uninstall "$UDID" com.example.alfred`, inside `simq run`). `ChatHeaderUITests.testTheFirstMessageIsNotCoveredByTheAvatar` gives up after 120 s of swiping back, so run it against a short history (it sorts first in the plain group).
 
 ## Run
 
