@@ -226,6 +226,21 @@ A server that wants an OAuth 2.0 user token (authorization code with PKCE) takes
 - `node src/cli.ts mcp-login example` prints the authorization URL and asks for the address the browser ends on after you sign in (nothing listens on a port, so the page it lands on may fail to load: copy the address anyway). `node src/cli.ts mcp-login` lists the servers that use OAuth and whether each is signed in. It works while Alfred runs.
 - While `run` is up it refreshes the token before it lapses. A server with no valid sign-in is left out of runs until you sign in again; the log says so.
 
+### X through its hosted server
+
+[`deploy/mcp-servers.x.json`](deploy/mcp-servers.x.json) is the entry for X's own MCP server, complete except for `clientId`. X charges per post and account returned, so you need a developer app with credits and a spending limit of its own.
+
+1. In X's developer console, turn on OAuth 2.0 for the app: type **Native App**, callback `http://127.0.0.1:8080/callback`. Copy the OAuth 2.0 client id; a Native App has no secret.
+2. Add the entry to `$STATE_DIR/mcp-servers.json` with that client id.
+3. Run `node src/cli.ts mcp-login x`. X keeps one sign-in per app and user: signing in elsewhere with the same app ends Alfred's.
+
+- **What it may do.** Scheduled runs read and add bookmarks. Removing a bookmark and changing who is in a List happen only in a chat. Creating or changing a List and posting wait for your tap on a card. The scopes leave out direct messages, likes, mutes, blocks and media, so no change of the tool lists reaches those. A server with 101 tools offers only the ones named.
+- **Alfred's chat gets these tools too,** not only a bot whose `tools` name `mcp__x`.
+- **Prices** are X's published ones, taken high where a call could fall under two of them: your own Lists and mentions cost less than what is recorded for them, and a post is recorded at the price of one with a link. `get_usage_credits` gives the real balance.
+- **`maxArg` keeps a page small,** for the bill and because Claude Code hands an answer over its size limit to the agent as a file it cannot read.
+
+### State
+
 | Path | Content |
 | --- | --- |
 | `$XDG_STATE_HOME/alfred/` (default `~/.local/state/alfred/`, override with `ALFRED_STATE_DIR`; `…` below) | `agent-state.json` (the owner's record: sessions, model, spend, per-model unit prices, deliveries since the last message), `settings.json` (the owner's overrides of the settings, nothing else), `mcp-servers.json` (optional, written by the owner only: the external MCP servers and the tools each is offered to chat, unattended runs and subagents, and the tools of `confirm` whose every call waits for the owner's tap on a card showing the whole call; [docs/agent.md](docs/agent.md#agent-sandbox)), `mcp-oauth/<server>.json` (the OAuth token of an external server, written by `mcp-login` and the refresh; the folder is mode 700, the files mode 600, and both are in the backup), `memory-scan.json`, `ideas-schedule.json`, `memory.lock`, `memory-scan.lock`, `events/events.jsonl` (the append-only event log, kept for good), `api/alfred.sock`; files are mode 600 |

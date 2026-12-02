@@ -56,6 +56,21 @@ export function priceResults(answer: Record<string, unknown>, perResult: Readonl
   return { units, usd };
 }
 
+/** The failures of a call that never reached the server. */
+const NOT_SENT = /^(ECONNREFUSED|ENOTFOUND|EAI_AGAIN)\b/;
+/** The texts Claude Code writes itself for a call it sent and got no answer to: a timeout, a connection that broke, an HTTP error. */
+const NO_ANSWER = /^(MCP server ".*" tool ".*" timed out after |Error POSTing to endpoint|E[A-Z]{3,}\b)/;
+
+/**
+ * Whether a failed call may have been carried out, and so charged, although its answer is missing. A `PostToolUseFailure` input has no
+ * status and no code, only `error`: the server's own text when the server refused the call (an `isError` result, a JSON-RPC error),
+ * Claude Code's text when there was no answer. A server that imitates the latter only makes its refusal count. An HTTP 4xx cannot
+ * be told from a 5xx, so both count.
+ */
+export function outcomeUnknown(error: string, interrupted: boolean): boolean {
+  return interrupted || (NO_ANSWER.test(error) && !NOT_SENT.test(error));
+}
+
 /** Whether `value` is a whole number from 1 to `max`, or a string of digits that is one, or a list of 1 to `max` items. */
 function fitsCeiling(value: unknown, max: number): boolean {
   if (typeof value === "number") return Number.isInteger(value) && value >= 1 && value <= max;

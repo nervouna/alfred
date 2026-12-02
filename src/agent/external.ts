@@ -30,11 +30,11 @@ import type { HookCallbackMatcher, McpServerConfig } from "@anthropic-ai/claude-
 
 import { log } from "../log.ts";
 import { localDate, localMonth } from "../files.ts";
-import { appendExternalSpend, heldUsd, holdCall, releaseCall, releaseReservation, reservationOf, reserveCall, serverSpend, settledByRunEnd } from "../spend.ts";
+import { appendExternalSpend, heldUsd, holdCall, releaseCall, releaseReservation, reservationOf, reserveCall, serverSpend, settleReservation, settledByRunEnd } from "../spend.ts";
 import type { ExternalSpend, Reservation } from "../spend.ts";
 import { STATE_DIR, readJson } from "../store.ts";
 import { askAndReadCall, checkCall } from "./external-confirm.ts";
-import { RESULT_PATH, answerObject, checkMaxArg, priceResults } from "./external-price.ts";
+import { RESULT_PATH, answerObject, checkMaxArg, outcomeUnknown, priceResults } from "./external-price.ts";
 import { QUESTION_HOOK_TIMEOUT_SECONDS } from "./questions.ts";
 import type { AskOwner } from "./questions.ts";
 
@@ -508,13 +508,16 @@ export function externalToolGuard(servers: readonly ExternalServer[], options: {
   };
 }
 
+/** A chat's messages share one session, so a refusal stays in view after its run: without this the agent takes it for a lasting one (seen in #387). */
+const NEXT_RUN = " This is about the run of the current message only: the owner's next message starts a new run, with the whole allowance again.";
+
 /** Counts a call against the tool's `maxPerRun` in the run: a denial reason when the run has made that many, else `release` to give the call back (when one was counted). */
 function reserveRunCall(servers: readonly ExternalServer[], toolName: string, runId: string | undefined): { reason?: string; release?: () => void } {
   const found = spendOf(servers, toolName);
   const max = found?.spend.maxPerRun;
   if (!found || max === undefined || runId === undefined) return {};
   if (reserveCall(runId, toolName, max)) return { release: () => releaseCall(runId, toolName) };
-  return { reason: `${toolName} has reached its limit of ${max} call${max === 1 ? "" : "s"} in this run, because each call costs money. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the limit stopped you.` };
+  return { reason: `${toolName} has reached its limit of ${max} call${max === 1 ? "" : "s"} in this run, because each call costs money. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the limit stopped you.${NEXT_RUN}` };
 }
 
 const dollars = (n: number): string => `$${n.toFixed(n < 1 ? 3 : 2)}`;
@@ -547,7 +550,7 @@ function holdForCaps(
       return { reason: `${input.tool_name} was not called: the record of what ${server.name} has cost could not be read, so its caps cannot be checked. Do not retry it; go on without it.` };
     }
     if (server.maxUsdPerRun !== undefined && spent.run + heldUsd(server.name, runId) + need > server.maxUsdPerRun + EPSILON) {
-      return { reason: `${input.tool_name} was not called: ${server.name} has reached its cap of ${dollars(server.maxUsdPerRun)} for one run, counting calls under way. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the cap stopped you.` };
+      return { reason: `${input.tool_name} was not called: ${server.name} has reached its cap of ${dollars(server.maxUsdPerRun)} for one run, counting calls under way. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the cap stopped you.${NEXT_RUN}` };
     }
     if (server.maxUsdPerMonth !== undefined && spent.month + heldUsd(server.name) + need > server.maxUsdPerMonth + EPSILON) {
       const next = localDate(new Date(now.getFullYear(), now.getMonth() + 1, 1));
@@ -566,7 +569,8 @@ function holdForCaps(
  * that cannot be read as a JSON object is recorded at the call's `reserveUsd`, so it is never free. Then the call's reservation is
  * released, in that order, so a call beside it never sees neither. A call that failed leaves no entry and is given back to the run's
  * `maxPerRun` count and its reservation. A call whose run ended before its answer was settled by that end (`settleRun`): nothing is
- * added. `runId` is the run the calls belong to.
+ * added. One whose answer was lost (external-price.ts, `outcomeUnknown`) may have been charged: it stays counted and is recorded at
+ * what it had reserved. `runId` is the run the calls belong to.
  */
 export function externalSpendHooks(servers: readonly ExternalServer[], runId: string): { postToolUse: HookCallbackMatcher; postToolUseFailure: HookCallbackMatcher } {
   return {
@@ -615,8 +619,12 @@ export function externalSpendHooks(servers: readonly ExternalServer[], runId: st
       hooks: [
         async (input) => {
           if (input.hook_event_name !== "PostToolUseFailure" || !spendOf(servers, input.tool_name) || settledByRunEnd(runId, input.tool_use_id)) return {};
-          releaseCall(runId, input.tool_name);
           const reservation = reservationOf(runId, input.tool_use_id);
+          if (outcomeUnknown(input.error, input.is_interrupt === true)) {
+            if (reservation) settleReservation(reservation);
+            return {};
+          }
+          releaseCall(runId, input.tool_name);
           if (reservation) releaseReservation(reservation);
           return {};
         },
