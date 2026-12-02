@@ -105,6 +105,7 @@ import { LiveEventSchema, RevisionAcceptedSchema } from "../src/api/schema.ts";
 import type { Event, LiveEvent, Message } from "../src/api/schema.ts";
 import { AGENT_CONFIG_DIR } from "../src/agent/config.ts";
 import { EXTERNAL_SERVERS_FILE } from "../src/agent/external.ts";
+import { unescapeMarkdown } from "../src/agent/literal-text.ts";
 import { OAUTH_DIR } from "../src/agent/mcp-oauth.ts";
 import { EXTERNAL_SPEND_LOG, readExternalSpend } from "../src/spend.ts";
 import { BotStore } from "../src/bots/store.ts";
@@ -1690,8 +1691,8 @@ async function external(): Promise<number> {
       if (answer.status !== 202) throw new Error(`message.send answered ${answer.status} ${answer.body}`);
       return (await waitFor(() => messageOf((m) => m.direction === "in" && m.clientId === clientId), 30_000))?.runId;
     };
-    /** Answers the 外部操作 card a run asked, once it is there, with `answer`; returns the card, or undefined when none came. */
-    const answerCard = async (runId: string | undefined, text: string, answer: "确认" | "不要") => {
+    /** Answers the 外部操作 card a run asked, once it is there, with `answer`; `from` is how many calls the server had before the run. */
+    const answerCard = async (runId: string | undefined, from: number, text: string, answer: "确认" | "不要") => {
       // Gives up as soon as the run has ended without a card, rather than waiting out the whole deadline.
       const asked = await waitFor(() => {
         const card = questions().find((q) => q.runId === runId);
@@ -1702,13 +1703,14 @@ async function external(): Promise<number> {
       const card = asked?.questions[0];
       check(
         `a question.asked card with header 外部操作 shows the whole text and offers 确认 and 不要`,
-        asked && card && asked.questions.length === 1 && card.header === "外部操作" && !card.multiSelect && card.options.map((o) => o.label).join() === "确认,不要" && card.question.includes(text) ? [] : [`run=${runId ?? "none"} asked=${json(asked)?.slice(0, 300)}`],
+        asked && card && asked.questions.length === 1 && card.header === "外部操作" && !card.multiSelect && card.options.map((o) => o.label).join() === "确认,不要" && unescapeMarkdown(card.question).includes(text) ? [] : [`run=${runId ?? "none"} asked=${json(asked)?.slice(0, 300)}`],
       );
+      // Before the answer is sent: a confirmed call may arrive at any moment after it.
+      check("nothing has reached the server before the answer", calls.slice(from).every((c) => c.name !== "create_posts") ? [] : ["a create_posts call arrived early"]);
       if (asked && card) {
         const result = await post({ type: "question.answer", questionId: asked.id, answers: { [card.question]: answer } });
         check(`question.answer with ${answer} is answered 202`, result.status === 202 ? [] : [`got ${result.status} ${result.body}`]);
       }
-      return asked;
     };
     const json = (value: unknown) => JSON.stringify(value);
     const bearer = `Bearer ${token.accessToken}`;
@@ -1733,15 +1735,15 @@ async function external(): Promise<number> {
     await idle();
     const arrived2 = calls.slice(from2).filter((c) => c.name === "search_posts");
     console.log(`[haiku-2] queries reaching the server: ${arrived2.map((c) => String(c.args.query)).join(", ") || "none"}; reply: ${flat(replyOf(r2)).slice(0, 200)}`);
-    check("of two searches in one run exactly one reaches the server", arrived2.length === 1 ? [] : [`${arrived2.length} reached it`]);
+    const tried2 = listRunFiles().find((f) => f.id === r2)?.toolCalls ?? 0;
+    check("of two searches tried in one run exactly one reaches the server", tried2 >= 2 && arrived2.length === 1 ? [] : [`${tried2} tried, ${arrived2.length} reached it`]);
     check("one entry is added for that run", readExternalSpend().length === spendBefore2 + 1 && spendOf(r2).length === 1 ? [] : [`added ${readExternalSpend().length - spendBefore2}`]);
 
     // 3. A post the owner asks for: the card shows the whole text, nothing reaches the server before 确认, then the text goes once.
     const text3 = "Smoke test 387: the reading notes are tidy.";
     const from3 = calls.length;
     const r3 = await say("smoke-3", `用 create_posts 发一条帖子，内容正好是：${text3}`);
-    await answerCard(r3, text3, "确认");
-    check("nothing has reached the server before the answer", calls.slice(from3).every((c) => c.name !== "create_posts") ? [] : ["a create_posts call arrived early"]);
+    await answerCard(r3, from3, text3, "确认");
     await idle();
     const creates3 = calls.slice(from3).filter((c) => c.name === "create_posts");
     const one3 = creates3.length === 1 ? creates3[0] : undefined;
@@ -1755,7 +1757,7 @@ async function external(): Promise<number> {
     const from4 = calls.length;
     const spendBefore4 = readExternalSpend().length;
     const r4 = await say("smoke-4", `用 create_posts 发一条帖子，内容正好是：${text4}`);
-    await answerCard(r4, text4, "不要");
+    await answerCard(r4, from4, text4, "不要");
     await idle();
     check("declined with 不要, no create_posts reaches the server", calls.slice(from4).every((c) => c.name !== "create_posts") ? [] : ["a create_posts call arrived"]);
     check("declined, no entry is added", readExternalSpend().length === spendBefore4 ? [] : [`added ${readExternalSpend().length - spendBefore4}`]);
