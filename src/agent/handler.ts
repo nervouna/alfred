@@ -707,7 +707,8 @@ export function agentOptions(params: {
   const replying = Boolean(params.revision && params.documents && params.run);
   const admission = unattended ? unattendedAdmission : params.admission;
   // The task tools confirm with the owner through `ask`, and only the chat has an owner to ask: an unattended run never gets them.
-  const taskTools = params.tasks && params.ask && !unattended && !bot ? taskToolDefinitions(params.tasks, params.ask, params.abortController?.signal) : undefined;
+  // The bot store lets a task be made for one of the owner's bots (task-tools.ts); without it only Alfred's tasks.
+  const taskTools = params.tasks && params.ask && !unattended && !bot ? taskToolDefinitions(params.tasks, params.ask, params.abortController?.signal, params.bots) : undefined;
   // Alfred's chat gets both; a bot's chat gets what the owner named in its `tools`, on the same terms (an owner to ask, a bot store, never an unattended run).
   const botProposals = offered ? offered.botProposals : "propose";
   const botTools = params.bots && params.ask && !unattended && botProposals !== "none" ? botProposalToolDefinitions(params.bots, params.ask, params.abortController?.signal, botProposals) : undefined;

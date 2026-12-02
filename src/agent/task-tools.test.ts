@@ -10,6 +10,7 @@ import { after, test } from "node:test";
 import { z } from "zod";
 
 import type { Question, Task } from "../api/schema.ts";
+import type { BotInput } from "../bots/store.ts";
 import type { QuestionOutcome } from "./questions.ts";
 
 // Schedules are local times: pin the zone before any date is made, so the result does not depend on the machine.
@@ -30,6 +31,17 @@ const { escapeMarkdown } = await import("./literal-text.ts");
 const shown = (text: string) => escapeMarkdown(text);
 const { EventLog } = await import("../events.ts");
 const { TaskStore } = await import("../tasks/store.ts");
+const { BotStore } = await import("../bots/store.ts");
+
+const TAX: BotInput = {
+  id: "tax",
+  name: "报税助手",
+  description: "Helps the owner with tax filing",
+  instructions: "Answer only about tax.",
+  model: "haiku",
+  runBudgetUsd: 0.5,
+  tools: [],
+};
 
 // Tuesday 09:00 in Taipei.
 const T0 = new Date("2026-10-27T01:00:00Z");
@@ -44,12 +56,23 @@ interface Result {
 /** What the fake owner does with the next question: taps an option, writes text, or the question is cancelled. */
 type Answer = { tap: string } | { write: string } | "cancel";
 
-/** A temp store, a log, and the task tools with an owner who answers the questions in `answers`, in order. */
+/** A temp store, a log, and the task tools with an owner who answers the questions in `answers`, in order. The bot store holds one bot, `tax`. */
 function setup(...answers: Answer[]) {
+  return stack(answers, true);
+}
+
+/** As `setup`, but the tools have no bot store. */
+function setupWithoutBots(...answers: Answer[]) {
+  return stack(answers, false);
+}
+
+function stack(answers: Answer[], withBots: boolean) {
   clock = T0;
   const dir = path.join(tmp, `stack-${stacks++}`);
   const events = new EventLog(path.join(dir, "events.jsonl"));
   const store = new TaskStore({ file: path.join(dir, "tasks.json"), events, now: () => clock });
+  const bots = withBots ? new BotStore({ file: path.join(dir, "bots.json"), events, now: () => clock }) : undefined;
+  bots?.create(TAX);
   const asked: Question[] = [];
   const script = [...answers];
   const tools = taskToolDefinitions(store, async (questions): Promise<QuestionOutcome> => {
@@ -61,7 +84,7 @@ function setup(...answers: Answer[]) {
     assert.ok(answer, `an unexpected question: ${question.question}`);
     if (answer === "cancel") return { cancelled: true };
     return { answers: { [question.question]: "tap" in answer ? answer.tap : answer.write }, via: "tap" in answer ? "tap" : "typed" };
-  });
+  }, undefined, bots);
   /** Calls a tool the way the SDK does, with its input checked against the tool's own schema first. */
   const call = async (name: string, input: Record<string, unknown>, extra: unknown = {}) => {
     const def = tools.find((t) => t.name === name);
@@ -70,7 +93,7 @@ function setup(...answers: Answer[]) {
     return (await def.handler(parsed as never, extra)) as Result;
   };
   const events_ = () => events.readSince(0).flatMap((e) => (e.type === "task.updated" ? [e.data] : []));
-  return { store, tools, asked, call, taskEvents: events_, remaining: () => script.length };
+  return { store, bots, tools, asked, call, taskEvents: events_, remaining: () => script.length };
 }
 
 const textOf = (result: Result) => result.content.map((c) => c.text).join("\n");
@@ -429,20 +452,116 @@ test("task_list names the zone and gives every task with its id, status, schedul
   assert.equal(s.asked.length, 0, "listing asks nothing");
 });
 
-test("a bot's task is not Alfred's tools' to list or change: task_list leaves it out and task_update says there is no such task", async () => {
+test("task_create makes a task for a bot: the card names the bot on the line after the title, and the task stores the bot's id", async () => {
+  const s = setup({ tap: "确认" });
+  const result = await s.call("task_create", { ...briefing, botId: "tax" });
+
+  assert.equal(s.asked.length, 1);
+  const lines = (s.asked[0]?.question ?? "").split("\n");
+  assert.equal(lines[0], shown("创建定时任务「每日 AI 简报」？"));
+  assert.equal(lines[1], shown("由 bot「报税助手」（tax）执行"));
+  assert.ok(lines.some((l) => l.includes(shown("每天 08:00（Asia/Taipei）"))), "the rest of the card is as before");
+
+  const [task] = s.store.list();
+  assert.equal(task?.botId, "tax");
+  assert.equal(task?.status, "active");
+  assert.match(textOf(result), /^Created task \S+ "每日 AI 简报" \(bot tax\)/);
+  assert.equal(result.isError, undefined);
+});
+
+test("botId alfred stores no botId, and its card is the card of a task without one", async () => {
+  const s = setup({ tap: "确认" }, { tap: "确认" });
+  await s.call("task_create", briefing);
+  const named = await s.call("task_create", { ...briefing, botId: "alfred" });
+
+  assert.equal(s.asked.length, 2);
+  assert.equal(s.asked[1]?.question, s.asked[0]?.question);
+  assert.ok(!(s.asked[0]?.question ?? "").includes("由 bot"), "Alfred's card has no bot line");
+  assert.deepEqual(
+    s.store.list().map((t) => t.botId),
+    [undefined, undefined],
+  );
+  assert.equal(named.isError, undefined);
+  assert.ok(!textOf(named).includes("bot"), "its result names no bot");
+});
+
+test("an unknown bot id is refused before the owner is asked, in one line that names the ids there are", async () => {
+  const s = setup();
+  for (const botId of ["zzz", "Tax", "TAX", ""]) {
+    const result = await s.call("task_create", { ...briefing, botId });
+    assert.equal(result.isError, true, botId);
+    assert.equal(textOf(result), `No task was created: there is no bot "${botId}". The bots are: tax.`);
+  }
+  assert.equal(s.asked.length, 0);
+  assert.equal(s.store.list().length, 0);
+});
+
+test("a bot's name is shown literally on its card, Markdown and a tap-like word included", async () => {
+  const s = setup({ tap: "不要" });
+  const name = "报税 `x` 确认 ](x) *粗*";
+  s.bots?.create({ ...TAX, id: "tricky", name });
+  await s.call("task_create", { ...briefing, botId: "tricky" });
+  const lines = (s.asked[0]?.question ?? "").split("\n");
+  assert.equal(lines[1], shown(`由 bot「${name}」（tricky）执行`));
+});
+
+test("typing 确认 instead of tapping creates nothing for a bot's task either", async () => {
+  const s = setup({ write: "确认" });
+  const result = await s.call("task_create", { ...briefing, botId: "tax" });
+  assert.equal(s.store.list().length, 0);
+  assert.match(textOf(result), /did not tap/);
+  assert.deepEqual(s.taskEvents(), []);
+});
+
+test("without a bot store, a task for a bot is refused in one line and asks nothing; alfred still makes Alfred's task", async () => {
+  const s = setupWithoutBots({ tap: "确认" });
+  const refused = await s.call("task_create", { ...briefing, botId: "tax" });
+  assert.equal(refused.isError, true);
+  assert.equal(textOf(refused), "No task was created: bots cannot be given tasks here, so leave botId out.");
+  assert.equal(s.asked.length, 0);
+
+  const plain = await s.call("task_create", { ...briefing, botId: "alfred" });
+  assert.equal(plain.isError, undefined);
+  assert.equal(s.store.list()[0]?.botId, undefined);
+});
+
+test("task_list lists a bot's task too, with its bot on its line", async () => {
   const s = setup();
   const mine = existing(s);
   const bots = existing(s, { botId: "tax", title: "税务提醒" });
 
-  const listed = textOf(await s.call("task_list", {}));
-  assert.ok(listed.includes(mine.id), "Alfred's task is listed");
-  assert.ok(!listed.includes(bots.id) && !listed.includes("税务提醒"), "the bot's task is not");
+  const text = textOf(await s.call("task_list", {}));
+  const lineOf = (task: Task) => text.split("\n").find((l) => l.includes(task.id)) ?? "";
+  assert.ok(lineOf(bots).includes("税务提醒") && lineOf(bots).includes("bot tax"), lineOf(bots));
+  assert.ok(!lineOf(mine).includes("bot"), "Alfred's line names no bot");
+  assert.equal(s.asked.length, 0);
+});
 
-  const result = await s.call("task_update", { taskId: bots.id, status: "paused" });
-  assert.equal(result.isError, true);
-  assert.match(textOf(result), new RegExp(`There is no task ${bots.id}`));
-  assert.equal(s.store.get(bots.id)?.status, "active", "nothing changed");
-  assert.equal(s.asked.length, 0, "the owner was not asked");
+test("task_update changes a bot's task by the same rules, and its card names the bot on the line after the title", async () => {
+  const s = setup({ tap: "确认" }, { tap: "不要" });
+  const bots = existing(s, { botId: "tax", title: "税务提醒" });
+
+  await s.call("task_update", { taskId: bots.id, model: "opus" });
+  const lines = (s.asked[0]?.question ?? "").split("\n");
+  assert.equal(lines[0], shown(`修改定时任务「税务提醒」（${bots.id}）？`));
+  assert.equal(lines[1], shown("由 bot「报税助手」（tax）执行"));
+  assert.equal(s.store.get(bots.id)?.model, "opus");
+
+  await s.call("task_update", { taskId: bots.id, model: "sonnet" });
+  assert.equal(s.store.get(bots.id)?.model, "opus", "refused");
+
+  const paused = await s.call("task_update", { taskId: bots.id, status: "paused" });
+  assert.equal(s.asked.length, 2, "a pause asks nothing");
+  assert.equal(s.store.get(bots.id)?.status, "paused");
+  assert.equal(paused.isError, undefined);
+  assert.equal(s.store.get(bots.id)?.botId, "tax", "a change keeps the bot");
+});
+
+test("task_update has no botId field: a task cannot be moved to another bot", () => {
+  const s = setup();
+  const def = s.tools.find((t) => t.name === "task_update");
+  assert.ok(def);
+  assert.equal("botId" in def.inputSchema, false);
 });
 
 test("neither task tool takes webhook: the owner marks a task webhook-triggerable in the app, not the agent", async () => {

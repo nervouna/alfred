@@ -328,3 +328,29 @@ test("a bot's watcher_propose fetches with the real fetchJson only after the tap
   assert.equal(asked, 1);
   assert.equal(watchers.list().length, 0);
 });
+
+test("from Alfred's chat a task made for a bot is stored with the bot's id, and one with no botId is Alfred's", async () => {
+  prepareWorkspace();
+  const dir = fs.mkdtempSync(path.join(tmp, "bot-tasks-"));
+  const { BotStore } = await import("../bots/store.ts");
+  const { EventLog } = await import("../events.ts");
+  const events = new EventLog(path.join(dir, "events.jsonl"));
+  const bots = new BotStore({ file: path.join(dir, "bots.json"), events });
+  bots.create({ id: "tax", name: "报税助手", description: "Helps the owner with tax filing", instructions: "Answer only about tax.", model: "haiku", runBudgetUsd: 0.5, tools: [] });
+  const tasks = new TaskStore({ file: path.join(dir, "tasks.json"), events });
+  const tapped = async (questions: { question: string }[]) => ({ answers: { [questions[0]?.question ?? ""]: "确认" }, via: "tap" as const });
+  const options = agentOptions({ out: appOutbound(), model: "opus", ask: tapped, tasks, bots });
+  const server = options.mcpServers?.alfred as unknown as { instance: { _registeredTools: Record<string, { handler: (a: unknown, e: unknown) => Promise<{ isError?: boolean }> }> } };
+  const create = server.instance._registeredTools.task_create;
+  assert.ok(create);
+  const brief = "Check the deadlines.";
+  const schedule = { kind: "daily", time: "08:00" };
+  const forBot = await create.handler({ botId: "tax", title: "税务提醒", brief, schedule }, {});
+  const mine = await create.handler({ title: "早报", brief, schedule }, {});
+  assert.equal(forBot.isError, undefined);
+  assert.equal(mine.isError, undefined);
+  const byTitle = (title: string) => tasks.list().find((t) => t.title === title);
+  assert.equal(tasks.list().length, 2);
+  assert.equal(byTitle("税务提醒")?.botId, "tax");
+  assert.equal(byTitle("早报")?.botId, undefined);
+});

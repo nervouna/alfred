@@ -9,9 +9,11 @@
 import { isDeepStrictEqual } from "node:util";
 
 import { tool } from "@anthropic-ai/claude-agent-sdk";
+import { z } from "zod";
 
-import { DEFAULT_TASK_BUDGET_USD, DEFAULT_TASK_MODEL, TaskCreateSchema, TaskUpdateSchema } from "../api/schema.ts";
+import { DEFAULT_BOT_ID, DEFAULT_TASK_BUDGET_USD, DEFAULT_TASK_MODEL, TaskCreateSchema, TaskUpdateSchema } from "../api/schema.ts";
 import type { Question, Schedule, Task } from "../api/schema.ts";
+import type { BotStore } from "../bots/store.ts";
 import { firstLine, localStamp } from "../files.ts";
 import { describeError, log } from "../log.ts";
 import { InvalidTask } from "../tasks/store.ts";
@@ -91,6 +93,11 @@ export function confirmation(header: ConfirmationHeader, lines: string[]): Quest
   };
 }
 
+/** The line of a card that says which bot runs the task: the bot's name from the store, or its id if the store has no such bot. */
+function botLine(bots: BotStore | undefined, botId: string): string {
+  return `由 bot「${bots?.get(botId)?.name ?? botId}」（${botId}）执行`;
+}
+
 /** The changed fields of a task, old → new, one line each. */
 function changeLines(current: Task, changes: TaskChanges): string[] {
   const lines: string[] = [];
@@ -159,22 +166,23 @@ const { type: _type, webhook: _webhook, ...updateFields } = TaskUpdateSchema.sha
 /**
  * The task tools, over the owner's task store. `ask` holds a question for the owner (the handler's askOwner) and
  * `signal` is the run's: a stop or the run's end cancels a question that is open, and the tool then changes nothing.
+ * `bots` is the bot store: a task may be made for one of its bots; without it only Alfred's tasks can be made.
  */
-export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: AbortSignal) {
+export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: AbortSignal, bots?: BotStore) {
   const scheduleHelp = `{kind: "daily", time: "HH:MM"}, {kind: "weekly", days: [1 to 7, Monday is 1, ascending], time: "HH:MM"}, {kind: "interval", hours: 1 to 168} or {kind: "once", at: an ISO time in UTC ending in Z}. A time of day is in the owner's time zone, ${ownerZone()}.`;
 
   const tapped = (question: Question, extra: unknown, unchanged: string) => askToConfirm(ask, signal, question, extra, unchanged);
 
   const taskList = tool(
     "task_list",
-    "List the owner's scheduled tasks: id, title, status, schedule, next run, model, per-run cap and the first line of the brief. Times are in the owner's time zone, which the list names.",
+    "List the owner's scheduled tasks, Alfred's and its bots': id, bot if any, title, status, schedule, next run, model, per-run cap and the first line of the brief. Times are in the owner's time zone, which the list names.",
     {},
     async () => {
-      const tasks = store.list().filter((t) => t.botId === undefined);
+      const tasks = store.list();
       const header = `Time zone: ${ownerZone()}. ${tasks.length ? `${tasks.length} task${tasks.length === 1 ? "" : "s"}:` : "No tasks."}`;
       const lines = tasks.map(
         (t) =>
-          `- ${t.id} ${JSON.stringify(t.title)}: ${t.status}, ${scheduleText(t.schedule)}, ${t.nextRunAt ? `next run ${nextRun(t)}` : "no next run"}, model ${t.model}, cap ${money(t.budgetUsd)} per run. Brief: ${firstLine(t.brief, LIST_BRIEF_CHARS)}`,
+          `- ${t.id} ${JSON.stringify(t.title)}: ${t.botId ? `bot ${t.botId}, ` : ""}${t.status}, ${scheduleText(t.schedule)}, ${t.nextRunAt ? `next run ${nextRun(t)}` : "no next run"}, model ${t.model}, cap ${money(t.budgetUsd)} per run. Brief: ${firstLine(t.brief, LIST_BRIEF_CHARS)}`,
       );
       return ok([header, ...lines].join("\n"));
     },
@@ -182,17 +190,25 @@ export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: Ab
 
   const taskCreate = tool(
     "task_create",
-    "Propose a scheduled task: a brief that Alfred runs on a schedule, unattended, sending the owner a report each time. The owner is asked in the app to confirm it, and the task exists only if they tap 确认. Call this only when the owner asked for scheduled or recurring work. Write the brief so that a run with no other context can do the work.",
+    "Propose a scheduled task: a brief that Alfred runs on a schedule, unattended, sending the owner a report each time. The owner is asked in the app to confirm it, and the task exists only if they tap 确认. Call this only when the owner asked for scheduled or recurring work. Write the brief so that a run with no other context can do the work. For one of the owner's bots, give its id from bot_list as botId; the brief is then for that bot.",
     {
+      botId: z.string().optional().describe(`The bot's id, from bot_list, to run the task as that bot; left out, or "${DEFAULT_BOT_ID}", for Alfred's own task`),
       title: createFields.title.describe("Short name, shown in the app and on each report"),
       brief: createFields.brief.describe("What each run does, written for an agent that sees nothing of this conversation: the topic, where to look, the shape of the report"),
       schedule: createFields.schedule.describe(scheduleHelp),
       model: createFields.model.describe(`Default ${DEFAULT_TASK_MODEL}; haiku is cheapest`),
       budgetUsd: createFields.budgetUsd.describe(`Per-run spend cap in USD; default ${DEFAULT_TASK_BUDGET_USD}, at most 20. A run that reaches it is stopped, so give a realistic one`),
     },
-    async ({ title, brief, schedule, model, budgetUsd }, extra) => {
+    async ({ botId, title, brief, schedule, model, budgetUsd }, extra) => {
+      // Alfred's own task is the one with no bot, whether botId is left out or names Alfred.
+      const owner = botId === undefined || botId === DEFAULT_BOT_ID ? undefined : botId;
+      if (owner !== undefined) {
+        if (!bots) return fail("No task was created: bots cannot be given tasks here, so leave botId out.");
+        if (!bots.get(owner)) return fail(`No task was created: there is no bot "${owner}". The bots are: ${bots.list().map((b) => b.id).join(", ") || "none"}.`);
+      }
       const question = confirmation("新任务", [
         `创建定时任务「${title}」？`,
+        ...(owner !== undefined ? [botLine(bots, owner)] : []),
         `时间：${scheduleText(schedule)}`,
         `模型：${model ?? DEFAULT_TASK_MODEL}`,
         `每次运行上限：${money(budgetUsd ?? DEFAULT_TASK_BUDGET_USD)}`,
@@ -201,10 +217,10 @@ export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: Ab
       const refused = await tapped(question, extra, "no task was created");
       if (refused) return refused;
       try {
-        const task = store.create({ title, brief, schedule, model, budgetUsd }, "chat");
-        log.info(`agent created task ${task.id} ${JSON.stringify(task.title)} (confirmed by the owner)`);
+        const task = store.create({ title, brief, schedule, model, budgetUsd, ...(owner !== undefined ? { botId: owner } : {}) }, "chat");
+        log.info(`agent created task ${task.id} ${JSON.stringify(task.title)}${owner !== undefined ? ` for bot ${owner}` : ""} (confirmed by the owner)`);
         return ok(
-          `Created task ${task.id} ${JSON.stringify(task.title)}: ${scheduleText(task.schedule)}, next run ${nextRun(task)}, model ${task.model}, cap ${money(task.budgetUsd)} per run. The owner confirmed it, so it is active.`,
+          `Created task ${task.id} ${JSON.stringify(task.title)}${owner !== undefined ? ` (bot ${owner})` : ""}: ${scheduleText(task.schedule)}, next run ${nextRun(task)}, model ${task.model}, cap ${money(task.budgetUsd)} per run. The owner confirmed it, so it is active.`,
         );
       } catch (err) {
         if (err instanceof InvalidTask) return fail(`No task was created: ${err.message}`);
@@ -224,13 +240,16 @@ export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: Ab
     },
     async ({ taskId, ...given }, extra) => {
       const current = store.get(taskId);
-      // A bot's task is not Alfred's to see or change.
-      if (!current || current.botId !== undefined) return fail(`There is no task ${taskId}, so nothing changed. task_list shows the ids.`);
+      if (!current) return fail(`There is no task ${taskId}, so nothing changed. task_list shows the ids.`);
       if (Object.values(given).every((value) => value === undefined)) return fail("Name at least one field to change.");
       const changes = realChanges(current, given);
       if (Object.keys(changes).length === 0) return ok(`Task ${taskId} already has those values, so nothing changed.`);
       if (needsTap(changes)) {
-        const question = confirmation("改任务", [`修改定时任务「${current.title}」（${current.id}）？`, ...changeLines(current, changes)]);
+        const question = confirmation("改任务", [
+          `修改定时任务「${current.title}」（${current.id}）？`,
+          ...(current.botId !== undefined ? [botLine(bots, current.botId)] : []),
+          ...changeLines(current, changes),
+        ]);
         const refused = await tapped(question, extra, `task ${taskId} was not changed`);
         if (refused) return refused;
       }
