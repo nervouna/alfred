@@ -27,7 +27,7 @@ import type { HookCallbackMatcher, McpServerConfig } from "@anthropic-ai/claude-
 import { log } from "../log.ts";
 import { appendExternalSpend, releaseCall, reserveCall } from "../spend.ts";
 import { STATE_DIR, readJson } from "../store.ts";
-import { askAndReadCall, refuseCall } from "./external-confirm.ts";
+import { askAndReadCall, checkCall } from "./external-confirm.ts";
 import { QUESTION_HOOK_TIMEOUT_SECONDS } from "./questions.ts";
 import type { AskOwner } from "./questions.ts";
 
@@ -102,15 +102,16 @@ function confirmMap(name: string, value: unknown, tools: readonly string[], unat
   const bad = (why: string) => new InvalidExternalServers(`${EXTERNAL_SERVERS_FILE}: "${name}": confirm ${why}`);
   if (value === undefined) return {};
   if (!isRecord(value)) throw bad("must be an object with one entry per tool");
-  const confirm: Record<string, string[]> = {};
+  const confirm: [string, string[]][] = [];
   for (const [tool, args] of Object.entries(value)) {
     if (!tools.includes(tool)) throw bad(`names ${tool}, which tools does not offer`);
     if (unattended.includes(tool)) throw bad(`names ${tool}, which unattended offers: nobody is there to tap`);
     if (subagents.includes(tool)) throw bad(`names ${tool}, which subagents offers: only Alfred talks to the owner`);
     if (!Array.isArray(args) || args.some((a) => typeof a !== "string" || !ARGUMENT_NAME.test(a))) throw bad(`for ${tool} must be a list of argument names`);
-    confirm[tool] = [...new Set(args as string[])];
+    confirm.push([tool, [...new Set(args as string[])]]);
   }
-  return confirm;
+  // fromEntries makes an own property of every name, `__proto__` included, which an assignment would not.
+  return Object.fromEntries(confirm);
 }
 
 /** The `spend` entry of a server: for each tool it offers, a price and a limit that are numbers fit for them. */
@@ -421,7 +422,7 @@ export function externalToolGuard(servers: readonly ExternalServer[], options: {
           return limit.reason ? deny(input, limit.reason) : {};
         }
         // The input is copied before anything waits: what the owner reads is this copy, and this copy is what is allowed.
-        const checked = refuseCall(found.server.name, found.tool, args, input.tool_input);
+        const checked = checkCall(found.server.name, found.tool, args, input.tool_input);
         if (!checked.ok) return deny(input, checked.reason);
         const limit = reserveRunCall(servers, input.tool_name, options.runId);
         if (limit.reason) return deny(input, limit.reason);

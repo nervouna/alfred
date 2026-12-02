@@ -64,7 +64,7 @@ export type CheckedCall = { ok: true; input: Record<string, unknown>; card: Ques
  * Checks a call of `tool` on `server` against the arguments the file lists for it and builds its card. The refusals have no card;
  * each says what to change. `input` is copied first: the copy is the input the card shows and the one to allow.
  */
-export function refuseCall(server: string, tool: string, args: readonly string[], input: unknown): CheckedCall {
+export function checkCall(server: string, tool: string, args: readonly string[], input: unknown): CheckedCall {
   const refuse = (why: string): CheckedCall => ({ ok: false, reason: `${tool} was not called, and the owner was not asked: ${why}` });
   if (typeof input !== "object" || input === null || Array.isArray(input)) return refuse("its input must be an object of named arguments.");
   let copy: Record<string, unknown>;

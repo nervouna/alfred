@@ -259,6 +259,22 @@ test("the file is refused when `confirm` names a tool outside `tools`, one in `u
   assert.deepEqual(bad({ create_posts: [] }) && parseExternalServers({ x: { ...entry, confirm: { create_posts: [] } } })[0]?.confirm, { create_posts: [] });
 });
 
+test("a tool whose name is also an object's own machinery still waits for the tap", async () => {
+  for (const tool of ["__proto__", "constructor", "toString"]) {
+    const file = parseExternalServers({ x: { ...entry, tools: [tool], confirm: JSON.parse(`{${JSON.stringify(tool)}: ["text"]}`) as unknown } });
+    const owner = fakeOwner([{ tap: "不要" }]);
+    for (const servers of [file, botToolOffer({ tools: ["mcp__x"] }, file).servers]) {
+      const asking = owner.asked.length ? fakeOwner([{ tap: "不要" }]) : owner;
+      const result = await call(externalToolGuard(servers, { unattended: false, runId: runId(), ask: asking.ask }), `mcp__x__${tool}`, { text: "a" });
+      assert.equal(decision(result), "deny", tool);
+      assert.equal(asking.asked.length, 1, tool);
+    }
+  }
+  // A tool that is not listed is not mistaken for one that is.
+  const plain = parseExternalServers({ x: { ...entry, tools: ["constructor", "create_posts"] } });
+  assert.deepEqual(await call(externalToolGuard(plain, { unattended: false, runId: runId(), ask: fakeOwner().ask }), "mcp__x__constructor", {}), {});
+});
+
 test("two calls at once put up two cards, answered in the other order, each deciding its own call", async () => {
   const owner = fakeOwner(["hold", "hold"]);
   const guard = externalToolGuard(servers(), { unattended: false, runId: runId(), ask: owner.ask });
