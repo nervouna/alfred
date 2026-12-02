@@ -30,11 +30,11 @@ import type { HookCallbackMatcher, McpServerConfig } from "@anthropic-ai/claude-
 
 import { log } from "../log.ts";
 import { localDate, localMonth } from "../files.ts";
-import { appendExternalSpend, heldUsd, holdCall, releaseCall, releaseReservation, reservationOf, reserveCall, serverSpend, settledByRunEnd } from "../spend.ts";
+import { appendExternalSpend, heldUsd, holdCall, releaseCall, releaseReservation, reservationOf, reserveCall, serverSpend, settleReservation, settledByRunEnd } from "../spend.ts";
 import type { ExternalSpend, Reservation } from "../spend.ts";
 import { STATE_DIR, readJson } from "../store.ts";
 import { askAndReadCall, checkCall } from "./external-confirm.ts";
-import { RESULT_PATH, answerObject, checkMaxArg, priceResults } from "./external-price.ts";
+import { RESULT_PATH, answerObject, checkMaxArg, outcomeUnknown, priceResults } from "./external-price.ts";
 import { QUESTION_HOOK_TIMEOUT_SECONDS } from "./questions.ts";
 import type { AskOwner } from "./questions.ts";
 
@@ -566,7 +566,8 @@ function holdForCaps(
  * that cannot be read as a JSON object is recorded at the call's `reserveUsd`, so it is never free. Then the call's reservation is
  * released, in that order, so a call beside it never sees neither. A call that failed leaves no entry and is given back to the run's
  * `maxPerRun` count and its reservation. A call whose run ended before its answer was settled by that end (`settleRun`): nothing is
- * added. `runId` is the run the calls belong to.
+ * added. One whose answer was lost (external-price.ts, `outcomeUnknown`) may have been charged: it stays counted and is recorded at
+ * what it had reserved. `runId` is the run the calls belong to.
  */
 export function externalSpendHooks(servers: readonly ExternalServer[], runId: string): { postToolUse: HookCallbackMatcher; postToolUseFailure: HookCallbackMatcher } {
   return {
@@ -615,8 +616,12 @@ export function externalSpendHooks(servers: readonly ExternalServer[], runId: st
       hooks: [
         async (input) => {
           if (input.hook_event_name !== "PostToolUseFailure" || !spendOf(servers, input.tool_name) || settledByRunEnd(runId, input.tool_use_id)) return {};
-          releaseCall(runId, input.tool_name);
           const reservation = reservationOf(runId, input.tool_use_id);
+          if (outcomeUnknown(input.error, input.is_interrupt === true)) {
+            if (reservation) settleReservation(reservation);
+            return {};
+          }
+          releaseCall(runId, input.tool_name);
           if (reservation) releaseReservation(reservation);
           return {};
         },

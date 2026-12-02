@@ -79,8 +79,8 @@ function answer(hooks: ReturnType<typeof externalSpendHooks>, tool: string, resp
   return hooks.postToolUse.hooks[0]!(event as never, toolUseId, { signal });
 }
 
-function failed(hooks: ReturnType<typeof externalSpendHooks>, tool: string, toolUseId: string) {
-  const event = { hook_event_name: "PostToolUseFailure", tool_name: `mcp__${name}__${tool}`, tool_input: {}, error: "boom", tool_use_id: toolUseId, session_id: "s", transcript_path: "", cwd: "" };
+function failed(hooks: ReturnType<typeof externalSpendHooks>, tool: string, toolUseId: string, error = "boom", is_interrupt = false) {
+  const event = { hook_event_name: "PostToolUseFailure", tool_name: `mcp__${name}__${tool}`, tool_input: {}, error, is_interrupt, tool_use_id: toolUseId, session_id: "s", transcript_path: "", cwd: "" };
   return hooks.postToolUseFailure.hooks[0]!(event as never, toolUseId, { signal });
 }
 
@@ -425,6 +425,42 @@ test("an entry that cannot be appended keeps its reservation, and the run's end 
   assert.equal(rest.length, 0);
   near(entry?.usd, 0.015);
   assert.equal(heldUsd(name), 0);
+});
+
+// The texts as the CLI of SDK 0.3.332 gave them against a local server (#390).
+const LOST = [
+  'MCP server "fake" tool "search" timed out after 3s',
+  "ECONNRESET: The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()",
+  'Error POSTing to endpoint: {"error":"oops"}',
+];
+const REFUSED = ["SERVER-CHOSEN refused", "rpc boom", '{"errors":[{"title":"Too Many Requests","status":429}]}', "", "ECONNREFUSED: Unable to connect", "ENOTFOUND: no such host"];
+
+test("a call whose answer was lost is recorded at its reserve and stays counted; a refused one is free", async () => {
+  const limited = servers({ maxUsdPerRun: 10 }, spendOf({ search: { priceUsd: 0.01, perResult: PRICES, reserveUsd: 1, maxArg: { max_results: 25 }, maxPerRun: 1 } }));
+  for (const [error, interrupted, lost] of [...LOST.map((e) => [e, false, true] as const), ["anything", true, true] as const, ...REFUSED.map((e) => [e, false, false] as const)]) {
+    const run = runName();
+    const guard = externalToolGuard(limited, { unattended: false, runId: run });
+    const hooks = externalSpendHooks(limited, run);
+    const call = id();
+    assert.ok(!denied(await pre(guard, "search", { max_results: 5 }, call)));
+    await failed(hooks, "search", call, error, interrupted);
+    assert.equal(heldUsd(name), 0, error);
+    assert.deepEqual(readExternalSpend().filter((e) => e.runId === run).map((e) => [e.usd, e.reserveUsd]), lost ? [[1, 1]] : [], error);
+    assert.equal(denied(await pre(guard, "search", { max_results: 5 }, id())), lost, `${error}: the call ${lost ? "counts" : "was given back"}`);
+    settleRun(run);
+  }
+});
+
+test("an agent that retries calls whose answers are lost runs into the cap", async () => {
+  const capped = servers({ maxUsdPerRun: 2.5 });
+  const run = runName();
+  const guard = externalToolGuard(capped, { unattended: false, runId: run });
+  const hooks = externalSpendHooks(capped, run);
+  for (const call of ["l1", "l2"]) {
+    assert.ok(!denied(await pre(guard, "search", { max_results: 5 }, call)));
+    await failed(hooks, "search", call, LOST[0]);
+  }
+  assert.match(reasonOf(await pre(guard, "search", { max_results: 5 }, "l3")), /cap of \$2\.50/);
 });
 
 test("a run that ends while its entries cannot be written keeps what they cost under the month's cap", async () => {
