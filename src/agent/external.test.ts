@@ -137,7 +137,7 @@ test("agentOptions attaches the configured server and allows its tools by run ty
   const external = (o: ReturnType<typeof agentOptions>) => (o.allowedTools ?? []).filter((t) => t.startsWith("mcp__ext__"));
   const chat = agentOptions({ out: appOutbound(), model: "sonnet" });
   assert.deepEqual(external(chat), ["mcp__ext__search", "mcp__ext__post", "mcp__ext__read"]);
-  assert.deepEqual(chat.mcpServers?.ext, { type: "http", url: "https://mcp.example.com/mcp", headers: { Authorization: `Bearer ${SECRET}` }, timeout: 20000 });
+  assert.deepEqual(chat.mcpServers?.ext, { type: "http", url: "https://mcp.example.com/mcp", alwaysLoad: false, headers: { Authorization: `Bearer ${SECRET}` }, timeout: 20000 });
   assert.equal(chat.mcpServersDelivery, "initialize");
   for (const unattended of [{ task: { budgetUsd: 1 } }, { revision: { budgetUsd: 1 } }]) {
     const run = agentOptions({ out: appOutbound(), model: "sonnet", ...unattended });
