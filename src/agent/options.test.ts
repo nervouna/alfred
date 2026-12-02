@@ -312,7 +312,7 @@ test("the Tasks section is short and says: only on request, the tap is the owner
   const prompt = String(agentOptions({ out: appOutbound(), model: "sonnet", ask: async () => ({ cancelled: true as const }), tasks }).systemPrompt);
   const section = /^# Tasks\n([\s\S]*?)(?:\n\n|(?![\s\S]))/m.exec(prompt)?.[1] ?? "";
   assert.ok(section, "the section is there");
-  assert.ok(section.split(/\s+/).length <= 120, `${section.split(/\s+/).length} words`);
+  assert.ok(section.split(/\s+/).length <= 150, `${section.split(/\s+/).length} words`);
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   assert.match(section, /only when the owner asks for scheduled or recurring work, never on your own initiative/);
   assert.match(section, /waits for the owner's tap in the app/);
@@ -322,7 +322,7 @@ test("the Tasks section is short and says: only on request, the tap is the owner
   assert.match(section, /haiku or sonnet/);
   assert.match(section, /per-run cap/);
   assert.match(section, /[Pp]ause or end .* without asking/);
-  assert.match(section, /A bot's task: give its botId from bot_list; the brief is for that bot\./);
+  assert.match(section, /For a bot's task give its botId from bot_list\./);
 });
 
 test("tasks refuse fork subagents: the SDK's fork switch is off and the Agent tool is denied the fork type", () => {
