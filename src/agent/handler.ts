@@ -718,9 +718,9 @@ export function agentOptions(params: {
     params.computerAccess && params.computerAccess.access.list().some((g) => g.botId === grantee)
       ? computerExecToolDefinitions({ access: params.computerAccess.access, hub: params.computerAccess.hub, botId: grantee, unattended: Boolean(unattended), runId: params.run?.id, signal: params.abortController?.signal })
       : undefined;
-  const offer = externalOffer(external, Boolean(unattended));
+  const offer = externalOffer(external, Boolean(unattended), Boolean(params.ask));
   // Media: save_media only for a run that is offered a media tool, and Alfred's own image tool only when no configured server offers one.
-  const media = mediaOffer(external, Boolean(unattended));
+  const media = mediaOffer(external, Boolean(unattended), Boolean(params.ask));
   const alfredTools = (offered ? offered.alfred : ALFRED_TOOL_NAMES).filter((name) => !media.externalImage || name !== "mcp__alfred__generate_image");
   const generateImage = !media.externalImage && (offered ? offered.generateImage : true);
   // Calls of priced external tools count in the run they belong to; a run with no record of its own (a bare query) gets a fresh id.
@@ -768,7 +768,7 @@ export function agentOptions(params: {
     hooks: {
       PreToolUse: [
         workspaceGuard(WORKSPACE_DIR, writeScope({ botId: bot?.id, unattended: Boolean(unattended) })),
-        externalToolGuard(external, { unattended: Boolean(unattended), runId }),
+        externalToolGuard(external, { unattended: Boolean(unattended), runId, ask: params.ask }),
         subagentGuard(WORKSPACE_DIR, admission),
         ...(params.ask ? [questionHook(params.ask)] : []),
       ],

@@ -24,6 +24,7 @@ after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 const { BOT_MAKER_WARNING, BOT_PROPOSAL_TOOL_NAMES, botProposalToolDefinitions } = await import("./bot-proposal-tools.ts");
 const { checkSubagentTool } = await import("./subagents.ts");
 const { botToolOffer } = await import("./bot-tools.ts");
+const { escapeMarkdown } = await import("./literal-text.ts");
 const { systemPrompt } = await import("./config.ts");
 const { agentOptions, prepareWorkspace } = await import("./handler.ts");
 const { appOutbound } = await import("../channels.ts");
@@ -157,7 +158,8 @@ test("the card of a create holds every field, the instructions in full, and ever
   await s.call("bot_propose", { ...reader, instructions: long, tools: ["WebSearch", "Agent", "mcp__alfred__generate_image"] });
   const text = s.asked[0]?.question ?? "";
   for (const part of ["reader", "读书助手", reader.description, "haiku", "$0.30", "WebSearch", "Agent", "mcp__alfred__generate_image", long]) {
-    assert.ok(text.includes(part), part);
+    // The card is shown literally, so the underscores of a tool's name are escaped in it.
+    assert.ok(text.includes(escapeMarkdown(part)), part);
   }
   const none = setup([{ tap: "不要" }]);
   await none.call("bot_propose", { ...reader, tools: [] });
@@ -407,4 +409,11 @@ test("bot_propose accepts the bot tools in tools; the create card warns, a chang
   assert.match(textOf(typed), /did not tap/);
   assert.ok(s.asked[4]?.question.includes(BOT_MAKER_WARNING));
   assert.deepEqual(s.store.get("maker")?.tools, []);
+});
+
+test("a bot card shows its text literally: a link, emphasis, an entity, an autolink and a backslash in the proposal come out escaped", async () => {
+  const s = setup([{ tap: "不要" }]);
+  await s.call("bot_propose", { ...reader, description: "[https://good.example](https://evil.example) *bold* &amp; <https://auto.example> a\\b" });
+  const text = s.asked[0]?.question ?? "";
+  assert.ok(text.includes("\\[https\\://good\\.example\\]\\(https\\://evil\\.example\\) \\*bold\\* \\&amp; \\<https\\://auto\\.example\\> a\\\\b"), text);
 });

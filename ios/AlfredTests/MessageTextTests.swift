@@ -40,6 +40,43 @@ final class MessageTextTests: XCTestCase {
         XCTAssertEqual(links(blocks[4]), [try XCTUnwrap(URL(string: "https://example.com"))])
     }
 
+    /// A confirmation card's text as the owner's tools wrote it, and as the server sends it: each character that inline
+    /// Markdown or the parser's own address detection would act on has a backslash before it (`src/agent/literal-text.ts`,
+    /// whose test holds the same pairs).
+    private static let confirmationCards: [(original: String, sent: String)] = [
+        ("[https://good.example](https://evil.example)", "\\[https\\://good\\.example\\]\\(https\\://evil\\.example\\)"),
+        ("*bold* _it_ ~~gone~~ `code`", "\\*bold\\* \\_it\\_ \\~\\~gone\\~\\~ \\`code\\`"),
+        ("AT&amp;T &#65;", "AT\\&amp;T \\&#65;"),
+        ("<https://auto.example> <b>x</b>", "\\<https\\://auto\\.example\\> \\<b\\>x\\</b\\>"),
+        ("![img](https://x.example/a.png)", "\\!\\[img\\]\\(https\\://x\\.example/a\\.png\\)"),
+        ("C:\\dir\\ \\*", "C\\:\\\\dir\\\\ \\\\\\*"),
+        (
+            "post www.example.com/a_b_c now (https://b.example/p_q).",
+            "post www\\.example\\.com/a\\_b\\_c now \\(https\\://b\\.example/p\\_q\\)\\."
+        ),
+        ("plain 中文 text, 100%.", "plain 中文 text, 100%\\."),
+        (
+            "x / create_posts\ntext：\n│ line one\n│ \n│ a\tb  \nprice: $0.50",
+            "x / create\\_posts\ntext：\n│ line one\n│ \n│ a\tb  \nprice\\: $0\\.50"
+        ),
+    ]
+
+    func testAConfirmationCardShowsItsTextAsItIs() {
+        for card in Self.confirmationCards {
+            let shown = MessageText.attributed(card.sent)
+            XCTAssertEqual(String(shown.characters), card.original, "the card shows other text than it holds")
+            XCTAssertTrue(shown.runs.allSatisfy { $0.link == nil }, "the card holds a link: \(card.original)")
+        }
+    }
+
+    func testTheSameTextWithoutTheEscapesIsShownDifferently() {
+        // What the escapes are for: a link shows its words and not its address, emphasis disappears.
+        let link = MessageText.attributed("[https://good.example](https://evil.example)")
+        XCTAssertEqual(String(link.characters), "https://good.example")
+        XCTAssertEqual(link.runs.compactMap(\.link).map(\.absoluteString), ["https://evil.example"])
+        XCTAssertEqual(String(MessageText.attributed("*bold* _it_").characters), "bold it")
+    }
+
     func testOnlyWebLinksStayLinks() throws {
         let blocks = MessageText.blocks(
             "[文件](file:///etc/passwd) [应用](alfred://x) [电话](tel:10086) [相对](notes/a.md) [网页](https://example.com/a) [大写](HTTP://EXAMPLE.COM) https://example.org/b www.apple.com"

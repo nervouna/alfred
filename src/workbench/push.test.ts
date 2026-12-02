@@ -107,6 +107,17 @@ test("a question pushes with the first question as its body, and carries the eve
   assert.equal(notificationFor(questionEvent(22, ["第一个？", "第二个？"]))?.aps.alert.body, "Alfred 想问你：第一个？", "only the first question");
 });
 
+test("a confirmation card's text goes out as plain text, without the backslashes that make the app show it literally", () => {
+  const card = (header: string): Event => {
+    const event = questionEvent(30, ["x / create\\_posts\ntext：\\[a\\]\\(b\\)"]);
+    if (event.type === "question.asked" && event.data.questions[0]) event.data.questions[0].header = header;
+    return event;
+  };
+  assert.equal(notificationFor(card("外部操作"))?.aps.alert.body, "Alfred 想问你：x / create_posts\ntext：[a](b)");
+  // A question the agent asked keeps its text, backslashes included.
+  assert.equal(notificationFor(card("格式"))?.aps.alert.body, "Alfred 想问你：x / create\\_posts\ntext：\\[a\\]\\(b\\)");
+});
+
 test("the question in the body is cut like other bodies: 100 characters, then an ellipsis", () => {
   const bodyOf = (question: string) => notificationFor(questionEvent(1, [question]))?.aps.alert.body;
   assert.equal(bodyOf("a".repeat(100)), `Alfred 想问你：${"a".repeat(100)}`, "exactly 100 is not cut");
