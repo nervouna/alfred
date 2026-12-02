@@ -283,7 +283,7 @@ export class TranscriptUsage {
  * told apart by its parent (a subagent's responses carry its Agent call's id), so streams that interleave do not mix.
  */
 export class ResponseLedger {
-  private readonly responses = new Map<string, { model: string; usage: Usage }>();
+  private readonly responses = new Map<string, { model: string; usage: Usage; complete: boolean }>();
   /** The response each stream is in the middle of, by parent ("" for the main agent). */
   private readonly open = new Map<string, string>();
 
@@ -292,7 +292,7 @@ export class ResponseLedger {
     const stream = m.parent_tool_use_id ?? "";
     const { event } = m;
     if (event.type === "message_start") {
-      this.responses.set(event.message.id, { model: event.message.model, usage: usageOf(event.message.usage) });
+      this.responses.set(event.message.id, { model: event.message.model, usage: usageOf(event.message.usage), complete: false });
       this.open.set(stream, event.message.id);
     } else if (event.type === "message_delta") {
       const response = this.responses.get(this.open.get(stream) ?? "");
@@ -302,6 +302,9 @@ export class ResponseLedger {
       const tools = event.usage?.server_tool_use;
       if (tools) response.usage.webSearches = count(tools.web_search_requests);
     } else if (event.type === "message_stop") {
+      // A response whose message_stop arrived is in the total the session goes on from; a cut one is not.
+      const response = this.responses.get(this.open.get(stream) ?? "");
+      if (response) response.complete = true;
       this.open.delete(stream);
     }
   }
@@ -314,17 +317,28 @@ export class ResponseLedger {
   /**
    * What the unreported responses cost at `prices` (see unitPrices), in total and by model, and their tokens by model. A model with no price adds no cost
    * and is listed in `unpriced`; its tokens count. Claude Code's placeholder replies (model "<synthetic>") cost nothing, as in TranscriptUsage.
+   * `complete` is the part of the same figures that comes from the responses that ended (see `observe`).
    */
-  estimate(prices: Readonly<Record<string, number>>): { usd: number; byModel: Record<string, number>; tokens: Record<string, ModelTokens>; unpriced: string[] } {
+  estimate(prices: Readonly<Record<string, number>>): {
+    usd: number;
+    byModel: Record<string, number>;
+    tokens: Record<string, ModelTokens>;
+    unpriced: string[];
+    complete: { usd: number; byModel: Record<string, number>; tokens: Record<string, ModelTokens> };
+  } {
     let usd = 0;
     const byModel: Record<string, number> = {};
     const tokens = new Map<string, ModelTokens>();
+    let doneUsd = 0;
+    const doneByModel: Record<string, number> = {};
+    const doneTokens = new Map<string, ModelTokens>();
     const unpriced = new Set<string>();
-    for (const { model, usage } of this.responses.values()) {
+    for (const { model, usage, complete } of this.responses.values()) {
       // A response without a model cannot be priced; it is skipped rather than failing the run's cleanup.
       if (!model || model.startsWith("<")) continue;
       // Tokens are counted whether or not the model has a price.
       addTokens(tokens, { [model]: tokensOfUsage(usage) });
+      if (complete) addTokens(doneTokens, { [model]: tokensOfUsage(usage) });
       const price = prices[model];
       if (price === undefined) {
         unpriced.add(model);
@@ -333,7 +347,11 @@ export class ResponseLedger {
       const spent = priceUsage(usage, model, price);
       usd += spent;
       byModel[model] = (byModel[model] ?? 0) + spent;
+      if (complete) {
+        doneUsd += spent;
+        doneByModel[model] = (doneByModel[model] ?? 0) + spent;
+      }
     }
-    return { usd, byModel, tokens: Object.fromEntries(tokens), unpriced: [...unpriced] };
+    return { usd, byModel, tokens: Object.fromEntries(tokens), unpriced: [...unpriced], complete: { usd: doneUsd, byModel: doneByModel, tokens: Object.fromEntries(doneTokens) } };
   }
 }

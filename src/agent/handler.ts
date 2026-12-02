@@ -134,7 +134,7 @@ import { QUESTION_TOOL, answersFromReply, denyPermissionPrompts, questionHook } 
 import type { AskOwner, QuestionOutcome } from "./questions.ts";
 import { revisionMessage, revisionPrompt, revisionSettings, revisionsSection } from "./revision.ts";
 import { RULES_FILE, type RulesWatch, RulesTracker, rulesDisclosure, seedRules, watchRules } from "./rules.ts";
-import { NO_SESSION, accountModels, accountRun, resumePrevious, retire, rotationDueAt, shouldRotate } from "./session.ts";
+import { NO_SESSION, accountModels, accountRun, addBooked, resumePrevious, retire, rotationDueAt, shouldRotate } from "./session.ts";
 import { splitReply } from "./reply.ts";
 import type { RetireReason } from "./session.ts";
 import { SKILLS_DIR, prepareWorkspacePlugin, skillPlugins } from "./skills.ts";
@@ -1101,19 +1101,41 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
    * SDK keeps it and the next result continues from it. A model with no remembered price adds nothing and is logged. Returns what
    * was estimated, by model. It never throws, so the run's cleanup goes on after it.
    */
-  function estimateUnsettled(run: Run): { usd: number; byModel: Record<string, number>; tokens: Record<string, ModelTokens> } {
+  function estimateUnsettled(run: Run): ReturnType<ResponseLedger["estimate"]> & { charged: boolean } {
     const estimate = run.ledger.estimate(store.get(owner).unitPrices ?? {});
     for (const model of estimate.unpriced) {
       log.warn(`run ${run.recorder.id}: no unit price remembered for ${model}, so its unreported responses are not estimated`);
     }
-    if (estimate.usd === 0) return estimate;
+    if (estimate.usd === 0) return { ...estimate, charged: false };
     try {
       chargeSpend(owner, estimate.usd);
     } catch (err) {
       log.error(`saving the estimate of run ${run.recorder.id} failed: ${describeError(err)}`);
+      return { ...estimate, charged: false };
     }
     log.info(`run ${run.recorder.id}: estimated ${usd(estimate.usd)} for responses no result reported`);
-    return estimate;
+    return { ...estimate, charged: true };
+  }
+
+  /**
+   * A chat run ended without a result for its last turn: the responses it carried to their end are in the total the session's next
+   * result reports, and were booked by the estimate just now. Keeps what was booked for them with the session, so that the next
+   * result takes it off its increment (see accountRun). Only what really was booked: the cost when the charge was saved, the tokens
+   * when the run's were known. Never throws.
+   */
+  function keepBooked(userId: string, run: Run, estimate: ReturnType<typeof estimateUnsettled>, tokensKnown: boolean): void {
+    const done = estimate.complete;
+    const usdBooked = estimate.charged ? done : { usd: 0, byModel: {} };
+    const tokens = tokensKnown ? done.tokens : {};
+    if (usdBooked.usd === 0 && Object.keys(tokens).length === 0) return;
+    try {
+      const user = store.get(userId);
+      // The session the run was in; a run that ended before its session began has no responses.
+      if (!user.sessionId) return;
+      store.update(userId, { sessionBooked: addBooked(user.sessionBooked, { usd: usdBooked.usd, modelUsd: usdBooked.byModel, modelTokens: tokens }) });
+    } catch (err) {
+      log.error(`keeping what the estimate of run ${run.recorder.id} booked failed: ${describeError(err)}`);
+    }
   }
 
   /** Runs the task's query until every message in its input is answered; each result goes to onResult. */
@@ -1440,7 +1462,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       const { deltaUsd, ...spend } = accountRun(user, result.total_cost_usd);
       const reported = modelSpend(result.modelUsage);
       const models = accountModels(user, reported.modelCostUsd, reported.modelTokens);
-      chargeSpend(userId, deltaUsd, { ...spend, sessionModelCostUsd: models.sessionModelCostUsd, sessionModelTokens: models.sessionModelTokens });
+      chargeSpend(userId, deltaUsd, { ...spend, sessionModelCostUsd: models.sessionModelCostUsd, sessionModelTokens: models.sessionModelTokens, sessionBooked: undefined });
       for (const [model, usd] of Object.entries(models.deltaUsd)) modelCosts.set(model, (modelCosts.get(model) ?? 0) + usd);
       if (models.tokensKnown) addTokens(modelTokens, models.deltaTokens);
       else tokensKnown = false;
@@ -1568,6 +1590,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       // Subagents still running or queued end with the task: the process that ran them is gone.
       const orphans = background.endAll(run.shutdown ? "lost" : "stopped", run.shutdown ? failure : "the task ended");
       const estimate = estimateUnsettled(run);
+      keepBooked(userId, run, estimate, tokensKnown);
       if (estimate.usd > 0) {
         cost += estimate.usd;
         for (const [model, spent] of Object.entries(estimate.byModel)) modelCosts.set(model, (modelCosts.get(model) ?? 0) + spent);
@@ -1639,13 +1662,13 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     const modelTokens = new Map<string, ModelTokens>();
     // The query reports running totals; this run's baseline is its own, so the chat session's figures are never touched. It starts
     // empty, not absent, so that the chat's is never read in its place: all that the first result reports is this run's.
-    let seen: Required<Pick<AgentUserState, "sessionCostUsd" | "sessionModelCostUsd" | "sessionModelTokens">> = { sessionCostUsd: 0, sessionModelCostUsd: {}, sessionModelTokens: {} };
+    let seen: Pick<AgentUserState, "sessionCostUsd" | "sessionModelCostUsd" | "sessionModelTokens" | "sessionBooked"> = { sessionCostUsd: 0, sessionModelCostUsd: {}, sessionModelTokens: {}, sessionBooked: undefined };
     const onResult = async (result: SDKResultMessage): Promise<void> => {
       const user = store.get(owner);
       const { deltaUsd, sessionCostUsd } = accountRun({ ...user, ...seen }, result.total_cost_usd);
       const reported = modelSpend(result.modelUsage);
       const models = accountModels({ ...user, ...seen }, reported.modelCostUsd, reported.modelTokens);
-      seen = { sessionCostUsd, sessionModelCostUsd: models.sessionModelCostUsd, sessionModelTokens: reported.modelTokens };
+      seen = { sessionCostUsd, sessionModelCostUsd: models.sessionModelCostUsd, sessionModelTokens: reported.modelTokens, sessionBooked: undefined };
       // The run's spend counts toward the owner's day and total, so toward the daily cap.
       chargeSpend(owner, deltaUsd);
       for (const [model, spent] of Object.entries(models.deltaUsd)) modelCosts.set(model, (modelCosts.get(model) ?? 0) + spent);

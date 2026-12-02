@@ -3,7 +3,8 @@
 // the handler applies the patches they return.
 
 import type { ModelTokens } from "../runs.ts";
-import type { AgentUserState } from "./state.ts";
+import { addTokens } from "./cost.ts";
+import type { AgentUserState, SessionBooked } from "./state.ts";
 
 const HOUR_MS = 3_600_000;
 
@@ -37,14 +38,15 @@ export const NO_SESSION = {
   sessionCostUsd: 0,
   sessionModelCostUsd: undefined,
   sessionModelTokens: undefined,
+  sessionBooked: undefined,
   sessionStartedAt: undefined,
 } as const;
 
 /** Patch that retires the active session and keeps it as the one /resume returns to. */
 export function retire(state: AgentUserState): Partial<AgentUserState> {
   if (!state.sessionId) return {};
-  const { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionStartedAt } = state;
-  return { ...NO_SESSION, previousSession: { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionStartedAt } };
+  const { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionBooked, sessionStartedAt } = state;
+  return { ...NO_SESSION, previousSession: { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionBooked, sessionStartedAt } };
 }
 
 /**
@@ -55,29 +57,40 @@ export function retire(state: AgentUserState): Partial<AgentUserState> {
 export function resumePrevious(state: AgentUserState, now: number): Partial<AgentUserState> | undefined {
   const prev = state.previousSession;
   if (!prev) return undefined;
-  const { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionStartedAt } = state;
+  const { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionBooked, sessionStartedAt } = state;
   return {
     sessionId: prev.sessionId,
     sessionCostUsd: prev.sessionCostUsd,
     sessionModelCostUsd: prev.sessionModelCostUsd,
     sessionModelTokens: prev.sessionModelTokens,
+    sessionBooked: prev.sessionBooked,
     sessionStartedAt: prev.sessionStartedAt,
-    previousSession: sessionId ? { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionStartedAt } : undefined,
+    previousSession: sessionId ? { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionBooked, sessionStartedAt } : undefined,
     lastRunAt: new Date(now).toISOString(),
   };
+}
+
+/** `add` onto what a session already has booked, model by model. */
+export function addBooked(had: SessionBooked | undefined, add: SessionBooked): SessionBooked {
+  const modelUsd = { ...had?.modelUsd };
+  for (const [model, spent] of Object.entries(add.modelUsd)) modelUsd[model] = (modelUsd[model] ?? 0) + spent;
+  const tokens = new Map(Object.entries(had?.modelTokens ?? {}));
+  addTokens(tokens, add.modelTokens);
+  return { usd: (had?.usd ?? 0) + add.usd, modelUsd, modelTokens: Object.fromEntries(tokens) };
 }
 
 /**
  * Spend after a result that reported `reportedUsd`. The SDK reports a running
  * total for the session: it grows across the turns of a streaming query, a resumed
  * session continues from the total its transcript saved, and it starts again from
- * zero when the transcript saved none.
+ * zero when the transcript saved none. What a run cut short booked for responses the total holds (`sessionBooked`) is not
+ * booked again: it comes off the increment, never to below zero, unless the total started again.
  */
 export function accountRun(
   state: AgentUserState,
   reportedUsd: number,
 ): { sessionCostUsd: number; totalCostUsd: number; deltaUsd: number } {
-  const deltaUsd = reportedUsd >= state.sessionCostUsd ? reportedUsd - state.sessionCostUsd : reportedUsd;
+  const deltaUsd = reportedUsd >= state.sessionCostUsd ? Math.max(0, reportedUsd - state.sessionCostUsd - (state.sessionBooked?.usd ?? 0)) : reportedUsd;
   return { sessionCostUsd: reportedUsd, totalCostUsd: state.totalCostUsd + deltaUsd, deltaUsd };
 }
 
@@ -116,7 +129,9 @@ export function accountModels(
     const usd = reportedUsd[model] ?? 0;
     const prev = before[model] ?? 0;
     const restarted = usd < prev;
-    const delta = restarted ? usd : usd - prev;
+    // What a run cut short booked for this model is in the total, unless the total started again.
+    const booked = restarted ? undefined : state.sessionBooked;
+    const delta = restarted ? usd : Math.max(0, usd - prev - (booked?.modelUsd[model] ?? 0));
     if (delta > 0) deltaUsd[model] = delta;
     const reported = reportedTokens?.[model];
     if (!reported) continue;
@@ -126,14 +141,15 @@ export function accountModels(
       continue;
     }
     const was = restarted ? undefined : tokensBefore?.[model];
-    const grew = (now: number, then = 0) => Math.max(0, now - then);
+    const taken = booked?.modelTokens[model];
+    const grew = (now: number, then = 0, held = 0) => Math.max(0, now - then - held);
     const d: ModelTokens = {
-      input: grew(reported.input, was?.input),
-      output: grew(reported.output, was?.output),
-      cacheRead: grew(reported.cacheRead, was?.cacheRead),
-      cacheWrite: grew(reported.cacheWrite, was?.cacheWrite),
-      webSearches: grew(reported.webSearches, was?.webSearches),
-      ...(reported.thinking === undefined ? {} : { thinking: grew(reported.thinking, was?.thinking) }),
+      input: grew(reported.input, was?.input, taken?.input),
+      output: grew(reported.output, was?.output, taken?.output),
+      cacheRead: grew(reported.cacheRead, was?.cacheRead, taken?.cacheRead),
+      cacheWrite: grew(reported.cacheWrite, was?.cacheWrite, taken?.cacheWrite),
+      webSearches: grew(reported.webSearches, was?.webSearches, taken?.webSearches),
+      ...(reported.thinking === undefined ? {} : { thinking: grew(reported.thinking, was?.thinking, taken?.thinking) }),
     };
     if (d.input || d.output || d.cacheRead || d.cacheWrite || d.webSearches || d.thinking) deltaTokens[model] = d;
   }

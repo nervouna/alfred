@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { accountModels, accountRun, resumePrevious, retire, rotationDueAt, shouldRotate } from "./session.ts";
+import { accountModels, accountRun, addBooked, resumePrevious, retire, rotationDueAt, shouldRotate } from "./session.ts";
 import type { ModelTokens } from "../runs.ts";
 import type { AgentUserState } from "./state.ts";
 
@@ -58,6 +58,7 @@ test("retire keeps the session for /resume and resets session spend only", () =>
     sessionCostUsd: 1.5,
     sessionModelCostUsd,
     sessionModelTokens: undefined,
+    sessionBooked: undefined,
     sessionStartedAt: "2026-10-10T07:00:00.000Z",
   });
   assert.deepEqual(retire(state({ sessionId: undefined })), {});
@@ -245,4 +246,56 @@ test("the token baseline travels with its session: retire, /resume there and bac
   const back = apply(resumed, resumePrevious(resumed, lastRun) ?? {});
   assert.deepEqual(back.sessionModelTokens, { [SONNET]: tokens(7) });
   assert.deepEqual(back.previousSession?.sessionModelTokens, baseline);
+});
+
+const booking = (usd: number, input: number) => ({ usd, modelUsd: { [SONNET]: usd }, modelTokens: { [SONNET]: tokens(input) } });
+
+test("what a run cut short booked comes off the next increment, in the total, per model and per counter, and never below zero", () => {
+  const s = state({ sessionCostUsd: 1, sessionModelCostUsd: { [SONNET]: 1 }, sessionModelTokens: { [SONNET]: tokens(1000, 100) }, sessionBooked: booking(0.25, 300) });
+  assert.ok(Math.abs(accountRun(s, 1.75).deltaUsd - 0.5) < 1e-12);
+  assert.equal(accountRun(s, 1.1).deltaUsd, 0, "less than what was booked: nothing, not whole and not negative");
+  const out = accountModels(s, { [SONNET]: 1.75 }, { [SONNET]: tokens(1500, 90) });
+  assert.ok(Math.abs((out.deltaUsd[SONNET] ?? 0) - 0.5) < 1e-12);
+  assert.deepEqual(out.deltaTokens, { [SONNET]: tokens(200) }, "output went down in the total: nothing, and the counters are separate");
+  assert.equal(accountModels(s, { [SONNET]: 1.1 }, { [SONNET]: tokens(1100, 100) }).deltaTokens[SONNET], undefined);
+  assert.deepEqual(out.sessionModelTokens, { [SONNET]: tokens(1500, 90) }, "the baseline is the total as reported");
+});
+
+test("a total that started again has nothing taken off, and a model without a booking is booked in full", () => {
+  const s = state({ sessionCostUsd: 2, sessionModelCostUsd: { [SONNET]: 2 }, sessionModelTokens: { [SONNET]: tokens(1000) }, sessionBooked: booking(0.25, 300) });
+  assert.equal(accountRun(s, 0.3).deltaUsd, 0.3);
+  assert.deepEqual(accountModels(s, { [SONNET]: 0.3 }, { [SONNET]: tokens(400) }).deltaTokens, { [SONNET]: tokens(400) });
+  const other = accountModels(s, { [SONNET]: 2.5, opus: 0.4 }, { [SONNET]: tokens(1500), opus: tokens(70) });
+  assert.deepEqual(other.deltaTokens.opus, tokens(70));
+  assert.deepEqual(other.deltaTokens[SONNET], tokens(200));
+});
+
+test("a state without a kept booking accounts as before", () => {
+  const s = state({ sessionCostUsd: 1, sessionModelCostUsd: { [SONNET]: 1 }, sessionModelTokens: { [SONNET]: tokens(1000) } });
+  assert.equal(accountRun(s, 1.5).deltaUsd, 0.5);
+  assert.deepEqual(accountModels(s, { [SONNET]: 1.5 }, { [SONNET]: tokens(1200) }).deltaTokens, { [SONNET]: tokens(200) });
+});
+
+test("addBooked adds a booking to what a session has kept, model by model, and starts from none", () => {
+  const two = addBooked(booking(0.25, 300), { usd: 0.5, modelUsd: { [SONNET]: 0.25, opus: 0.25 }, modelTokens: { [SONNET]: tokens(50), opus: tokens(9) } });
+  assert.deepEqual(two, { usd: 0.75, modelUsd: { [SONNET]: 0.5, opus: 0.25 }, modelTokens: { [SONNET]: tokens(350), opus: tokens(9) } });
+  assert.deepEqual(addBooked(undefined, booking(0.1, 5)), booking(0.1, 5));
+});
+
+test("what a cut run kept travels with its session: retire, /resume there and back, and a new session starts with none", () => {
+  const first = state({ sessionCostUsd: 1.5, sessionBooked: booking(0.25, 300) });
+  const retired = apply(first, retire(first));
+  assert.equal(retired.sessionBooked, undefined);
+  assert.deepEqual(retired.previousSession?.sessionBooked, booking(0.25, 300));
+
+  const current = apply(retired, { sessionId: "session-b", sessionCostUsd: 0.25, sessionBooked: booking(0.5, 9) });
+  const resumed = apply(current, resumePrevious(current, lastRun) ?? {});
+  assert.deepEqual(resumed.sessionBooked, booking(0.25, 300));
+  assert.deepEqual(resumed.previousSession?.sessionBooked, booking(0.5, 9));
+  const back = apply(resumed, resumePrevious(resumed, lastRun) ?? {});
+  assert.deepEqual(back.sessionBooked, booking(0.5, 9));
+  assert.deepEqual(back.previousSession?.sessionBooked, booking(0.25, 300));
+
+  const older = apply(state({ sessionId: undefined }), { previousSession: { sessionId: "p", sessionCostUsd: 0 } });
+  assert.equal(resumePrevious(older, lastRun)?.sessionBooked, undefined, "an older snapshot has none");
 });
