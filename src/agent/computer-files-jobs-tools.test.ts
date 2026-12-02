@@ -221,7 +221,8 @@ test("a read of a file that does not exist reports the failure, not content", as
   realExecutor(s.runner, scratch("missing"));
   const result = await s.as("x")("computer_read", { computer: "laptop1", path: "nope.txt" });
   assert.equal(result.isError, true);
-  assert.match(textOf(result), /Could not read "nope\.txt": exit code 1/);
+  // The shell's code for a failed redirect differs by platform (1 on macOS, 2 for dash).
+  assert.match(textOf(result), /Could not read "nope\.txt": exit code [12] /);
 });
 
 test("a read is allowed in an observe grant and in an unattended run, and goes down under observe", async (t) => {
@@ -322,7 +323,7 @@ test("a write on the real executor writes, appends and replaces", async (t) => {
   assert.equal(fs.readFileSync(path.join(work, "f.txt"), "utf8"), "new\n");
   const missing = await call("computer_write", { computer: "laptop1", path: "no-dir/f.txt", content: "z" });
   assert.equal(missing.isError, true);
-  assert.match(textOf(missing), /exit code 1/);
+  assert.match(textOf(missing), /Could not write "no-dir\/f\.txt": exit code [12] /);
 });
 
 // --- Long jobs -------------------------------------------------------------------------------
