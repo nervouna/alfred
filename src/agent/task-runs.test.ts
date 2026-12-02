@@ -1754,11 +1754,12 @@ test("a task run records its own tokens from zero, whatever the chat session's b
   const s = stack();
   const task = oneTime(s, "晨报");
   clock = minutesAfterStart(2);
-  const chat = { input: 90_000, output: 9000, cacheRead: 0, cacheWrite: 0, webSearches: 0 };
+  // Below the run's own total on every counter and in cost, so that reading it as the run's baseline would show.
+  const chat = { input: 500, output: 50, cacheRead: 0, cacheWrite: 0, webSearches: 0 };
   fs.mkdirSync(path.dirname(s.stateFile), { recursive: true });
   fs.writeFileSync(
     s.stateFile,
-    JSON.stringify({ owner: { sessionId: "sess-1", model: "sonnet", sessionCostUsd: 5, sessionModelCostUsd: { [SONNET]: 5 }, sessionModelTokens: { [SONNET]: chat }, totalCostUsd: 5, lastRunAt: new Date().toISOString() } }),
+    JSON.stringify({ owner: { sessionId: "sess-1", model: "sonnet", sessionCostUsd: 0.1, sessionModelCostUsd: { [SONNET]: 0.1 }, sessionModelTokens: { [SONNET]: chat }, totalCostUsd: 0.1, lastRunAt: new Date().toISOString() } }),
   );
   const usage = (input: number, output: number, costUSD: number) => ({ [SONNET]: { inputTokens: input, outputTokens: output, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, webSearchRequests: 0, costUSD } });
   const t = start(s, { turn: async () => ({ result: "好了", total_cost_usd: 0.25, modelUsage: usage(1200, 340, 0.25) }) });
@@ -1769,5 +1770,5 @@ test("a task run records its own tokens from zero, whatever the chat session's b
   assert.equal(record?.costUsd, 0.25);
   const state = t.state();
   assert.deepEqual(state.sessionModelTokens, { [SONNET]: chat }, "the chat's token baseline is untouched");
-  assert.equal(state.sessionCostUsd, 5);
+  assert.equal(state.sessionCostUsd, 0.1);
 });

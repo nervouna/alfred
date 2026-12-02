@@ -461,8 +461,8 @@ export interface Generation {
 /** A generation that gave no ideas: it did not succeed, or its answer was not an answer. `costUsd` is what the call cost, `models` its cost and tokens by model. */
 export class IdeaGenerationFailed extends Error {
   readonly costUsd: number;
-  readonly models: ModelSpend;
-  constructor(message: string, costUsd: number, models: ModelSpend = { modelCostUsd: {}, modelTokens: {} }) {
+  readonly models?: ModelSpend;
+  constructor(message: string, costUsd: number, models?: ModelSpend) {
     super(message);
     this.name = "IdeaGenerationFailed";
     this.costUsd = costUsd;

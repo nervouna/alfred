@@ -827,12 +827,11 @@ test("a generation that failed after a result arrived records its cost and token
   assert.deepEqual(readRunFile(second)?.modelTokens, sonnetTokens(4000, 300));
 });
 
-test("a generation that ended without a result records no models", async () => {
+test("a generation that ended without a result records no tokens: unknown, not zero", async () => {
   const s = stack();
   const t = start(s, { turn: () => undefined });
   const runId = t.generate();
   await until("the run to end", () => t.ended(runId));
   assert.equal(readRunFile(runId)?.status, "failed");
-  assert.deepEqual(readRunFile(runId)?.modelCostUsd, {});
-  assert.deepEqual(readRunFile(runId)?.modelTokens, {});
+  assert.equal("modelTokens" in (readRunFile(runId) ?? {}), false);
 });

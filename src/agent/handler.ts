@@ -1634,13 +1634,13 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     let tokensKnown = true;
     const tokensOnRecord = () => (tokensKnown ? { modelTokens: Object.fromEntries(modelTokens) } : { modelTokens: undefined });
     // The query reports running totals; this run's baseline is its own, so the chat session's figures are never touched.
-    let seen: Pick<AgentUserState, "sessionCostUsd" | "sessionModelCostUsd" | "sessionModelTokens"> = { sessionCostUsd: 0 };
+    // Its token baseline starts defined and empty, so the chat's is never read: every token of its first result is new.
+    let seen: Pick<AgentUserState, "sessionCostUsd" | "sessionModelCostUsd" | "sessionModelTokens"> = { sessionCostUsd: 0, sessionModelTokens: {} };
     const onResult = async (result: SDKResultMessage): Promise<void> => {
       const user = store.get(owner);
       const { deltaUsd, sessionCostUsd } = accountRun({ ...user, ...seen }, result.total_cost_usd);
       const reported = modelSpend(result.modelUsage);
-      // `seen` stands in for the session's baseline, so the owner's own (the chat's) is shadowed in all three fields.
-      const models = accountModels({ ...user, sessionModelCostUsd: undefined, sessionModelTokens: undefined, ...seen }, reported.modelCostUsd, reported.modelTokens);
+      const models = accountModels({ ...user, ...seen }, reported.modelCostUsd, reported.modelTokens);
       seen = { sessionCostUsd, sessionModelCostUsd: models.sessionModelCostUsd, sessionModelTokens: models.sessionModelTokens };
       // The run's spend counts toward the owner's day and total, so toward the daily cap.
       chargeSpend(owner, deltaUsd);
