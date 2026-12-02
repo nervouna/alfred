@@ -100,12 +100,56 @@ test("a bot gets no task tools and no spend_query, though the same call gives Al
 
 test("a name in bot.tools that is none of the tools is ignored and reported once", () => {
   const ignored: string[][] = [];
-  const options = botOptions(["WebSearch", "bogus", "mcp__missing__x", "mcp__alfred__spend_query", "mcp__alfred__deliver"], { onIgnoredTools: (names) => ignored.push(names) });
-  assert.deepEqual(ignored, [["bogus", "mcp__missing__x", "mcp__alfred__spend_query", "mcp__alfred__deliver"]]);
-  assert.ok(!options.allowedTools?.some((name) => ["bogus", "mcp__missing__x", "mcp__alfred__spend_query"].includes(name)));
+  const options = botOptions(["WebSearch", "bogus", "mcp__missing__x", "mcp__alfred__task_list", "mcp__alfred__deliver"], { onIgnoredTools: (names) => ignored.push(names) });
+  assert.deepEqual(ignored, [["bogus", "mcp__missing__x", "mcp__alfred__task_list", "mcp__alfred__deliver"]]);
+  assert.ok(!options.allowedTools?.some((name) => ["bogus", "mcp__missing__x", "mcp__alfred__task_list"].includes(name)));
   assert.equal(options.allowedTools?.filter((name) => name === "mcp__alfred__deliver").length, 1);
   botOptions(["WebSearch"], { onIgnoredTools: (names) => ignored.push(names) });
   assert.equal(ignored.length, 1, "nothing is reported when every name matches");
+});
+
+const SPEND = "mcp__alfred__spend_query";
+const alfredToolNames = (options: ReturnType<typeof agentOptions>): string[] => {
+  const server = options.mcpServers?.alfred as unknown as { instance: { _registeredTools: Record<string, unknown> } };
+  return Object.keys(server.instance._registeredTools);
+};
+
+test("a bot that names spend_query has it in its chat, its task run and its revision run; a bot that does not has it in none; Alfred's task run has not", () => {
+  prepareWorkspace();
+  const tasks = new TaskStore();
+  const runs = (tools: string[]) => ({
+    "its chat": botOptions(tools, { tasks }),
+    "its task run": botOptions(tools, { ask: undefined, task: { budgetUsd: 1 } }),
+    "its revision run": botOptions(tools, { ask: undefined, revision: { budgetUsd: 1 } }),
+  });
+  for (const [what, options] of Object.entries(runs([SPEND]))) {
+    assert.ok(options.allowedTools?.includes(SPEND), what);
+    assert.ok(alfredToolNames(options).includes("spend_query"), what);
+    assert.ok(!options.allowedTools?.some((name) => name.startsWith("mcp__alfred__task_")), `${what}: still no task tools`);
+  }
+  for (const [what, options] of Object.entries(runs(["WebSearch", "Agent"]))) {
+    assert.ok(!options.allowedTools?.includes(SPEND), what);
+    assert.ok(!alfredToolNames(options).includes("spend_query"), what);
+  }
+  const alfredTask = agentOptions({ out: appOutbound(), model: "sonnet", task: { budgetUsd: 1 } });
+  assert.ok(!alfredTask.allowedTools?.includes(SPEND));
+  assert.ok(!alfredToolNames(alfredTask).includes("spend_query"));
+  assert.ok(agentOptions({ out: appOutbound(), model: "sonnet", ask }).allowedTools?.includes(SPEND), "Alfred's attended chat keeps it");
+});
+
+test("a subagent's call of spend_query is denied in a bot's run that has the tool, as in Alfred's", async () => {
+  const { checkSubagentTool, subagentGuard } = await import("./subagents.ts");
+  assert.match(checkSubagentTool(SPEND) ?? "", /Subagents may not query/);
+  const options = botOptions([SPEND, "Agent"], { ask: undefined, task: { budgetUsd: 1 } });
+  assert.ok(options.allowedTools?.includes(SPEND));
+  const guard = subagentGuard(workspace);
+  const input = { hook_event_name: "PreToolUse", tool_name: SPEND, tool_input: { group_by: "bot" }, tool_use_id: "t", session_id: "s", transcript_path: "", cwd: "", agent_id: "a1", agent_type: "researcher" };
+  const out = await guard.hooks[0]?.(input as never, "t", { signal: new AbortController().signal });
+  assert.equal((out as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision, "deny");
+});
+
+test("the prompt that makes bots and the refusal of a proposal both list spend_query", () => {
+  assert.match(systemPrompt(new Date("2026-12-01T01:00:00Z"), { botProposals: "propose" }), /mcp__alfred__bot_propose, mcp__alfred__watcher_propose, mcp__alfred__spend_query and the configured/);
 });
 
 test("external MCP tools come by full name or by `mcp__<server>` for the whole server, and only the configured policy's tools", async () => {

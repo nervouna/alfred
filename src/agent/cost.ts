@@ -68,6 +68,54 @@ export function unitPrices(modelUsage: Record<string, ModelUsage>): Record<strin
   return prices;
 }
 
+/** What a model's recorded cost was spent on: USD per class of tokens, web searches apart. */
+export interface CostSplit {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  webSearch: number;
+}
+
+/** What `tokens` cost in input-token equivalents on `model` (the weights above); cache writes at the 1-hour rate, as in unitPrices. */
+export function weightedTokens(model: string, tokens: Pick<ModelTokens, "input" | "output" | "cacheRead" | "cacheWrite">): number {
+  return weighted({ input: tokens.input, output: tokens.output, cacheRead: tokens.cacheRead, cacheWrite: 0, cacheWrite1h: tokens.cacheWrite }, model);
+}
+
+/**
+ * Splits `usd`, what `model` cost a run, over the classes of its `tokens` in proportion to their weight on that model; the web
+ * searches take their fixed price first. The parts add up to `usd`. Undefined when there is cost left and no token to carry it.
+ */
+export function splitCost(model: string, tokens: ModelTokens, usd: number): CostSplit | undefined {
+  const webSearch = Math.min(usd, tokens.webSearches * WEB_SEARCH_USD);
+  const rest = usd - webSearch;
+  const total = weightedTokens(model, tokens);
+  if (total <= 0) return rest > 0 ? undefined : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, webSearch };
+  const part = (weight: number) => (rest * weight) / total;
+  return {
+    input: part(tokens.input * WEIGHTS.input),
+    output: part(tokens.output * WEIGHTS.output),
+    cacheRead: part(tokens.cacheRead * cacheReadWeight(model)),
+    cacheWrite: part(tokens.cacheWrite * WEIGHTS.cacheWrite1h),
+    webSearch,
+  };
+}
+
+/** A count of tokens in short form: 812, 34.1k, 1.2M. */
+export function shortCount(n: number): string {
+  if (n < 1000) return String(Math.round(n));
+  const units: [number, string][] = [
+    [1e3, "k"],
+    [1e6, "M"],
+    [1e9, "B"],
+  ];
+  for (const [size, suffix] of units) {
+    // 999,950 is "1000.0k" in one decimal: it is "1.0M".
+    if (Math.round((n / size) * 10) / 10 < 1000) return `${(n / size).toFixed(1)}${suffix}`;
+  }
+  return `${(n / 1e9).toFixed(1)}B`;
+}
+
 /** A count as a whole non-negative number; anything else is zero. */
 export const whole = (n: unknown): number => (typeof n === "number" && Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0);
 

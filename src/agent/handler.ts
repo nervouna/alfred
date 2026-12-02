@@ -677,7 +677,7 @@ export function agentOptions(params: {
   documents?: Documents;
   /**
    * Set for a bot's chat run: its model, run budget, tools, instructions and write scope in place of Alfred's, and none of the
-   * task tools or spend_query. The bot's home and ALFRED.md must exist or not before this is called, as they do.
+   * task tools, and spend_query only when its `tools` name it. The bot's home and ALFRED.md must exist or not before this is called, as they do.
    */
   bot?: Bot;
   /** Gets the names in the bot's `tools` that match no tool; by default they are logged. */
@@ -735,8 +735,8 @@ export function agentOptions(params: {
   const spend = externalSpendHooks(external, runId);
   postToolUse.push(spend.postToolUse);
   const postToolUseFailure = [disclosure, ...(admission ? [agentFailureHook(admission)] : []), spend.postToolUseFailure];
-  // spend_query is the chat's: it needs the owner to ask (like the task tools), and no unattended run has one.
-  const spendQuery = Boolean(params.ask) && !unattended && !bot;
+  // spend_query: Alfred's attended chat only (it needs the owner to ask, like the task tools); a bot has it, in its chat and in its own task and revision runs, only when its `tools` name it.
+  const spendQuery = offered ? offered.spend : Boolean(params.ask) && !unattended;
   // end_quietly is the main agent of a task run's: not a chat's, a revision's or an ideas run's, and a subagent's call is denied (subagents.ts).
   const quiet = Boolean(params.task && !params.revision && params.run);
   return {

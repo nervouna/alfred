@@ -138,7 +138,7 @@ export function botProposalToolDefinitions(store: BotStore, ask: AskOwner, signa
       tools: z
         .array(z.string())
         .optional()
-        .describe("Tools beyond the defaults, from: WebSearch, WebFetch, Agent, mcp__alfred__generate_image, and configured external tools by their full names, and mcp__alfred__bot_list and mcp__alfred__bot_propose, which let that bot propose bots (the card says so). An empty list adds none"),
+        .describe("Tools beyond the defaults, from: WebSearch, WebFetch, Agent, mcp__alfred__generate_image, and configured external tools by their full names, and mcp__alfred__bot_list and mcp__alfred__bot_propose, which let that bot propose bots (the card says so), and mcp__alfred__spend_query, which lets it read the spend of every bot and task. An empty list adds none"),
     },
     async ({ id, ...given }, extra) => {
       const idProblem = BotSchema.shape.id.safeParse(id);
@@ -168,7 +168,7 @@ export function botProposalToolDefinitions(store: BotStore, ask: AskOwner, signa
         const { ignored } = botToolOffer({ tools }, externalServersForRun());
         if (ignored.length) {
           return fail(
-            `No ${current ? "change" : "bot"} was proposed: these tools match nothing a bot can be given: ${ignored.join(", ")}. Use names from WebSearch, WebFetch, Agent, mcp__alfred__generate_image, mcp__alfred__bot_list, mcp__alfred__bot_propose, mcp__alfred__watcher_propose and the configured external tools.`,
+            `No ${current ? "change" : "bot"} was proposed: these tools match nothing a bot can be given: ${ignored.join(", ")}. Use names from WebSearch, WebFetch, Agent, mcp__alfred__generate_image, mcp__alfred__bot_list, mcp__alfred__bot_propose, mcp__alfred__watcher_propose, mcp__alfred__spend_query and the configured external tools.`,
           );
         }
       }

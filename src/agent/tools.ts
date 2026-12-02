@@ -16,7 +16,7 @@ import { describeError, log } from "../log.ts";
 import { PDF_SOURCE_EXTS, isRendererMissing, renderPdf } from "../pdf.ts";
 import { readRunLog } from "../runs.ts";
 import type { RunRecorder } from "../runs.ts";
-import { SPEND_GROUPS, formatSpendReport, querySpend, readExternalSpend, spendPeriod } from "../spend.ts";
+import { SPEND_GROUPS, TOKEN_CLASSES, formatSpendReport, querySpend, readExternalSpend, spendPeriod } from "../spend.ts";
 import { MAX_QUIET_NOTE_CHARS } from "../api/schema.ts";
 import { WORKSPACE_DIR } from "../store.ts";
 import { resolveInside } from "./guard.ts";
@@ -296,11 +296,11 @@ function monthlyCaps(): { server: string; capUsd: number }[] {
   return externalServersForRun().flatMap((s) => (s.maxUsdPerMonth === undefined ? [] : [{ server: s.name, capUsd: s.maxUsdPerMonth }]));
 }
 
-/** spend_query: what Alfred spent, from its own records; read-only, and the two kinds of spend are never added together. */
+/** spend_query: what Alfred and its bots spent, from their records; read-only, and the two kinds of spend are never added together. */
 function spendQueryTool() {
   return tool(
     "spend_query",
-    "Answer questions about Alfred's own spend from its records, read-only. Pick a period (a day, a month, or two dates) and one grouping: day, kind (chat, task, scan, revision, ideas), model, role (subagent roles), task or server. The answer has two separate figures: run records (Anthropic usage, what the daily and monthly caps count) and external tools (the owner's price estimates for tools outside Anthropic, not in the caps). Never add them up as one number without saying so. Chat runs of the current moment are not in the records until they end.",
+    `Answer questions about the spend of Alfred and its bots from their records, read-only. Pick a period (a day, a month, or two dates) and one grouping: day, kind (chat, task, scan, revision, ideas), model, role (subagent roles), task, server, bot (alfred, or a bot's id) or run (the 20 most expensive runs, then one row for the rest). The answer has two separate figures: run records (Anthropic usage, what the daily and monthly caps count) and external tools (the owner's price estimates for tools outside Anthropic, not in the caps). Never add them up as one number without saying so. The run records also give tokens, in the total and in each row, and what share of the cost each class took. ${TOKEN_CLASSES.join(" ")} A run whose tokens were not recorded is unknown, not zero. The report never shows what the owner wrote in a chat; a task is shown by its id and title. Chat runs of the current moment are not in the records until they end.`,
     {
       period: z.enum(["day", "month"]).optional().describe("A day or a month; default day. Ignored when from and to are given"),
       date: z.string().optional().describe("The day (YYYY-MM-DD) or month (YYYY-MM); default today or this month, in the owner's time zone"),

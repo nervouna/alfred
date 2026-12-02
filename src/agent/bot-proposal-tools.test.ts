@@ -126,6 +126,23 @@ test("typing exactly 确认 while a bot card is open writes nothing and appends 
   assert.equal(s.asked.length, 2);
 });
 
+test("a proposal that names spend_query is accepted, and the refusal's list and the prompt's list hold the name", async () => {
+  const s = setup([{ tap: "确认" }]);
+  const created = await s.call("bot_propose", { ...reader, tools: ["mcp__alfred__spend_query"] });
+  assert.ok(!created.isError, textOf(created));
+  assert.equal(s.asked.length, 1);
+  assert.deepEqual(s.store.get("reader")?.tools, ["mcp__alfred__spend_query"]);
+  assert.ok((s.asked[0]?.question ?? "").includes(escapeMarkdown("mcp__alfred__spend_query")), "the card lists the tool");
+
+  const refused = await s.call("bot_propose", { ...reader, id: "other", tools: ["Bash"] });
+  assert.ok(refused.isError);
+  assert.match(textOf(refused), /mcp__alfred__watcher_propose, mcp__alfred__spend_query and the configured external tools/);
+  assert.match(systemPrompt(new Date("2026-12-01T01:00:00Z"), { botProposals: "propose" }), /mcp__alfred__watcher_propose, mcp__alfred__spend_query and the configured external tools/);
+  assert.match(String((s.tools.find((t) => t.name === "bot_propose")?.inputSchema as { tools?: { description?: string } }).tools?.description), /mcp__alfred__spend_query/, "the field names it too");
+  assert.equal(botToolOffer({ tools: ["mcp__alfred__spend_query"] }, []).spend, true);
+  assert.deepEqual(botToolOffer({ tools: ["mcp__alfred__spend_query"] }, []).ignored, []);
+});
+
 test("a proposal naming a tool its configured server does not offer is refused before a card; one it offers is accepted", async () => {
   const file = path.join(tmp, "state", "mcp-servers.json");
   fs.mkdirSync(path.dirname(file), { recursive: true });

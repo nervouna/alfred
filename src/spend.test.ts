@@ -69,6 +69,228 @@ test("each grouping sums the run records, and the external spend stays a figure 
   assert.equal(Math.round(server.runRecords.totalUsd * 1e6) / 1e6, 1.7, "the run records' total does not depend on the grouping");
 });
 
+const OPUS = "claude-opus-5-5";
+const HAIKU = "claude-haiku-5-5";
+const tok = (input: number, output: number, cacheRead: number, cacheWrite: number, webSearches = 0, thinking?: number) => ({ input, output, cacheRead, cacheWrite, webSearches, ...(thinking === undefined ? {} : { thinking }) });
+const near = (a: number, b: number, what = "") => assert.ok(Math.abs(a - b) < 1e-9, `${what}: ${a} is not ${b}`);
+const rowOf = (report: ReturnType<typeof spend.querySpend>, key: string) => {
+  const row = report.runRecords.rows.find((r) => r.key === key);
+  assert.ok(row, key);
+  return row;
+};
+
+/** Alfred's chat with a subagent, two bots' runs, a task's run, a run that never recorded tokens, and external calls. */
+const FLEET: RunRecord[] = [
+  run("a-chat", { title: "Is my divorce lawyer overcharging me", costUsd: 1.01, model: OPUS, modelCostUsd: { [OPUS]: 1, [HAIKU]: 0.01 }, modelTokens: { [OPUS]: tok(1000, 200, 10000, 500, 2, 80), [HAIKU]: tok(2000, 100, 5000, 0) } }),
+  run("a-sub", { kind: "subagent", parentRunId: "a-chat", role: "researcher", costUsd: 0.01, modelTokens: { [HAIKU]: tok(2000, 100, 5000, 0) } }),
+  run("tax-chat", { botId: "tax", title: "my salary is 300k", costUsd: 0.2, model: HAIKU, modelCostUsd: { [HAIKU]: 0.2 }, modelTokens: { [HAIKU]: tok(100, 50, 1000, 100) } }),
+  run("tax-task", { botId: "tax", taskId: "weekly", title: "Weekly tax report", startedAt: at(11, 26), costUsd: 0.3, model: HAIKU, modelCostUsd: { [HAIKU]: 0.3 }, modelTokens: { [HAIKU]: tok(200, 100, 2000, 0) } }),
+  run("read-chat", { botId: "reader", title: "which books", startedAt: at(11, 26), costUsd: 0.4, model: HAIKU }),
+  run("a-task", { taskId: "weekly", title: "Weekly tax report", startedAt: at(11, 27), costUsd: 0.5, model: OPUS, modelCostUsd: { [OPUS]: 0.5 }, modelTokens: { [OPUS]: tok(500, 100, 4000, 0) } }),
+];
+const FLEET_EXTERNAL = [entry("a-chat", "img", "generate", 0.04, at(11, 25)), entry("tax-task", "xapi", "post", 0.01, at(11, 26)), entry("gone", "img", "generate", 0.02, at(11, 26))];
+const sumUsd = (rows: { usd: number }[]) => rows.reduce((a, r) => a + r.usd, 0);
+
+test("bot and run rows add up to the total, with and without the external calls", () => {
+  const bot = spend.querySpend({ ...NOVEMBER, groupBy: "bot" }, FLEET, FLEET_EXTERNAL);
+  assert.deepEqual(rowsOf(bot.runRecords.rows), { alfred: 1.51, tax: 0.5, reader: 0.4 });
+  near(sumUsd(bot.runRecords.rows), bot.runRecords.totalUsd, "bot rows");
+  assert.deepEqual(rowsOf(bot.external.rows), { alfred: 0.04, tax: 0.01, "(unknown run)": 0.02 });
+  near(sumUsd(bot.external.rows), bot.external.totalUsd, "external bot rows");
+
+  const byRun = spend.querySpend({ ...NOVEMBER, groupBy: "run" }, FLEET, FLEET_EXTERNAL);
+  assert.equal(byRun.runRecords.rows.length, 5, "five runs, none of them the subagent");
+  near(sumUsd(byRun.runRecords.rows), byRun.runRecords.totalUsd, "run rows");
+  assert.deepEqual(byRun.runRecords.rows[0]?.run, { id: "a-chat", day: "2026-11-25", kind: "chat", bot: "alfred", model: OPUS });
+  assert.deepEqual(byRun.runRecords.rows.find((r) => r.key === "tax-task")?.run, { id: "tax-task", day: "2026-11-26", kind: "task", bot: "tax", model: HAIKU, taskId: "weekly" });
+  assert.deepEqual(rowsOf(byRun.external.rows), { "a-chat": 0.04, gone: 0.02, "tax-task": 0.01 });
+  near(sumUsd(byRun.external.rows), byRun.external.totalUsd, "external run rows");
+});
+
+test("25 runs give the 20 most expensive and one row that sums the other 5 and says so", () => {
+  const many = Array.from({ length: 25 }, (_, i) => run(`r${String(i).padStart(2, "0")}`, { costUsd: (i + 1) / 100, modelTokens: { [HAIKU]: tok(10, 10, 10, 10) } }));
+  const calls = Array.from({ length: 22 }, (_, i) => entry(`r${String(i).padStart(2, "0")}`, "img", "generate", (i + 1) / 1000, at(11, 25)));
+  const report = spend.querySpend({ ...NOVEMBER, groupBy: "run" }, many, calls);
+  const rows = report.runRecords.rows;
+  assert.equal(rows.length, 21);
+  assert.deepEqual(rows.slice(0, 20).map((r) => r.key), many.slice(5).reverse().map((r) => r.id));
+  const rest = rows[20];
+  assert.equal(rest?.other, 5);
+  assert.match(rest?.key ?? "", /5 other runs/);
+  near(rest?.usd ?? 0, (1 + 2 + 3 + 4 + 5) / 100, "the rest");
+  assert.equal(rest?.count, 5);
+  assert.equal(rest?.tokens?.known, 5);
+  assert.equal(rest?.tokens?.input, 50);
+  near(sumUsd(rows), report.runRecords.totalUsd, "rows add up to the total");
+  assert.equal(report.external.rows.length, 21);
+  assert.equal(report.external.rows[20]?.other, 2);
+  near(sumUsd(report.external.rows), report.external.totalUsd, "external rows add up");
+  assert.match(spend.formatSpendReport(report), /\(5 other runs\)/);
+});
+
+test("the title of a chat run is in no grouping's report, and a task is shown by its id and its latest title", () => {
+  const secret = "Is my divorce lawyer overcharging me";
+  for (const groupBy of spend.SPEND_GROUPS) {
+    const text = spend.formatSpendReport(spend.querySpend({ ...NOVEMBER, groupBy }, FLEET, FLEET_EXTERNAL));
+    for (const title of [secret, "my salary is 300k", "which books"]) assert.ok(!text.includes(title), `${groupBy} shows a chat title`);
+  }
+  const byTask = spend.formatSpendReport(spend.querySpend({ ...NOVEMBER, groupBy: "task" }, FLEET, FLEET_EXTERNAL));
+  assert.match(byTask, /weekly "Weekly tax report": \$0\.800 \(2 runs\)/);
+  const byRun = spend.formatSpendReport(spend.querySpend({ ...NOVEMBER, groupBy: "run" }, FLEET, FLEET_EXTERNAL));
+  assert.match(byRun, /tax-task \(2026-11-26, task, bot tax, model claude-haiku-5-5, task weekly "Weekly tax report"\)/);
+
+  // The title as the task's latest run in the period recorded it.
+  const renamed = [run("old", { taskId: "t", title: "Old name", startedAt: at(11, 20) }), run("new", { taskId: "t", title: "New name", startedAt: at(11, 22) })];
+  assert.equal(spend.querySpend({ ...NOVEMBER, groupBy: "task" }, renamed, []).runRecords.rows[0]?.title, '"New name"');
+  assert.equal(spend.querySpend({ from: "2026-11-20", to: "2026-11-21", groupBy: "task" }, renamed, []).runRecords.rows[0]?.title, '"Old name"');
+});
+
+test("grouped by role, a subagent that cost something and has no tokens leaves the main thread's tokens unknown", () => {
+  const parent = run("p", { costUsd: 1, modelCostUsd: { [OPUS]: 1 }, modelTokens: { [OPUS]: tok(1000, 100, 0, 0) } });
+  const main = (sub: Partial<RunRecord>) =>
+    spend.querySpend({ ...NOVEMBER, groupBy: "role" }, [parent, run("s", { kind: "subagent", parentRunId: "p", role: "researcher", ...sub })], []).runRecords.rows.find((r) => r.key === "(main thread)");
+  const unknown = main({ costUsd: 0.4 });
+  assert.equal(unknown?.usd, 0.6);
+  assert.equal(unknown?.tokens?.known, 0);
+  assert.equal(unknown?.tokens?.splitUsd, 0);
+  assert.equal(main({ costUsd: 0 })?.tokens?.known, 1, "one that never ran takes nothing off");
+});
+
+test("a task is named by its own runs, not by a later revision of its document", () => {
+  const runs = [
+    run("r1", { taskId: "t1", title: "晨报", startedAt: at(11, 25), costUsd: 0.2 }),
+    run("r2", { kind: "revision", taskId: "t1", documentId: "d1", title: "修订「十一月报告」", startedAt: at(11, 26), costUsd: 0.1 }),
+    run("r3", { kind: "revision", taskId: "t2", documentId: "d2", title: "修订「旧报告」", startedAt: at(11, 26), costUsd: 0.1 }),
+  ];
+  const text = spend.formatSpendReport(spend.querySpend({ ...NOVEMBER, groupBy: "task" }, runs, []));
+  assert.match(text, /t1 "晨报": \$0\.300 \(2 runs\)/);
+  assert.match(text, /t2: \$0\.100/, "a task with no run of its own in the period has only its id");
+  assert.ok(!text.includes("修订"));
+});
+
+test("a task title with line breaks, a right-to-left override and 200 characters is one quoted line of at most 60", () => {
+  const title = `Report\n\r line two‮evil⁩ "quoted"\u0007\u0085${"x".repeat(200)}`;
+  const quoted = spend.quotedTitle(title);
+  assert.ok(Array.from(quoted).length <= 60);
+  assert.ok(quoted.startsWith('"Report line two') && quoted.endsWith('…"'));
+  assert.doesNotMatch(quoted, /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u);
+  const report = spend.formatSpendReport(spend.querySpend({ ...NOVEMBER, groupBy: "run" }, [run("r1", { taskId: "t1", title })], []));
+  const lines = report.split("\n").filter((l) => l.includes("t1"));
+  assert.equal(lines.length, 1, "the title is on one line");
+  assert.ok(lines[0]?.includes(quoted));
+  assert.equal(spend.quotedTitle("Short"), '"Short"');
+  assert.equal(spend.quotedTitle("‮\n"), '""');
+});
+
+test("a model's cost is split over its classes by weight, web searches first, and the amounts add up to the recorded cost", () => {
+  const report = spend.querySpend({ ...NOVEMBER, groupBy: "model" }, [FLEET[0] as RunRecord], []);
+  const opus = rowOf(report, OPUS).tokens;
+  assert.ok(opus);
+  // Opus 5.5: reads weigh 0.05, writes 2, output 5. 1000 + 1000 + 500 + 1000 = 3500, of the $0.98 after two web searches.
+  near(opus.share.webSearch, 0.02, "web searches");
+  near(opus.share.input, (0.98 * 1000) / 3500, "input");
+  near(opus.share.output, (0.98 * 1000) / 3500, "output");
+  near(opus.share.cacheRead, (0.98 * 500) / 3500, "cache read");
+  near(opus.share.cacheWrite, (0.98 * 1000) / 3500, "cache write");
+  near(opus.share.input + opus.share.output + opus.share.cacheRead + opus.share.cacheWrite + opus.share.webSearch, 1, "Opus adds up");
+  assert.deepEqual([opus.input, opus.output, opus.cacheRead, opus.cacheWrite, opus.webSearches, opus.thinking], [1000, 200, 10000, 500, 2, 80]);
+  // Haiku 5.5: reads weigh 0.1. 2000 + 500 + 500 = 3000 of $0.01.
+  const haiku = rowOf(report, HAIKU).tokens;
+  assert.ok(haiku);
+  near(haiku.share.input, (0.01 * 2000) / 3000, "haiku input");
+  near(haiku.share.output, (0.01 * 500) / 3000, "haiku output");
+  near(haiku.share.cacheRead, (0.01 * 500) / 3000, "haiku cache read");
+  assert.equal(haiku.share.cacheWrite, 0);
+  assert.equal(haiku.thinking, undefined);
+
+  // A row with several models adds the split per model: the whole run, not one model's share.
+  const total = spend.querySpend({ ...NOVEMBER, groupBy: "kind" }, [FLEET[0] as RunRecord], []).runRecords.tokens;
+  near(total.share.input + total.share.output + total.share.cacheRead + total.share.cacheWrite + total.share.webSearch, 1.01, "the run adds up to its cost");
+  near(total.splitUsd, 1.01);
+  near(total.share.input, (0.98 * 1000) / 3500 + (0.01 * 2000) / 3000, "the two models' input");
+  assert.equal(total.input, 3000);
+
+  const text = spend.formatSpendReport(spend.querySpend({ ...NOVEMBER, groupBy: "kind" }, [FLEET[0] as RunRecord], []));
+  assert.match(text, /tokens: input 3\.0k, output 300 \(of it thinking 80, where reported\), cache read 15\.0k, cache write 500, web searches 2; cost of \$1\.01 split: input 28% \(\$0\.2\d+\)/);
+  for (const word of ["input:", "output:", "cache read:", "cache write:"]) assert.ok(text.includes(`- ${word}`), word);
+});
+
+test("a cost with no tokens is not split, and a model with tokens and no cost counts its tokens", () => {
+  const mixed = run("m", { costUsd: 1, modelCostUsd: { [OPUS]: 0.6, [HAIKU]: 0.4 }, modelTokens: { [OPUS]: tok(100, 10, 0, 0), "claude-sonnet-5-5": tok(10, 10, 0, 0) } });
+  const report = spend.querySpend({ ...NOVEMBER, groupBy: "kind" }, [mixed], []);
+  const tokens = report.runRecords.tokens;
+  near(tokens.splitUsd, 0.6, "only Opus has both");
+  near(tokens.share.input + tokens.share.output, 0.6);
+  assert.equal(tokens.input, 110, "the unpriced model's tokens count");
+  const byModel = spend.querySpend({ ...NOVEMBER, groupBy: "model" }, [mixed], []);
+  assert.deepEqual(rowsOf(byModel.runRecords.rows), { [OPUS]: 0.6, [HAIKU]: 0.4, "claude-sonnet-5-5": 0 });
+  assert.equal(rowOf(byModel, "claude-sonnet-5-5").tokens?.input, 10);
+  assert.equal(rowOf(byModel, "claude-sonnet-5-5").tokens?.splitUsd, 0);
+  assert.equal(rowOf(byModel, HAIKU).tokens?.known, 0, "Haiku has a cost and no tokens in this record");
+  assert.equal(rowOf(byModel, OPUS).tokens?.input, 100, "grouped by model, the tokens of that model only");
+});
+
+test("a run without tokens is unknown: the report says for how many runs they are known, and a row where none is says only that", () => {
+  const report = spend.querySpend({ ...NOVEMBER, groupBy: "bot" }, FLEET, []);
+  assert.equal(report.runRecords.tokens.known, 4, "the run of the reader bot has none");
+  assert.equal(report.runRecords.runs, 5);
+  const reader = rowOf(report, "reader").tokens;
+  assert.deepEqual([reader?.known, reader?.input, reader?.splitUsd], [0, 0, 0]);
+  const text = spend.formatSpendReport(report);
+  assert.match(text, /\n {2}reader: \$0\.400 \(1 runs\)\n {4}tokens: not recorded\n/);
+  assert.match(text, /known for 4 of 5 runs/);
+  // The unknown run is in no share.
+  const alfred = rowOf(spend.querySpend({ ...NOVEMBER, groupBy: "bot" }, [...FLEET, run("old", { costUsd: 5 })], []), "alfred").tokens;
+  near(alfred?.splitUsd ?? 0, 1.51);
+  assert.equal(alfred?.known, 2);
+  // A record whose tokens are empty while its cost is above zero is unknown too; with no cost it is a known zero.
+  const emptyRuns = [run("e1", { costUsd: 0.5, modelTokens: {} }), run("e2", { costUsd: 0, modelTokens: {} })];
+  assert.equal(spend.querySpend({ ...NOVEMBER, groupBy: "kind" }, emptyRuns, []).runRecords.tokens.known, 1);
+});
+
+test("grouped by role, a subagent's tokens come off its parent's per model and class and never below zero", () => {
+  const report = spend.querySpend({ ...NOVEMBER, groupBy: "role" }, FLEET, []);
+  const main = rowOf(report, "(main thread)").tokens;
+  const researcher = rowOf(report, "researcher").tokens;
+  assert.deepEqual([researcher?.input, researcher?.cacheRead], [2000, 5000]);
+  assert.equal(main?.input, 1000 + 100 + 200 + 500, "the subagent's Haiku input is off the parent's");
+  near(rowOf(report, "(main thread)").usd + rowOf(report, "researcher").usd, report.runRecords.totalUsd);
+
+  // A subagent that reports more than its parent's record says.
+  const greedy = [
+    run("p", { costUsd: 0.1, modelCostUsd: { [HAIKU]: 0.1 }, modelTokens: { [HAIKU]: tok(100, 10, 100, 0, 0, 5) } }),
+    run("s", { kind: "subagent", parentRunId: "p", role: "scout", costUsd: 0.3, modelTokens: { [HAIKU]: tok(900, 90, 900, 9, 3, 50) } }),
+  ];
+  const clipped = spend.querySpend({ ...NOVEMBER, groupBy: "role" }, greedy, []);
+  const parent = rowOf(clipped, "(main thread)");
+  assert.equal(parent.usd, 0);
+  assert.deepEqual([parent.tokens?.input, parent.tokens?.output, parent.tokens?.cacheRead, parent.tokens?.cacheWrite, parent.tokens?.webSearches, parent.tokens?.thinking], [0, 0, 0, 0, 0, 0]);
+  for (const r of clipped.runRecords.rows) for (const v of [r.usd, r.tokens?.input, r.tokens?.splitUsd, ...Object.values(r.tokens?.share ?? {})]) assert.ok((v ?? 0) >= 0, `${r.key} has a negative number`);
+});
+
+test("the dollar totals of the groupings that existed do not change when tokens are present", () => {
+  const without = FLEET.map(({ modelTokens: _tokens, ...rest }) => rest as RunRecord);
+  for (const groupBy of ["day", "kind", "model", "role", "task", "server"] as const) {
+    const a = spend.querySpend({ ...NOVEMBER, groupBy }, FLEET, FLEET_EXTERNAL);
+    const b = spend.querySpend({ ...NOVEMBER, groupBy }, without, FLEET_EXTERNAL);
+    assert.deepEqual(rowsOf(a.runRecords.rows), rowsOf(b.runRecords.rows), groupBy);
+    assert.deepEqual([a.runRecords.totalUsd, a.external.totalUsd], [b.runRecords.totalUsd, b.external.totalUsd], groupBy);
+  }
+});
+
+test("short counts read 812, 34.1k and 1.2M", async () => {
+  const { shortCount } = await import("./agent/cost.ts");
+  assert.deepEqual([0, 812, 999, 1000, 34100, 999949, 999950, 1_200_000, 2_500_000_000].map(shortCount), ["0", "812", "999", "1.0k", "34.1k", "999.9k", "1.0M", "1.2M", "2.5B"]);
+});
+
+test("the tool's description and the report say what the classes of tokens mean, and the tool takes the new groupings", () => {
+  const def = alfredToolDefinitions({} as Outbound, undefined, undefined, undefined, false, true).find((d) => d.name === "spend_query");
+  assert.ok(def);
+  for (const phrase of ["the same context read again on the next step", "new context stored", "not cached", "bot (alfred", "run (the 20 most expensive"]) assert.ok(def.description.includes(phrase), phrase);
+  assert.ok(spend.formatSpendReport(spend.querySpend({ ...NOVEMBER, groupBy: "kind" }, RUNS, [])).includes("cache read: the same context read again on the next step"));
+  assert.deepEqual([...spend.SPEND_GROUPS].slice(-2), ["bot", "run"]);
+});
+
 test("a priced call of a subagent is grouped under its role, and a line without a role under the main thread", () => {
   const external = [entry("chat1", "img", "generate", 0.04, at(11, 25)), { ...entry("sub1", "img", "generate", 0.07, at(11, 25)), role: "researcher" }];
   const byRole = spend.querySpend({ ...NOVEMBER, groupBy: "role" }, RUNS, external);
