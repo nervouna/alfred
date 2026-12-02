@@ -113,6 +113,8 @@ function folderList(value: unknown, file: string, places: ConfigPlaces): FolderC
   const sshDir = realOrResolved(path.join(home, ".ssh"));
   const libraryDir = realOrResolved(path.join(home, "Library"));
   const configDir = realOrResolved(path.dirname(path.resolve(file)));
+  // The file may be a symlink too: what it leads to holds the token.
+  const configFileDir = path.dirname(realOrResolved(file));
   const installDir = realOrResolved(places.installDir ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
   const names = new Set<string>();
   return value.map((item, i) => {
@@ -135,7 +137,7 @@ function folderList(value: unknown, file: string, places: ConfigPlaces): FolderC
     // Never mounted: the home directory and everything that holds it, the keys, the library and the runner's own files (and what is inside or holds them).
     const refused =
       isWithin(real, home) ||
-      [path.join(home, ".ssh"), path.join(home, "Library"), sshDir, libraryDir, configDir, installDir].some((dir) => isWithin(dir, real) || isWithin(real, dir));
+      [path.join(home, ".ssh"), path.join(home, "Library"), sshDir, libraryDir, configDir, configFileDir, installDir].some((dir) => isWithin(dir, real) || isWithin(real, dir));
     if (refused) fail(`${where}.path is a place no folder may be mounted from (the home directory or what holds it, ~/.ssh, ~/Library, the runner's own files)`);
     return { name: entry.name, path: real };
   });

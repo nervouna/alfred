@@ -125,3 +125,15 @@ test("~/.ssh and ~/Library that are symlinks themselves are refused where they l
   }
   assert.equal(loadLinked(path.join(places, "elsewhere/plain")).folders.length, 1);
 });
+
+test("a config file that is a symlink keeps the directory it leads to out as well", () => {
+  const vault = path.join(places, "vault");
+  fs.mkdirSync(path.join(vault, "sub"), { recursive: true });
+  for (const target of [vault, path.join(vault, "sub"), configDir]) {
+    const file = write(containerConfig({ folders: [{ name: "x", path: target }] }));
+    const real = path.join(vault, path.basename(file));
+    fs.renameSync(file, real);
+    fs.symlinkSync(real, file);
+    assert.throws(() => loadConfig(file, "darwin", { home, installDir }), /no folder may be mounted from/, target);
+  }
+});
