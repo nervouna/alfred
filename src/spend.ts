@@ -318,6 +318,8 @@ const TITLE_CHARS = 60;
 interface Part {
   tokens?: Map<string, ModelTokens>;
   costs: Record<string, number>;
+  /** What the whole part cost. */
+  usd: number;
 }
 
 const emptySplit = (): CostSplit => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, webSearch: 0 });
@@ -344,13 +346,13 @@ function costsOf(r: RunRecord): Record<string, number> {
 
 function partOf(r: RunRecord): Part {
   const tokens = knownTokens(r);
-  return { tokens: tokens ? new Map(Object.entries(tokens)) : undefined, costs: costsOf(r) };
+  return { tokens: tokens ? new Map(Object.entries(tokens)) : undefined, costs: costsOf(r), usd: r.costUsd };
 }
 
 /** The part of a record that belongs to one model. Its tokens are unknown when the record has none for that model. */
 function modelPart(r: RunRecord, model: string, usd: number): Part {
   const t = knownTokens(r)?.[model];
-  return { tokens: t ? new Map([[model, t]]) : undefined, costs: { [model]: usd } };
+  return { tokens: t ? new Map([[model, t]]) : undefined, costs: { [model]: usd }, usd };
 }
 
 function minus(a: ModelTokens, b: ModelTokens): ModelTokens {
@@ -365,9 +367,9 @@ function minus(a: ModelTokens, b: ModelTokens): ModelTokens {
   };
 }
 
-/** A parent's part without the parts of its subagents, which are inside it: per model and class, never below zero. A subagent that does not know its tokens takes nothing off. */
+/** A parent's part without the parts of its subagents, which are inside it: per model and class, never below zero. When a subagent cost something and does not know its tokens, what is left of the parent's is unknown too. */
 function withoutSubagents(parent: Part, subagents: readonly Part[]): Part {
-  const tokens = parent.tokens ? new Map(parent.tokens) : undefined;
+  const tokens = parent.tokens && subagents.every((s) => s.tokens || s.usd === 0) ? new Map(parent.tokens) : undefined;
   const costs = { ...parent.costs };
   for (const s of subagents) {
     if (!tokens || !s.tokens) continue;
@@ -377,7 +379,7 @@ function withoutSubagents(parent: Part, subagents: readonly Part[]): Part {
       if (model in costs) costs[model] = Math.max(0, (costs[model] as number) - (s.costs[model] ?? 0));
     }
   }
-  return { tokens, costs };
+  return { tokens, costs, usd: Math.max(0, parent.usd - subagents.reduce((sum, s) => sum + s.usd, 0)) };
 }
 
 function addToTokens(row: RowTokens, part: Part): void {

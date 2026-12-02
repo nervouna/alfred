@@ -145,6 +145,17 @@ test("the title of a chat run is in no grouping's report, and a task is shown by
   assert.equal(spend.querySpend({ from: "2026-11-20", to: "2026-11-21", groupBy: "task" }, renamed, []).runRecords.rows[0]?.title, '"Old name"');
 });
 
+test("grouped by role, a subagent that cost something and has no tokens leaves the main thread's tokens unknown", () => {
+  const parent = run("p", { costUsd: 1, modelCostUsd: { [OPUS]: 1 }, modelTokens: { [OPUS]: tok(1000, 100, 0, 0) } });
+  const main = (sub: Partial<RunRecord>) =>
+    spend.querySpend({ ...NOVEMBER, groupBy: "role" }, [parent, run("s", { kind: "subagent", parentRunId: "p", role: "researcher", ...sub })], []).runRecords.rows.find((r) => r.key === "(main thread)");
+  const unknown = main({ costUsd: 0.4 });
+  assert.equal(unknown?.usd, 0.6);
+  assert.equal(unknown?.tokens?.known, 0);
+  assert.equal(unknown?.tokens?.splitUsd, 0);
+  assert.equal(main({ costUsd: 0 })?.tokens?.known, 1, "one that never ran takes nothing off");
+});
+
 test("a task is named by its own runs, not by a later revision of its document", () => {
   const runs = [
     run("r1", { taskId: "t1", title: "晨报", startedAt: at(11, 25), costUsd: 0.2 }),
