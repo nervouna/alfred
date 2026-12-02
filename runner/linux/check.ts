@@ -190,11 +190,20 @@ check("writing fails in /etc, /usr, /var/lib, /home, the work root and the insta
 const SCRATCH = ["/dev/shm", "/tmp", "/var/tmp"];
 
 check("the only directories a job can write in are its scratch ones, and the next job does not see what the last wrote", async () => {
-  // `-writable` asks the kernel, which says no for a read-only mount whatever the mode.
-  const writable = await run(["find", "/", "-path", "/proc", "-prune", "-o", "-type", "d", "-writable", "-print"], { timeoutMs: 180_000 });
+  // Nothing can be written below a read-only mount, so only the others are walked: the whole disk takes minutes on a slow machine.
+  // The fifth and sixth fields of a mountinfo line are the mount point and the mount's own options.
+  const mountinfo = await run(["cat", "/proc/self/mountinfo"]);
+  const mounts = mountinfo.stdout.trim().split("\n").map((line) => line.split(" "));
+  assert.equal(mounts.filter(([, , , , point]) => point === "/").at(-1)?.[5]?.split(",")[0], "ro", "the root is not mounted read-only");
+  const open = mounts.filter(([, , , , point, options]) => options?.split(",")[0] === "rw" && !/^\/proc(\/|$)/.test(point ?? "")).map((fields) => fields[4] as string);
+  assert.ok(open.includes("/tmp"), mountinfo.stdout);
+  // `-writable` asks the kernel, which says no for a read-only file system whatever the mode.
+  const writable = await run(["find", ...new Set(open), "-xdev", "-type", "d", "-writable", "-print"], { timeoutMs: 60_000 });
   assert.equal(writable.stoppedBy, null);
   // The message queue directory is the job's own too (PrivateIPC).
-  assert.deepEqual(writable.stdout.trim().split("\n").filter((dir) => dir !== "/dev/mqueue").sort(), SCRATCH);
+  const found = new Set(writable.stdout.trim().split("\n"));
+  found.delete("/dev/mqueue");
+  assert.deepEqual([...found].sort(), SCRATCH);
   for (const dir of SCRATCH) {
     const marker = `${dir}/alfred-check-${process.pid}`;
     assert.equal((await run(sh('echo here > "$1"', marker))).code, 0, dir);
