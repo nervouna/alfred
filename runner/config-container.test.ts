@@ -137,3 +137,16 @@ test("a config file that is a symlink keeps the directory it leads to out as wel
     assert.throws(() => loadConfig(file, "darwin", { home, installDir }), /no folder may be mounted from/, target);
   }
 });
+
+test("on a Mac, the second paths of its volumes are refused, and a directory is recognised whatever path it is reached by", () => {
+  // Where the machine has no such path (Linux), it does not exist; either way nothing is mounted from there.
+  for (const target of ["/System/Volumes", "/System/Volumes/Data", "/System/Volumes/Data/Users", path.join("/System/Volumes/Data", home, "Projects")]) {
+    assert.match(folderError([{ name: "x", path: target }]), fs.existsSync(target) ? /no folder may be mounted from/ : /does not exist/, target);
+  }
+  // The home given by its second path: the same directory under its usual one is still known.
+  const alias = path.join("/System/Volumes/Data", home);
+  const usedHome = fs.existsSync(alias) ? alias : home;
+  for (const target of [home, path.join(home, ".ssh"), path.join(home, "Library", "Caches")]) {
+    assert.throws(() => loadConfig(write(containerConfig({ folders: [{ name: "x", path: target }] })), "darwin", { home: usedHome, installDir }), /no folder may be mounted from/, target);
+  }
+});

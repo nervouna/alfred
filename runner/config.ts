@@ -99,10 +99,25 @@ function realOrResolved(target: string): string {
   }
 }
 
-/** `target` is `root` or lies inside it. */
+/** Where macOS mounts its volumes a second time: the directories under `/` can be reached through here by another spelling that `realpath` keeps. */
+const VOLUME_ALIASES = "/System/Volumes";
+
+/** The directory's device and inode, the same whatever path it was reached by; undefined when there is none. */
+function identity(dir: string): string | undefined {
+  const stat = fs.statSync(dir, { bigint: true, throwIfNoEntry: false });
+  return stat === undefined ? undefined : `${stat.dev}:${stat.ino}`;
+}
+
+/** `target` is `root` or lies inside it, by its path or by being, or being below, the same directory under another path. */
 function isWithin(root: string, target: string): boolean {
   const rel = path.relative(root, target);
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+  if (rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel))) return true;
+  const wanted = identity(root);
+  if (wanted === undefined) return false;
+  for (let dir = target; ; dir = path.dirname(dir)) {
+    if (identity(dir) === wanted) return true;
+    if (dir === path.dirname(dir)) return false;
+  }
 }
 
 /** The folders the owner wrote, checked; each path is replaced by its real path. */
@@ -137,8 +152,10 @@ function folderList(value: unknown, file: string, places: ConfigPlaces): FolderC
     // Never mounted: the home directory and everything that holds it, the keys, the library and the runner's own files (and what is inside or holds them).
     const refused =
       isWithin(real, home) ||
+      isWithin(VOLUME_ALIASES, real) ||
+      isWithin(real, VOLUME_ALIASES) ||
       [path.join(home, ".ssh"), path.join(home, "Library"), sshDir, libraryDir, configDir, configFileDir, installDir].some((dir) => isWithin(dir, real) || isWithin(real, dir));
-    if (refused) fail(`${where}.path is a place no folder may be mounted from (the home directory or what holds it, ~/.ssh, ~/Library, the runner's own files)`);
+    if (refused) fail(`${where}.path is a place no folder may be mounted from (the home directory or what holds it, ~/.ssh, ~/Library, the runner's own files, /System/Volumes)`);
     return { name: entry.name, path: real };
   });
 }
