@@ -508,13 +508,16 @@ export function externalToolGuard(servers: readonly ExternalServer[], options: {
   };
 }
 
+/** A chat's messages share one session, so a refusal stays in view after its run: without this the agent takes it for a lasting one (seen in #387). */
+const NEXT_RUN = " This is about the run of the current message only: the owner's next message starts a new run, with the whole allowance again.";
+
 /** Counts a call against the tool's `maxPerRun` in the run: a denial reason when the run has made that many, else `release` to give the call back (when one was counted). */
 function reserveRunCall(servers: readonly ExternalServer[], toolName: string, runId: string | undefined): { reason?: string; release?: () => void } {
   const found = spendOf(servers, toolName);
   const max = found?.spend.maxPerRun;
   if (!found || max === undefined || runId === undefined) return {};
   if (reserveCall(runId, toolName, max)) return { release: () => releaseCall(runId, toolName) };
-  return { reason: `${toolName} has reached its limit of ${max} call${max === 1 ? "" : "s"} in this run, because each call costs money. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the limit stopped you.` };
+  return { reason: `${toolName} has reached its limit of ${max} call${max === 1 ? "" : "s"} in this run, because each call costs money. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the limit stopped you.${NEXT_RUN}` };
 }
 
 const dollars = (n: number): string => `$${n.toFixed(n < 1 ? 3 : 2)}`;
@@ -547,7 +550,7 @@ function holdForCaps(
       return { reason: `${input.tool_name} was not called: the record of what ${server.name} has cost could not be read, so its caps cannot be checked. Do not retry it; go on without it.` };
     }
     if (server.maxUsdPerRun !== undefined && spent.run + heldUsd(server.name, runId) + need > server.maxUsdPerRun + EPSILON) {
-      return { reason: `${input.tool_name} was not called: ${server.name} has reached its cap of ${dollars(server.maxUsdPerRun)} for one run, counting calls under way. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the cap stopped you.` };
+      return { reason: `${input.tool_name} was not called: ${server.name} has reached its cap of ${dollars(server.maxUsdPerRun)} for one run, counting calls under way. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the cap stopped you.${NEXT_RUN}` };
     }
     if (server.maxUsdPerMonth !== undefined && spent.month + heldUsd(server.name) + need > server.maxUsdPerMonth + EPSILON) {
       const next = localDate(new Date(now.getFullYear(), now.getMonth() + 1, 1));

@@ -460,7 +460,9 @@ test("an agent that retries calls whose answers are lost runs into the cap", asy
     assert.ok(!denied(await pre(guard, "search", { max_results: 5 }, call)));
     await failed(hooks, "search", call, LOST[0]);
   }
-  assert.match(reasonOf(await pre(guard, "search", { max_results: 5 }, "l3")), /cap of \$2\.50/);
+  const refused = reasonOf(await pre(guard, "search", { max_results: 5 }, "l3"));
+  assert.match(refused, /cap of \$2\.50/);
+  assert.match(refused, /next message starts a new run/, "the agent must not take the refusal for a lasting one");
 });
 
 test("a run that ends while its entries cannot be written keeps what they cost under the month's cap", async () => {
