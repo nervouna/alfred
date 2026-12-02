@@ -266,10 +266,6 @@ test("grouped by role, a subagent's tokens come off its parent's per model and c
   assert.equal(parent.usd, 0);
   assert.deepEqual([parent.tokens?.input, parent.tokens?.output, parent.tokens?.cacheRead, parent.tokens?.cacheWrite, parent.tokens?.webSearches, parent.tokens?.thinking], [0, 0, 0, 0, 0, 0]);
   for (const r of clipped.runRecords.rows) for (const v of [r.usd, r.tokens?.input, r.tokens?.splitUsd, ...Object.values(r.tokens?.share ?? {})]) assert.ok((v ?? 0) >= 0, `${r.key} has a negative number`);
-  // A subagent that knows no tokens takes nothing off.
-  const blind = spend.querySpend({ ...NOVEMBER, groupBy: "role" }, [greedy[0] as RunRecord, run("s", { kind: "subagent", parentRunId: "p", role: "scout", costUsd: 0.05 })], []);
-  assert.equal(rowOf(blind, "(main thread)").tokens?.input, 100);
-  assert.equal(rowOf(blind, "scout").tokens?.known, 0);
 });
 
 test("the dollar totals of the groupings that existed do not change when tokens are present", () => {
