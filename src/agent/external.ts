@@ -4,7 +4,8 @@
 // nothing the agent can write reaches it. It maps a server name to its entry:
 //   { "name": { "type": "http", "url": "https://…", "headers": { "Authorization": "env:SOME_VARIABLE" },
 //               "tools": [...], "unattended": [...], "subagents": [...], "confirm": { "tool": ["argument"] }, "timeoutMs": 30000,
-//               "spend": { "tool": { "priceUsd": 0.04, "maxPerRun": 5 } }, "mediaOrigins": ["https://…/media/"] } }
+//               "spend": { "tool": { "priceUsd": 0.04, "maxPerRun": 5 } }, "maxUsdPerRun": 2, "maxUsdPerMonth": 20,
+//               "mediaOrigins": ["https://…/media/"] } }
 // An entry may also have `oauth` ({ clientId, authorizeUrl, tokenUrl, redirectUri, scopes, clientSecret?: "env:VARIABLE" }) for a
 // server that wants an OAuth 2.0 user token: the owner signs in with `mcp-login`, Alfred keeps the token fresh and a run sends it as
 // the Authorization header (src/agent/mcp-oauth.ts). The entry then may not set an Authorization header itself.
@@ -15,7 +16,10 @@
 // map from the tool to the argument names a call may carry. Such a tool is in `tools` and in neither `unattended` nor `subagents`,
 // and is offered only to a run that has an owner to ask.
 // `spend` is about a tool that costs money outside Anthropic: `priceUsd` is the owner's estimate per call, recorded in the
-// external spend log (src/spend.ts) for each call that succeeds, and `maxPerRun` caps its calls in one run.
+// external spend log (src/spend.ts) for each call that succeeds, and `maxPerRun` caps its calls in one run. A tool that is paid by
+// what it returns has `perResult` (a dotted path in the JSON answer to a price, on top of `priceUsd`) and then `reserveUsd`, what one
+// call is assumed to cost at most; `maxArg` gives an argument a ceiling (a number, a string of digits or a list), see external-price.ts.
+// `maxUsdPerRun` and `maxUsdPerMonth` cap what the server may spend; every tool of such a server has a price.
 // `mediaOrigins` marks a server whose tools return files as URLs: the URL prefixes whose files save_media may download
 // (src/agent/media.ts). A tool offered from such a server is a media tool; save_media is offered to a run or a subagent exactly
 // when it has one, and only for the prefixes of the servers that offer it something.
@@ -25,9 +29,12 @@ import path from "node:path";
 import type { HookCallbackMatcher, McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
 
 import { log } from "../log.ts";
-import { appendExternalSpend, releaseCall, reserveCall } from "../spend.ts";
+import { localDate, localMonth } from "../files.ts";
+import { appendExternalSpend, heldUsd, holdCall, releaseCall, releaseReservation, reservationOf, reserveCall, serverSpend, settledByRunEnd } from "../spend.ts";
+import type { ExternalSpend, Reservation } from "../spend.ts";
 import { STATE_DIR, readJson } from "../store.ts";
 import { askAndReadCall, checkCall } from "./external-confirm.ts";
+import { RESULT_PATH, answerObject, checkMaxArg, priceResults } from "./external-price.ts";
 import { QUESTION_HOOK_TIMEOUT_SECONDS } from "./questions.ts";
 import type { AskOwner } from "./questions.ts";
 
@@ -40,6 +47,12 @@ export const OWN_SERVER = "alfred";
 export interface ToolSpend {
   priceUsd?: number;
   maxPerRun?: number;
+  /** Dotted path in the JSON answer to the price of each result there, on top of `priceUsd`; needs `reserveUsd`. */
+  perResult?: Readonly<Record<string, number>>;
+  /** What one call is assumed to cost at most: held while the call is under way, and what it is recorded at when its answer cannot be read. */
+  reserveUsd?: number;
+  /** Argument name to its ceiling: a whole number or digit string from 1 to it, or a list of 1 to that many items. */
+  maxArg?: Readonly<Record<string, number>>;
 }
 
 /** How an external server is signed in to with OAuth 2.0 (authorization code with PKCE). */
@@ -66,6 +79,9 @@ export interface ExternalServer {
   confirm?: Readonly<Record<string, readonly string[]>>;
   /** By tool name; only tools of `tools`. */
   spend: Readonly<Record<string, ToolSpend>>;
+  /** What the server may spend in one run and in one local month, in dollars; a server with either prices every tool of `tools`. */
+  maxUsdPerRun?: number;
+  maxUsdPerMonth?: number;
   /** URL prefixes (https, ending in "/") whose files save_media may save; empty for a server that returns no files. */
   mediaOrigins: readonly string[];
   timeoutMs?: number;
@@ -76,13 +92,15 @@ export class InvalidExternalServers extends Error {}
 
 type Env = Record<string, string | undefined>;
 
+/** Sums of prices are floats: what fits exactly must not be refused for the last bit. */
+const EPSILON = 1e-9;
 const NAME = /^[A-Za-z0-9_-]+$/;
 const ENV_REF = /^env:([A-Za-z_][A-Za-z0-9_]*)$/;
 /** An argument name on a `confirm` list: it is printed on the card, so it holds nothing but name characters. */
 const ARGUMENT_NAME = /^[A-Za-z0-9_.-]+$/;
 const HEADER_NAME = /^[A-Za-z0-9-]+$/;
 const OAUTH_KNOWN = ["clientId", "authorizeUrl", "tokenUrl", "redirectUri", "scopes", "clientSecret"];
-const KNOWN = ["type", "url", "headers", "tools", "unattended", "subagents", "confirm", "spend", "mediaOrigins", "timeoutMs", "oauth"];
+const KNOWN = ["type", "url", "headers", "tools", "unattended", "subagents", "confirm", "spend", "maxUsdPerRun", "maxUsdPerMonth", "mediaOrigins", "timeoutMs", "oauth"];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -123,16 +141,48 @@ function spendMap(name: string, value: unknown, tools: readonly string[]): Recor
   for (const [tool, entry] of Object.entries(value)) {
     if (!tools.includes(tool)) throw bad(`names ${tool}, which tools does not offer`);
     if (!isRecord(entry)) throw bad(`for ${tool} must be an object`);
-    const unknown = Object.keys(entry).find((key) => key !== "priceUsd" && key !== "maxPerRun");
+    const unknown = Object.keys(entry).find((key) => !["priceUsd", "maxPerRun", "perResult", "reserveUsd", "maxArg"].includes(key));
     if (unknown) throw bad(`for ${tool} has an unknown field ${unknown}`);
-    const { priceUsd, maxPerRun } = entry;
+    const { priceUsd, maxPerRun, perResult, reserveUsd, maxArg } = entry;
     if (priceUsd !== undefined && (typeof priceUsd !== "number" || !Number.isFinite(priceUsd) || priceUsd < 0)) {
       throw bad(`priceUsd for ${tool} must be a number of at least 0`);
     }
     if (maxPerRun !== undefined && (typeof maxPerRun !== "number" || !Number.isInteger(maxPerRun) || maxPerRun < 1)) {
       throw bad(`maxPerRun for ${tool} must be a whole number of at least 1`);
     }
-    spend[tool] = { ...(priceUsd === undefined ? {} : { priceUsd }), ...(maxPerRun === undefined ? {} : { maxPerRun }) };
+    if (reserveUsd !== undefined && (typeof reserveUsd !== "number" || !Number.isFinite(reserveUsd) || reserveUsd < 0)) {
+      throw bad(`reserveUsd for ${tool} must be a number of at least 0`);
+    }
+    if (perResult !== undefined) {
+      if (!isRecord(perResult) || !Object.keys(perResult).length) throw bad(`perResult for ${tool} must be an object from a path to a price`);
+      for (const [path, price] of Object.entries(perResult)) {
+        if (!RESULT_PATH.test(path)) throw bad(`perResult for ${tool} has the path ${JSON.stringify(path.slice(0, 40))}, which is not names joined by dots`);
+        if (typeof price !== "number" || !Number.isFinite(price) || price < 0) throw bad(`perResult for ${tool} must price ${path} at a number of at least 0`);
+      }
+      if (reserveUsd === undefined || reserveUsd === 0) throw bad(`perResult for ${tool} needs reserveUsd above 0, what one call is assumed to cost at most`);
+    }
+    // A reserve below the fixed price would let a call pass a cap it does not fit under.
+    if (reserveUsd !== undefined && priceUsd !== undefined && reserveUsd < priceUsd) throw bad(`reserveUsd for ${tool} must be at least its priceUsd`);
+    if (maxArg !== undefined) {
+      if (!isRecord(maxArg) || !Object.keys(maxArg).length) throw bad(`maxArg for ${tool} must be an object from an argument name to its ceiling`);
+      for (const [argument, ceiling] of Object.entries(maxArg)) {
+        if (!ARGUMENT_NAME.test(argument)) throw bad(`maxArg for ${tool} has an argument name that is not a name`);
+        if (typeof ceiling !== "number" || !Number.isInteger(ceiling) || ceiling < 1) throw bad(`maxArg for ${tool} must give ${argument} a whole number of at least 1`);
+      }
+    }
+    if (perResult !== undefined && maxArg !== undefined) {
+      // A full page at every path is known beforehand, so a reserve below it would let one call pass the cap. An answer can still hold
+      // more than a page at a path that expands each result: that is the owner's to add, and it is recorded at its count all the same.
+      const page = (priceUsd ?? 0) + Object.values(perResult as Record<string, number>).reduce((sum, price) => sum + price, 0) * Math.max(...Object.values(maxArg as Record<string, number>));
+      if ((reserveUsd ?? 0) + EPSILON < page) throw bad(`reserveUsd for ${tool} must be at least ${Number(page.toFixed(6))}, what a full page of maxArg costs at every path`);
+    }
+    spend[tool] = {
+      ...(priceUsd === undefined ? {} : { priceUsd }),
+      ...(maxPerRun === undefined ? {} : { maxPerRun }),
+      ...(perResult === undefined ? {} : { perResult: Object.fromEntries(Object.entries(perResult as Record<string, number>)) }),
+      ...(reserveUsd === undefined ? {} : { reserveUsd }),
+      ...(maxArg === undefined ? {} : { maxArg: Object.fromEntries(Object.entries(maxArg as Record<string, number>)) }),
+    };
   }
   return spend;
 }
@@ -254,12 +304,24 @@ export function parseExternalServers(raw: unknown, env: Env = process.env): Exte
     }
     const confirm = confirmMap(name, entry.confirm, tools, unattended, subagents);
     const spend = spendMap(name, entry.spend, tools);
+    const caps: { maxUsdPerRun?: number; maxUsdPerMonth?: number } = {};
+    for (const key of ["maxUsdPerRun", "maxUsdPerMonth"] as const) {
+      const cap = entry[key];
+      if (cap === undefined) continue;
+      if (typeof cap !== "number" || !Number.isFinite(cap) || cap <= 0) throw bad(name, `${key} must be a number above 0`);
+      caps[key] = cap;
+    }
+    if (Object.keys(caps).length) {
+      // An unpriced tool would pass under the cap.
+      const unpriced = tools.find((t) => spend[t]?.priceUsd === undefined && spend[t]?.perResult === undefined);
+      if (unpriced) throw bad(name, `a cap needs a price for every tool, and ${unpriced} has none (priceUsd, which may be 0, or perResult)`);
+    }
     const mediaOrigins = mediaOriginList(name, entry.mediaOrigins);
     const { timeoutMs } = entry;
     if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs < 1000)) {
       throw bad(name, "timeoutMs must be a whole number of at least 1000");
     }
-    servers.push({ name, url: url.href, ...(oauth ? { oauth } : {}), headers, tools, unattended, subagents, ...(Object.keys(confirm).length ? { confirm } : {}), spend, mediaOrigins, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    servers.push({ name, url: url.href, ...(oauth ? { oauth } : {}), headers, tools, unattended, subagents, ...(Object.keys(confirm).length ? { confirm } : {}), spend, ...caps, mediaOrigins, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
   }
   return servers;
 }
@@ -397,12 +459,14 @@ function spendOf(servers: readonly ExternalServer[], toolName: string): { server
 
 /**
  * PreToolUse hook: denies any MCP tool of an external server that the owner's configuration does not offer to this run or, for a
- * subagent, to subagents. A call that is offered is also counted against the tool's `maxPerRun` in the run `runId` (a subagent's
- * calls count in the run that started it) and denied, with a reason that says not to retry, once the run has made that many.
- * A tool the file lists under `confirm` is offered only when `ask` is given, and its call is held here, after those checks, for
- * the owner's tap on a card (external-confirm.ts): this hook is the one place that asks, since hooks of one event run side by side.
+ * subagent, to subagents. The checks of a tool that is offered come in one order: its `maxArg` ceilings and, for a tool that waits for
+ * a tap, the argument checks of its card (external-confirm.ts); its `maxPerRun` (a call is counted in the run `runId`, a subagent's
+ * calls in the run that started it, and denied with a reason that says not to retry once the run has made that many); the server's
+ * caps `maxUsdPerRun` and `maxUsdPerMonth`; last the owner's card. The call reserves what it may cost at the cap check, and a call
+ * refused or declined at any step gives back what the steps before it took. A tool the file lists under `confirm` is offered only
+ * when `ask` is given; this hook is the one place that asks, since hooks of one event run side by side.
  */
-export function externalToolGuard(servers: readonly ExternalServer[], options: { unattended: boolean; runId?: string; ask?: AskOwner }): HookCallbackMatcher {
+export function externalToolGuard(servers: readonly ExternalServer[], options: { unattended: boolean; runId?: string; ask?: AskOwner; now?: () => Date }): HookCallbackMatcher {
   const deny = (input: { tool_name: string; agent_id?: string; agent_type?: string }, reason: string) => {
     log.warn(`denied ${input.tool_name}${input.agent_id ? ` in subagent ${input.agent_type ?? input.agent_id}` : ""}: ${reason}`);
     return { hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "deny" as const, permissionDecisionReason: reason } };
@@ -416,18 +480,27 @@ export function externalToolGuard(servers: readonly ExternalServer[], options: {
         const notOffered = checkExternalTool(servers, input.tool_name, Boolean(input.agent_id), options.unattended, Boolean(options.ask));
         if (notOffered) return deny(input, notOffered);
         const found = serverOfTool(servers, input.tool_name);
+        const tooMany = checkMaxArg(input.tool_name, found?.server.spend[found.tool]?.maxArg, input.tool_input);
+        if (tooMany) return deny(input, tooMany);
         const args = found && needsConfirmation(found.server, found.tool) ? found.server.confirm?.[found.tool] : undefined;
-        if (!found || !args || !options.ask) {
-          const limit = reserveRunCall(servers, input.tool_name, options.runId);
-          return limit.reason ? deny(input, limit.reason) : {};
-        }
         // The input is copied before anything waits: what the owner reads is this copy, and this copy is what is allowed.
-        const checked = checkCall(found.server.name, found.tool, args, input.tool_input);
-        if (!checked.ok) return deny(input, checked.reason);
+        const checked = found && args && options.ask ? checkCall(found.server.name, found.tool, args, input.tool_input) : undefined;
+        if (checked && !checked.ok) return deny(input, checked.reason);
         const limit = reserveRunCall(servers, input.tool_name, options.runId);
         if (limit.reason) return deny(input, limit.reason);
+        const held = holdForCaps(servers, input, options.runId, Boolean(checked), options.now?.() ?? new Date());
+        if (held.reason) {
+          limit.release?.();
+          return deny(input, held.reason);
+        }
+        if (!checked?.ok || !options.ask) return {};
         const answered = await askAndReadCall(options.ask, signal, checked.card);
-        if (answered.confirmed) return { hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "allow" as const, updatedInput: checked.input } };
+        if (answered.confirmed) {
+          // The call is let through now: from here a run's end records it.
+          if (held.reservation) held.reservation.pending = false;
+          return { hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "allow" as const, updatedInput: checked.input } };
+        }
+        if (held.reservation) releaseReservation(held.reservation);
         limit.release?.();
         return deny(input, answered.message);
       },
@@ -444,10 +517,56 @@ function reserveRunCall(servers: readonly ExternalServer[], toolName: string, ru
   return { reason: `${toolName} has reached its limit of ${max} call${max === 1 ? "" : "s"} in this run, because each call costs money. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the limit stopped you.` };
 }
 
+const dollars = (n: number): string => `$${n.toFixed(n < 1 ? 3 : 2)}`;
+
 /**
- * PostToolUse and PostToolUseFailure hooks of the tools that have a price: a call that succeeded is appended to the external
- * spend log with the tool's `priceUsd` (an estimate); one that failed leaves no entry and is given back to the run's
- * `maxPerRun` count. `runId` is the run the calls belong to.
+ * Checks the server's caps for a call and holds what the call may cost, in one step with nothing awaited in between so that two
+ * calls at once cannot both take the last of a cap. What the run or the month has spent on the server (the log), plus what calls under
+ * way hold, plus this call's reserve must fit. A log that cannot be read refuses a call to a capped server. Returns the reservation
+ * (undefined for a tool with no `spend` entry, or a call with no run) or the reason it is refused.
+ */
+function holdForCaps(
+  servers: readonly ExternalServer[],
+  input: { tool_name: string; tool_use_id: string; agent_id?: string; agent_type?: string },
+  runId: string | undefined,
+  pending: boolean,
+  now: Date,
+): { reason?: string; reservation?: Reservation } {
+  const found = spendOf(servers, input.tool_name);
+  if (!found || runId === undefined) return {};
+  const server = servers.find((s) => s.name === found.server);
+  const { spend } = found;
+  const need = spend.reserveUsd ?? spend.priceUsd ?? 0;
+  if (server && (server.maxUsdPerRun !== undefined || server.maxUsdPerMonth !== undefined)) {
+    const month = localMonth(now);
+    let spent: { run: number; month: number };
+    try {
+      spent = serverSpend(server.name, runId, month);
+    } catch (err) {
+      log.warn(`reading the external spend log failed: ${err instanceof Error ? err.message : "unreadable"}`);
+      return { reason: `${input.tool_name} was not called: the record of what ${server.name} has cost could not be read, so its caps cannot be checked. Do not retry it; go on without it.` };
+    }
+    if (server.maxUsdPerRun !== undefined && spent.run + heldUsd(server.name, runId) + need > server.maxUsdPerRun + EPSILON) {
+      return { reason: `${input.tool_name} was not called: ${server.name} has reached its cap of ${dollars(server.maxUsdPerRun)} for one run, counting calls under way. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the cap stopped you.` };
+    }
+    if (server.maxUsdPerMonth !== undefined && spent.month + heldUsd(server.name) + need > server.maxUsdPerMonth + EPSILON) {
+      const next = localDate(new Date(now.getFullYear(), now.getMonth() + 1, 1));
+      return { reason: `${input.tool_name} was not called: ${server.name} has reached its cap of ${dollars(server.maxUsdPerMonth)} for this month, counting calls under way. The month ends on ${next}, when the cap starts again. Do not retry it before then: go on without it, or say in your reply that the cap stopped you.` };
+    }
+  }
+  const role = input.agent_id && input.agent_type ? { role: input.agent_type } : {};
+  const reservation: Reservation = { runId, toolUseId: input.tool_use_id, server: found.server, tool: found.tool, usd: need, record: spend.priceUsd !== undefined || spend.perResult !== undefined, pending, ...role };
+  holdCall(reservation);
+  return { reservation };
+}
+
+/**
+ * PostToolUse and PostToolUseFailure hooks of the tools that have a price. A call that succeeded is appended to the external spend
+ * log: `priceUsd` plus the results' price (`perResult`, read from the JSON answer), with `units` the results counted, and an answer
+ * that cannot be read as a JSON object is recorded at the call's `reserveUsd`, so it is never free. Then the call's reservation is
+ * released, in that order, so a call beside it never sees neither. A call that failed leaves no entry and is given back to the run's
+ * `maxPerRun` count and its reservation. A call whose run ended before its answer was settled by that end (`settleRun`): nothing is
+ * added. `runId` is the run the calls belong to.
  */
 export function externalSpendHooks(servers: readonly ExternalServer[], runId: string): { postToolUse: HookCallbackMatcher; postToolUseFailure: HookCallbackMatcher } {
   return {
@@ -457,15 +576,37 @@ export function externalSpendHooks(servers: readonly ExternalServer[], runId: st
           if (input.hook_event_name !== "PostToolUse") return {};
           const found = spendOf(servers, input.tool_name);
           if (!found) return {};
+          if (settledByRunEnd(runId, input.tool_use_id)) return {};
+          const reservation = reservationOf(runId, input.tool_use_id);
           if ((input.tool_response as { isError?: unknown } | null)?.isError === true) {
             releaseCall(runId, input.tool_name);
+            if (reservation) releaseReservation(reservation);
             return {};
           }
-          if (found.spend.priceUsd !== undefined) {
+          const { priceUsd, perResult, reserveUsd } = found.spend;
+          if (priceUsd !== undefined || perResult !== undefined) {
             // agent_id is set only inside a subagent, and agent_type then names its type; the main thread gets no role.
             const role = input.agent_id && input.agent_type ? { role: input.agent_type } : {};
-            appendExternalSpend({ at: new Date().toISOString(), runId, server: found.server, tool: found.tool, units: 1, usd: found.spend.priceUsd, estimated: true, ...role });
+            const base = { at: new Date().toISOString(), runId, server: found.server, tool: found.tool, estimated: true as const, ...role };
+            let entry: ExternalSpend;
+            if (perResult === undefined) {
+              entry = { ...base, units: 1, usd: priceUsd ?? 0 };
+            } else {
+              const answer = answerObject(input.tool_response);
+              const reserve = reservation?.usd ?? reserveUsd ?? 0;
+              if (!answer) entry = { ...base, units: 0, usd: reserve, reserveUsd: reserve };
+              else {
+                const results = priceResults(answer, perResult);
+                entry = { ...base, units: results.units, usd: (priceUsd ?? 0) + results.usd };
+              }
+            }
+            // Appended first, then released: a call beside this one never sees neither. An entry that cannot be appended keeps the reservation.
+            if (!appendExternalSpend(entry) && reservation) {
+              reservation.unwritten = entry;
+              return {};
+            }
           }
+          if (reservation) releaseReservation(reservation);
           return {};
         },
       ],
@@ -473,7 +614,10 @@ export function externalSpendHooks(servers: readonly ExternalServer[], runId: st
     postToolUseFailure: {
       hooks: [
         async (input) => {
-          if (input.hook_event_name === "PostToolUseFailure" && spendOf(servers, input.tool_name)) releaseCall(runId, input.tool_name);
+          if (input.hook_event_name !== "PostToolUseFailure" || !spendOf(servers, input.tool_name) || settledByRunEnd(runId, input.tool_use_id)) return {};
+          releaseCall(runId, input.tool_name);
+          const reservation = reservationOf(runId, input.tool_use_id);
+          if (reservation) releaseReservation(reservation);
           return {};
         },
       ],
