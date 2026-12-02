@@ -274,7 +274,7 @@ export function computerExecToolDefinitions({ access, hub, botId, unattended, ru
 
   const exec = tool(
     "computer_exec",
-    `Run one command on one of this bot's computers (see computer_list): argv is the program and its arguments, run without a shell (use ["sh", "-c", "..."] when you need one). The call waits for the exit and returns the exit code, what stopped the job (timeout, cancel, output cap), whether output was cut, the duration, and the last ${RETURNED_TAIL_BYTES / 1024} KiB of stdout and stderr. timeoutSec defaults to ${DEFAULT_TIMEOUT_SEC} and is at most ${MAX_TIMEOUT_SEC}; for a longer job use computer_start. The command runs under the profile of the owner's grant (an unattended run is always observe), and the runner may refuse a profile it cannot enforce (exit 126). A computer that is not connected fails at once. Every call is recorded with its command but not its output.`,
+    `Run one command on one of this bot's computers (see computer_list): argv is the program and its arguments, run without a shell (use ["sh", "-c", "..."] when you need one). The call waits for the exit and returns the exit code, what stopped the job (timeout, cancel, output cap), whether output was cut, the duration, and the last ${RETURNED_TAIL_BYTES / 1024} KiB of stdout and stderr. timeoutSec defaults to ${DEFAULT_TIMEOUT_SEC} and is at most ${MAX_TIMEOUT_SEC}; for a longer job use computer_start. The command runs under the profile of the owner's grant (an unattended run is always observe), and the runner may refuse a profile it cannot enforce (exit 126). A Mac runs commands in a Linux container, and ["@host"] lists the read-only operations it offers on itself. A computer that is not connected fails at once. Every call is recorded with its command but not its output.`,
     {
       computer: computerSchema,
       argv: argvSchema.describe("The program and its arguments"),
@@ -388,7 +388,7 @@ export function computerExecToolDefinitions({ access, hub, botId, unattended, ru
         log.error(`computer_start failed: ${describeError(err)}`);
         return fail("Refused: the command does not fit the channel's limits. Nothing was sent.");
       }
-      record(grant, profile, command, started, "job", { ...NOTHING, error: null }, { jobId, started: true });
+      record(grant, profile, command, started, "job", { ...NOTHING, error: null, durationMs: 0 }, { jobId, started: true });
       return ok(`Started job ${jobId} on ${JSON.stringify(displayName(grant))} under ${profile}. It keeps running after this run; read it with computer_status and stop it with computer_cancel.`);
     },
   );

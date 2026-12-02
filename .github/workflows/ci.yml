@@ -37,8 +37,10 @@ jobs:
           stat -fc %T /sys/fs/cgroup
           uname -r
           setpriv --version
-      - name: Syntax of the installer
-        run: bash -n deploy/runner/install.sh
+      - name: Syntax of the installers
+        run: |
+          bash -n deploy/runner/install.sh
+          bash -n deploy/runner/install-mac.sh
       - name: Install, without a config
         run: sudo bash deploy/runner/install.sh --node "$(command -v node)"
       - name: Verify the units

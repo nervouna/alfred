@@ -240,6 +240,12 @@ test("a call sends the default timeout, and a timeout over 30 minutes is refused
   assert.equal(z.object(s.tools[1]?.inputSchema ?? {}).safeParse({ computer: "a", argv: ["x"], timeoutSec: 1800 }).success, true);
 });
 
+test("the description of computer_exec tells the agent what a Mac does and how to list the operations it offers on itself", async (t) => {
+  const s = await setup(t);
+  const description = (s.tools[1] as unknown as { description: string }).description;
+  assert.ok(description.includes('A Mac runs commands in a Linux container, and ["@host"] lists the read-only operations it offers on itself.'), description);
+});
+
 test("output is returned as its last 32 KiB per stream, with a note of what was cut", async (t) => {
   const s = await setup(t);
   const running = s.call("computer_exec", { computer: "laptop1", argv: ["cat", "big"] });

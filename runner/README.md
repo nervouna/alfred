@@ -4,7 +4,7 @@ The runner is a small program that runs on a computer of the owner's, pairs with
 
 It is standalone: Node 24, `node:` built-ins only, TypeScript run directly. Nothing in `runner/` imports from `src/` or from any package (a test checks every import). It is not part of Alfred's image.
 
-Installing it on a machine is item 4 of [B5 (#354)](https://github.com/nervouna/alfred/issues/354) for Linux (see "Install on Linux" below) and item 5 for the Mac (a LaunchAgent and containers, not built yet). The process-group executor in `executor.ts` is the generic one, which enforces no profile; the enforcing executors sit behind the same `Executor` interface (`linux/executor.ts`).
+Installing it on a machine is item 4 of [B5 (#354)](https://github.com/nervouna/alfred/issues/354) for Linux (see "Install on Linux" below) and item 5 for the Mac (a LaunchAgent and a container per job; see "Install on a Mac" below). The process-group executor in `executor.ts` is the generic one, which enforces no profile; the enforcing executors sit behind the same `Executor` interface (`linux/executor.ts`, `mac/executor.ts`).
 
 ## Run it against a local Alfred
 
@@ -30,7 +30,7 @@ Installing it on a machine is item 4 of [B5 (#354)](https://github.com/nervouna/
    node runner/runner.ts --config runner.json
    ```
 
-`pairing` is the JSON as `pair --computer --json` printed it. `workRoot` is an absolute directory that exists; job working directories resolve inside it. `executor` (default `"process-group"`) is `"process-group"` or `"systemd"`; `"systemd"` is refused at start off Linux and together with `unenforcedProfiles`. `unenforcedProfiles` (default false) is for local tests only: with the process-group executor and without it the runner refuses every job (see "Profiles, failing closed" below). Optional limits: `outageQueueBytes` (output held across all jobs while results cannot be posted, default 8 MiB) and `backoffCeilingMs` (the longest wait between reconnects, default 60 000). The server must be `https:`; `http:` is accepted only for `127.0.0.1`, `::1` and `localhost`. A missing or invalid file stops the runner with a line that names the field and never quotes a value.
+`pairing` is the JSON as `pair --computer --json` printed it. `workRoot` is an absolute directory that exists; job working directories resolve inside it. `executor` (default `"process-group"`) is `"process-group"`, `"systemd"` or `"container"`; `"systemd"` is refused at start off Linux and `"container"` off macOS, and both together with `unenforcedProfiles`. `folders` (only with `"container"`, default none) is a list of `{ "name", "path" }` the owner writes, mounted read-only into every job at `/mnt/<name>` (see "Install on a Mac"). `unenforcedProfiles` (default false) is for local tests only: with the process-group executor and without it the runner refuses every job (see "Profiles, failing closed" below). Optional limits: `outageQueueBytes` (output held across all jobs while results cannot be posted, default 8 MiB) and `backoffCeilingMs` (the longest wait between reconnects, default 60 000). The server must be `https:`; `http:` is accepted only for `127.0.0.1`, `::1` and `localhost`. A missing or invalid file stops the runner with a line that names the field and never quotes a value.
 
 ## What it does
 
@@ -67,3 +67,27 @@ cd / && sudo -u alfred-runner /opt/alfred-runner/node /opt/alfred-runner/runner/
 ```
 
 It prints one line per case and exits non-zero when any fails. CI runs the install, this check, an end-to-end run through the installed service (`runner/linux/e2e.ts`) and the removal on a real systemd (the job `runner`).
+
+## Install on a Mac
+
+For an Apple silicon Mac with Apple's `container` installed and its system service running (`container system start`, which the runner never does). [docs/computers.md](../docs/computers.md#observe-on-the-mac) says what a job can reach and why. Run as the owner, not as root, from a checkout, with a Node 24 binary (the script downloads nothing, and the agent runs that binary where it is):
+
+```sh
+bash deploy/runner/install-mac.sh --node /path/to/node --config-stdin < pairing.json
+```
+
+- `pairing.json` is what `pair --computer --json` printed. It is read from standard input and written to `~/Library/Application Support/Alfred Runner/config.json` (mode 0600, in a directory of mode 0700) with `executor: "container"` and a work root of its own; the script prints nothing of it. A `folders` list already in that config is kept: the owner edits the file to add one, then runs the script again (or restarts the agent).
+- It builds the job image (`runner/mac/Containerfile`) locally under the runner's own tag, copies `runner/` without its tests to `~/Library/Application Support/Alfred Runner/runner`, and installs and starts the LaunchAgent `io.damao.alfred.runner` (`RunAtLoad`, `KeepAlive`, `ProcessType` `Standard`; its log is `~/Library/Logs/alfred-runner.log`).
+- Without `--config-stdin` an existing config is kept; with neither, the program and the image are installed and the agent is not started, and the script says so. Running it again updates the program, rebuilds the image and restarts the agent.
+- It checks macOS, not root, the node binary's major version, that `container` is installed and that its system service is running (else it names `container system start`) before it changes anything.
+- `bash deploy/runner/install-mac.sh --uninstall` stops and removes the agent, the program, the image and the runner's containers, and keeps the config and the log; `--uninstall --purge` removes those too. With the service off, the image and containers cannot be removed, and it says so.
+
+Folders: add `"folders": [{ "name": "projects", "path": "/Users/<you>/Projects" }]` to the config to let jobs read that directory at `/mnt/projects`. The runner refuses at start a folder that is your home directory or holds it, lies inside `~/.ssh` or `~/Library`, or holds or lies inside the runner's own files.
+
+Check that a Mac confines its jobs (the service running and the image built; it starts and removes containers of its own, whose names no installed runner owns):
+
+```sh
+node runner/mac/check.ts
+```
+
+It prints one line per case and exits non-zero when any fails. It is the owner's install step; CI cannot run the VMs, so the tests of `runner/mac/` use a fake `container` program, and CI only checks the installer's syntax.

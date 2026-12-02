@@ -4,6 +4,7 @@
 import { ProcessGroupExecutor } from "./executor.ts";
 import type { Executor } from "./executor.ts";
 import { SystemdExecutor } from "./linux/executor.ts";
+import { ContainerExecutor } from "./mac/executor.ts";
 import { JobManager } from "./jobs.ts";
 import { Outbox } from "./outbox.ts";
 import { KEEP_ALIVE_MS, parseDown } from "./protocol.ts";
@@ -47,6 +48,7 @@ export class Runner {
   private readonly log: (line: string) => void;
   private readonly outbox: Outbox;
   private readonly jobs: JobManager;
+  private readonly executor: Executor;
   private readonly backoffBaseMs: number;
   private readonly stableMs: number;
   private readonly random: () => number;
@@ -64,11 +66,8 @@ export class Runner {
     this.stableMs = opts.stableMs ?? STABLE_MS;
     this.random = opts.random ?? Math.random;
     this.outbox = new Outbox(opts.config.outageQueueBytes);
-    const executor =
-      opts.executor ??
-      (opts.config.executor === "systemd"
-        ? new SystemdExecutor({ workRoot: opts.config.workRoot })
-        : new ProcessGroupExecutor({ workRoot: opts.config.workRoot, ...(opts.killGraceMs === undefined ? {} : { killGraceMs: opts.killGraceMs }) }));
+    const executor = opts.executor ?? this.executorFor(opts);
+    this.executor = executor;
     this.jobs = new JobManager(
       executor,
       {
@@ -87,6 +86,13 @@ export class Runner {
     );
   }
 
+  private executorFor(opts: RunnerOptions): Executor {
+    const { config } = opts;
+    if (config.executor === "systemd") return new SystemdExecutor({ workRoot: config.workRoot });
+    if (config.executor === "container") return new ContainerExecutor({ deviceId: config.deviceId, folders: config.folders, log: (line) => this.log(line) });
+    return new ProcessGroupExecutor({ workRoot: config.workRoot, ...(opts.killGraceMs === undefined ? {} : { killGraceMs: opts.killGraceMs }) });
+  }
+
   /** This start's boot id. */
   get bootId(): string {
     return this.outbox.bootId;
@@ -94,7 +100,11 @@ export class Runner {
 
   /** Dials out and keeps dialling until `stop`. */
   start(): void {
-    this.loop ??= this.connectLoop();
+    // An executor with leftovers of an earlier run clears them before the first stream opens, so before any job.
+    this.loop ??= (async () => {
+      await this.executor.prepare?.();
+      await this.connectLoop();
+    })();
   }
 
   /** Ends the stream and stops every job (no exit is reported for them). Resolves once the connection loop has ended. */
