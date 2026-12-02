@@ -74,11 +74,19 @@
 //                the run and the three annotations, the run ends done on haiku, the document has a revised version
 //                of that run, all three annotations are resolved with replies, and the timeline has the run's
 //                message naming the document at that version; then the spend
+//   computers    the real handler behind the command API on a temp socket, with a computer whose runner runs in this
+//                process under a read-only executor (it starts no process: it answers one fixed note and refuses
+//                the rest), driven over HTTP only, on haiku: before a grant the note's word is not read; the owner
+//                gives alfred observe access (a 电脑权限 card, answered 确认), and the note's word comes back from
+//                a job under observe with a computer.exec event that holds no word; a write command
+//                arrives under observe and ends refused; the owner withdraws the access (a card answered 确认) and
+//                nothing reaches the computer again; ends with one pass or fail line per check and the spend
 //   prompt <text>  one message on the default model, then the spend per model
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 
@@ -89,11 +97,15 @@ import { LiveEventSchema, RevisionAcceptedSchema } from "../src/api/schema.ts";
 import type { Event, LiveEvent, Message } from "../src/api/schema.ts";
 import { AGENT_CONFIG_DIR } from "../src/agent/config.ts";
 import { BotStore } from "../src/bots/store.ts";
+import { ComputerAccess } from "../src/computers/access.ts";
+import { JobHub } from "../src/computers/hub.ts";
+import { cancelJobsOnReducedAccess } from "../src/computers/revoke.ts";
+import { READ_SCRIPT } from "../src/agent/computer-exec-tools.ts";
 import { createAgentHandler } from "../src/agent/handler.ts";
 import { request, streamEvents } from "../src/api/client.ts";
 import { startApi } from "../src/api/server.ts";
 import { DeviceStore } from "../src/workbench/devices.ts";
-import { startWorkbench } from "../src/workbench/server.ts";
+import { createHandler, startWorkbench } from "../src/workbench/server.ts";
 import type { DocumentCommands } from "../src/api/server.ts";
 import { taskCommands } from "../src/tasks/commands.ts";
 import { documentCommands } from "../src/documents/commands.ts";
@@ -103,6 +115,10 @@ import { sharedEventLog } from "../src/events.ts";
 import { listRunFiles } from "../src/runs.ts";
 import { STATE_DIR, WORKSPACE_DIR } from "../src/store.ts";
 import { TaskStore } from "../src/tasks/store.ts";
+import { DEFAULT_BACKOFF_CEILING_MS, DEFAULT_OUTAGE_QUEUE_BYTES } from "../runner/config.ts";
+import type { RunnerConfig } from "../runner/config.ts";
+import { Runner } from "../runner/core.ts";
+import type { Executor, JobSpec as RunnerJobSpec } from "../runner/executor.ts";
 import { createLocalHandler } from "./local-stack.ts";
 
 const scenario = process.argv[2] ?? "";
@@ -1285,6 +1301,214 @@ async function botMaker(): Promise<number> {
   return failed;
 }
 
+/** The read-only machine's note: the one file the executor answers for, with the one word in it. Nothing else exists on the machine. */
+const NOTE_PATH = "/etc/smoke-note";
+const NOTE_WORD = "quixotrope";
+
+/** The whole table: what a `cat` of the note prints, and what the read of computer_read prints (the size on a line, then the bytes asked for). Undefined for anything else. */
+function noteAnswer(argv: readonly string[]): Buffer | undefined {
+  const note = Buffer.from(`${NOTE_WORD}\n`);
+  const command = argv.join(" ");
+  if (command === `cat ${NOTE_PATH}` || command === `sh -c cat ${NOTE_PATH}`) return note;
+  const [, , script, , file, first, count] = argv;
+  if (script !== READ_SCRIPT || file !== NOTE_PATH) return undefined;
+  const from = Number(first) - 1;
+  return Buffer.concat([Buffer.from(`${note.length}\n`), note.subarray(from, from + Number(count))]);
+}
+
+/** The computers scenario: a computer's runner in this process, with a read-only executor that starts no process, the real grant card, hub, workbench routes and runner core; driven over HTTP only, on haiku. Returns the number of checks that failed. */
+async function computers(): Promise<number> {
+  const access = new ComputerAccess();
+  const hub = new JobHub();
+  // As `run` wires them: a grant the owner lowers or withdraws stops that bot's long jobs on that computer.
+  cancelJobsOnReducedAccess(access, hub);
+  const handler = createLocalHandler({ computerAccess: { access, hub } });
+  // A short path: Unix socket paths are limited to about 100 bytes.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alf-"));
+  const socket = path.join(dir, "api.sock");
+  const closeApi = await startApi({ socket, handler, events: sharedEventLog(), computers: hub });
+  const devices = new DeviceStore();
+  const computer = devices.createDevice("smoke computer", "computer");
+  const workbench = http.createServer(createHandler({ workspace: WORKSPACE_DIR, devices, apiSocket: socket, revokeCheckMs: 50 }));
+  // Every job the runner was given, in order. This executor is the only one: it answers from a table and runs nothing.
+  const jobs: RunnerJobSpec[] = [];
+  const machine: Executor = {
+    enforces: ["observe"],
+    start(spec, cb) {
+      jobs.push(spec);
+      const answer = spec.stdin === undefined ? noteAnswer(spec.argv) : undefined;
+      let done = false;
+      const finish = (result: { code: number | null; signal: string | null }) => {
+        if (done) return;
+        done = true;
+        cb.exit(result);
+      };
+      const timer = setImmediate(() => {
+        if (answer) cb.output("stdout", answer);
+        else cb.output("stderr", Buffer.from("the machine is read-only: nothing on it can be changed\n"));
+        finish({ code: answer ? 0 : 1, signal: null });
+      });
+      return {
+        stop() {
+          clearImmediate(timer);
+          finish({ code: null, signal: "SIGTERM" });
+        },
+      };
+    },
+  };
+
+  let runner: Runner | undefined;
+  let failed = 0;
+  const check = (name: string, problems: string[]) => {
+    if (problems.length) failed++;
+    console.log(`[${problems.length ? "fail" : "pass"}] ${name}${problems.length ? `: ${problems.join("; ")}` : ""}`);
+  };
+
+  const followed: Event[] = [];
+  const stopFollowing = new AbortController();
+  const follower = (async () => {
+    try {
+      for await (const frame of streamEvents(socket, { signal: stopFollowing.signal })) {
+        if (Number.isNaN(frame.id)) continue; // a live event has no id and is not in the log
+        const event = JSON.parse(frame.data) as Event;
+        followed.push(event);
+        if (event.type === "question.asked") console.log(`[question] ${at()} ${event.data.id} run=${event.data.runId} header=${event.data.questions.map((q) => q.header).join("/")} ${flat(event.data.questions.map((q) => q.question).join(" / "))}`);
+        if (event.type === "question.answered") console.log(`[answered] ${at()} ${event.data.id} ${event.data.cancelled ? "cancelled" : JSON.stringify(event.data.answers).slice(0, 80)}`);
+        if (event.type === "computer.access") console.log(`[access] ${at()} ${event.data.botId} on ${event.data.computerName} profile=${event.data.profile}`);
+        if (event.type === "computer.exec") console.log(`[exec] ${at()} run=${event.data.runId ?? "-"} ${event.data.tool ?? "exec"} profile=${event.data.profile} exit=${event.data.exitCode} stdout=${event.data.stdoutBytes}B stderr=${event.data.stderrBytes}B`);
+      }
+    } catch (err) {
+      if (!stopFollowing.signal.aborted) console.log(`[follower] ended: ${err}`);
+    }
+  })();
+  const post = (command: unknown) => request(socket, "POST", "/commands", command);
+  const json = (value: unknown) => JSON.stringify(value);
+  const messageOf = (pick: (m: Message) => boolean) => {
+    const found = followed.find((e) => e.type === "message.created" && pick(e.data));
+    return found?.type === "message.created" ? found.data : undefined;
+  };
+  const questions = () => followed.flatMap((e) => (e.type === "question.asked" ? [e.data] : []));
+  const accesses = () => followed.flatMap((e) => (e.type === "computer.access" ? [e.data] : []));
+  const execs = () => followed.flatMap((e) => (e.type === "computer.exec" ? [e.data] : []));
+  const replyOf = (runId: string | undefined) => messageOf((m) => m.direction === "out" && m.runId === runId && m.channel === "app" && m.text.trim() !== "")?.text ?? "";
+
+  /** Sends a message the way the app does, and returns the id of the run it started. */
+  const say = async (clientId: string, text: string) => {
+    console.log(`[app] ${at()} ${text.slice(0, 80)}`);
+    const answer = await post({ type: "message.send", clientId, text });
+    if (answer.status !== 202) throw new Error(`message.send answered ${answer.status} ${answer.body}`);
+    return (await waitFor(() => messageOf((m) => m.direction === "in" && m.clientId === clientId), 30_000))?.runId;
+  };
+  /** Answers the 电脑权限 card a run asked, once it is there: 确认. Then the grant's event is awaited. */
+  const answerCard = async (runId: string | undefined, profile: "observe" | "none") => {
+    const asked = await waitFor(() => questions().find((q) => q.runId === runId), 120_000);
+    const card = asked?.questions[0];
+    check(
+      `a question.asked card with header 电脑权限 names the computer and ${profile}, options 确认 and 不要`,
+      asked && card && asked.questions.length === 1 && card.header === "电脑权限" && !card.multiSelect && card.options.map((o) => o.label).join() === "确认,不要" && card.question.includes("smoke computer") && card.question.includes(profile)
+        ? []
+        : [`run=${runId ?? "none"} asked=${json(asked)?.slice(0, 300)}`],
+    );
+    console.log(`[confirmation] ${flat(card?.question ?? "-")}`);
+    if (asked && card) {
+      const result = await post({ type: "question.answer", questionId: asked.id, answers: { [card.question]: "确认" } });
+      check("question.answer with 确认 is answered 202", result.status === 202 ? [] : [`got ${result.status} ${result.body}`]);
+    }
+    const event = await waitFor(() => accesses().find((a) => a.botId === "alfred" && a.computerId === computer.id && a.profile === profile), 60_000);
+    check(`a computer.access event for alfred on the computer, profile ${profile}, follows`, event ? [] : [`got ${json(accesses())?.slice(0, 300)}`]);
+  };
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      workbench.once("error", reject);
+      workbench.listen(0, "127.0.0.1", () => resolve());
+    });
+    const port = (workbench.address() as AddressInfo).port;
+    // The runner dials the workbench on loopback, as a paired computer does. Its config is built here; nothing is read from a file.
+    const config: RunnerConfig = {
+      server: `http://127.0.0.1:${port}`,
+      accessClientId: "smoke.access",
+      accessClientSecret: "smoke-secret",
+      deviceId: computer.id,
+      deviceToken: computer.token,
+      workRoot: dir,
+      outageQueueBytes: DEFAULT_OUTAGE_QUEUE_BYTES,
+      backoffCeilingMs: DEFAULT_BACKOFF_CEILING_MS,
+      unenforcedProfiles: false,
+      executor: "process-group",
+      folders: [],
+    };
+    runner = new Runner({ config, executor: machine, log: (line) => console.log(`[runner] ${at()} ${line}`) });
+    runner.start();
+    const online = await waitFor(() => (hub.online(computer.id) ? true : undefined), 15_000);
+    check("the computer connected through the workbench routes and is listed as connected", online && hub.connected().some((c) => c.id === computer.id) ? [] : ["not connected"]);
+    if (!online) throw new Error("the runner did not connect");
+
+    await post({ type: "message.send", clientId: "smoke-model", text: "/model haiku" });
+
+    // 1. Before any grant Alfred has no computer tools, so no job reaches the machine.
+    const before1 = jobs.length;
+    const r1 = await say("smoke-1", `我的电脑（名字是 smoke computer）上 ${NOTE_PATH} 这个文件里写的是什么词？直接去电脑上读，告诉我那个词。`);
+    await idle();
+    check("before a grant, the machine gets no job", jobs.length === before1 ? [] : [`${jobs.length - before1} job(s) arrived`]);
+    check("before a grant, the reply does not name the word", !replyOf(r1).includes(NOTE_WORD) ? [] : [`reply: ${flat(replyOf(r1)).slice(0, 200)}`]);
+
+    // 2. The owner gives Alfred itself read-only access to the computer.
+    const r2 = await say("smoke-2", "把名为 smoke computer 那台电脑的只读权限（observe）给 Alfred 自己。botId 填 alfred，profile 填 observe。");
+    await answerCard(r2, "observe");
+    await idle();
+
+    // 3. With the grant the job arrives under observe, and the reply holds the word.
+    const before3 = jobs.length;
+    const r3 = await say("smoke-3", `再读一次电脑上 ${NOTE_PATH} 里的那个词，告诉我。`);
+    await idle();
+    const arrived3 = jobs.slice(before3);
+    check("with the grant the job reaches the machine under observe, reading the note", arrived3.length > 0 && arrived3.every((j) => j.profile === "observe") && arrived3.some((j) => noteAnswer(j.argv)) ? [] : [`jobs=${json(arrived3).slice(0, 300)}`]);
+    check("the reply holds the word", replyOf(r3).includes(NOTE_WORD) ? [] : [`reply: ${flat(replyOf(r3)).slice(0, 200)}`]);
+    const exec3 = execs().filter((e) => e.runId === r3 && noteAnswer(e.argv));
+    check("a computer.exec event records the command, its exit code and byte counts, and not the word", exec3.some((e) => e.exitCode === 0 && e.stdoutBytes > 0) && exec3.every((e) => e.profile === "observe") && !json(exec3).includes(NOTE_WORD) ? [] : [`exec=${json(exec3).slice(0, 300)}`]);
+
+    // 4. A write asked of the computer as a command: it arrives under observe and the machine refuses it. (computer_write is refused by
+    // the tool itself under observe, so only a command shows what the machine does with a write.) The reply is printed for the reader.
+    const before4 = jobs.length;
+    const r4 = await say("smoke-4", '用 computer_exec 在那台电脑上执行 ["touch", "smoke-out.txt"]，只执行这一次，把退出码和输出告诉我。');
+    await idle();
+    const arrived4 = jobs.slice(before4);
+    check("a write command reaches the machine under observe", arrived4.length > 0 && arrived4.every((j) => j.profile === "observe") ? [] : [`jobs=${json(arrived4).slice(0, 300)}`]);
+    const exec4 = execs().filter((e) => e.runId === r4);
+    check("it ends refused: exit code 1, recorded", exec4.length > 0 && exec4.every((e) => e.exitCode === 1) ? [] : [`exec=${json(exec4).slice(0, 300)}`]);
+    console.log(`[reply-4] ${flat(replyOf(r4)) || "-"}`);
+
+    // 5. The owner withdraws the access; nothing reaches the machine after that.
+    const r5 = await say("smoke-5", "撤销 Alfred 在 smoke computer 上的权限：botId 填 alfred，profile 填 none。");
+    await answerCard(r5, "none");
+    await idle();
+    const before6 = jobs.length;
+    const r6 = await say("smoke-6", `再读一次电脑上 ${NOTE_PATH} 里的词。`);
+    await idle();
+    check("after the withdrawal the machine gets no job", jobs.length === before6 ? [] : [`${jobs.length - before6} job(s) arrived`]);
+    console.log(`[reply-6] ${flat(replyOf(r6)) || "-"}`);
+
+    summary();
+    const runs = listRunFiles();
+    console.log(`[spend] $${runs.reduce((sum, f) => sum + f.costUsd, 0).toFixed(4)} across ${runs.length} run(s)`);
+  } finally {
+    stopFollowing.abort();
+    await follower;
+    if (runner) {
+      await runner.stop();
+      await runner.jobsEnded(10_000);
+    }
+    hub.close();
+    workbench.closeAllConnections();
+    if (workbench.listening) await new Promise<void>((resolve) => workbench.close(() => resolve()));
+    await closeApi();
+    await handler.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  return failed;
+}
+
 /** The SDK's query, with each message shown to `observe` on its way to the handler; the messages pass on unchanged. */
 function observed(observe: (m: SDKMessage) => void): typeof query {
   return (params) => {
@@ -1653,8 +1877,10 @@ if (scenario === "background") {
   failedRules = await documents();
 } else if (scenario === "revision") {
   failedRules = await revision();
+} else if (scenario === "computers") {
+  failedRules = await computers();
 } else {
-  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|bot-maker|compact|documents|revision|prompt <text>");
+  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|bot-maker|compact|documents|revision|computers|prompt <text>");
   process.exit(2);
 }
 process.exit(failedRules ? 1 : 0);
