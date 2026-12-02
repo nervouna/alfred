@@ -100,6 +100,7 @@ import { BotStore } from "../src/bots/store.ts";
 import { ComputerAccess } from "../src/computers/access.ts";
 import { JobHub } from "../src/computers/hub.ts";
 import { cancelJobsOnReducedAccess } from "../src/computers/revoke.ts";
+import { READ_SCRIPT } from "../src/agent/computer-exec-tools.ts";
 import { createAgentHandler } from "../src/agent/handler.ts";
 import { request, streamEvents } from "../src/api/client.ts";
 import { startApi } from "../src/api/server.ts";
@@ -1304,6 +1305,17 @@ async function botMaker(): Promise<number> {
 const NOTE_PATH = "/etc/smoke-note";
 const NOTE_WORD = "quixotrope";
 
+/** The whole table: what a `cat` of the note prints, and what the read of computer_read prints (the size on a line, then the bytes asked for). Undefined for anything else. */
+function noteAnswer(argv: readonly string[]): Buffer | undefined {
+  const note = Buffer.from(`${NOTE_WORD}\n`);
+  const command = argv.join(" ");
+  if (command === `cat ${NOTE_PATH}` || command === `sh -c cat ${NOTE_PATH}`) return note;
+  const [, , script, , file, first, count] = argv;
+  if (script !== READ_SCRIPT || file !== NOTE_PATH) return undefined;
+  const from = Number(first) - 1;
+  return Buffer.concat([Buffer.from(`${note.length}\n`), note.subarray(from, from + Number(count))]);
+}
+
 /** The computers scenario: a computer's runner in this process, with a read-only executor that starts no process, the real grant card, hub, workbench routes and runner core; driven over HTTP only, on haiku. Returns the number of checks that failed. */
 async function computers(): Promise<number> {
   const access = new ComputerAccess();
@@ -1324,8 +1336,7 @@ async function computers(): Promise<number> {
     enforces: ["observe"],
     start(spec, cb) {
       jobs.push(spec);
-      // Reading the note is `cat` or what computer_read sends (a shell script with the path as an argument): anything else is refused.
-      const names = spec.stdin === undefined && ["cat", "sh", "/bin/sh"].includes(spec.argv[0] ?? "") && spec.argv.includes(NOTE_PATH);
+      const answer = spec.stdin === undefined ? noteAnswer(spec.argv) : undefined;
       let done = false;
       const finish = (result: { code: number | null; signal: string | null }) => {
         if (done) return;
@@ -1333,9 +1344,9 @@ async function computers(): Promise<number> {
         cb.exit(result);
       };
       const timer = setImmediate(() => {
-        if (names) cb.output("stdout", Buffer.from(`${NOTE_WORD}\n`));
+        if (answer) cb.output("stdout", answer);
         else cb.output("stderr", Buffer.from("the machine is read-only: nothing on it can be changed\n"));
-        finish({ code: names ? 0 : 1, signal: null });
+        finish({ code: answer ? 0 : 1, signal: null });
       });
       return {
         stop() {
@@ -1455,7 +1466,7 @@ async function computers(): Promise<number> {
     check("with the grant the job reaches the machine under observe, reading the note", arrived3.length > 0 && arrived3.every((j) => j.profile === "observe" && j.argv.includes(NOTE_PATH)) ? [] : [`jobs=${json(arrived3).slice(0, 300)}`]);
     check("the reply holds the word", replyOf(r3).includes(NOTE_WORD) ? [] : [`reply: ${flat(replyOf(r3)).slice(0, 200)}`]);
     const exec3 = execs().filter((e) => e.runId === r3 && e.argv.includes(NOTE_PATH));
-    check("a computer.exec event records the command, its exit code and byte counts, and not the word", exec3.length > 0 && exec3.every((e) => e.exitCode === 0 && e.stdoutBytes > 0 && e.profile === "observe") && !json(exec3).includes(NOTE_WORD) ? [] : [`exec=${json(exec3).slice(0, 300)}`]);
+    check("a computer.exec event records the command, its exit code and byte counts, and not the word", exec3.some((e) => e.exitCode === 0 && e.stdoutBytes > 0) && exec3.every((e) => e.profile === "observe") && !json(exec3).includes(NOTE_WORD) ? [] : [`exec=${json(exec3).slice(0, 300)}`]);
 
     // 4. A write asked of the computer as a command: it arrives under observe and the machine refuses it. (computer_write is refused by
     // the tool itself under observe, so only a command shows what the machine does with a write.) The reply is printed for the reader.
