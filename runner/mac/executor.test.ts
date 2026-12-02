@@ -22,7 +22,7 @@ import { HostOps } from "./host-ops.ts";
 /**
  * Commands: `system status`, `image inspect`, `list --all --quiet`, `stop`, `kill`, `delete`, `run`.
  * A job's first word picks what the container does: `echo`, `exit N`, `cat`, `pwd`, `hold` (until stopped, killed or deleted),
- * `hold-ignore-stop` (a stop does nothing), `hold-slow` (a stop takes 300 ms to show), `hold-stuck` (nothing removes it) and
+ * `hold-ignore-stop` (a stop does nothing), `hold-slow` (only a delete removes it, and takes 300 ms to show), `hold-stuck` (nothing removes it) and
  * `orphan` (the client ends at once and leaves the container; a stop only marks it). A client killed by a signal leaves its
  * container, as the real one does. State files: `service-off`, `image-missing`, `list-fails`.
  */
@@ -72,11 +72,11 @@ if (command === "system") {
     const b = c.behavior;
     if (command === "stop") {
       if (b === "hold") remove(target);
-      else if (b === "hold-slow") write(target, { ...c, goneAt: Date.now() + 300 });
       else if (b === "orphan") write(target, { ...c, stopped: true });
     } else if (command === "kill") {
       if (b === "hold" || b === "hold-ignore-stop") remove(target);
-    } else if (b !== "hold-stuck" && b !== "hold-slow") remove(target);
+    } else if (b === "hold-slow") write(target, { ...c, goneAt: Date.now() + 300 });
+    else if (b !== "hold-stuck") remove(target);
   }
   end(0);
 } else if (command === "run") {
@@ -414,7 +414,7 @@ test("a stop ends the client, stops the container with a grace, and reports the 
   assert.equal(c.exits.length, 1);
   // A client ended by a signal is never a success.
   assert.deepEqual(result, { code: null, signal: "SIGTERM" });
-  // This container shows for a while after the stop, and the kill and the delete do not change that.
+  // Only the delete ends this container, and it is listed for a while after it.
   assert.deepEqual(r.commands(), [`stop ${name}`, `kill ${name}`, `delete ${name}`]);
   assert.deepEqual((r.calls().find((call) => call[0] === "stop") as string[]).slice(0, 3), ["stop", "--time", "2"]);
   const lists = c.listsAtExit ?? [];
