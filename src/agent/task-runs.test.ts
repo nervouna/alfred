@@ -1750,7 +1750,7 @@ test("a task run its owner paused keeps the tokens of the responses it had no re
   assert.equal(record?.costEstimated, true);
 });
 
-test("a task run records its own tokens from zero, whatever the chat session's baseline holds, and leaves that baseline alone", async () => {
+test("a task run records its own tokens and cost by model from zero, whatever the chat session's baseline holds, and leaves that baseline alone", async () => {
   const s = stack();
   const task = oneTime(s, "晨报");
   clock = minutesAfterStart(2);
@@ -1768,6 +1768,7 @@ test("a task run records its own tokens from zero, whatever the chat session's b
   const record = readRunFile(t.taskRuns(task.id)[0]?.id ?? "");
   assert.deepEqual(record?.modelTokens, { [SONNET]: { input: 1200, output: 340, cacheRead: 0, cacheWrite: 0, webSearches: 0 } });
   assert.equal(record?.costUsd, 0.25);
+  assert.deepEqual(record?.modelCostUsd, { [SONNET]: 0.25 }, "the cost by model is the run's own too");
   const state = t.state();
   assert.deepEqual(state.sessionModelTokens, { [SONNET]: chat }, "the chat's token baseline is untouched");
   assert.equal(state.sessionCostUsd, 0.1);

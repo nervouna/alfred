@@ -1630,25 +1630,21 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     let cost = 0;
     const modelCosts = new Map<string, number>();
     const modelTokens = new Map<string, ModelTokens>();
-    // The query is not resumed, so every token it reports is this run's and known; see the chat's onResult for the other case.
-    let tokensKnown = true;
-    const tokensOnRecord = () => (tokensKnown ? { modelTokens: Object.fromEntries(modelTokens) } : { modelTokens: undefined });
-    // The query reports running totals; this run's baseline is its own, so the chat session's figures are never touched.
-    // Its token baseline starts defined and empty, so the chat's is never read: every token of its first result is new.
-    let seen: Pick<AgentUserState, "sessionCostUsd" | "sessionModelCostUsd" | "sessionModelTokens"> = { sessionCostUsd: 0, sessionModelTokens: {} };
+    // The query reports running totals; this run's baseline is its own, so the chat session's figures are never touched. It starts
+    // empty, not absent, so that the chat's is never read in its place: all that the first result reports is this run's.
+    let seen: Required<Pick<AgentUserState, "sessionCostUsd" | "sessionModelCostUsd" | "sessionModelTokens">> = { sessionCostUsd: 0, sessionModelCostUsd: {}, sessionModelTokens: {} };
     const onResult = async (result: SDKResultMessage): Promise<void> => {
       const user = store.get(owner);
       const { deltaUsd, sessionCostUsd } = accountRun({ ...user, ...seen }, result.total_cost_usd);
       const reported = modelSpend(result.modelUsage);
       const models = accountModels({ ...user, ...seen }, reported.modelCostUsd, reported.modelTokens);
-      seen = { sessionCostUsd, sessionModelCostUsd: models.sessionModelCostUsd, sessionModelTokens: models.sessionModelTokens };
+      seen = { sessionCostUsd, sessionModelCostUsd: models.sessionModelCostUsd, sessionModelTokens: reported.modelTokens };
       // The run's spend counts toward the owner's day and total, so toward the daily cap.
       chargeSpend(owner, deltaUsd);
       for (const [model, spent] of Object.entries(models.deltaUsd)) modelCosts.set(model, (modelCosts.get(model) ?? 0) + spent);
-      if (models.tokensKnown) addTokens(modelTokens, models.deltaTokens);
-      else tokensKnown = false;
+      addTokens(modelTokens, models.deltaTokens);
       cost += deltaUsd;
-      recorder.update({ costUsd: cost, modelCostUsd: Object.fromEntries(modelCosts), ...tokensOnRecord() });
+      recorder.update({ costUsd: cost, modelCostUsd: Object.fromEntries(modelCosts), modelTokens: Object.fromEntries(modelTokens) });
       log.info(`unattended turn done run=${recorder.id} ${hooks.label} subtype=${result.subtype} turns=${result.num_turns} cost=${usd(deltaUsd)}`);
       if (interruptedTurn(result)) return;
       if (result.subtype === "success" && !result.is_error) {
@@ -1685,10 +1681,10 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
         cost += estimate.usd;
         for (const [model, spent] of Object.entries(estimate.byModel)) modelCosts.set(model, (modelCosts.get(model) ?? 0) + spent);
       }
-      const estimatedTokens = tokensKnown && Object.keys(estimate.tokens).length > 0;
+      const estimatedTokens = Object.keys(estimate.tokens).length > 0;
       if (estimatedTokens) addTokens(modelTokens, estimate.tokens);
       if (estimate.usd > 0 || estimatedTokens) {
-        recorder.update({ costUsd: cost, modelCostUsd: Object.fromEntries(modelCosts), ...tokensOnRecord(), ...(estimate.usd > 0 ? { costEstimated: true } : {}) });
+        recorder.update({ costUsd: cost, modelCostUsd: Object.fromEntries(modelCosts), modelTokens: Object.fromEntries(modelTokens), ...(estimate.usd > 0 ? { costEstimated: true } : {}) });
       }
     }
     log.info(`unattended run done run=${recorder.id} ${hooks.label} status=${status} cost=${usd(cost)} time=${humanAge(Date.now() - run.startedAt)} tools=[${toolSummary(run.toolCounts)}]`);
