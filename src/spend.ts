@@ -1,10 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { shortCount, splitCost, weightedTokens } from "./agent/cost.ts";
+import type { CostSplit } from "./agent/cost.ts";
+import { DEFAULT_BOT_ID } from "./api/schema.ts";
 import { localDate } from "./files.ts";
 import { describeError, log } from "./log.ts";
 import { WORKBENCH_STATE_DIR, onRunFinish } from "./runs.ts";
-import type { RunRecord } from "./runs.ts";
+import type { ModelTokens, RunRecord } from "./runs.ts";
 import { readJson, writeJson } from "./store.ts";
 
 /** The day's and the month's spend as the caps count them, for the workbench to read; only Alfred writes it. */
@@ -237,14 +240,52 @@ export function releaseCall(runId: string, key: string): void {
   if (n > 0) run?.set(key, n - 1);
 }
 
-export type SpendGroup = "day" | "kind" | "model" | "role" | "task" | "server";
-export const SPEND_GROUPS = ["day", "kind", "model", "role", "task", "server"] as const satisfies readonly SpendGroup[];
+export type SpendGroup = "day" | "kind" | "model" | "role" | "task" | "server" | "bot" | "run";
+export const SPEND_GROUPS = ["day", "kind", "model", "role", "task", "server", "bot", "run"] as const satisfies readonly SpendGroup[];
+
+/** A run's row in the `run` grouping: what to know about the run without opening it. */
+export interface RunInfo {
+  id: string;
+  day: string;
+  kind: string;
+  bot?: string;
+  model?: string;
+  taskId?: string;
+}
+
+/**
+ * The tokens of the runs in a row. A run whose record has none (older records, a run that could not tell, a cost with no tokens
+ * at all) is unknown, not zero: it is in the row's run count but not in `known`, and in none of the numbers below.
+ */
+export interface RowTokens {
+  /** How many of the row's runs have tokens. */
+  known: number;
+  input: number;
+  output: number;
+  /** Inside `output`; present when at least one run reported it. */
+  thinking?: number;
+  cacheRead: number;
+  cacheWrite: number;
+  webSearches: number;
+  /** What the cost of the known runs was spent on: a model's recorded cost split over its classes by weight, web searches included. */
+  share: CostSplit;
+  /** The cost that `share` splits: that of the models whose tokens are known and whose cost could be split. */
+  splitUsd: number;
+}
 
 export interface SpendRow {
   key: string;
   usd: number;
   /** Run records, or calls of external tools. */
   count: number;
+  /** Run records only. */
+  tokens?: RowTokens;
+  /** A task's title as its latest run in the period recorded it, on one line and quoted (see quotedTitle). Chat runs have none. */
+  title?: string;
+  /** The `run` grouping: what the run is. */
+  run?: RunInfo;
+  /** The last row of the `run` grouping: how many runs it sums. */
+  other?: number;
 }
 
 export interface SpendReport {
@@ -253,7 +294,7 @@ export interface SpendReport {
   to: string;
   groupBy: SpendGroup;
   /** What the caps count: Anthropic usage as the run records hold it. */
-  runRecords: { totalUsd: number; runs: number; rows: SpendRow[] };
+  runRecords: { totalUsd: number; runs: number; tokens: RowTokens; rows: SpendRow[] };
   /** The owner's estimates for external tools: not in the caps, not in the run records. */
   external: { totalUsd: number; calls: number; rows: SpendRow[]; caps: MonthlyCap[] };
 }
@@ -268,11 +309,107 @@ export interface MonthlyCap {
 const CHAT = "chat";
 const MAIN = "(main thread)";
 const NONE = "(none)";
+const UNKNOWN_RUN = "(unknown run)";
+/** The `run` grouping lists this many runs, the most expensive first, and one row that sums the rest. */
+const RUN_ROWS = 20;
+const TITLE_CHARS = 60;
 
-function add(rows: Map<string, SpendRow>, key: string, usd: number): void {
-  const row = rows.get(key) ?? { key, usd: 0, count: 0 };
+/** What a part of a row is made of: the tokens of a run per model (undefined when unknown) and what each of its models cost. */
+interface Part {
+  tokens?: Map<string, ModelTokens>;
+  costs: Record<string, number>;
+}
+
+const emptySplit = (): CostSplit => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, webSearch: 0 });
+const emptyTokens = (): RowTokens => ({ known: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, webSearches: 0, share: emptySplit(), splitUsd: 0 });
+
+/** A record's tokens, or undefined when it does not know them: none recorded, or none for a run that cost something. */
+function knownTokens(r: RunRecord): Record<string, ModelTokens> | undefined {
+  const tokens = r.modelTokens;
+  if (!tokens) return undefined;
+  return Object.keys(tokens).length === 0 && r.costUsd > 0 ? undefined : tokens;
+}
+
+/** What each model of a record cost: its `modelCostUsd`, else (a record that has tokens and no per-model cost) its cost over the models of its tokens by weight. */
+function costsOf(r: RunRecord): Record<string, number> {
+  if (r.modelCostUsd && Object.keys(r.modelCostUsd).length) return r.modelCostUsd;
+  const tokens = knownTokens(r);
+  const models = Object.keys(tokens ?? {});
+  if (!tokens || models.length === 0) return {};
+  if (models.length === 1) return { [models[0] as string]: r.costUsd };
+  const weights = models.map((m) => weightedTokens(m, tokens[m] as ModelTokens));
+  const total = weights.reduce((a, b) => a + b, 0);
+  return total > 0 ? Object.fromEntries(models.map((m, i) => [m, (r.costUsd * (weights[i] as number)) / total])) : {};
+}
+
+function partOf(r: RunRecord): Part {
+  const tokens = knownTokens(r);
+  return { tokens: tokens ? new Map(Object.entries(tokens)) : undefined, costs: costsOf(r) };
+}
+
+/** The part of a record that belongs to one model. Its tokens are unknown when the record has none for that model. */
+function modelPart(r: RunRecord, model: string, usd: number): Part {
+  const t = knownTokens(r)?.[model];
+  return { tokens: t ? new Map([[model, t]]) : undefined, costs: { [model]: usd } };
+}
+
+function minus(a: ModelTokens, b: ModelTokens): ModelTokens {
+  const take = (x: number, y: number) => Math.max(0, x - y);
+  return {
+    input: take(a.input, b.input),
+    output: take(a.output, b.output),
+    cacheRead: take(a.cacheRead, b.cacheRead),
+    cacheWrite: take(a.cacheWrite, b.cacheWrite),
+    webSearches: take(a.webSearches, b.webSearches),
+    ...(a.thinking === undefined ? {} : { thinking: take(a.thinking, b.thinking ?? 0) }),
+  };
+}
+
+/** A parent's part without the parts of its subagents, which are inside it: per model and class, never below zero. A subagent that does not know its tokens takes nothing off. */
+function withoutSubagents(parent: Part, subagents: readonly Part[]): Part {
+  const tokens = parent.tokens ? new Map(parent.tokens) : undefined;
+  const costs = { ...parent.costs };
+  for (const s of subagents) {
+    if (!tokens || !s.tokens) continue;
+    for (const [model, t] of s.tokens) {
+      const had = tokens.get(model);
+      if (had) tokens.set(model, minus(had, t));
+      if (model in costs) costs[model] = Math.max(0, (costs[model] as number) - (s.costs[model] ?? 0));
+    }
+  }
+  return { tokens, costs };
+}
+
+function addToTokens(row: RowTokens, part: Part): void {
+  if (!part.tokens) return;
+  row.known += 1;
+  for (const [model, t] of part.tokens) {
+    row.input += t.input;
+    row.output += t.output;
+    row.cacheRead += t.cacheRead;
+    row.cacheWrite += t.cacheWrite;
+    row.webSearches += t.webSearches;
+    if (t.thinking !== undefined) row.thinking = (row.thinking ?? 0) + t.thinking;
+    const usd = part.costs[model];
+    const split = usd === undefined ? undefined : splitCost(model, t, usd);
+    if (usd === undefined || !split) continue;
+    row.splitUsd += usd;
+    for (const k of Object.keys(split) as (keyof CostSplit)[]) row.share[k] += split[k];
+  }
+}
+
+function mergeTokens(into: RowTokens, from: RowTokens): void {
+  into.known += from.known;
+  for (const k of ["input", "output", "cacheRead", "cacheWrite", "webSearches", "splitUsd"] as const) into[k] += from[k];
+  if (from.thinking !== undefined) into.thinking = (into.thinking ?? 0) + from.thinking;
+  for (const k of Object.keys(from.share) as (keyof CostSplit)[]) into.share[k] += from.share[k];
+}
+
+function add(rows: Map<string, SpendRow>, key: string, usd: number, part?: Part, extra: Pick<SpendRow, "title" | "run"> = {}): void {
+  const row = rows.get(key) ?? { key, usd: 0, count: 0, ...extra };
   row.usd += usd;
   row.count += 1;
+  if (part) addToTokens((row.tokens ??= emptyTokens()), part);
   rows.set(key, row);
 }
 
@@ -280,17 +417,49 @@ function sorted(rows: Map<string, SpendRow>, byKey: boolean): SpendRow[] {
   return [...rows.values()].sort((a, b) => (byKey ? a.key.localeCompare(b.key) : b.usd - a.usd || a.key.localeCompare(b.key)));
 }
 
+/** The most expensive runs of the `run` grouping, and one row that sums the others and says how many. */
+function topRuns(rows: SpendRow[]): SpendRow[] {
+  if (rows.length <= RUN_ROWS) return rows;
+  const rest = rows.slice(RUN_ROWS);
+  const other: SpendRow = { key: `(${rest.length} other runs)`, usd: 0, count: 0, other: rest.length };
+  for (const r of rest) {
+    other.usd += r.usd;
+    other.count += r.count;
+    if (r.tokens) mergeTokens((other.tokens ??= emptyTokens()), r.tokens);
+  }
+  return [...rows.slice(0, RUN_ROWS), other];
+}
+
+/**
+ * A task's title for the report, which a model reads: on one line, with control characters, line separators and
+ * text-direction and other invisible format characters taken out, at most 60 characters with its quotes. Only a task's title
+ * is ever shown: the title of a chat run is what the owner wrote in that chat, and it stays out of every report.
+ */
+export function quotedTitle(raw: string): string {
+  const line = raw
+    .replace(/\p{Cf}/gu, "")
+    .replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replaceAll('"', "'");
+  const chars = Array.from(line);
+  const room = TITLE_CHARS - 2;
+  return `"${chars.length > room ? `${chars.slice(0, room - 1).join("")}…` : line}"`;
+}
+
 /** A chat run is kind `task` with no `taskId`; the report calls it chat and keeps task for the scheduled tasks' runs. */
 function kindOf(r: RunRecord): string {
   return r.kind === "task" && !r.taskId ? CHAT : r.kind;
 }
 
+const botOf = (r: RunRecord): string => r.botId ?? DEFAULT_BOT_ID;
+
 /**
  * The spend of the days `from` to `to` (local, inclusive), by `groupBy`, from the run records and the external log, as two
- * separate figures. A background subagent's cost is inside its parent run's (the SDK's result reports both), so the run
- * records' total is that of the runs that are not subagents. Grouped by role, a subagent's own share is listed under its
+ * separate figures. A background subagent's cost and tokens are inside its parent run's (the SDK's result reports both), so the
+ * run records' total is that of the runs that are not subagents. Grouped by role, a subagent's own share is listed under its
  * role and taken off its parent's, which keeps the rest under "(main thread)". Grouped by server, the run records have no
- * rows: servers are an external notion.
+ * rows: servers are an external notion. Grouped by run, the rows are the most expensive runs and one that sums the others.
  */
 export function querySpend(
   query: { from: string; to: string; groupBy: SpendGroup },
@@ -306,30 +475,59 @@ export function querySpend(
   };
   const records = runs.filter((r) => r.kind !== "subagent" && inPeriod(r.startedAt));
   const byId = new Map(runs.map((r) => [r.id, r]));
+  // A task's title as its latest run in the period recorded it.
+  const latest = new Map<string, RunRecord>();
+  for (const r of records) {
+    const had = r.taskId ? latest.get(r.taskId) : undefined;
+    if (r.taskId && (!had || r.startedAt >= had.startedAt)) latest.set(r.taskId, r);
+  }
+  const titleOf = (taskId: string | undefined): Pick<SpendRow, "title"> => {
+    const r = taskId ? latest.get(taskId) : undefined;
+    return r ? { title: quotedTitle(r.title) } : {};
+  };
+  const infoOf = (r: RunRecord): RunInfo => ({
+    id: r.id,
+    day: localDate(new Date(r.startedAt)),
+    kind: kindOf(r),
+    bot: botOf(r),
+    model: r.model ?? (r.modelCostUsd && Object.keys(r.modelCostUsd).length ? Object.keys(r.modelCostUsd).join(", ") : "(unknown)"),
+    ...(r.taskId ? { taskId: r.taskId } : {}),
+  });
 
   const rows = new Map<string, SpendRow>();
+  const tokens = emptyTokens();
   let totalUsd = 0;
   for (const r of records) {
     totalUsd += r.costUsd;
+    const part = partOf(r);
+    addToTokens(tokens, part);
     switch (groupBy) {
       case "day":
-        add(rows, localDate(new Date(r.startedAt)), r.costUsd);
+        add(rows, localDate(new Date(r.startedAt)), r.costUsd, part);
         break;
       case "kind":
-        add(rows, kindOf(r), r.costUsd);
+        add(rows, kindOf(r), r.costUsd, part);
+        break;
+      case "bot":
+        add(rows, botOf(r), r.costUsd, part);
         break;
       case "task":
-        add(rows, r.taskId ?? NONE, r.costUsd);
+        add(rows, r.taskId ?? NONE, r.costUsd, part, titleOf(r.taskId));
+        break;
+      case "run":
+        add(rows, r.id, r.costUsd, part, { run: infoOf(r), ...titleOf(r.taskId) });
         break;
       case "model": {
-        const models: [string, number][] = r.modelCostUsd && Object.keys(r.modelCostUsd).length ? Object.entries(r.modelCostUsd) : [[r.model ?? "(unknown)", r.costUsd]];
-        for (const [model, usd] of models) add(rows, model, usd);
+        const costed: [string, number][] = r.modelCostUsd && Object.keys(r.modelCostUsd).length ? Object.entries(r.modelCostUsd) : [[r.model ?? "(unknown)", r.costUsd]];
+        // A model with tokens and no cost is a row of its own, at no cost: its tokens count.
+        const tokenOnly = Object.keys(knownTokens(r) ?? {}).filter((m) => !costed.some(([c]) => c === m));
+        for (const [model, usd] of [...costed, ...tokenOnly.map((m): [string, number] => [m, 0])]) add(rows, model, usd, modelPart(r, model, usd));
         break;
       }
       case "role": {
         const subagents = runs.filter((s) => s.kind === "subagent" && s.parentRunId === r.id);
-        add(rows, MAIN, Math.max(0, r.costUsd - subagents.reduce((sum, s) => sum + s.costUsd, 0)));
-        for (const s of subagents) add(rows, s.role ?? "(unknown role)", s.costUsd);
+        add(rows, MAIN, Math.max(0, r.costUsd - subagents.reduce((sum, s) => sum + s.costUsd, 0)), withoutSubagents(part, subagents.map(partOf)));
+        for (const s of subagents) add(rows, s.role ?? "(unknown role)", s.costUsd, partOf(s));
         break;
       }
       case "server":
@@ -351,10 +549,16 @@ export function querySpend(
         add(outside, e.server, e.usd);
         break;
       case "kind":
-        add(outside, run ? kindOf(run) : "(unknown run)", e.usd);
+        add(outside, run ? kindOf(run) : UNKNOWN_RUN, e.usd);
+        break;
+      case "bot":
+        add(outside, run ? botOf(run) : UNKNOWN_RUN, e.usd);
         break;
       case "task":
-        add(outside, run ? (run.taskId ?? NONE) : "(unknown run)", e.usd);
+        add(outside, run ? (run.taskId ?? NONE) : UNKNOWN_RUN, e.usd, undefined, titleOf(run?.taskId));
+        break;
+      case "run":
+        add(outside, e.runId, e.usd, undefined, { run: run ? infoOf(run) : { id: e.runId, day: localDate(new Date(e.at)), kind: UNKNOWN_RUN }, ...titleOf(run?.taskId) });
         break;
       case "role":
         add(outside, e.role ?? MAIN, e.usd);
@@ -365,15 +569,16 @@ export function querySpend(
     }
   }
 
+  const rowsOf = (map: Map<string, SpendRow>) => (groupBy === "run" ? topRuns(sorted(map, false)) : sorted(map, groupBy === "day"));
   return {
     from,
     to,
     groupBy,
-    runRecords: { totalUsd, runs: records.length, rows: sorted(rows, groupBy === "day") },
+    runRecords: { totalUsd, runs: records.length, tokens, rows: rowsOf(rows) },
     external: {
       totalUsd: externalUsd,
       calls: calls.length,
-      rows: sorted(outside, groupBy === "day"),
+      rows: rowsOf(outside),
       caps: monthlyCaps.map((c) => ({ ...c, usedUsd: external.filter((e) => e.server === c.server && localDate(new Date(e.at)).startsWith(localDate(now).slice(0, 7))).reduce((sum, e) => sum + e.usd, 0) })),
     },
   };
@@ -381,21 +586,70 @@ export function querySpend(
 
 const money = (n: number): string => `$${n.toFixed(n < 1 ? 3 : 2)}`;
 
+/** What the classes of tokens mean, one line each, for the model that explains a report to the owner. */
+export const TOKEN_CLASSES = [
+  "input: the part of the prompt that was not cached, charged at the model's base price.",
+  "output: what the model wrote, its thinking included, at about 5 times the input price.",
+  "cache read: the same context read again on the next step of a run, at a small fraction of the input price.",
+  "cache write: new context stored so later steps can read it, at a little more than the input price.",
+];
+
+/** A row's tokens as one line: the counts, then what each class took of the cost; a row that knows nothing of its tokens says only that. */
+function tokenLine(t: RowTokens, runs: number): string {
+  if (t.known === 0) return "tokens: not recorded";
+  const counts = [
+    `input ${shortCount(t.input)}`,
+    `output ${shortCount(t.output)}${t.thinking === undefined ? "" : ` (of it thinking ${shortCount(t.thinking)}, where reported)`}`,
+    `cache read ${shortCount(t.cacheRead)}`,
+    `cache write ${shortCount(t.cacheWrite)}`,
+    ...(t.webSearches > 0 ? [`web searches ${shortCount(t.webSearches)}`] : []),
+  ].join(", ");
+  const percent = (usd: number) => `${Math.round((usd / t.splitUsd) * 100)}%`;
+  const classes: [string, number][] = [
+    ["input", t.share.input],
+    ["output", t.share.output],
+    ["cache read", t.share.cacheRead],
+    ["cache write", t.share.cacheWrite],
+    ["web searches", t.share.webSearch],
+  ];
+  const share =
+    t.splitUsd > 0
+      ? `; cost of ${money(t.splitUsd)} split: ${classes
+          .filter(([, usd]) => usd > 0)
+          .map(([name, usd]) => `${name} ${percent(usd)} (${money(usd)})`)
+          .join(", ")}`
+      : "";
+  return `tokens: ${counts}${share}${t.known < runs ? `; known for ${t.known} of ${runs} runs, the others are in no figure here` : ""}`;
+}
+
+function rowLabel(r: SpendRow): string {
+  const task = r.title === undefined ? "" : ` ${r.title}`;
+  if (!r.run) return `${r.key}${task}`;
+  const { day, kind, bot, model, taskId } = r.run;
+  const facts = [day, kind, ...(bot ? [`bot ${bot}`] : []), ...(model ? [`model ${model}`] : []), ...(taskId ? [`task ${taskId}${task}`] : [])];
+  return `${r.key} (${facts.join(", ")})`;
+}
+
 /** The report as the agent reads it: the two figures apart, each said to be what it is. */
 export function formatSpendReport(report: SpendReport): string {
   const period = report.from === report.to ? report.from : `${report.from} to ${report.to}`;
-  const section = (title: string, total: string, rows: SpendRow[], unit: string): string[] => [
+  const section = (title: string, total: string, rows: SpendRow[], unit: string, totalTokens?: RowTokens, runs = 0): string[] => [
     `${title}: ${total}`,
-    ...rows.map((r) => `  ${r.key}: ${money(r.usd)} (${r.count} ${unit})`),
+    ...(totalTokens ? [`  ${tokenLine(totalTokens, runs)}`] : []),
+    ...rows.flatMap((r) => [`  ${rowLabel(r)}: ${money(r.usd)} (${r.count} ${unit})`, ...(r.tokens ? [`    ${tokenLine(r.tokens, r.count)}`] : [])]),
   ];
   return [
     `Spend ${period}, grouped by ${report.groupBy}. The two figures are separate: do not add them without saying so.`,
+    "Tokens are in the run records only. A run with no recorded tokens is unknown, not zero, and is in none of the token figures. Each cost share splits a model's recorded cost over the classes by their price weight. The classes:",
+    ...TOKEN_CLASSES.map((line) => `- ${line}`),
     "",
     ...section(
       "Run records (Anthropic usage, what the daily and monthly caps count; subagents are inside their parent run)",
       `${money(report.runRecords.totalUsd)} over ${report.runRecords.runs} runs`,
       report.runRecords.rows,
       "runs",
+      report.runRecords.tokens,
+      report.runRecords.runs,
     ),
     "",
     ...section(

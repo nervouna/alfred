@@ -99,7 +99,7 @@ function deny(reason: string) {
 
 /**
  * Returns a denial reason when a subagent calls deliver, end_quietly, reply_annotation, spend_query, a task tool, a bot tool or a watcher tool: only Alfred talks to the user,
- * only Alfred answers the owner's annotations, only Alfred answers questions about spend, and only Alfred manages the owner's tasks, with the owner's tap. A role's
+ * only Alfred answers the owner's annotations, only a main agent that has the tool answers questions about spend, and only Alfred manages the owner's tasks, with the owner's tap. A role's
  * tool list already leaves them out, but built-in agent types and forked skills get every tool the main thread has.
  */
 export function checkSubagentTool(toolName: string): string | undefined {
@@ -121,7 +121,7 @@ export function checkSubagentTool(toolName: string): string | undefined {
     return "Subagents may not use the owner's computers: only a main agent the owner granted a computer does. Do not try again; report in your final message what you would have run instead.";
   }
   if (QUIET_TOOL_NAMES.includes(toolName)) return "Subagents may not end the run quietly: only Alfred decides what reaches the owner. Do not try again; report what you found in your final message instead.";
-  if (SPEND_TOOL_NAMES.includes(toolName)) return "Subagents may not query Alfred's spend: only Alfred does, in the chat. Do not try again; leave it out of your work.";
+  if (SPEND_TOOL_NAMES.includes(toolName)) return "Subagents may not query Alfred's spend: only a main agent that has the tool does. Do not try again; leave it out of your work.";
   return undefined;
 }
 

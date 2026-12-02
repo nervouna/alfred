@@ -1,6 +1,7 @@
 // Workbench pages. Each function returns a whole HTML page; data comes in as
 // arguments, so the pages hold no I/O and every value goes through html``.
 
+import { shortCount } from "../agent/cost.ts";
 import type { Memory } from "../agent/memory.ts";
 import type { RunFile, RunRecord, RunStatus } from "../runs.ts";
 import { countsForSpend, spendOnDay } from "./data.ts";
@@ -47,6 +48,20 @@ function fmtBytes(n: number | undefined): string {
 
 function shortModel(model: string | undefined): string {
   return model ? model.replace(/^claude-/, "") : "";
+}
+
+/** One line per model of a run that has tokens: its cost when it has one, then input, output (thinking inside it), cache reads and writes, web searches. */
+function modelLines(record: RunRecord): string[] {
+  const costs = record.modelCostUsd ?? {};
+  const tokens = record.modelTokens ?? {};
+  const models = [...new Set([...Object.keys(costs), ...Object.keys(tokens)])].sort((a, b) => (costs[b] ?? 0) - (costs[a] ?? 0));
+  return models.map((m) => {
+    const t = tokens[m];
+    const cost = costs[m] === undefined ? "" : ` ${fmtUsd(costs[m])}`;
+    if (!t) return `${shortModel(m)}${cost}`;
+    const parts = [`输入 ${shortCount(t.input)}`, `输出 ${shortCount(t.output)}${t.thinking === undefined ? "" : `（含思考 ${shortCount(t.thinking)}）`}`, `缓存读 ${shortCount(t.cacheRead)}`, `缓存写 ${shortCount(t.cacheWrite)}`, ...(t.webSearches > 0 ? [`联网搜索 ${t.webSearches}`] : [])];
+    return `${shortModel(m)}${cost} · ${parts.join(" · ")}`;
+  });
 }
 
 function isLive(status: RunStatus): boolean {
@@ -143,7 +158,11 @@ ${runCard(record, { live: params.live, now, latest: latestStep(record), link: fa
 <dt>开始</dt><dd>${fmtTime(record.startedAt)}</dd>
 <dt>结束</dt><dd>${fmtTime(record.endedAt)}</dd>
 <dt>会话</dt><dd>${record.sessionId ? html`<a href="/sessions/${record.sessionId}">${record.sessionId.slice(0, 8)}</a>` : "—"}</dd>
-${record.modelCostUsd && Object.keys(record.modelCostUsd).length ? html`<dt>按模型</dt><dd>${Object.entries(record.modelCostUsd).sort((a, b) => b[1] - a[1]).map(([m, c]) => `${shortModel(m)} ${fmtUsd(c)}`).join(" · ")}</dd>` : ""}
+${record.modelTokens && Object.keys(record.modelTokens).length
+    ? html`<dt>按模型</dt><dd>${modelLines(record).map((line) => html`<div>${line}</div>`)}</dd>`
+    : record.modelCostUsd && Object.keys(record.modelCostUsd).length
+      ? html`<dt>按模型</dt><dd>${Object.entries(record.modelCostUsd).sort((a, b) => b[1] - a[1]).map(([m, c]) => `${shortModel(m)} ${fmtUsd(c)}`).join(" · ")}</dd>`
+      : ""}
 </dl></div>
 ${params.children.length ? html`<h2>子任务（${params.children.length}）</h2>${params.children.map((c) => runCard(c, { live: params.live, now, latest: latestStep(c) }))}` : ""}
 <h2>步骤${steps.length ? `（${steps.length}）` : ""}</h2>
