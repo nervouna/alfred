@@ -354,6 +354,16 @@ export class JobHub {
     return "sent";
   }
 
+  /** Asks the runner to stop every live long job of `owner` on the computer, as `cancelLong` does for one. Returns how many it asked. */
+  cancelLongOf(owner: string, computerId: string): number {
+    let asked = 0;
+    for (const long of [...this.longs.values()]) {
+      if (long.owner !== owner || long.computerId !== computerId || long.endedAt !== undefined) continue;
+      if (this.cancelLong(long.jobId, owner) === "sent") asked++;
+    }
+    return asked;
+  }
+
   /** Drops the long jobs that ended more than ENDED_JOB_RETENTION_MS ago. */
   private prune(): void {
     const now = this.now();

@@ -27,6 +27,7 @@ const { startApi } = await import("../api/server.ts");
 const { ComputerAccess } = await import("../computers/access.ts");
 const { FakeRunner } = await import("../computers/fake-runner.ts");
 const { JobHub } = await import("../computers/hub.ts");
+const { cancelJobsOnReducedAccess } = await import("../computers/revoke.ts");
 const { EventLog } = await import("../events.ts");
 const { agentOptions, prepareWorkspace } = await import("./handler.ts");
 const { APPEND_SCRIPT, READ_MAX_BYTES, READ_SCRIPT, WRITE_MAX_BYTES, WRITE_SCRIPT, computerExecToolDefinitions, decodeWindow, readArgv, writeArgv } = await import("./computer-exec-tools.ts");
@@ -513,4 +514,18 @@ test("a job that ends because the hub closes (a restart) has its start record an
   s.hub.close();
   const records = s.recorded();
   assert.deepEqual(records.map((e) => [e.jobId, e.started ?? false, e.error]), [[jobId, true, null], [jobId, false, "closed"]]);
+});
+
+test("withdrawing the grant cancels a started job, and its end is recorded once with stoppedBy cancel", async (t) => {
+  const s = await setup(t);
+  cancelJobsOnReducedAccess(s.access, s.hub);
+  const call = s.as("x");
+  const jobId = JOB_ID.exec(textOf(await call("computer_start", { computer: "laptop1", argv: ["make"] })))?.[1] as string;
+  await s.runner.nextJob();
+  s.access.record({ botId: "x", computerId: "laptop1", computerName: "laptop1", profile: "none" });
+  await s.runner.waitFor((m) => m.type === "cancel" && m.jobId === jobId, "the cancel");
+  await s.runner.post([FakeRunner.exit(jobId, { code: null, signal: "SIGTERM", stoppedBy: "cancel", durationMs: 77 })]);
+  const ends = s.recorded().filter((r) => r.tool === "job" && r.jobId === jobId && !r.started);
+  assert.equal(ends.length, 1);
+  assert.equal(ends[0]?.stoppedBy, "cancel");
 });
