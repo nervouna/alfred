@@ -21,6 +21,7 @@ import { MAX_QUIET_NOTE_CHARS } from "../api/schema.ts";
 import { WORKSPACE_DIR } from "../store.ts";
 import { resolveInside } from "./guard.ts";
 import { ASPECT_RATIOS, MAX_IMAGES_PER_CALL, MAX_IMAGES_PER_TASK, createImageGenerator } from "./image.ts";
+import { externalServersForRun } from "./external.ts";
 import { saveMedia } from "./media.ts";
 import { defaultOutputDir } from "./outputs.ts";
 import { QUESTION_HOOK_TIMEOUT_SECONDS } from "./questions.ts";
@@ -290,6 +291,11 @@ function endQuietlyTool(run: RunRecorder, signal?: AbortSignal) {
   );
 }
 
+/** The servers of the owner's file that have a monthly cap, with the cap. */
+function monthlyCaps(): { server: string; capUsd: number }[] {
+  return externalServersForRun().flatMap((s) => (s.maxUsdPerMonth === undefined ? [] : [{ server: s.name, capUsd: s.maxUsdPerMonth }]));
+}
+
 /** spend_query: what Alfred spent, from its own records; read-only, and the two kinds of spend are never added together. */
 function spendQueryTool() {
   return tool(
@@ -306,7 +312,7 @@ function spendQueryTool() {
       const days = spendPeriod({ period, date, from, to });
       if (typeof days === "string") return fail(days);
       try {
-        return ok(formatSpendReport(querySpend({ ...days, groupBy: group_by }, readRunLog(), readExternalSpend())));
+        return ok(formatSpendReport(querySpend({ ...days, groupBy: group_by }, readRunLog(), readExternalSpend(), monthlyCaps())));
       } catch (err) {
         return fail(`Spend records could not be read: ${describeError(err)}`);
       }

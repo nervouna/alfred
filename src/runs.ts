@@ -307,6 +307,13 @@ function bytesOf(reading: Heartbeat["memory"], source: "cgroup" | "rss"): number
   return source === "cgroup" ? (reading.cgroupBytes ?? reading.rssBytes) : reading.rssBytes;
 }
 
+const finishListeners: ((runId: string) => void)[] = [];
+
+/** Calls `listener` with the id of every run at its end, whatever kind it is: `finish` is the one place all of them pass through. */
+export function onRunFinish(listener: (runId: string) => void): void {
+  finishListeners.push(listener);
+}
+
 /** The sampler every run uses unless a test passes its own. */
 const sharedMemory = new RunMemorySampler();
 
@@ -480,6 +487,13 @@ export class RunRecorder {
     this.write();
     appendRunLog(toRecord(this.file));
     this.publish();
+    for (const listener of finishListeners) {
+      try {
+        listener(this.id);
+      } catch (err) {
+        log.warn(`a run-end listener failed for ${this.id}: ${describeError(err)}`);
+      }
+    }
   }
 
   /** Lifecycle changes only: the client sees the run's record in the event log. */
