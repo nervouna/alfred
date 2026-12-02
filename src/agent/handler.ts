@@ -122,6 +122,7 @@ import { botToolOffer } from "./bot-tools.ts";
 import type { QueuedBrief } from "./background.ts";
 import { ResponseLedger, subagentTranscript, unitPrices } from "./cost.ts";
 import { externalOffer, externalServersForRun, externalSpendHooks, externalToolGuard, mediaOffer, subagentExternalTools } from "./external.ts";
+import { withOAuthTokens } from "./mcp-oauth.ts";
 import { resolveInside, workspaceGuard } from "./guard.ts";
 import { TaskInput, answeredBy } from "./input.ts";
 import { EXTRACT_MODEL, MEMORY_LOCK_FILE, MEMORY_SCAN_LOCK_FILE, MemoryScanScheduler, failedScanCost, scanTranscripts, transcriptDirs } from "./memory-scan.ts";
@@ -690,7 +691,8 @@ export function agentOptions(params: {
   const configured = externalServersForRun();
   const offered = bot ? botToolOffer(bot, configured) : undefined;
   if (bot && offered?.ignored.length) (params.onIgnoredTools ?? ((names) => log.warn(`bot ${bot.id}: ignoring tools that match nothing: ${names.join(", ")}`)))(offered.ignored);
-  const external = offered?.servers ?? configured;
+  // A server with OAuth gets its current token as a header; one with no valid sign-in is left out, though it stays configured (above).
+  const external = withOAuthTokens(offered?.servers ?? configured);
   const subagents = params.subagents !== false && (offered ? offered.agent : true);
   const builtinOffer = offered ? offered.builtin : BUILTIN_TOOLS;
   const builtin = subagents ? builtinOffer : builtinOffer.filter((t) => t !== "Agent");

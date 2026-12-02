@@ -202,9 +202,33 @@ The variables are defaults. The app can override `ALFRED_MAX_BUDGET_USD`, `ALFRE
 - `timeoutMs` must be above affogato's longest wait: `generate_video` and `get_video` wait up to 600 seconds, and a video not ready by then comes back as a task id for `get_video`.
 - `mediaOrigins` lists the URL prefixes (https, a directory path) whose files `save_media` may download; an entry needs it for the generated files to reach the workspace. A run that is offered one of the server's tools gets `save_media`, for those prefixes only. When the server offers `generate_image`, Alfred's own `mmx` image tool is left out of that run.
 
+### Signing in to a server with OAuth
+
+A server that wants an OAuth 2.0 user token (authorization code with PKCE) takes an `oauth` entry instead of an `Authorization` header; the other fields are as above. `redirectUri` is an `https` URL, or `http` on `127.0.0.1` or `localhost`; `clientSecret`, when the app has one, names an environment variable, like a header value, and turns on HTTP Basic client authentication.
+
+```json
+{
+  "example": {
+    "type": "http",
+    "url": "https://mcp.example/mcp",
+    "tools": ["search"],
+    "oauth": {
+      "clientId": "my-client-id",
+      "authorizeUrl": "https://auth.example/authorize",
+      "tokenUrl": "https://auth.example/token",
+      "redirectUri": "http://127.0.0.1:8123/callback",
+      "scopes": ["profile.read", "offline.access"]
+    }
+  }
+}
+```
+
+- `node src/cli.ts mcp-login example` prints the authorization URL and asks for the address the browser ends on after you sign in (nothing listens on a port, so the page it lands on may fail to load: copy the address anyway). `node src/cli.ts mcp-login` lists the servers that use OAuth and whether each is signed in. It works while Alfred runs.
+- While `run` is up it refreshes the token before it lapses. A server with no valid sign-in is left out of runs until you sign in again; the log says so.
+
 | Path | Content |
 | --- | --- |
-| `$XDG_STATE_HOME/alfred/` (default `~/.local/state/alfred/`, override with `ALFRED_STATE_DIR`; `…` below) | `agent-state.json` (the owner's record: sessions, model, spend, per-model unit prices, deliveries since the last message), `settings.json` (the owner's overrides of the settings, nothing else), `mcp-servers.json` (optional, written by the owner only: the external MCP servers and the tools each is offered to chat, unattended runs and subagents; [docs/agent.md](docs/agent.md#agent-sandbox)), `memory-scan.json`, `ideas-schedule.json`, `memory.lock`, `memory-scan.lock`, `events/events.jsonl` (the append-only event log, kept for good), `api/alfred.sock`; files are mode 600 |
+| `$XDG_STATE_HOME/alfred/` (default `~/.local/state/alfred/`, override with `ALFRED_STATE_DIR`; `…` below) | `agent-state.json` (the owner's record: sessions, model, spend, per-model unit prices, deliveries since the last message), `settings.json` (the owner's overrides of the settings, nothing else), `mcp-servers.json` (optional, written by the owner only: the external MCP servers and the tools each is offered to chat, unattended runs and subagents; [docs/agent.md](docs/agent.md#agent-sandbox)), `mcp-oauth/<server>.json` (the OAuth token of an external server, written by `mcp-login` and the refresh; the folder is mode 700, the files mode 600, and both are in the backup), `memory-scan.json`, `ideas-schedule.json`, `memory.lock`, `memory-scan.lock`, `events/events.jsonl` (the append-only event log, kept for good), `api/alfred.sock`; files are mode 600 |
 | `…/workbench/` | what the workbench reads: `runs.jsonl`, `external-spend.jsonl` (the estimated cost of calls to external tools, append-only, outside the caps), `runs/<id>.json` (kept 30 days), `status.json` (heartbeat), `alfred.log` (rotated at 5 MB), and `tasks.json`, `ideas.json`, `watchers.json`, `documents.json`, `settings.json` (the effective settings, which the workbench cannot work out for itself), each written only by its store, and `trash.json` (the time the sweep first saw each file in `.trash/`), written only by the sweep |
 | `…/workbench/versions.git/` | the workspace's git history (mode 700), a git dir outside the workspace, so the workspace holds no `.git` ([docs/documents.md](docs/documents.md)) |
 | `…/claude/` | isolated Claude Code config dir: session transcripts, used for resume |
