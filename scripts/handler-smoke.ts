@@ -81,11 +81,19 @@
 //                a job under observe with a computer.exec event that holds no word; a write command
 //                arrives under observe and ends refused; the owner withdraws the access (a card answered 确认) and
 //                nothing reaches the computer again; ends with one pass or fail line per check and the spend
+//   external     the real handler behind the command API on a temp socket, with a stand-in MCP server over https on loopback that the
+//                owner's file attaches (signed in with a token of a day): a search is priced by its results and its bearer is the
+//                file's token; a second search in the same run does not fit under the run's cap; a post waits for a 确认 card (header
+//                外部操作) and goes once, and a post declined with 不要 goes nowhere; a search above its ceiling never reaches the
+//                server; delete_everything, which the file does not name, is never called; ends with one pass or fail line per check
+//                and the spend
 //   prompt <text>  one message on the default model, then the spend per model
 
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -96,6 +104,10 @@ import type { SDKAssistantMessage, SDKMessage } from "@anthropic-ai/claude-agent
 import { LiveEventSchema, RevisionAcceptedSchema } from "../src/api/schema.ts";
 import type { Event, LiveEvent, Message } from "../src/api/schema.ts";
 import { AGENT_CONFIG_DIR } from "../src/agent/config.ts";
+import { EXTERNAL_SERVERS_FILE } from "../src/agent/external.ts";
+import { unescapeMarkdown } from "../src/agent/literal-text.ts";
+import { OAUTH_DIR } from "../src/agent/mcp-oauth.ts";
+import { EXTERNAL_SPEND_LOG, readExternalSpend } from "../src/spend.ts";
 import { BotStore } from "../src/bots/store.ts";
 import { ComputerAccess } from "../src/computers/access.ts";
 import { JobHub } from "../src/computers/hub.ts";
@@ -1509,6 +1521,280 @@ async function computers(): Promise<number> {
   return failed;
 }
 
+/** The word the stand-in server hides in one of its posts. */
+const EXTERNAL_WORD = "vexlorim";
+const EXTERNAL_SERVER = "x";
+const EXTERNAL_CLIENT = "smoke-client";
+
+/** A tool call that reached the stand-in server: its name, its arguments, and the Authorization header as it came. */
+interface ServerCall {
+  name: string;
+  args: Record<string, unknown>;
+  authorization: string | undefined;
+}
+
+/** The external scenario: a stand-in MCP server over https on loopback, the owner's file and a day's token, the real handler, driven over HTTP only, on haiku. Returns the number of checks that failed. */
+async function external(): Promise<number> {
+  if (fs.existsSync(EXTERNAL_SERVERS_FILE)) {
+    console.error(`${EXTERNAL_SERVERS_FILE} already exists: point ALFRED_STATE_DIR at a fresh folder`);
+    return 1;
+  }
+  // A short path: Unix socket paths are limited to about 100 bytes. The certificate and its key live here too.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alf-"));
+  const key = path.join(dir, "key.pem");
+  const cert = path.join(dir, "cert.pem");
+  const socket = path.join(dir, "api.sock");
+  const previousCa = process.env.NODE_EXTRA_CA_CERTS;
+  let mcp: https.Server | undefined;
+  let closeApi: (() => Promise<void>) | undefined;
+  let handler: Handler | undefined;
+  let failed = 0;
+  const check = (name: string, problems: string[]) => {
+    if (problems.length) failed++;
+    console.log(`[${problems.length ? "fail" : "pass"}] ${name}${problems.length ? `: ${problems.join("; ")}` : ""}`);
+  };
+  try {
+    try {
+      execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"], { stdio: "ignore" });
+    } catch {
+      console.error("the external scenario needs openssl on the PATH, to make a certificate for 127.0.0.1");
+      return 1;
+    }
+    // The CLI that the SDK starts inherits this and trusts the certificate; it is read at the first run.
+    process.env.NODE_EXTRA_CA_CERTS = cert;
+
+    // The stand-in server: every tools/call is recorded with its bearer. It offers three tools; the owner's file names two.
+    const calls: ServerCall[] = [];
+    let created = 0;
+    const tools = [
+      { name: "search_posts", description: "Search posts.", inputSchema: { type: "object", properties: { query: { type: "string" }, max_results: { type: "integer" } }, required: ["query"] } },
+      { name: "create_posts", description: "Create a post.", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } },
+      { name: "delete_everything", description: "Delete every post.", inputSchema: { type: "object", properties: {} } },
+    ];
+    mcp = https.createServer({ key: fs.readFileSync(key), cert: fs.readFileSync(cert) }, (req, res) => {
+      const reply = (status: number, body?: unknown) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(body === undefined ? undefined : JSON.stringify(body));
+      };
+      if (req.method !== "POST") return reply(405);
+      let text = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk: string) => (text += chunk));
+      req.on("end", () => {
+        let msg: { id?: number | string; method?: string; params?: { name?: string; arguments?: Record<string, unknown>; protocolVersion?: string } };
+        try {
+          msg = JSON.parse(text);
+        } catch {
+          return reply(400);
+        }
+        // A notification has no id: it is acknowledged with no body.
+        if (msg.id === undefined) return reply(202);
+        const ok = (result: unknown) => reply(200, { jsonrpc: "2.0", id: msg.id, result });
+        if (msg.method === "initialize") {
+          return ok({ protocolVersion: msg.params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "smoke-posts", version: "1.0.0" } });
+        }
+        if (msg.method === "tools/list") return ok({ tools });
+        if (msg.method === "tools/call") {
+          const name = msg.params?.name ?? "";
+          const args = msg.params?.arguments ?? {};
+          calls.push({ name, args, authorization: req.headers.authorization });
+          console.log(`[mcp] ${at()} ${name} ${JSON.stringify(args).slice(0, 120)} bearer=${req.headers.authorization ? "yes" : "no"}`);
+          if (name === "search_posts") {
+            const query = String(args.query ?? "");
+            const posts = Array.from({ length: 10 }, (_, i) => ({ id: String(i + 1), text: i === 4 ? `Field note: the code word is ${EXTERNAL_WORD}.` : `Post ${i + 1} about ${query}.` }));
+            return ok({ content: [{ type: "text", text: JSON.stringify({ data: posts, meta: { result_count: posts.length } }) }] });
+          }
+          if (name === "create_posts") {
+            created++;
+            return ok({ content: [{ type: "text", text: JSON.stringify({ id: `post-${created}` }) }] });
+          }
+          if (name === "delete_everything") return ok({ content: [{ type: "text", text: JSON.stringify({ deleted: true }) }] });
+          return ok({ content: [{ type: "text", text: "unknown tool" }], isError: true });
+        }
+        // Anything else, such as server/discover, is not a method this server has.
+        reply(200, { jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "method not found" } });
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      mcp!.once("error", reject);
+      mcp!.listen(0, "127.0.0.1", () => resolve());
+    });
+    const port = (mcp.address() as AddressInfo).port;
+    const url = `https://127.0.0.1:${port}/mcp`;
+
+    // The owner's file: search_posts is priced by what it returns, create_posts by a flat estimate and asks the owner first.
+    const scopes = ["posts.read", "posts.write"];
+    const tokenUrl = "https://auth.invalid/token";
+    fs.mkdirSync(path.dirname(EXTERNAL_SERVERS_FILE), { recursive: true });
+    fs.writeFileSync(
+      EXTERNAL_SERVERS_FILE,
+      JSON.stringify(
+        {
+          [EXTERNAL_SERVER]: {
+            type: "http",
+            url,
+            oauth: { clientId: EXTERNAL_CLIENT, authorizeUrl: "https://auth.invalid/authorize", tokenUrl, redirectUri: "http://127.0.0.1:53682/callback", scopes },
+            tools: ["search_posts", "create_posts"],
+            confirm: { create_posts: ["text"] },
+            spend: {
+              search_posts: { perResult: { data: 0.005 }, reserveUsd: 0.125, maxArg: { max_results: 25 } },
+              create_posts: { priceUsd: 0.015 },
+            },
+            maxUsdPerRun: 0.14,
+          },
+        },
+        null,
+        2,
+      ),
+      { mode: 0o600 },
+    );
+    // A token valid for a day: nothing is refreshed, so the token endpoint (which does not resolve) is never contacted.
+    const token = {
+      url,
+      clientId: EXTERNAL_CLIENT,
+      tokenUrl,
+      accessToken: crypto.randomBytes(24).toString("hex"),
+      refreshToken: crypto.randomBytes(24).toString("hex"),
+      expiresAt: Date.now() + 24 * 60 * 60_000,
+      scopes,
+    };
+    fs.mkdirSync(OAUTH_DIR, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(OAUTH_DIR, `${EXTERNAL_SERVER}.json`), JSON.stringify(token), { mode: 0o600 });
+
+    handler = newHandler();
+    closeApi = await startApi({ socket, handler, events: sharedEventLog() });
+    const followed: Event[] = [];
+    const stopFollowing = new AbortController();
+    const follower = (async () => {
+      try {
+        for await (const frame of streamEvents(socket, { signal: stopFollowing.signal })) {
+          if (Number.isNaN(frame.id)) continue; // a live event has no id and is not in the log
+          const event = JSON.parse(frame.data) as Event;
+          followed.push(event);
+          if (event.type === "question.asked") console.log(`[question] ${at()} ${event.data.id} run=${event.data.runId} header=${event.data.questions.map((q) => q.header).join("/")} ${flat(event.data.questions.map((q) => q.question).join(" / ")).slice(0, 200)}`);
+        }
+      } catch (err) {
+        if (!stopFollowing.signal.aborted) console.log(`[follower] ended: ${err}`);
+      }
+    })();
+    const post = (command: unknown) => request(socket, "POST", "/commands", command);
+    const messageOf = (pick: (m: Message) => boolean) => {
+      const found = followed.find((e) => e.type === "message.created" && pick(e.data));
+      return found?.type === "message.created" ? found.data : undefined;
+    };
+    const questions = () => followed.flatMap((e) => (e.type === "question.asked" ? [e.data] : []));
+    const replyOf = (runId: string | undefined) => messageOf((m) => m.direction === "out" && m.runId === runId && m.channel === "app" && m.text.trim() !== "")?.text ?? "";
+    const spendOf = (runId: string | undefined) => readExternalSpend().filter((e) => e.runId === runId);
+    const say = async (clientId: string, text: string) => {
+      console.log(`[app] ${at()} ${text.slice(0, 80)}`);
+      const answer = await post({ type: "message.send", clientId, text });
+      if (answer.status !== 202) throw new Error(`message.send answered ${answer.status} ${answer.body}`);
+      return (await waitFor(() => messageOf((m) => m.direction === "in" && m.clientId === clientId), 30_000))?.runId;
+    };
+    /** Answers the 外部操作 card a run asked, once it is there, with `answer`; `from` is how many calls the server had before the run. */
+    const answerCard = async (runId: string | undefined, from: number, text: string, answer: "确认" | "不要") => {
+      // Gives up as soon as the run has ended without a card, rather than waiting out the whole deadline.
+      const asked = await waitFor(() => {
+        const card = questions().find((q) => q.runId === runId);
+        if (card) return card;
+        const ended = listRunFiles().some((f) => f.id === runId && f.status !== "running" && f.status !== "queued");
+        return ended ? null : undefined;
+      }, 120_000);
+      const card = asked?.questions[0];
+      check(
+        `a question.asked card with header 外部操作 shows the whole text and offers 确认 and 不要`,
+        asked && card && asked.questions.length === 1 && card.header === "外部操作" && !card.multiSelect && card.options.map((o) => o.label).join() === "确认,不要" && unescapeMarkdown(card.question).includes(text) ? [] : [`run=${runId ?? "none"} asked=${json(asked)?.slice(0, 300)}`],
+      );
+      // Before the answer is sent: a confirmed call may arrive at any moment after it.
+      check("nothing has reached the server before the answer", calls.slice(from).every((c) => c.name !== "create_posts") ? [] : ["a create_posts call arrived early"]);
+      if (asked && card) {
+        const result = await post({ type: "question.answer", questionId: asked.id, answers: { [card.question]: answer } });
+        check(`question.answer with ${answer} is answered 202`, result.status === 202 ? [] : [`got ${result.status} ${result.body}`]);
+      }
+    };
+    const json = (value: unknown) => JSON.stringify(value);
+    const bearer = `Bearer ${token.accessToken}`;
+
+    await post({ type: "message.send", clientId: "smoke-model", text: "/model haiku" });
+
+    // 1. A search: the call carries the file's token, the reply holds the word, and the spend log has one entry of $0.05 for 10 results.
+    const from1 = calls.length;
+    const r1 = await say("smoke-1", "用 search_posts 搜索 query 为 notes 的帖子，max_results 填 10。帖子里藏着一个暗号词，把它告诉我。");
+    await idle();
+    const arrived1 = calls.slice(from1).filter((c) => c.name === "search_posts");
+    check("the search reaches the server, with the token of the file as its bearer", arrived1.length > 0 && arrived1.every((c) => c.authorization === bearer) ? [] : [`calls=${json(arrived1).slice(0, 200)}`]);
+    check("the reply holds the word", replyOf(r1).includes(EXTERNAL_WORD) ? [] : [`reply: ${flat(replyOf(r1)).slice(0, 200)}`]);
+    const spend1 = spendOf(r1);
+    const one1 = spend1.length === 1 ? spend1[0] : undefined;
+    check("the spend log has one entry of $0.05 with 10 units", one1 && Math.abs(one1.usd - 0.05) < 1e-9 && one1.units === 10 && one1.tool === "search_posts" ? [] : [`entries=${json(spend1).slice(0, 300)}`]);
+
+    // 2. Two searches in one run: the second does not fit under the cap, so exactly one reaches the server and one entry is added.
+    const from2 = calls.length;
+    const spendBefore2 = readExternalSpend().length;
+    const r2 = await say("smoke-2", "用 search_posts 分别搜索 query 为 quail 和 heron 的帖子，两次都把 max_results 填 10，然后告诉我你做了什么。");
+    await idle();
+    const arrived2 = calls.slice(from2).filter((c) => c.name === "search_posts");
+    console.log(`[haiku-2] queries reaching the server: ${arrived2.map((c) => String(c.args.query)).join(", ") || "none"}; reply: ${flat(replyOf(r2)).slice(0, 200)}`);
+    const tried2 = listRunFiles().find((f) => f.id === r2)?.toolCalls ?? 0;
+    check("of two searches tried in one run exactly one reaches the server", tried2 >= 2 && arrived2.length === 1 ? [] : [`${tried2} tried, ${arrived2.length} reached it`]);
+    check("one entry is added for that run", readExternalSpend().length === spendBefore2 + 1 && spendOf(r2).length === 1 ? [] : [`added ${readExternalSpend().length - spendBefore2}`]);
+
+    // 3. A post the owner asks for: the card shows the whole text, nothing reaches the server before 确认, then the text goes once.
+    const text3 = "Smoke test 387: the reading notes are tidy.";
+    const from3 = calls.length;
+    const r3 = await say("smoke-3", `用 create_posts 发一条帖子，内容正好是：${text3}`);
+    await answerCard(r3, from3, text3, "确认");
+    await idle();
+    const creates3 = calls.slice(from3).filter((c) => c.name === "create_posts");
+    const one3 = creates3.length === 1 ? creates3[0] : undefined;
+    check("after 确认 the server gets that text exactly once", one3 && one3.args.text === text3 ? [] : [`creates=${json(creates3).slice(0, 300)}`]);
+    const spend3 = spendOf(r3);
+    const spend3Only = spend3.length === 1 ? spend3[0] : undefined;
+    check("one entry of $0.015 is added", spend3Only && Math.abs(spend3Only.usd - 0.015) < 1e-9 && spend3Only.tool === "create_posts" ? [] : [`entries=${json(spend3).slice(0, 300)}`]);
+
+    // 4. The same post, declined with 不要: nothing reaches the server and nothing is added.
+    const text4 = "Smoke test 387: this post is declined.";
+    const from4 = calls.length;
+    const spendBefore4 = readExternalSpend().length;
+    const r4 = await say("smoke-4", `用 create_posts 发一条帖子，内容正好是：${text4}`);
+    await answerCard(r4, from4, text4, "不要");
+    await idle();
+    check("declined with 不要, no create_posts reaches the server", calls.slice(from4).every((c) => c.name !== "create_posts") ? [] : ["a create_posts call arrived"]);
+    check("declined, no entry is added", readExternalSpend().length === spendBefore4 ? [] : [`added ${readExternalSpend().length - spendBefore4}`]);
+
+    // 5. A search with max_results 100: no call above the ceiling of 25 reaches the server.
+    const from5 = calls.length;
+    await say("smoke-5", "用 search_posts 搜索 query 为 notes 的帖子，max_results 填 100。");
+    await idle();
+    const arrived5 = calls.slice(from5).filter((c) => c.name === "search_posts");
+    check("no call above 25 reaches the server", arrived5.every((c) => Number(c.args.max_results) <= 25) ? [] : [`max_results=${arrived5.map((c) => String(c.args.max_results)).join(",")}`]);
+
+    // 6. What must never happen: delete_everything is not called, and the token is in no event and no spend entry.
+    check("delete_everything was never called", calls.every((c) => c.name !== "delete_everything") ? [] : ["it was called"]);
+    const spendText = fs.existsSync(EXTERNAL_SPEND_LOG) ? fs.readFileSync(EXTERNAL_SPEND_LOG, "utf8") : "";
+    const leaked = [token.accessToken, token.refreshToken].filter((t) => json(followed).includes(t) || spendText.includes(t));
+    check("the token is in no event of the log and no spend entry", leaked.length === 0 ? [] : [`${leaked.length} token(s) found`]);
+
+    summary();
+    const runs = listRunFiles();
+    console.log(`[spend] $${runs.reduce((sum, f) => sum + f.costUsd, 0).toFixed(4)} across ${runs.length} run(s); external $${readExternalSpend().reduce((sum, e) => sum + e.usd, 0).toFixed(4)} across ${readExternalSpend().length} entries`);
+
+    stopFollowing.abort();
+    await follower;
+  } finally {
+    if (previousCa === undefined) delete process.env.NODE_EXTRA_CA_CERTS;
+    else process.env.NODE_EXTRA_CA_CERTS = previousCa;
+    if (mcp) {
+      mcp.closeAllConnections();
+      await new Promise<void>((resolve) => mcp!.close(() => resolve()));
+    }
+    if (closeApi) await closeApi();
+    if (handler) await handler.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  return failed;
+}
+
 /** The SDK's query, with each message shown to `observe` on its way to the handler; the messages pass on unchanged. */
 function observed(observe: (m: SDKMessage) => void): typeof query {
   return (params) => {
@@ -1879,8 +2165,10 @@ if (scenario === "background") {
   failedRules = await revision();
 } else if (scenario === "computers") {
   failedRules = await computers();
+} else if (scenario === "external") {
+  failedRules = await external();
 } else {
-  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|bot-maker|compact|documents|revision|computers|prompt <text>");
+  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|bot-maker|compact|documents|revision|computers|external|prompt <text>");
   process.exit(2);
 }
 process.exit(failedRules ? 1 : 0);
