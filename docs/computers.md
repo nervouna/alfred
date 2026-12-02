@@ -90,7 +90,7 @@ What is enforced where:
 
 An unprivileged, read-only look at the machine that ends as a whole. A job runs as the user `alfred-observe`, with the supplementary group `systemd-journal` and no other, so it reads what any unprivileged user reads plus the system journal. Everything below is written in the job's unit (`deploy/runner/alfred-job-observe@.service`), not chosen by the runner:
 
-- the system and all homes are read-only; `/tmp` is private; devices are private; no new privileges, no set-user-ID files; kernel tunables, modules and the clock are protected; no new namespaces;
+- the system and all homes are read-only; a job can write only in `/tmp`, `/var/tmp` and `/dev/shm`, which are its own, in memory, bounded and gone with it; System V and POSIX message objects are its own; devices are private; no new privileges, no set-user-ID files; kernel tunables, modules and the clock are protected; no new namespaces;
 - the runner's configuration and state directories are not visible;
 - the network is outbound and the machine's own services; link-local addresses (`169.254.0.0/16`, `fe80::/10`) are filtered, so a cloud provider's metadata service is out of reach (a datagram to it fails at once; a TCP connection never completes, because the kernel retries a dropped first packet);
 - `MemoryMax=1G` and `TasksMax=512` per job, all jobs in one slice limited to half the machine's memory, and a `RuntimeMaxSec` a little above the protocol's 6 hours as a last resort.

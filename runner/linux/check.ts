@@ -187,10 +187,27 @@ check("writing fails in /etc, /usr, /var/lib, /home, the work root and the insta
   }
 });
 
-check("/tmp is writable and the next job does not see what the last wrote", async () => {
-  const marker = `/tmp/alfred-check-${process.pid}`;
-  assert.equal((await run(sh('echo here > "$1"', marker))).code, 0);
-  assert.equal((await run(sh('test -e "$1" && echo seen || echo absent', marker))).stdout.trim(), "absent");
+const SCRATCH = ["/dev/shm", "/tmp", "/var/tmp"];
+
+check("the only directories a job can write in are its scratch ones, and the next job does not see what the last wrote", async () => {
+  // `-writable` asks the kernel, which says no for a read-only mount whatever the mode.
+  const writable = await run(["find", "/", "-path", "/proc", "-prune", "-o", "-type", "d", "-writable", "-print"], { timeoutMs: 180_000 });
+  assert.equal(writable.stoppedBy, null);
+  // The message queue directory is the job's own too (PrivateIPC).
+  assert.deepEqual(writable.stdout.trim().split("\n").filter((dir) => dir !== "/dev/mqueue").sort(), SCRATCH);
+  for (const dir of SCRATCH) {
+    const marker = `${dir}/alfred-check-${process.pid}`;
+    assert.equal((await run(sh('echo here > "$1"', marker))).code, 0, dir);
+    assert.equal((await run(sh('test -e "$1" && echo seen || echo absent', marker))).stdout.trim(), "absent", dir);
+  }
+});
+
+check("a job cannot fill the machine's disk or memory through its scratch directories", async () => {
+  for (const dir of SCRATCH) {
+    const full = await run(sh('head -c 300M /dev/zero > "$1"', `${dir}/fill`));
+    assert.notEqual(full.code, 0, `${dir}: 300 MB fitted`);
+    assert.match(full.stderr, /No space left/, dir);
+  }
 });
 
 check("the runner's config and state cannot be read, and the job socket cannot be opened", async () => {

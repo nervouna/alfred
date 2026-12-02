@@ -26,7 +26,9 @@ RestrictSUIDSGID=yes
 RestrictNamespaces=yes
 ProtectSystem=strict
 ProtectHome=read-only
-PrivateTmp=yes
+# The only places a job can write: in memory, bounded, its own, and gone with it.
+TemporaryFileSystem=/tmp:mode=1777,size=256M,nosuid,nodev /var/tmp:mode=1777,size=64M,nosuid,nodev /dev/shm:mode=1777,size=64M,nosuid,nodev
+PrivateIPC=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

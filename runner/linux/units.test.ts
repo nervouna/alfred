@@ -36,11 +36,12 @@ test("the job socket is the runner's alone, takes one connection per instance an
   });
 });
 
-test("an observe job's unit makes the system and homes read-only, the temp private, and gains no privilege", () => {
+test("an observe job's unit makes the system and homes read-only, gives scratch space of its own that is bounded, and gains no privilege", () => {
   expectAll(settings("alfred-job-observe@.service"), {
     ProtectSystem: "strict",
     ProtectHome: "read-only",
-    PrivateTmp: "yes",
+    TemporaryFileSystem: "/tmp:mode=1777,size=256M,nosuid,nodev /var/tmp:mode=1777,size=64M,nosuid,nodev /dev/shm:mode=1777,size=64M,nosuid,nodev",
+    PrivateIPC: "yes",
     PrivateDevices: "yes",
     NoNewPrivileges: "yes",
     RestrictSUIDSGID: "yes",
