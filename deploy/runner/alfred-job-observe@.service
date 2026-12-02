@@ -25,6 +25,8 @@ NoNewPrivileges=yes
 RestrictSUIDSGID=yes
 RestrictNamespaces=yes
 ProtectSystem=strict
+# /run has directories any user may write in. The sockets of services in it still answer.
+ReadOnlyPaths=/run
 ProtectHome=read-only
 # The only places a job can write: in memory, bounded, its own, and gone with it.
 TemporaryFileSystem=/tmp:mode=1777,size=256M,nosuid,nodev /var/tmp:mode=1777,size=64M,nosuid,nodev /dev/shm:mode=1777,size=64M,nosuid,nodev
