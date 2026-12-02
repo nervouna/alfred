@@ -176,12 +176,14 @@ async function cmdRun(args: string[]): Promise<void> {
     computers.close();
     await closeApi();
   } finally {
+    // Beside the rest: a refresh under way may take its whole timeout, and the container is killed 30 s after the signal.
+    const refreshEnded = oauthRefresh.stop();
     await stopWatchers();
-    await oauthRefresh.stop();
     stopDailyIdeas();
     stopArchiving();
     // Running tasks would keep their Claude Code processes alive until the container is killed.
     await agent.shutdown();
+    await refreshEnded;
     stopHeartbeat();
   }
 }

@@ -160,6 +160,7 @@ test("an oauth entry is read, with a secret taken from the environment", () => {
   const [secret] = parseExternalServers(entry({ ...cfg, clientSecret: "env:OAUTH_TEST_SECRET", redirectUri: "http://localhost:3000/cb" }), { OAUTH_TEST_SECRET: SECRETS.client });
   assert.equal(secret?.oauth?.clientSecret, SECRETS.client);
   assert.equal(secret?.oauth?.redirectUri, "http://localhost:3000/cb");
+  assert.equal(parseExternalServers(entry({ ...cfg, redirectUri: "https://app.example" }))[0]?.oauth?.redirectUri, "https://app.example", "as written, with no slash added");
 });
 
 test("a malformed oauth entry is refused naming the entry and no secret", () => {

@@ -162,7 +162,9 @@ function oauthConfig(name: string, value: unknown, headers: unknown, env: Env): 
   if (typeof clientId !== "string" || !clientId) throw bad("clientId must be a non-empty string");
   const authorizeUrl = url("authorizeUrl", false);
   const tokenUrl = url("tokenUrl", false);
-  const redirectUri = url("redirectUri", true);
+  // Kept as it is written: the authorization server compares it with the registered one character by character.
+  url("redirectUri", true);
+  const redirectUri = value.redirectUri as string;
   if (!Array.isArray(scopes) || !scopes.length || scopes.some((s) => typeof s !== "string" || !s || /\s/.test(s))) {
     throw bad("scopes must be a non-empty list of strings without spaces");
   }
