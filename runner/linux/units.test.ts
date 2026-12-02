@@ -53,10 +53,10 @@ test("an observe job's unit makes the system and homes read-only, gives scratch 
   });
 });
 
-test("an observe job's unit hides the runner's config and state, and blocks link-local addresses", () => {
+test("an observe job's unit hides the runner's config and state, and blocks the instance metadata addresses", () => {
   const unit = settings("alfred-job-observe@.service");
   assert.deepEqual(unit.get("InaccessiblePaths"), ["/etc/alfred-runner /var/lib/alfred-runner"]);
-  assert.deepEqual(unit.get("IPAddressDeny"), ["169.254.0.0/16 fe80::/10"]);
+  assert.deepEqual(unit.get("IPAddressDeny"), ["169.254.0.0/16 fe80::/10 100.100.100.200 168.63.129.16 fd00:ec2::254 fd20:ce::254 fd00:42::42"]);
   assert.equal(unit.has("IPAddressAllow"), false, "an allow list would reopen what the deny list closes");
   assert.equal(unit.has("PrivateNetwork"), false, "outbound and local services stay reachable");
 });

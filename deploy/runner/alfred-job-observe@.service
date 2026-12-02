@@ -39,5 +39,6 @@ ProtectClock=yes
 # Not readable: the runner's configuration and state.
 InaccessiblePaths=/etc/alfred-runner /var/lib/alfred-runner
 
-# Outbound and the machine's own services; not link-local, where cloud providers serve instance metadata.
-IPAddressDeny=169.254.0.0/16 fe80::/10
+# Outbound and the machine's own services; not the addresses where cloud providers serve instance metadata:
+# link-local, and the ones outside it (Alibaba Cloud, Azure, and over IPv6 AWS, Google Cloud and Scaleway).
+IPAddressDeny=169.254.0.0/16 fe80::/10 100.100.100.200 168.63.129.16 fd00:ec2::254 fd20:ce::254 fd00:42::42

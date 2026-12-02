@@ -317,12 +317,14 @@ function probeOutside(host: string, port: number, ms: number): Promise<string> {
   });
 }
 
-check("link-local addresses are out of reach, and a listener on loopback works", async () => {
-  // A datagram to a link-local address is refused at once by the unit's address filter.
-  const datagram = await run(["bash", "-c", "exec 3>/dev/udp/169.254.169.254/9; echo x >&3"]);
-  assert.notEqual(datagram.code, 0, "a datagram reached the metadata address");
-  assert.match(datagram.stderr, /not permitted/i);
-  assert.ok(datagram.ms < 2000, `the refusal took ${datagram.ms} ms`);
+check("the instance metadata addresses are out of reach, and a listener on loopback works", async () => {
+  // A datagram to an address the unit filters is refused at once. The IPv6 ones are not tried: without a route the kernel refuses them first.
+  for (const address of ["169.254.169.254", "100.100.100.200", "168.63.129.16"]) {
+    const datagram = await run(["bash", "-c", 'exec 3>/dev/udp/"$1"/9; echo x >&3', "bash", address]);
+    assert.notEqual(datagram.code, 0, `a datagram reached ${address}`);
+    assert.match(datagram.stderr, /not permitted/i, address);
+    assert.ok(datagram.ms < 2000, `${address}: the refusal took ${datagram.ms} ms`);
+  }
   // The filter drops a connection's first packet, and the kernel does not turn that into an error: the connection never completes.
   const metadata = await run(["timeout", "3", "bash", "-c", "exec 3<>/dev/tcp/169.254.169.254/80"]);
   assert.notEqual(metadata.code, 0, "the metadata address accepted a connection");
