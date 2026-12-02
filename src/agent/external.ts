@@ -5,6 +5,9 @@
 //   { "name": { "type": "http", "url": "https://…", "headers": { "Authorization": "env:SOME_VARIABLE" },
 //               "tools": [...], "unattended": [...], "subagents": [...], "timeoutMs": 30000,
 //               "spend": { "tool": { "priceUsd": 0.04, "maxPerRun": 5 } }, "mediaOrigins": ["https://…/media/"] } }
+// An entry may also have `oauth` ({ clientId, authorizeUrl, tokenUrl, redirectUri, scopes, clientSecret?: "env:VARIABLE" }) for a
+// server that wants an OAuth 2.0 user token: the owner signs in with `mcp-login`, Alfred keeps the token fresh and a run sends it as
+// the Authorization header (src/agent/mcp-oauth.ts). The entry then may not set an Authorization header itself.
 // A header value names an environment variable, so no secret is in the file. `tools` is what chat offers, `unattended`
 // what task and revision runs also get, `subagents` what subagents may call; the last two default to none and may only
 // name tools of `tools`. A subagent of an unattended run needs a name in both. Policy lives in `externalToolGuard`.
@@ -33,9 +36,21 @@ export interface ToolSpend {
   maxPerRun?: number;
 }
 
+/** How an external server is signed in to with OAuth 2.0 (authorization code with PKCE). */
+export interface OAuthConfig {
+  clientId: string;
+  authorizeUrl: string;
+  tokenUrl: string;
+  redirectUri: string;
+  scopes: readonly string[];
+  /** Read from the environment, as a header is; its presence means client_secret_basic. Never log it. */
+  clientSecret?: string;
+}
+
 export interface ExternalServer {
   name: string;
   url: string;
+  oauth?: OAuthConfig;
   /** Header values as read from the environment: never log them or put them in an error. */
   headers: Record<string, string>;
   tools: readonly string[];
@@ -56,7 +71,8 @@ type Env = Record<string, string | undefined>;
 const NAME = /^[A-Za-z0-9_-]+$/;
 const ENV_REF = /^env:([A-Za-z_][A-Za-z0-9_]*)$/;
 const HEADER_NAME = /^[A-Za-z0-9-]+$/;
-const KNOWN = ["type", "url", "headers", "tools", "unattended", "subagents", "spend", "mediaOrigins", "timeoutMs"];
+const OAUTH_KNOWN = ["clientId", "authorizeUrl", "tokenUrl", "redirectUri", "scopes", "clientSecret"];
+const KNOWN = ["type", "url", "headers", "tools", "unattended", "subagents", "spend", "mediaOrigins", "timeoutMs", "oauth"];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -119,6 +135,47 @@ function mediaOriginList(name: string, value: unknown): string[] {
   return [...origins];
 }
 
+/** The `oauth` entry of a server. The messages name the entry and the field, never a value. */
+function oauthConfig(name: string, value: unknown, headers: unknown, env: Env): OAuthConfig {
+  const bad = (why: string) => new InvalidExternalServers(`${EXTERNAL_SERVERS_FILE}: "${name}": oauth ${why}`);
+  if (!isRecord(value)) throw bad("must be an object");
+  const unknown = Object.keys(value).find((key) => !OAUTH_KNOWN.includes(key));
+  if (unknown) throw bad(`has an unknown field ${unknown}`);
+  if (isRecord(headers) && Object.keys(headers).some((h) => h.toLowerCase() === "authorization")) {
+    throw bad("cannot be combined with an Authorization header: the token is the Authorization header");
+  }
+  const url = (key: string, allowLoopbackHttp: boolean): string => {
+    let parsed: URL | undefined;
+    try {
+      parsed = typeof value[key] === "string" ? new URL(value[key]) : undefined;
+    } catch {
+      // Reported below.
+    }
+    if (!parsed) throw bad(`${key} must be a URL`);
+    const loopback = allowLoopbackHttp && parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost");
+    if (parsed.protocol !== "https:" && !loopback) throw bad(`${key} must be https${allowLoopbackHttp ? " (or http on 127.0.0.1 or localhost)" : ""}`);
+    if (parsed.username || parsed.password) throw bad(`${key} must not hold credentials`);
+    if (parsed.hash) throw bad(`${key} must not hold a fragment`);
+    return parsed.href;
+  };
+  const { clientId, scopes, clientSecret } = value;
+  if (typeof clientId !== "string" || !clientId) throw bad("clientId must be a non-empty string");
+  const authorizeUrl = url("authorizeUrl", false);
+  const tokenUrl = url("tokenUrl", false);
+  const redirectUri = url("redirectUri", true);
+  if (!Array.isArray(scopes) || !scopes.length || scopes.some((s) => typeof s !== "string" || !s || /\s/.test(s))) {
+    throw bad("scopes must be a non-empty list of strings without spaces");
+  }
+  let secret: string | undefined;
+  if (clientSecret !== undefined) {
+    const variable = typeof clientSecret === "string" ? ENV_REF.exec(clientSecret)?.[1] : undefined;
+    if (!variable) throw bad("clientSecret must be of the form env:VARIABLE_NAME");
+    secret = env[variable];
+    if (!secret) throw bad(`clientSecret names ${variable}, which is not set`);
+  }
+  return { clientId, authorizeUrl, tokenUrl, redirectUri, scopes: [...new Set(scopes as string[])], ...(secret === undefined ? {} : { clientSecret: secret }) };
+}
+
 /** Whether `url` is under one of `prefixes` (as mediaOriginList keeps them): same scheme, host and port, no credentials, and a path inside the prefix's directory. */
 export function underMediaOrigin(url: URL, prefixes: readonly string[]): boolean {
   if (url.username || url.password) return false;
@@ -149,6 +206,7 @@ export function parseExternalServers(raw: unknown, env: Env = process.env): Exte
     if (!url) throw bad(name, "url must be a URL");
     if (url.protocol !== "https:") throw bad(name, "url must be https");
     if (url.username || url.password) throw bad(name, "url must not hold credentials; use headers");
+    const oauth = entry.oauth === undefined ? undefined : oauthConfig(name, entry.oauth, entry.headers, env);
     const headers: Record<string, string> = {};
     if (entry.headers !== undefined && !isRecord(entry.headers)) throw bad(name, "headers must be an object");
     for (const [header, ref] of Object.entries(entry.headers ?? {})) {
@@ -171,7 +229,7 @@ export function parseExternalServers(raw: unknown, env: Env = process.env): Exte
     if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs < 1000)) {
       throw bad(name, "timeoutMs must be a whole number of at least 1000");
     }
-    servers.push({ name, url: url.href, headers, tools, unattended, subagents, spend, mediaOrigins, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    servers.push({ name, url: url.href, ...(oauth ? { oauth } : {}), headers, tools, unattended, subagents, spend, mediaOrigins, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
   }
   return servers;
 }

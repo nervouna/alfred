@@ -2,11 +2,13 @@ import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import readline from "node:readline/promises";
 
 import qrcode from "qrcode-terminal";
 
 import { checkMemoryScanSettings } from "./agent/config.ts";
 import { loadExternalServers } from "./agent/external.ts";
+import { describeLogins, runLogin, startOAuthRefresh } from "./agent/mcp-oauth.ts";
 import { resolveInside } from "./agent/guard.ts";
 import { createAgentHandler } from "./agent/handler.ts";
 import { BotStore } from "./bots/store.ts";
@@ -53,6 +55,7 @@ const USAGE = `usage: node src/cli.ts <command>
   run                        start the assistant: the agent behind the command API the app talks to, and memory scans
   status                     show whether Alfred is running: its API socket and its last heartbeat
   setup-pdf                  download the headless Chrome used for PDF rendering
+  mcp-login [server]         sign in to an external MCP server that uses OAuth (prints its authorization URL, then reads the address the browser ended on); with no server, list those servers and whether each is signed in
   pdf <source> [output]      render a Markdown or HTML file to PDF
   memory-scan                extract long-term memories from new transcript entries now
   workbench [--dev]          serve the read-only workbench (--dev: no Access check, loopback only)
@@ -100,6 +103,9 @@ async function cmdRun(args: string[]): Promise<void> {
   // The owner's external MCP servers: a malformed mcp-servers.json fails here too, naming the entry.
   const externalServers = loadExternalServers();
   if (externalServers.length) log.info(`external MCP servers: ${externalServers.map((s) => s.name).join(", ")}`);
+  // Alfred's process keeps the OAuth tokens of those servers fresh: a check now and one a minute; a shutdown waits for a refresh under way.
+  const oauthRefresh = startOAuthRefresh();
+  void oauthRefresh.check();
   const startedAt = new Date();
   // The one history of the workspace and the one document store, shared by the handler and its tools, and by whatever
   // else works on documents. Opened first: it commits what changed while Alfred was down, and imports earlier deliveries.
@@ -139,6 +145,7 @@ async function cmdRun(args: string[]): Promise<void> {
       ...(documents ? { documents: documentCommands(agent, documents) } : {}),
     });
   } catch (err) {
+    await oauthRefresh.stop();
     await agent.shutdown();
     throw err;
   }
@@ -170,11 +177,31 @@ async function cmdRun(args: string[]): Promise<void> {
     await closeApi();
   } finally {
     await stopWatchers();
+    await oauthRefresh.stop();
     stopDailyIdeas();
     stopArchiving();
     // Running tasks would keep their Claude Code processes alive until the container is killed.
     await agent.shutdown();
     stopHeartbeat();
+  }
+}
+
+/** Signs in to an external MCP server with OAuth, or with no argument lists the servers that use it. */
+async function cmdMcpLogin(args: string[]): Promise<void> {
+  if (args.length > 1) throw new Error("usage: mcp-login [server]");
+  const servers = loadExternalServers();
+  if (!args[0]) {
+    const lines = describeLogins(servers);
+    console.log(lines.length ? lines.join("\n") : "no configured server uses OAuth");
+    return;
+  }
+  const server = servers.find((s) => s.name === args[0] && s.oauth);
+  if (!server) throw new Error(`no server named ${args[0]} with an oauth entry in mcp-servers.json`);
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    await runLogin(server, { ask: (prompt) => rl.question(prompt), print: (line) => console.log(line) });
+  } finally {
+    rl.close();
   }
 }
 
@@ -446,6 +473,9 @@ try {
       break;
     case "setup-pdf":
       cmdSetupPdf();
+      break;
+    case "mcp-login":
+      await cmdMcpLogin(args);
       break;
     case "pdf":
       await cmdPdf(args);
