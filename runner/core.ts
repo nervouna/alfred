@@ -3,6 +3,7 @@
 
 import { ProcessGroupExecutor } from "./executor.ts";
 import type { Executor } from "./executor.ts";
+import { SystemdExecutor } from "./linux/executor.ts";
 import { JobManager } from "./jobs.ts";
 import { Outbox } from "./outbox.ts";
 import { KEEP_ALIVE_MS, parseDown } from "./protocol.ts";
@@ -63,7 +64,11 @@ export class Runner {
     this.stableMs = opts.stableMs ?? STABLE_MS;
     this.random = opts.random ?? Math.random;
     this.outbox = new Outbox(opts.config.outageQueueBytes);
-    const executor = opts.executor ?? new ProcessGroupExecutor({ workRoot: opts.config.workRoot, ...(opts.killGraceMs === undefined ? {} : { killGraceMs: opts.killGraceMs }) });
+    const executor =
+      opts.executor ??
+      (opts.config.executor === "systemd"
+        ? new SystemdExecutor({ workRoot: opts.config.workRoot })
+        : new ProcessGroupExecutor({ workRoot: opts.config.workRoot, ...(opts.killGraceMs === undefined ? {} : { killGraceMs: opts.killGraceMs }) }));
     this.jobs = new JobManager(
       executor,
       {
@@ -98,6 +103,12 @@ export class Runner {
     this.connection?.abort();
     this.jobs.stopAll();
     await this.loop;
+  }
+
+  /** Resolves once no job is live, or after `ms`; for the process that waits for the jobs `stop` stopped before it exits. */
+  async jobsEnded(ms: number): Promise<void> {
+    const deadline = Date.now() + ms;
+    while (this.jobs.liveIds().length > 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
   }
 
   // --- The stream -------------------------------------------------------------

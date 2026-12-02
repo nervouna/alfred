@@ -22,6 +22,8 @@ export interface RunnerConfig {
   backoffCeilingMs: number;
   /** Run jobs under profiles the executor does not enforce. For local tests only: false unless the file says true. */
   unenforcedProfiles: boolean;
+  /** What runs a job: a process group of the runner (enforces no profile), or a systemd unit per job (Linux; docs/computers.md). */
+  executor: "process-group" | "systemd";
 }
 
 export class ConfigError extends Error {
@@ -66,8 +68,8 @@ function limit(value: unknown, name: string, fallback: number, max: number): num
   return value;
 }
 
-/** Reads and checks the file; throws `ConfigError` naming what is wrong. */
-export function loadConfig(file: string): RunnerConfig {
+/** Reads and checks the file; throws `ConfigError` naming what is wrong. `platform` is the machine's, for the one setting only Linux can honour. */
+export function loadConfig(file: string, platform: NodeJS.Platform = process.platform): RunnerConfig {
   let stat: fs.Stats;
   try {
     stat = fs.statSync(file);
@@ -87,7 +89,7 @@ export function loadConfig(file: string): RunnerConfig {
     return fail(`config file ${file} is not valid JSON`);
   }
 
-  const top = object(json, "the config", ["pairing", "workRoot", "outageQueueBytes", "backoffCeilingMs", "unenforcedProfiles"]);
+  const top = object(json, "the config", ["pairing", "workRoot", "outageQueueBytes", "backoffCeilingMs", "unenforcedProfiles", "executor"]);
   const pairing = object(top.pairing, "pairing", ["version", "server", "access", "device"]);
   if (pairing.version !== 1) fail("pairing.version must be 1");
   const server = serverOrigin(pairing.server);
@@ -109,6 +111,13 @@ export function loadConfig(file: string): RunnerConfig {
 
   if (top.unenforcedProfiles !== undefined && typeof top.unenforcedProfiles !== "boolean") fail("unenforcedProfiles must be true or false");
 
+  if (top.executor !== undefined && top.executor !== "process-group" && top.executor !== "systemd") fail('executor must be "process-group" or "systemd"');
+  const executor = top.executor ?? "process-group";
+  if (executor === "systemd") {
+    if (platform !== "linux") fail('executor "systemd" needs Linux');
+    if (top.unenforcedProfiles === true) fail('executor "systemd" cannot be combined with unenforcedProfiles');
+  }
+
   return {
     server,
     accessClientId: access.clientId,
@@ -119,5 +128,6 @@ export function loadConfig(file: string): RunnerConfig {
     outageQueueBytes: limit(top.outageQueueBytes, "outageQueueBytes", DEFAULT_OUTAGE_QUEUE_BYTES, 1024 ** 3),
     backoffCeilingMs: limit(top.backoffCeilingMs, "backoffCeilingMs", DEFAULT_BACKOFF_CEILING_MS, 3_600_000),
     unenforcedProfiles: top.unenforcedProfiles === true,
+    executor,
   };
 }

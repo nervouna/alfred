@@ -1,0 +1,39 @@
+[Unit]
+Description=Alfred runner: observe job %i
+
+[Service]
+# The job host (root, with only the capabilities it needs) runs the job as alfred-observe.
+# Its confinement is this file; nothing the runner sends changes it.
+ExecStart=/opt/alfred-runner/node /opt/alfred-runner/runner/linux/job-host.ts
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+Slice=alfred-jobs.slice
+
+# The host creates the job's cgroup below the unit's.
+Delegate=yes
+KillMode=control-group
+# A process the kernel kills for memory takes the whole unit with it.
+OOMPolicy=kill
+TimeoutStopSec=5
+RuntimeMaxSec=21900
+MemoryMax=1G
+TasksMax=512
+
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_KILL
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectClock=yes
+
+# Not readable: the runner's configuration and state.
+InaccessiblePaths=/etc/alfred-runner /var/lib/alfred-runner
+
+# Outbound and the machine's own services; not link-local, where cloud providers serve instance metadata.
+IPAddressDeny=169.254.0.0/16 fe80::/10

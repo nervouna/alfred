@@ -1,0 +1,5 @@
+[Unit]
+Description=Alfred runner: all jobs
+
+[Slice]
+MemoryMax=50%

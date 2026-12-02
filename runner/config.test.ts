@@ -92,3 +92,26 @@ test("a config readable by group or others is refused, with no token in the mess
   }
   assert.ok(loadConfig(write({ pairing: pairing(), workRoot }, 0o400)));
 });
+
+test("executor is process-group unless the file says systemd, which needs Linux and cannot be combined with unenforcedProfiles", () => {
+  assert.equal(loadConfig(write({ pairing: pairing(), workRoot })).executor, "process-group");
+  assert.equal(loadConfig(write({ pairing: pairing(), workRoot, executor: "process-group" }), "darwin").executor, "process-group");
+  assert.equal(loadConfig(write({ pairing: pairing(), workRoot, executor: "systemd" }), "linux").executor, "systemd");
+  const refused = (content: unknown, platform: NodeJS.Platform): string => {
+    try {
+      loadConfig(write(content), platform);
+    } catch (err) {
+      assert.ok(err instanceof ConfigError);
+      assert.ok(!err.message.includes(TOKEN) && !err.message.includes(SECRET));
+      return err.message;
+    }
+    return assert.fail("the config was accepted");
+  };
+  assert.match(refused({ pairing: pairing(), workRoot, executor: "systemd" }, "darwin"), /needs Linux/);
+  assert.match(refused({ pairing: pairing(), workRoot, executor: "systemd" }, "win32"), /needs Linux/);
+  assert.match(refused({ pairing: pairing(), workRoot, executor: "systemd", unenforcedProfiles: true }, "linux"), /unenforcedProfiles/);
+  assert.match(refused({ pairing: pairing(), workRoot, executor: "docker" }, "linux"), /executor must be/);
+  assert.match(refused({ pairing: pairing(), workRoot, executor: 1 }, "linux"), /executor must be/);
+  // The generic executor may still run unenforced, for local tests.
+  assert.equal(loadConfig(write({ pairing: pairing(), workRoot, unenforcedProfiles: true })).executor, "process-group");
+});

@@ -1,0 +1,18 @@
+[Unit]
+Description=Alfred runner: socket of observe jobs
+
+[Socket]
+# Only the runner's user may open it; systemd creates the directory, owned by root.
+ListenStream=/run/alfred-runner/alfred-job-observe.sock
+SocketUser=alfred-runner
+SocketGroup=alfred-runner
+SocketMode=0600
+DirectoryMode=0755
+# One service instance per connection.
+Accept=yes
+MaxConnections=16
+# A burst of jobs must never leave the socket failed.
+TriggerLimitIntervalSec=0
+
+[Install]
+WantedBy=sockets.target
