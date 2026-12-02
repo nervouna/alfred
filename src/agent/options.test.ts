@@ -322,6 +322,7 @@ test("the Tasks section is short and says: only on request, the tap is the owner
   assert.match(section, /haiku or sonnet/);
   assert.match(section, /per-run cap/);
   assert.match(section, /[Pp]ause or end .* without asking/);
+  assert.match(section, /A bot's task: give its botId from bot_list; the brief is for that bot\./);
 });
 
 test("tasks refuse fork subagents: the SDK's fork switch is off and the Agent tool is denied the fork type", () => {
