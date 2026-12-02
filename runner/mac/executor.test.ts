@@ -107,7 +107,8 @@ if (command === "system") {
     setInterval(() => { if (!visible(opts.name)) end(143); }, 10);
   };
   const finishNormally = (code) => { remove(opts.name); end(code); };
-  write(opts.name, { behavior: "plain" });
+  // The container exists with its behaviour from its first moment: a test may stop it as soon as it is there.
+  write(opts.name, { behavior: /^(hold|orphan)/.test(program ?? "") ? program : "plain" });
   if (program === "echo") { process.stdout.write(more.join(" ") + "\\n"); finishNormally(0); }
   else if (program === "exit") finishNormally(Number(more[0]));
   else if (program === "pwd") { process.stdout.write(opts.workdir + "\\n"); finishNormally(0); }

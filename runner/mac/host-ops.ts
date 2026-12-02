@@ -27,6 +27,9 @@ export interface HostOp {
   filter?: (stdout: string) => string;
 }
 
+/** The most output held for a filter; past it the oldest goes, since the output cap of the job does not see what is held. */
+const MAX_HELD_BYTES = 16 * 1024 * 1024;
+
 const BREW = "/opt/homebrew/bin/brew";
 
 /** `launchctl list` prints `PID<TAB>Status<TAB>Label`: the jobs whose last exit status is not 0. */
@@ -98,14 +101,18 @@ export interface HostOpsOptions {
   env?: Readonly<Record<string, string>>;
   killGraceMs?: number;
   drainMs?: number;
+  /** The most output held for a filter; 16 MiB when omitted. */
+  maxHeldBytes?: number;
 }
 
 export class HostOps {
   private readonly table: ReadonlyMap<string, HostOp>;
   private readonly commands: ProcessGroupExecutor;
+  private readonly maxHeldBytes: number;
 
   constructor(opts: HostOpsOptions = {}) {
     this.table = opts.table ?? HOST_OPS;
+    this.maxHeldBytes = opts.maxHeldBytes ?? MAX_HELD_BYTES;
     this.commands = new ProcessGroupExecutor({
       workRoot: "/",
       env: opts.env ?? hostEnv(),
@@ -141,6 +148,12 @@ export class HostOps {
 
   private run(op: HostOp, cb: JobCallbacks): RunningJob {
     const held: Buffer[] = [];
+    let heldBytes = 0;
+    const hold = (data: Buffer) => {
+      held.push(data);
+      heldBytes += data.length;
+      while (heldBytes > this.maxHeldBytes && held.length > 1) heldBytes -= (held.shift() as Buffer).length;
+    };
     let current: RunningJob | undefined;
     let stopped = false;
     let outcome: { code: number | null; signal: string | null } | undefined;
@@ -153,14 +166,14 @@ export class HostOps {
       }
       if (op.steps.length > 1) {
         const line = Buffer.from(`$ ${[next.command, ...next.args].join(" ")}\n`);
-        if (op.filter) held.push(line);
+        if (op.filter) hold(line);
         else cb.output("stdout", line);
       }
       current = this.commands.start(
         { profile: "observe", argv: [next.command, ...next.args] },
         {
           output: (stream, data) => {
-            if (stream === "stdout" && op.filter) held.push(data);
+            if (stream === "stdout" && op.filter) hold(data);
             else cb.output(stream, data);
           },
           exit: (result) => {

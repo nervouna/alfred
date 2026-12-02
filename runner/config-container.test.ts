@@ -113,3 +113,15 @@ test("the root, the home directory and what holds it, ~/.ssh, ~/Library and the 
   // What lies next to them is fine.
   assert.equal(load(containerConfig({ folders: [{ name: "x", path: path.join(home, "Projects", "more") }] })).folders.length, 1);
 });
+
+test("~/.ssh and ~/Library that are symlinks themselves are refused where they lead to", () => {
+  const linked = path.join(places, "linked-home");
+  for (const sub of ["linked-home/Projects", "elsewhere/private-keys/sub", "elsewhere/library", "elsewhere/plain"]) fs.mkdirSync(path.join(places, sub), { recursive: true });
+  fs.symlinkSync(path.join(places, "elsewhere/private-keys"), path.join(linked, ".ssh"));
+  fs.symlinkSync(path.join(places, "elsewhere/library"), path.join(linked, "Library"));
+  const loadLinked = (target: string) => loadConfig(write(containerConfig({ folders: [{ name: "x", path: target }] })), "darwin", { home: linked, installDir });
+  for (const target of [path.join(linked, ".ssh"), path.join(linked, "Library"), ...["private-keys", "private-keys/sub", "library", "."].map((sub) => path.join(places, "elsewhere", sub))]) {
+    assert.throws(() => loadLinked(target), /no folder may be mounted from/, target);
+  }
+  assert.equal(loadLinked(path.join(places, "elsewhere/plain")).folders.length, 1);
+});

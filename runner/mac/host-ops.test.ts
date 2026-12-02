@@ -177,3 +177,13 @@ test("lastLines keeps the end of a long output", () => {
   assert.equal(lastLines(2)("a\nb\nc\nd\n"), "c\nd\n");
   assert.equal(lastLines(5)("a\nb\n"), "a\nb\n");
 });
+
+test("the output held for a filter is bounded, and the oldest goes first", async () => {
+  const long: HostOp = { summary: "many lines", steps: [script('for (let i = 0; i < 200000; i++) console.log("line " + i)')], filter: (text) => `${text.length} ${text.trimEnd().split("\n").at(-1)}` };
+  const c = collect();
+  new HostOps({ table: new Map([["long", long]]), maxHeldBytes: 256 * 1024 }).start(observe(["@host", "long"]), c.callbacks);
+  assert.deepEqual(await c.done, { code: 0, signal: null });
+  const [length, ...last] = c.out.join("").split(" ");
+  assert.ok(Number(length) <= 256 * 1024, length);
+  assert.equal(last.join(" "), "line 199999");
+});

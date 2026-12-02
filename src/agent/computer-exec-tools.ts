@@ -388,7 +388,7 @@ export function computerExecToolDefinitions({ access, hub, botId, unattended, ru
         log.error(`computer_start failed: ${describeError(err)}`);
         return fail("Refused: the command does not fit the channel's limits. Nothing was sent.");
       }
-      record(grant, profile, command, started, "job", { ...NOTHING, error: null }, { jobId, started: true });
+      record(grant, profile, command, started, "job", { ...NOTHING, error: null, durationMs: 0 }, { jobId, started: true });
       return ok(`Started job ${jobId} on ${JSON.stringify(displayName(grant))} under ${profile}. It keeps running after this run; read it with computer_status and stop it with computer_cancel.`);
     },
   );

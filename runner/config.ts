@@ -109,6 +109,9 @@ function isWithin(root: string, target: string): boolean {
 function folderList(value: unknown, file: string, places: ConfigPlaces): FolderConfig[] {
   if (!Array.isArray(value)) return fail("folders must be a list");
   const home = realOrResolved(places.home ?? os.homedir());
+  // Either may itself be a symlink: the directory it leads to is the one to keep out.
+  const sshDir = realOrResolved(path.join(home, ".ssh"));
+  const libraryDir = realOrResolved(path.join(home, "Library"));
   const configDir = realOrResolved(path.dirname(path.resolve(file)));
   const installDir = realOrResolved(places.installDir ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
   const names = new Set<string>();
@@ -129,12 +132,10 @@ function folderList(value: unknown, file: string, places: ConfigPlaces): FolderC
     }
     // The mount option is a comma-separated list: a path with a comma or a control character cannot be written in it.
     if (/[,\u0000-\u001f\u007f]/.test(real)) fail(`${where}.path has a comma or a control character, which a mount cannot carry`);
-    // Never mounted: the home directory and everything that holds it, the keys and the library (and what is inside them), the runner's own files (and what holds them).
+    // Never mounted: the home directory and everything that holds it, the keys, the library and the runner's own files (and what is inside or holds them).
     const refused =
       isWithin(real, home) ||
-      isWithin(path.join(home, ".ssh"), real) ||
-      isWithin(path.join(home, "Library"), real) ||
-      [configDir, installDir].some((dir) => isWithin(dir, real) || isWithin(real, dir));
+      [path.join(home, ".ssh"), path.join(home, "Library"), sshDir, libraryDir, configDir, installDir].some((dir) => isWithin(dir, real) || isWithin(real, dir));
     if (refused) fail(`${where}.path is a place no folder may be mounted from (the home directory or what holds it, ~/.ssh, ~/Library, the runner's own files)`);
     return { name: entry.name, path: real };
   });
