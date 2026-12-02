@@ -1773,3 +1773,50 @@ test("a task run records its own tokens and cost by model from zero, whatever th
   assert.deepEqual(state.sessionModelTokens, { [SONNET]: chat }, "the chat's token baseline is untouched");
   assert.equal(state.sessionCostUsd, 0.1);
 });
+
+test("a task run beside a chat that kept a booking is whole and leaves it alone, and the chat's next result still takes it off", async () => {
+  const s = stack();
+  const task = oneTime(s, "晨报");
+  clock = minutesAfterStart(2);
+  // A chat session at 1000 in and 100 out ($0.0015), whose cut run booked a complete response of 100 in and 50 out ($0.00035) that its total holds.
+  const tokens = (input: number, output: number) => ({ input, output, cacheRead: 0, cacheWrite: 0, webSearches: 0 });
+  fs.mkdirSync(path.dirname(s.stateFile), { recursive: true });
+  fs.writeFileSync(
+    s.stateFile,
+    JSON.stringify({
+      owner: {
+        sessionId: "sess-1",
+        model: "sonnet",
+        sessionCostUsd: 0.0015,
+        sessionModelCostUsd: { [SONNET]: 0.0015 },
+        sessionModelTokens: { [SONNET]: tokens(1000, 100) },
+        sessionBooked: { usd: 0.00035, modelUsd: { [SONNET]: 0.00035 }, modelTokens: { [SONNET]: tokens(100, 50) } },
+        totalCostUsd: 0.0019,
+        lastRunAt: new Date().toISOString(),
+        unitPrices: { [SONNET]: 1e-6 },
+      },
+    }),
+  );
+  const usage = (input: number, output: number, costUSD: number) => ({ [SONNET]: { inputTokens: input, outputTokens: output, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, webSearchRequests: 0, costUSD } });
+  let turns = 0;
+  const t = start(s, {
+    // The chat's prompt names the delivered task, so the turns are told apart by their order.
+    turn: async () =>
+      turns++ === 0
+        ? { result: "好了", total_cost_usd: 0.0006, modelUsage: usage(400, 40, 0.0006) }
+        : { result: "好", total_cost_usd: 0.0023, modelUsage: usage(1400, 180, 0.0023) },
+  });
+  await until("the task run to end", () => t.finished(task.id));
+  const taskRecord = readRunFile(t.taskRuns(task.id)[0]?.id ?? "");
+  assert.deepEqual(taskRecord?.modelTokens, { [SONNET]: tokens(400, 40) }, "the task's tokens are whole");
+  assert.ok(Math.abs((taskRecord?.costUsd ?? 0) - 0.0006) < 1e-12, "and so is its cost");
+  const kept = t.state().sessionBooked as { usd: number } | undefined;
+  assert.equal(kept?.usd, 0.00035, "the chat's booking is untouched");
+
+  await t.send("继续");
+  await until("the chat run to end", () => t.chatDone(1));
+  const chat = readRunFile(t.chatRuns()[0]?.id ?? "");
+  assert.deepEqual(chat?.modelTokens, { [SONNET]: tokens(300, 30) }, "the chat's own, the booked part off");
+  assert.ok(Math.abs((chat?.costUsd ?? 0) - 0.00045) < 1e-12);
+  assert.equal(t.state().sessionBooked, undefined);
+});

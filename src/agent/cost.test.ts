@@ -140,7 +140,7 @@ test("a ledger prices the responses no result reported, from each response's fin
   assert.deepEqual(Object.keys(estimate.byModel), ["sonnet"]);
 
   ledger.settle();
-  assert.deepEqual(ledger.estimate({ sonnet: 1e-6 }), { usd: 0, byModel: {}, tokens: {}, unpriced: [] });
+  assert.deepEqual(ledger.estimate({ sonnet: 1e-6 }), { usd: 0, byModel: {}, tokens: {}, unpriced: [], complete: { usd: 0, byModel: {}, tokens: {} } });
 });
 
 test("a ledger counts a cache write whose TTL the usage does not give as a 1-hour one", () => {
@@ -235,4 +235,29 @@ test("modelSpend reads a result's modelUsage into cost and tokens by model, and 
   addTokens(total, { sonnet: { input: 1, output: 1, cacheRead: 1, cacheWrite: 1, webSearches: 1 } });
   assert.deepEqual(total.get("sonnet"), { input: 11, output: 21, cacheRead: 31, cacheWrite: 41, webSearches: 2, thinking: 5 });
   assert.equal(modelSpend({ x: { ...usage, inputTokens: -3, outputTokens: Number.NaN } }).modelTokens.x?.input, 0, "a count that is not a whole number counts zero");
+});
+
+test("a ledger tells the responses that ended from a cut one, per stream, and a result settles both", () => {
+  const ledger = new ResponseLedger();
+  const start = (id: string, model: string, parent: string | null = null) =>
+    ledger.observe(stream({ type: "message_start", message: { id, model, usage: { input_tokens: 10, output_tokens: 1 } } }, parent));
+  start("r1", "sonnet");
+  ledger.observe(stream({ type: "message_delta", delta: {}, usage: { output_tokens: 20 } }));
+  ledger.observe(stream({ type: "message_stop" }));
+  // A subagent's response ends while the main agent's second is still open: the stop is its own.
+  start("r2", "sonnet");
+  start("s1", "sonnet", "toolu_x");
+  ledger.observe(stream({ type: "message_stop" }, "toolu_x"));
+  start("h1", "haiku");
+
+  const all = ledger.estimate({ sonnet: 1 });
+  // r1 (10 + 5×20), r2 (10 + 5×1, cut) and s1 (10 + 5×1, ended) at 1 per input-token equivalent; haiku has no price.
+  assert.equal(all.usd, 110 + 15 + 15);
+  assert.equal(all.complete.usd, 110 + 15, "r1 and the subagent's s1");
+  assert.deepEqual(all.complete.byModel, { sonnet: 125 });
+  assert.deepEqual(all.complete.tokens, { sonnet: { input: 20, output: 21, cacheRead: 0, cacheWrite: 0, webSearches: 0 } });
+  assert.deepEqual(all.unpriced, ["haiku"]);
+
+  ledger.settle();
+  assert.deepEqual(ledger.estimate({ sonnet: 1 }).complete, { usd: 0, byModel: {}, tokens: {} });
 });

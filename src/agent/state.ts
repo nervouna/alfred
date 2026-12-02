@@ -49,12 +49,20 @@ export interface RevisionDelivery {
   summary: string;
 }
 
+/** What a run cut short booked for responses that the session's running total holds all the same (see accountRun). */
+export interface SessionBooked {
+  usd: number;
+  modelUsd: Record<string, number>;
+  modelTokens: Record<string, ModelTokens>;
+}
+
 /** A retired session, kept so /resume can switch back to it. */
 export interface SessionSnapshot {
   sessionId: string;
   sessionCostUsd: number;
   sessionModelCostUsd?: Record<string, number>;
   sessionModelTokens?: Record<string, ModelTokens>;
+  sessionBooked?: SessionBooked;
   sessionStartedAt?: string;
 }
 
@@ -70,6 +78,8 @@ export interface AgentUserState {
   sessionModelCostUsd?: Record<string, number>;
   /** The tokens of the same running total per model; absent for a session whose results were all booked before tokens were (see accountModels). */
   sessionModelTokens?: Record<string, ModelTokens>;
+  /** What a chat run cut short already booked for its complete responses, which the next total holds; the next result takes it off its increment and clears it. Kept apart from the baseline, which the SDK's totals are compared with. */
+  sessionBooked?: SessionBooked;
   totalCostUsd: number;
   /** When the last task ended or /resume was sent; idle rotation counts from here. */
   lastRunAt?: string;

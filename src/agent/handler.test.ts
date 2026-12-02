@@ -1947,11 +1947,11 @@ const TAX = {
 let botFiles = 0;
 
 /** A handler that serves the bot `tax` beside Alfred. */
-function botSetup(options: { turn?: TurnFn; bot?: Partial<Omit<typeof TAX, "tools">> & { tools?: string[] } } = {}) {
+function botSetup(options: { turn?: TurnFn; interruptMs?: number; stateFile?: string; bot?: Partial<Omit<typeof TAX, "tools">> & { tools?: string[] } } = {}) {
   const n = botFiles++;
   const bots = new BotStore({ file: path.join(tmp, `bots-${n}`, "bots.json"), events: new EventLog(path.join(tmp, `bots-${n}`, "events.jsonl")) });
   const bot = bots.create({ ...TAX, tools: [...TAX.tools], ...options.bot });
-  const t = setup({ turn: options.turn, bots });
+  const t = setup({ turn: options.turn, interruptMs: options.interruptMs, stateFile: options.stateFile, bots });
   return { ...t, bots, bot, sendBot: (text: string, more: Partial<Inbound> = {}) => t.send(text, { botId: bot.id, ...more }) };
 }
 
@@ -2418,4 +2418,317 @@ test("a bot's chat records its tokens against the bot's own baseline, and Alfred
   const state = t.state();
   assert.deepEqual(state.owner?.sessionModelTokens, tokensOf(1300, 140));
   assert.deepEqual(state["bot:tax"]?.sessionModelTokens, tokensOf(800, 80));
+});
+
+// A response that a run cut short booked is not booked again by the next result of the session, whose total holds it.
+
+const { addTokens, weightedTokens } = await import("./cost.ts");
+
+/** Sonnet's price in USD per input-token equivalent, as `running` reports it. */
+const PRICE = 1e-6;
+const worth = (t: Totals): number => weightedTokens(SONNET, { input: t.input, output: t.output ?? 0, cacheRead: t.cacheRead ?? 0, cacheWrite: t.cacheWrite ?? 0 }) * PRICE;
+const plus = (...all: Totals[]): Totals => ({
+  input: all.reduce((n, t) => n + t.input, 0),
+  output: all.reduce((n, t) => n + (t.output ?? 0), 0),
+  cacheRead: all.reduce((n, t) => n + (t.cacheRead ?? 0), 0),
+  cacheWrite: all.reduce((n, t) => n + (t.cacheWrite ?? 0), 0),
+});
+/** What the SDK's result reports for a session whose responses add up to `t`. */
+const sdkTotal = (t: Totals): Priced => running("好", t, worth(t));
+const tokensOfTotals = (t: Totals) => tokensOf(t.input, t.output, t.cacheRead, t.cacheWrite);
+/** One response of `t`'s size as the stream sends it, to its end. */
+const responseOf = (id: string, t: Totals, model = SONNET): object[] =>
+  response(id, model, { input_tokens: t.input, output_tokens: 1, cache_read_input_tokens: t.cacheRead ?? 0, cache_creation_input_tokens: t.cacheWrite ?? 0 }, t.output ?? 0);
+/** The same cut short: its start and the output tokens it had reached, no end. */
+const cutOf = (id: string, t: Totals, model = SONNET): object[] => responseOf(id, t, model).slice(0, 2);
+const near = (actual: unknown, expected: number, what: string) => assert.ok(Math.abs(Number(actual) - expected) < 1e-9, `${what}: ${actual} is not ${expected}`);
+
+/** A handler whose turns are the ones `ends` and `cuts` register for a prompt; every run is a chat run of one session. */
+function scripted(options: { stateFile?: string; bot?: boolean } = {}) {
+  const script = new Map<string, TurnFn>();
+  const turn: TurnFn = (prompt, signal, live) => script.get(prompt)?.(prompt, signal, live) ?? assert.fail(`no turn for ${prompt}`);
+  const bot = options.bot ? botSetup({ turn, interruptMs: 20, stateFile: options.stateFile }) : undefined;
+  const t = bot ?? setup({ turn, interruptMs: 20, stateFile: options.stateFile });
+  const chat = (text: string) => (bot ? bot.sendBot(text) : t.send(text));
+  let n = 0;
+  return {
+    ...t,
+    chat,
+    /** A run that ends with this result; returns its run id. */
+    async ends(prompt: string, result: Priced): Promise<string> {
+      script.set(prompt, async () => result);
+      await chat(prompt);
+      const want = ++n;
+      await until(`the run of ${prompt} to finish`, () => t.finished(want));
+      return t.taskId();
+    },
+    /** A run whose stream carries these messages, and that is stopped before any result for them. */
+    async cuts(prompt: string, messages: object[]): Promise<string> {
+      const stall = streamThenStall(messages);
+      script.set(prompt, stall.turn);
+      await chat(prompt);
+      await stall.taken;
+      await chat("/stop");
+      const id = t.taskId();
+      await until(`the run of ${prompt} to stop`, () => t.statusOf(id) === "stopped");
+      n++;
+      return id;
+    },
+  };
+}
+
+const sumTokens = (ids: string[], model = SONNET) => {
+  const total = new Map();
+  for (const id of ids) addTokens(total, readRunFile(id)?.modelTokens ?? {});
+  return total.get(model);
+};
+const sumCost = (ids: string[]) => ids.reduce((n, id) => n + (readRunFile(id)?.costUsd ?? 0), 0);
+const newStateFile = () => path.join(tmp, `state-${states++}`, "agent-state.json");
+/** The owner's record of a state file as it was before any run: only the prices an earlier result taught it. */
+function seedPrices(stateFile: string): void {
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+  fs.writeFileSync(stateFile, JSON.stringify({ owner: { model: "sonnet", sessionCostUsd: 0, totalCostUsd: 0, unitPrices: { [SONNET]: PRICE } } }));
+}
+const booked = (state: Record<string, unknown> | undefined) => state?.sessionBooked as { usd: number; modelUsd: Record<string, number>; modelTokens: Record<string, unknown> } | undefined;
+
+const T1: Totals = { input: 1000, output: 100 };
+const A: Totals = { input: 100, output: 50 };
+const B: Totals = { input: 10, output: 2 };
+const C: Totals = { input: 300, output: 30 };
+
+/** Every response once in what the runs recorded, in the owner's total and in the day's and the month's spend. */
+function assertEachOnce(stateFile: string, ids: string[], all: Totals) {
+  assert.deepEqual(sumTokens(ids), tokensOfTotals(all)[SONNET], "the tokens of the runs");
+  near(sumCost(ids), worth(all), "the cost of the runs");
+  const owner = stateAt(stateFile);
+  near(owner.totalCostUsd, worth(all), "the owner's total");
+  near(owner.spendDayUsd, worth(all), "the day's spend");
+  near(owner.spendMonthUsd, worth(all), "the month's spend");
+}
+
+test("a run cut in the middle of its only response: the next result books the response once, the estimate's", async () => {
+  const stateFile = newStateFile();
+  const t = scripted({ stateFile });
+  const one = await t.ends("一", sdkTotal(T1));
+  const cut = await t.cuts("二", cutOf("b1", B));
+  assert.equal(booked(stateAt(stateFile)), undefined, "a cut response is not in the next total, so nothing is kept");
+  // The SDK's total does not hold the cut response.
+  const three = await t.ends("三", sdkTotal(plus(T1, C)));
+  assert.deepEqual(readRunFile(three)?.modelTokens, tokensOf(C.input, C.output));
+  assertEachOnce(stateFile, [one, cut, three], plus(T1, B, C));
+});
+
+test("a run with one complete response and a cut one: the complete one is booked once, also with the state read back from disk between the runs", async () => {
+  const stateFile = newStateFile();
+  const first = scripted({ stateFile });
+  const one = await first.ends("一", sdkTotal(T1));
+  const cut = await first.cuts("二", [...responseOf("a1", A), ...cutOf("b1", B)]);
+  const kept = booked(stateAt(stateFile));
+  near(kept?.usd, worth(A), "what the estimate booked for the complete response");
+  near(kept?.modelUsd[SONNET], worth(A), "by model");
+  assert.deepEqual(kept?.modelTokens, tokensOfTotals(A), "and its tokens");
+  assert.equal(stateAt(stateFile).sessionCostUsd, worth(T1), "the baseline is the last result's, not raised");
+  await first.handler.shutdown();
+
+  const second = scripted({ stateFile });
+  const three = await second.ends("三", sdkTotal(plus(T1, A, C)));
+  assert.deepEqual(readRunFile(three)?.modelTokens, tokensOf(C.input, C.output), "only its own");
+  near(readRunFile(three)?.costUsd, worth(C), "and its own cost");
+  assert.equal(booked(stateAt(stateFile)), undefined, "taken off once, then cleared");
+  assertEachOnce(stateFile, [one, cut, three], plus(T1, A, B, C));
+});
+
+test("a session whose first run was cut short after a complete response: the next result books the complete response once", async () => {
+  const stateFile = newStateFile();
+  seedPrices(stateFile);
+  const t = scripted({ stateFile });
+  // The measured sizes: the next result's total is the complete response and the run's own; the cut one is not in it.
+  const complete: Totals = { input: 2, output: 78, cacheRead: 0, cacheWrite: 2454 };
+  const cutOne: Totals = { input: 2, output: 2, cacheRead: 2454, cacheWrite: 109 };
+  const own: Totals = { input: 2, output: 186, cacheRead: 2563, cacheWrite: 40 };
+  const one = await t.cuts("一", [...responseOf("a1", complete), ...cutOf("b1", cutOne)]);
+  assert.equal(stateAt(stateFile).sessionCostUsd, 0, "no baseline yet");
+  assert.deepEqual(booked(stateAt(stateFile))?.modelTokens, tokensOfTotals(complete));
+  const two = await t.ends("二", sdkTotal(plus(complete, own)));
+  assert.deepEqual(readRunFile(two)?.modelTokens, tokensOfTotals(own));
+  near(readRunFile(two)?.costUsd, worth(own), "its own cost");
+  assertEachOnce(stateFile, [one, two], plus(complete, cutOne, own));
+});
+
+test("two runs cut short in a row add up what they booked, and the next result takes both off", async () => {
+  const stateFile = newStateFile();
+  const t = scripted({ stateFile });
+  const one = await t.ends("一", sdkTotal(T1));
+  const A2: Totals = { input: 70, output: 40 };
+  const two = await t.cuts("二", [...responseOf("a1", A), ...cutOf("b1", B)]);
+  const three = await t.cuts("三", [...responseOf("a2", A2), ...cutOf("b2", B)]);
+  assert.deepEqual(booked(stateAt(stateFile))?.modelTokens, tokensOfTotals(plus(A, A2)));
+  near(booked(stateAt(stateFile))?.usd, worth(A) + worth(A2), "the cost of both");
+  const four = await t.ends("四", sdkTotal(plus(T1, A, A2, C)));
+  assert.deepEqual(readRunFile(four)?.modelTokens, tokensOf(C.input, C.output));
+  assertEachOnce(stateFile, [one, two, three, four], plus(T1, A, B, A2, B, C));
+});
+
+test("a complete response of a model with no remembered price: its tokens come off the next increment, its cost does not", async () => {
+  const stateFile = newStateFile();
+  const t = scripted({ stateFile });
+  const one = await t.ends("一", sdkTotal(T1));
+  const H: Totals = { input: 500, output: 100 };
+  const two = await t.cuts("二", responseOf("h1", H, HAIKU));
+  near(readRunFile(two)?.costUsd, 0, "no price, no estimated cost");
+  const kept = booked(stateAt(stateFile));
+  assert.equal(kept?.usd, 0);
+  assert.deepEqual(kept?.modelUsd, {});
+  assert.deepEqual(kept?.modelTokens, { [HAIKU]: { input: 500, output: 100, cacheRead: 0, cacheWrite: 0, webSearches: 0 } });
+
+  // The total holds the Haiku response and the run's own Haiku call; its cost, never booked, is all new.
+  const own = { input: 40, output: 4 };
+  const haikuCost = 0.0015;
+  const result: Priced = {
+    result: "好",
+    total_cost_usd: worth(plus(T1, C)) + haikuCost,
+    modelUsage: {
+      ...running("好", plus(T1, C), worth(plus(T1, C))).modelUsage,
+      [HAIKU]: { inputTokens: 540, outputTokens: 104, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, webSearchRequests: 0, costUSD: haikuCost, contextWindow: 200_000, maxOutputTokens: 64_000 },
+    },
+  };
+  const three = await t.ends("三", result);
+  const run = readRunFile(three);
+  assert.deepEqual(run?.modelTokens, { ...tokensOf(C.input, C.output), [HAIKU]: { input: own.input, output: own.output, cacheRead: 0, cacheWrite: 0, webSearches: 0 } });
+  near(run?.modelCostUsd?.[HAIKU], haikuCost, "the cost of Haiku is booked whole");
+  near(run?.costUsd, worth(C) + haikuCost, "the run's cost");
+  near(sumCost([one, two, three]), worth(plus(T1, C)) + haikuCost, "every response once in cost");
+});
+
+test("a session whose tokens were unknown, cut short after a result: no tokens are kept, the cost is, and the next run's tokens are the increment of its total", async () => {
+  const stateFile = newStateFile();
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+  // The state of an older version: a cost baseline and no token baseline.
+  fs.writeFileSync(
+    stateFile,
+    JSON.stringify({ owner: { sessionId: SESSION, model: "sonnet", sessionCostUsd: 0.005, sessionModelCostUsd: { [SONNET]: 0.005 }, totalCostUsd: 0.005, lastRunAt: new Date().toISOString(), unitPrices: { [SONNET]: PRICE } } }),
+  );
+  const stall = streamThenStall(responseOf("a1", A));
+  let finishFirst!: () => void;
+  const firstEnds = new Promise<void>((resolve) => (finishFirst = resolve));
+  const T0: Totals = { input: 5000, output: 500 };
+  const t = setup({
+    stateFile,
+    interruptMs: 20,
+    turn: async (prompt, signal, live) => {
+      if (prompt === "三") return sdkTotal(plus(T0, A, C));
+      if (prompt !== "一") return stall.turn(prompt, signal, live);
+      await firstEnds;
+      return sdkTotal(T0);
+    },
+  });
+  await t.send("一");
+  await until("the first turn to start", () => t.agent.prompts.length === 1);
+  await t.send("二");
+  await until("the follow-up to be taken into the run", () => t.app.texts.includes(STEERED));
+  finishFirst();
+  await stall.taken;
+  await t.send("/stop");
+  const id = t.taskId();
+  await until("the run to stop", () => t.statusOf(id) === "stopped");
+  assert.equal("modelTokens" in (readRunFile(id) ?? {}), false, "the run had no tokens");
+  const kept = booked(stateAt(stateFile));
+  near(kept?.usd, worth(A), "the cost was booked");
+  assert.deepEqual(kept?.modelTokens, {}, "the tokens were not");
+
+  await t.send("三");
+  await until("the next run", () => t.finished(2));
+  const next = readRunFile(t.taskId());
+  assert.deepEqual(next?.modelTokens, tokensOfTotals(plus(A, C)), "nothing of the tokens is taken off: the response's were never booked");
+  near(next?.costUsd, worth(C), "the cost is taken off");
+});
+
+test("a chat run cut short and a total that started again: nothing is taken off, and what was kept is cleared", async () => {
+  const stateFile = newStateFile();
+  const t = scripted({ stateFile });
+  await t.ends("一", sdkTotal(T1));
+  await t.cuts("二", [...responseOf("a1", A), ...cutOf("b1", B)]);
+  assert.ok(booked(stateAt(stateFile)));
+  const fresh: Totals = { input: 200, output: 20 };
+  const three = await t.ends("三", sdkTotal(fresh));
+  assert.deepEqual(readRunFile(three)?.modelTokens, tokensOf(200, 20), "all of the new total");
+  near(readRunFile(three)?.costUsd, worth(fresh), "all of its cost");
+  assert.equal(booked(stateAt(stateFile)), undefined);
+});
+
+test("a total that does not hold the complete response after all: no number goes below zero and the session is not booked whole", async () => {
+  const stateFile = newStateFile();
+  const t = scripted({ stateFile });
+  await t.ends("一", sdkTotal(T1));
+  await t.cuts("二", responseOf("a1", A));
+  // It grew, so it did not start again, but by less than what was booked.
+  const small: Totals = { input: 50, output: 10 };
+  const three = await t.ends("三", sdkTotal(plus(T1, small)));
+  const run = readRunFile(three);
+  assert.equal(run?.costUsd, 0);
+  assert.deepEqual(run?.modelTokens, {});
+  assert.equal(booked(stateAt(stateFile)), undefined);
+  assert.equal(stateAt(stateFile).sessionCostUsd, worth(plus(T1, small)), "and the baseline goes on from the total");
+});
+
+test("what a cut run kept goes with the session through /new and /resume, there and back", async () => {
+  const stateFile = newStateFile();
+  const t = scripted({ stateFile });
+  await t.ends("一", sdkTotal(T1));
+  await t.cuts("二", [...responseOf("a1", A), ...cutOf("b1", B)]);
+  await t.chat("/new");
+  let state = stateAt(stateFile);
+  assert.equal(booked(state), undefined, "the new session has none");
+  near(booked(state.previousSession as Record<string, unknown>)?.usd, worth(A), "the retired one keeps it");
+  await t.chat("/resume");
+  state = stateAt(stateFile);
+  near(booked(state)?.usd, worth(A), "back in the active session");
+  assert.deepEqual(booked(state)?.modelTokens, tokensOfTotals(A));
+  assert.equal(state.previousSession, undefined);
+  const three = await t.ends("三", sdkTotal(plus(T1, A, C)));
+  assert.deepEqual(readRunFile(three)?.modelTokens, tokensOf(C.input, C.output));
+});
+
+test("a bot's chat cut short keeps what it booked under the bot's own record, and its next result takes it off", async () => {
+  const stateFile = newStateFile();
+  const t = scripted({ stateFile, bot: true });
+  const one = await t.ends("一", sdkTotal(T1));
+  const two = await t.cuts("二", [...responseOf("a1", A), ...cutOf("b1", B)]);
+  const state = t.state();
+  assert.equal(booked(state.owner), undefined, "not Alfred's");
+  assert.deepEqual(booked(state["bot:tax"])?.modelTokens, tokensOfTotals(A));
+  const three = await t.ends("三", sdkTotal(plus(T1, A, C)));
+  assert.deepEqual(readRunFile(three)?.modelTokens, tokensOf(C.input, C.output));
+  assert.equal(booked(t.state()["bot:tax"]), undefined);
+  const all = plus(T1, A, B, C);
+  near(sumCost([one, two, three]), worth(all), "the cost of the runs");
+  near(t.state().owner?.spendDayUsd, worth(all), "the owner's day counts each once");
+  near(t.state().owner?.spendMonthUsd, worth(all), "and the month");
+});
+
+test("a state file of an older version has no kept booking, and its sessions go on as before", async () => {
+  const stateFile = newStateFile();
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+  fs.writeFileSync(
+    stateFile,
+    JSON.stringify({
+      owner: {
+        sessionId: SESSION,
+        model: "sonnet",
+        sessionCostUsd: worth(T1),
+        sessionModelCostUsd: { [SONNET]: worth(T1) },
+        sessionModelTokens: { [SONNET]: { input: 1000, output: 100, cacheRead: 0, cacheWrite: 0, webSearches: 0 } },
+        totalCostUsd: worth(T1),
+        lastRunAt: new Date().toISOString(),
+        previousSession: { sessionId: "old", sessionCostUsd: 0.1 },
+        unitPrices: { [SONNET]: PRICE },
+      },
+    }),
+  );
+  const t = scripted({ stateFile });
+  const one = await t.ends("一", sdkTotal(plus(T1, C)));
+  assert.deepEqual(readRunFile(one)?.modelTokens, tokensOf(C.input, C.output));
+  await t.chat("/resume");
+  assert.equal(stateAt(stateFile).sessionId, "old");
+  assert.equal(stateAt(stateFile).sessionBooked, undefined);
 });
