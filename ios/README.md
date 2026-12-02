@@ -75,10 +75,11 @@ The `app-test` skill (`.claude/skills/app-test/SKILL.md`) is how to run them: th
 
 ## Mac app
 
-`AlfredMac/` is a macOS app (target and scheme `AlfredMac`, deployment target macOS 27.0) on the same `AppModel`: a pairing window, then a `NavigationSplitView` with Alfred and the bots in the sidebar (unread counts as on the phone) and the selected chat beside it. 退出配对 (with a confirmation) is in the app menu, ⌘1 to ⌘9 select the first nine chats. Below the chats, two rows open 任务 (tasks, watchers and recent runs, each with its detail and actions, and a sheet to create or edit a task) and 文档 (the list, and a viewer for Markdown, PDF and images; text, HTML and SVG reports show as plain text, and any other file is not opened, since the app never hands a workspace file to another app (`CLAUDE.md`)). Notifications are not there yet.
+`AlfredMac/` is a macOS app (target and scheme `AlfredMac`, deployment target macOS 27.0) on the same `AppModel`: a pairing window, then a `NavigationSplitView` with Alfred and the bots in the sidebar (unread counts as on the phone) and the selected chat beside it. 退出配对 (with a confirmation) is in the app menu, ⌘1 to ⌘9 select the first nine chats. Below the chats, two rows open 任务 (tasks, watchers and recent runs, each with its detail and actions, and a sheet to create or edit a task) and 文档 (the list, and a viewer for Markdown, PDF and images; text, HTML and SVG reports show as plain text, and any other file is not opened, since the app never hands a workspace file to another app (`CLAUDE.md`)). Notifications arrive as on the phone (below).
 
 - **Shared views.** `SharedUI/` is listed by both targets: `BotMonogram`, `MessageText`, `MessageMarkdown`, `QuestionCard`, `BlockSurroundings`. A file with a platform difference is split instead of wrapped in `#if os`: the two fills it needs are `Surface` (`Alfred/Chat/Surface.swift` and `AlfredMac/Surface.swift`). Chat rows, the composer and the pairing screen are the Mac's own.
-- **Credentials.** One keychain item (service `alfred`, no access group, nothing else reads it). The app is signed ad hoc (`CODE_SIGN_IDENTITY "-"`), unsandboxed and without entitlements, so each rebuild is a new identity to the keychain, which asks once more for access.
+- **Credentials.** One keychain item (service `alfred`, no access group, nothing else reads it). The app is unsandboxed, so each rebuild with another signing identity is a new identity to the keychain, which asks once more for access.
+- **Notifications.** `MacAppDelegate` registers for remote notifications after the owner allows them and registers the token with `app: mac`, so the server sends to the topic `<bundle id>.mac` (`ALFRED_APNS_TOPIC` + `.mac`). A banner shows only when the notification's chat is not on screen, and a click selects that chat in the sidebar. The Settings window's 通知 section shows whether they are allowed and opens System Settings. The target is signed with the owner's team like the iPhone app (`Config/Signing.xcconfig`) and has the push entitlement (`AlfredMac/AlfredMac.entitlements`, development); an unsigned build runs but gets no token.
 - **Pairing.** Paste the pairing JSON (the whole `[pairing]` line works), choose the `.json` file with 选择文件…, or drop it on the window. `node scripts/app-dev.ts` prints the line; on a deployed Alfred, `pair --json` prints the JSON.
 - **Composer.** Return sends, Shift-Return inserts a newline.
 - **Icon.** `Alfred/AppIcon.icon` is compiled for the Mac target too.
@@ -88,6 +89,12 @@ The `app-test` skill (`.claude/skills/app-test/SKILL.md`) is how to run them: th
 xcodegen generate --spec ios/project.yml
 xcodebuild -project ios/Alfred.xcodeproj -scheme AlfredMac -destination 'generic/platform=macOS' -derivedDataPath ios/build-mac CODE_SIGNING_ALLOWED=NO build
 open ios/build-mac/Build/Products/Debug/Alfred.app
+```
+
+A Mac app that registers for push needs the team signing (`ios/Config/Signing.xcconfig` filled in, as for the phone):
+
+```bash
+xcodebuild -project ios/Alfred.xcodeproj -scheme AlfredMac -destination 'generic/platform=macOS' -derivedDataPath ios/build-mac -allowProvisioningUpdates build
 ```
 
 `xcodebuild ... -destination 'platform=macOS' test -only-testing:AlfredMacTests` runs the Mac logic's tests: they have no test host, so no window opens. There are no macOS UI tests (they would drive the real desktop).

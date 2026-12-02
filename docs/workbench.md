@@ -45,7 +45,7 @@ Two listeners share one handler.
 - **A bot's** (an event whose `botId` is not absent or `alfred`): the title and the question prefix are the bot's `name`, `thread-id` is `chat:<botId>`, and the payload carries `botId`, so the app opens that bot's chat at the event and hides the notification only while that chat is on screen. The name is read from the bot list when the event is handled, so a bot created later has it; an id not in the list (a race with creation) is titled and asks as `Alfred`, while the thread and `botId` still name the bot.
 
 - A dispatcher in the workbench follows Alfred's `/events` from the cursor in `push-cursor.json`. With no cursor it starts after the latest event, so old events never push; the cursor is saved after each event, so a restart pushes nothing twice.
-- Delivery is best effort. A token APNs reports dead (410, or 400 `BadDeviceToken`) is removed from its device; any other refusal is logged, not retried. A `development` registration goes to APNs's sandbox, a `production` one to production.
+- Delivery is best effort. A token APNs reports dead (410, or 400 `BadDeviceToken`) is removed from its device; any other refusal is logged, not retried. A `development` registration goes to APNs's sandbox, a `production` one to production. The topic follows the registration's `app`: `ios` or absent sends to `ALFRED_APNS_TOPIC`, `mac` to `ALFRED_APNS_TOPIC` + `.mac` (the Mac app's bundle id); a device never names a topic, and each token is forgotten only on its own answer.
 - With any of the four `ALFRED_APNS_*` variables missing, push is off and the log names it ([Configuration](../README.md#configuration)). `node src/cli.ts apns-test [text]` sends one test notification to every registered device.
 
 ## Host setup

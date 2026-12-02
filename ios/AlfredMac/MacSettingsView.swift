@@ -66,11 +66,16 @@ private struct MacGeneralSettings: View {
                 ideasSection
                 resetSection
             }
+            notificationSection
             deviceSection
             versionSection
         }
         .formStyle(.grouped)
-        .task { await model.refreshSettings() }
+        .task {
+            async let notifications: Void = model.refreshNotificationState()
+            await model.refreshSettings()
+            await notifications
+        }
         .confirmationDialog("全部恢复默认？", isPresented: $confirmsResetting, titleVisibility: .visible) {
             Button("全部恢复默认", role: .destructive) {
                 Task { await model.updateSettings(SettingsChanges(reset: SettingsPresentation.keys)) }
@@ -239,6 +244,16 @@ private struct MacGeneralSettings: View {
         .accessibilityLabel(title)
         .accessibilityValue(text(current))
         .accessibilityIdentifier(id)
+    }
+
+    private var notificationSection: some View {
+        Section("通知") {
+            LabeledContent("系统通知", value: SettingsPresentation.authorizationLabel(model.notificationAuthorization))
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("settings.notifications")
+            Button("打开系统设置") { model.openNotificationSettings() }
+                .accessibilityIdentifier("settings.notifications.open")
+        }
     }
 
     @ViewBuilder

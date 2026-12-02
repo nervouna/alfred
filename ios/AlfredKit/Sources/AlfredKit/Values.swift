@@ -63,6 +63,12 @@ public enum PushEnvironment: String, Hashable, Sendable, Codable {
     case production
 }
 
+/// Which app a device token is for. The server picks the APNs topic from it; a registration without it is the iPhone app's.
+public enum PushApp: String, Hashable, Sendable, Codable {
+    case ios
+    case mac
+}
+
 /// Where a run stands.
 public struct RunStatus: ExtensibleString {
     public let rawValue: String

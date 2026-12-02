@@ -29,6 +29,11 @@ struct ChatFollowing: Equatable {
         follows = true
     }
 
+    /// A tapped notification's row was brought on screen, or given up on: the list follows only if it ended near its end.
+    mutating func revealFinished(isNearEnd: Bool) {
+        follows = isNearEnd
+    }
+
     /// Whether new content or a resize takes the list to its end now: it follows, and the reader is not mid-scroll.
     func shouldScroll(readerScrolling: Bool) -> Bool {
         follows && !readerScrolling

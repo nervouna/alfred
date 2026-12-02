@@ -29,6 +29,14 @@ const TOKEN_REFUSED = new Set(["ExpiredProviderToken", "InvalidProviderToken"]);
 /** The environment variables push reads. */
 export const PUSH_VARS = ["ALFRED_APNS_KEY_FILE", "ALFRED_APNS_KEY_ID", "ALFRED_APNS_TEAM_ID", "ALFRED_APNS_TOPIC"] as const;
 
+/** The suffix the Mac app's bundle id has after the phone's; the server derives its topic from it, never from what a device sends. */
+const MAC_TOPIC_SUFFIX = ".mac";
+
+/** The APNs topic of the app a registration is for: the configured topic for the iPhone app (also when `app` is absent), `<topic>.mac` for the Mac app. */
+export function topicFor(baseTopic: string, app: PushRegistration["app"]): string {
+  return app === "mac" ? `${baseTopic}${MAC_TOPIC_SUFFIX}` : baseTopic;
+}
+
 export interface ApnsSettings {
   key: KeyObject;
   keyId: string;
@@ -181,7 +189,7 @@ export class ApnsClient {
           ":method": "POST",
           ":path": `/3/device/${to.token}`,
           authorization: `bearer ${jwt}`,
-          "apns-topic": this.topic,
+          "apns-topic": topicFor(this.topic, to.app),
           "apns-push-type": "alert",
           "apns-priority": "10",
           "content-type": "application/json",

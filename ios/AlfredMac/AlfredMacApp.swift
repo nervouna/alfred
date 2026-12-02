@@ -4,15 +4,17 @@ import SwiftUI
 
 @main
 struct AlfredMacApp: App {
-    @State private var model = AppModel.live()
-    @State private var selection = ChatSelectionState()
+    @NSApplicationDelegateAdaptor(MacAppDelegate.self) private var delegate
     @State private var confirmsUnpairing = false
+
+    private var model: AppModel { delegate.model }
+    private var selection: ChatSelectionState { delegate.selection }
 
     var body: some Scene {
         // One window, on purpose: the model tracks one visible chat, so a second window sharing it would leave the
         // surviving window's chat collecting unread badges once the other closed.
         Window("Alfred", id: "main") {
-            MacRootView(model: model, selection: selection, confirmsUnpairing: $confirmsUnpairing)
+            MacRootView(model: model, selection: selection, seen: delegate.seen, confirmsUnpairing: $confirmsUnpairing)
         }
         .commands {
             CommandGroup(after: .appInfo) {
@@ -50,10 +52,14 @@ final class ChatSelectionState {
 
 extension AppModel {
     /// The model the Mac app runs on: credentials from the keychain (no access group: nothing else reads them), requests
-    /// on the shared session. No notifications yet.
+    /// on the shared session, notifications from the system, registered for the APNs environment the build was signed
+    /// for and as the Mac app (its bundle id is the topic the server sends to).
     static func live() -> AppModel {
         AppModel(
             store: KeychainCredentialStore(service: "alfred"),
+            push: LivePushSystem(),
+            pushEnvironment: PushToken.environment(),
+            pushApp: .mac,
             seenIdeas: SeenIdeas(defaults: .standard),
             seenChats: SeenChats(defaults: .standard)
         )
