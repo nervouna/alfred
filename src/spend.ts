@@ -181,6 +181,21 @@ export function heldUsd(server: string, runId?: string): number {
 }
 
 /**
+ * Ends a reservation whose call has no answer to price: it is recorded at what it had reserved (a call that was let through, of a tool
+ * with a price) and released, or kept when the entry cannot be written. A call still waiting for the owner's card leaves nothing.
+ */
+export function settleReservation(r: Reservation, file = EXTERNAL_SPEND_LOG): void {
+  if (!r.pending && (r.record || r.unwritten)) {
+    const entry = r.unwritten ?? { at: new Date().toISOString(), runId: r.runId, server: r.server, tool: r.tool, units: 1, usd: r.usd, estimated: true as const, reserveUsd: r.usd, ...(r.role ? { role: r.role } : {}) };
+    if (!appendExternalSpend(entry, file)) {
+      r.unwritten = entry;
+      return;
+    }
+  }
+  releaseReservation(r);
+}
+
+/**
  * The end of a run. A call that was let through and never reported is recorded at what it had reserved, because the provider may have
  * charged it, and its reservation is released, or kept for as long as the process runs when the entry cannot be written: the month's cap
  * must not forget it. A call that still waited for the owner's card leaves nothing. A later answer finds nothing to settle. Every run ends in `RunRecorder.finish`, which calls this for it.
@@ -188,14 +203,7 @@ export function heldUsd(server: string, runId?: string): number {
 export function settleRun(runId: string, file = EXTERNAL_SPEND_LOG): void {
   for (const [key, list] of [...reservations]) {
     if (!key.startsWith(`${runId}\0`)) continue;
-    const unwritten: Reservation[] = [];
-    for (const r of list) {
-      if (r.pending || !(r.record || r.unwritten)) continue;
-      const entry = r.unwritten ?? { at: new Date().toISOString(), runId: r.runId, server: r.server, tool: r.tool, units: 1, usd: r.usd, estimated: true as const, reserveUsd: r.usd, ...(r.role ? { role: r.role } : {}) };
-      if (!appendExternalSpend(entry, file)) unwritten.push({ ...r, unwritten: entry });
-    }
-    if (unwritten.length) reservations.set(key, unwritten);
-    else reservations.delete(key);
+    for (const r of list) settleReservation(r, file);
     settledCalls.add(key);
     if (settledCalls.size > MAX_SETTLED_KEPT) settledCalls.delete(settledCalls.values().next().value as string);
   }
