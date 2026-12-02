@@ -164,9 +164,10 @@ check("exit code, stdout, stderr and stdin round-trip, and a missing program is 
 });
 
 check("a command's descriptors are its own three", async () => {
-  const fds = await run(sh("ls -l /proc/$$/fd"));
+  // Its standard streams may be sockets (a pipe is a socket pair); the connection to the runner is not among its descriptors.
+  const fds = await run(sh("ls /proc/$$/fd"));
   assert.equal(fds.code, 0);
-  assert.ok(!/socket:/.test(fds.stdout), fds.stdout);
+  assert.deepEqual(fds.stdout.trim().split("\n"), ["0", "1", "2"]);
 });
 
 check("a system journal line can be read", async () => {
@@ -289,11 +290,26 @@ check("a runner that does not read holds the job host's memory bounded", async (
 
 // --- The network -------------------------------------------------------------------
 
-check("the link-local metadata address fails at once, and a listener on loopback works", async () => {
-  const metadata = await run(["timeout", "5", "bash", "-c", "exec 3<>/dev/tcp/169.254.169.254/80"]);
-  assert.notEqual(metadata.code, 0, "the metadata address was reachable");
-  assert.notEqual(metadata.code, 124, "the connection to the metadata address hung until the timeout");
-  assert.ok(metadata.ms < 2000, `the refusal took ${metadata.ms} ms`);
+/** What a TCP connection to `host:port` does from this process, outside any unit: "connected", an error code, or "no answer". */
+function probeOutside(host: string, port: number, ms: number): Promise<string> {
+  return new Promise((resolve) => {
+    const socket = net.connect({ host, port });
+    const timer = setTimeout(() => (socket.destroy(), resolve("no answer")), ms);
+    socket.once("connect", () => (clearTimeout(timer), socket.destroy(), resolve("connected")));
+    socket.once("error", (err: NodeJS.ErrnoException) => (clearTimeout(timer), resolve(err.code ?? "error")));
+  });
+}
+
+check("link-local addresses are out of reach, and a listener on loopback works", async () => {
+  // A datagram to a link-local address is refused at once by the unit's address filter.
+  const datagram = await run(["bash", "-c", "exec 3>/dev/udp/169.254.169.254/9; echo x >&3"]);
+  assert.notEqual(datagram.code, 0, "a datagram reached the metadata address");
+  assert.match(datagram.stderr, /not permitted/i);
+  assert.ok(datagram.ms < 2000, `the refusal took ${datagram.ms} ms`);
+  // The filter drops a connection's first packet, and the kernel does not turn that into an error: the connection never completes.
+  const metadata = await run(["timeout", "3", "bash", "-c", "exec 3<>/dev/tcp/169.254.169.254/80"]);
+  assert.notEqual(metadata.code, 0, "the metadata address accepted a connection");
+  console.log(`  note: outside the unit the same connection is: ${await probeOutside("169.254.169.254", 80, 3000)}; inside it ended with code ${metadata.code} after ${metadata.ms} ms`);
   const server = net.createServer((conn) => conn.end());
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   try {
