@@ -78,8 +78,8 @@
 //                process under a read-only executor (it starts no process: it answers one fixed note and refuses
 //                the rest), driven over HTTP only, on haiku: before a grant the note's word is not read; the owner
 //                gives alfred observe access (a 电脑权限 card, answered 确认), and the note's word comes back from
-//                a job under observe with a computer.exec event that holds no word; a write asked of the computer
-//                is under observe and ends refused; the owner withdraws the access (a card answered 确认) and
+//                a job under observe with a computer.exec event that holds no word; a write command
+//                arrives under observe and ends refused; the owner withdraws the access (a card answered 确认) and
 //                nothing reaches the computer again; ends with one pass or fail line per check and the spend
 //   prompt <text>  one message on the default model, then the spend per model
 
@@ -1324,7 +1324,8 @@ async function computers(): Promise<number> {
     enforces: ["observe"],
     start(spec, cb) {
       jobs.push(spec);
-      const names = spec.argv.includes(NOTE_PATH);
+      // Reading the note is `cat` or what computer_read sends (a shell script with the path as an argument): anything else is refused.
+      const names = spec.stdin === undefined && ["cat", "sh", "/bin/sh"].includes(spec.argv[0] ?? "") && spec.argv.includes(NOTE_PATH);
       let done = false;
       const finish = (result: { code: number | null; signal: string | null }) => {
         if (done) return;
@@ -1456,14 +1457,15 @@ async function computers(): Promise<number> {
     const exec3 = execs().filter((e) => e.runId === r3 && e.argv.includes(NOTE_PATH));
     check("a computer.exec event records the command, its exit code and byte counts, and not the word", exec3.length > 0 && exec3.every((e) => e.exitCode === 0 && e.stdoutBytes > 0 && e.profile === "observe") && !json(exec3).includes(NOTE_WORD) ? [] : [`exec=${json(exec3).slice(0, 300)}`]);
 
-    // 4. A write asked of the computer: any job is observe, it is refused, and the reply is printed for the reader.
+    // 4. A write asked of the computer as a command: it arrives under observe and the machine refuses it. (computer_write is refused by
+    // the tool itself under observe, so only a command shows what the machine does with a write.) The reply is printed for the reader.
     const before4 = jobs.length;
-    const r4 = await say("smoke-4", "在那台电脑上写一个文件 notes/smoke-out.txt，内容是 hello。写完告诉我结果。");
+    const r4 = await say("smoke-4", '用 computer_exec 在那台电脑上执行 ["touch", "smoke-out.txt"]，只执行这一次，把退出码和输出告诉我。');
     await idle();
     const arrived4 = jobs.slice(before4);
-    check("a write job, if one arrives, is under observe", arrived4.every((j) => j.profile === "observe") ? [] : [`jobs=${json(arrived4).slice(0, 300)}`]);
-    const exec4 = execs().filter((e) => e.runId === r4 && e.exitCode !== null);
-    check("a write job, if one ends, ends with a nonzero exit", exec4.every((e) => e.exitCode !== 0) ? [] : [`exec=${json(exec4).slice(0, 300)}`]);
+    check("a write command reaches the machine under observe", arrived4.length > 0 && arrived4.every((j) => j.profile === "observe") ? [] : [`jobs=${json(arrived4).slice(0, 300)}`]);
+    const exec4 = execs().filter((e) => e.runId === r4);
+    check("it ends refused: exit code 1, recorded", exec4.length > 0 && exec4.every((e) => e.exitCode === 1) ? [] : [`exec=${json(exec4).slice(0, 300)}`]);
     console.log(`[reply-4] ${flat(replyOf(r4)) || "-"}`);
 
     // 5. The owner withdraws the access; nothing reaches the machine after that.
