@@ -145,6 +145,18 @@ test("the title of a chat run is in no grouping's report, and a task is shown by
   assert.equal(spend.querySpend({ from: "2026-11-20", to: "2026-11-21", groupBy: "task" }, renamed, []).runRecords.rows[0]?.title, '"Old name"');
 });
 
+test("a task is named by its own runs, not by a later revision of its document", () => {
+  const runs = [
+    run("r1", { taskId: "t1", title: "晨报", startedAt: at(11, 25), costUsd: 0.2 }),
+    run("r2", { kind: "revision", taskId: "t1", documentId: "d1", title: "修订「十一月报告」", startedAt: at(11, 26), costUsd: 0.1 }),
+    run("r3", { kind: "revision", taskId: "t2", documentId: "d2", title: "修订「旧报告」", startedAt: at(11, 26), costUsd: 0.1 }),
+  ];
+  const text = spend.formatSpendReport(spend.querySpend({ ...NOVEMBER, groupBy: "task" }, runs, []));
+  assert.match(text, /t1 "晨报": \$0\.300 \(2 runs\)/);
+  assert.match(text, /t2: \$0\.100/, "a task with no run of its own in the period has only its id");
+  assert.ok(!text.includes("修订"));
+});
+
 test("a task title with line breaks, a right-to-left override and 200 characters is one quoted line of at most 60", () => {
   const title = `Report\n\r line two‮evil⁩ "quoted"\u0007\u0085${"x".repeat(200)}`;
   const quoted = spend.quotedTitle(title);

@@ -475,11 +475,12 @@ export function querySpend(
   };
   const records = runs.filter((r) => r.kind !== "subagent" && inPeriod(r.startedAt));
   const byId = new Map(runs.map((r) => [r.id, r]));
-  // A task's title as its latest run in the period recorded it.
+  // A task's title as its latest run in the period recorded it. A revision of the task's document has its taskId too, and a title of its own.
   const latest = new Map<string, RunRecord>();
   for (const r of records) {
-    const had = r.taskId ? latest.get(r.taskId) : undefined;
-    if (r.taskId && (!had || r.startedAt >= had.startedAt)) latest.set(r.taskId, r);
+    if (!r.taskId || r.kind !== "task") continue;
+    const had = latest.get(r.taskId);
+    if (!had || r.startedAt >= had.startedAt) latest.set(r.taskId, r);
   }
   const titleOf = (taskId: string | undefined): Pick<SpendRow, "title"> => {
     const r = taskId ? latest.get(taskId) : undefined;
@@ -591,7 +592,7 @@ export const TOKEN_CLASSES = [
   "input: the part of the prompt that was not cached, charged at the model's base price.",
   "output: what the model wrote, its thinking included, at about 5 times the input price.",
   "cache read: the same context read again on the next step of a run, at a small fraction of the input price.",
-  "cache write: new context stored so later steps can read it, at a little more than the input price.",
+  "cache write: new context stored so later steps can read it, at about twice the input price: a large one means a session that went on after its cache had expired, or a large prompt.",
 ];
 
 /** A row's tokens as one line: the counts, then what each class took of the cost; a row that knows nothing of its tokens says only that. */
