@@ -266,6 +266,8 @@ interface Upkeep {
   inflight?: Promise<void>;
   /** The refresh token the endpoint refused for good: it is not tried again, but a new file starts over. */
   refused?: string;
+  /** The refresh token the backoff below belongs to: a new sign-in does not inherit it. */
+  waiting?: string;
   retryAt: number;
   backoffMs: number;
 }
@@ -302,6 +304,8 @@ export function startOAuthRefresh(options: { servers?: () => ExternalServer[]; d
         log.error(`external MCP server "${server.name}": the sign-in ended (${answer.why}); run: node src/cli.ts mcp-login ${server.name}`);
         return;
       }
+      if (state.waiting !== token.refreshToken) state.backoffMs = 0;
+      state.waiting = token.refreshToken;
       state.backoffMs = Math.min(Math.max(state.backoffMs * 2, BACKOFF_FIRST_MS), BACKOFF_MAX_MS);
       state.retryAt = d.now() + state.backoffMs;
       log.warn(`external MCP server "${server.name}": refreshing the token failed (${answer.why}); trying again in ${Math.round(state.backoffMs / 60_000)} min`);
@@ -329,7 +333,7 @@ export function startOAuthRefresh(options: { servers?: () => ExternalServer[]; d
     if (state.inflight) return state.inflight;
     const token = readToken(server, d);
     if (!token || token.expiresAt - d.now() >= REFRESH_WITHIN_MS) return Promise.resolve();
-    if (state.refused === token.refreshToken || state.retryAt > d.now()) return Promise.resolve();
+    if (state.refused === token.refreshToken || (state.waiting === token.refreshToken && state.retryAt > d.now())) return Promise.resolve();
     const run = refresh(server, token, state)
       .catch((err) => log.error(`external MCP server "${server.name}": refreshing the token failed: ${describeError(err)}`))
       .finally(() => {

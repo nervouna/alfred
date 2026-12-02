@@ -416,6 +416,27 @@ test("a 503, a 429, a timeout and a network error are tried again after a backof
   await Promise.all([refresher.stop(), down.stop(), slow.stop()]);
 });
 
+test("a new sign-in does not wait out the backoff of the one before", async () => {
+  fresh();
+  const s = server();
+  put(s, { expiresAt: clock + MIN });
+  reply = () => ({ status: 503 });
+  const refresher = startOAuthRefresh({ servers: () => [s], deps: deps(), every: 1e9 });
+  for (const wait of [0, 1, 2, 4, 8]) {
+    clock += wait * MIN;
+    await refresher.check();
+  }
+  assert.equal(seen.length, 5, "the next try is 15 minutes away");
+  put(s, { refreshToken: "RT-again", expiresAt: clock + 5 * MIN });
+  await refresher.check();
+  assert.equal(seen.length, 6);
+  clock += MIN;
+  reply = () => ok("AT-again", "RT-next", 7200);
+  await refresher.check();
+  assert.equal(get(s).accessToken, "AT-again", "its own backoff starts at a minute");
+  await refresher.stop();
+});
+
 test("a token is neither refreshed at, nor sent to, an endpoint, client or server URL it was not issued for", async () => {
   fresh();
   const s = server();
