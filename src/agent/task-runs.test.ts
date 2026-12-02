@@ -1713,3 +1713,61 @@ test("an operate grant sends operate from the chat and observe from a scheduled 
   assert.deepEqual(profiles, ["observe", "observe", "observe", "operate"]);
   assert.ok(t.agent.taskQueries[0]?.options.allowedTools?.includes("mcp__alfred__computer_exec"));
 });
+
+test("a task run its owner paused keeps the tokens of the responses it had no result for, for a model with no remembered price too", async () => {
+  const s = stack();
+  const task = evening(s, "晚报");
+  let turns = 0;
+  let streamed!: () => void;
+  const taken = new Promise<void>((resolve) => (streamed = resolve));
+  const stream = (event: object) => ({ type: "stream_event", event, parent_tool_use_id: null, uuid: "00000000-0000-4000-8000-000000000000", session_id: "sess-1" });
+  const t = start(s, {
+    turn: async (_prompt, signal, _options, emit) => {
+      turns++;
+      if (turns === 1) return { result: "好", ...SONNET_PRICED };
+      for (const message of responseStream("r1", { input_tokens: 100, output_tokens: 1 }, 50)) emit(message);
+      emit(stream({ type: "message_start", message: { id: "h1", model: "claude-haiku-5-5", usage: { input_tokens: 500, output_tokens: 1, cache_read_input_tokens: 30 } } }));
+      emit(stream({ type: "message_delta", delta: {}, usage: { output_tokens: 80, server_tool_use: null } }));
+      emit(stream({ type: "message_stop" }));
+      await sleep(10);
+      streamed();
+      return new Promise<Ended>((_resolve, reject) => signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+    },
+  });
+  assert.equal(t.handler.runTask(task.id), true);
+  await until("the first run to end", () => t.taskRuns(task.id).some((r) => r.status === "done"));
+  assert.equal(t.handler.runTask(task.id), true);
+  await taken;
+  s.store.update(task.id, { status: "paused" });
+  await until("the second run to end", () => t.taskRuns(task.id)[1]?.status === "stopped");
+
+  const record = readRunFile(t.taskRuns(task.id)[1]?.id ?? "");
+  assert.deepEqual(record?.modelTokens, {
+    [SONNET]: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, webSearches: 0 },
+    "claude-haiku-5-5": { input: 500, output: 80, cacheRead: 30, cacheWrite: 0, webSearches: 0 },
+  });
+  assert.ok(Math.abs((record?.costUsd ?? 0) - 0.00035) < 1e-9, "only sonnet is priced");
+  assert.equal(record?.costEstimated, true);
+});
+
+test("a task run records its own tokens from zero, whatever the chat session's baseline holds, and leaves that baseline alone", async () => {
+  const s = stack();
+  const task = oneTime(s, "晨报");
+  clock = minutesAfterStart(2);
+  const chat = { input: 90_000, output: 9000, cacheRead: 0, cacheWrite: 0, webSearches: 0 };
+  fs.mkdirSync(path.dirname(s.stateFile), { recursive: true });
+  fs.writeFileSync(
+    s.stateFile,
+    JSON.stringify({ owner: { sessionId: "sess-1", model: "sonnet", sessionCostUsd: 5, sessionModelCostUsd: { [SONNET]: 5 }, sessionModelTokens: { [SONNET]: chat }, totalCostUsd: 5, lastRunAt: new Date().toISOString() } }),
+  );
+  const usage = (input: number, output: number, costUSD: number) => ({ [SONNET]: { inputTokens: input, outputTokens: output, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, webSearchRequests: 0, costUSD } });
+  const t = start(s, { turn: async () => ({ result: "好了", total_cost_usd: 0.25, modelUsage: usage(1200, 340, 0.25) }) });
+  await until("the task run to end", () => t.finished(task.id));
+
+  const record = readRunFile(t.taskRuns(task.id)[0]?.id ?? "");
+  assert.deepEqual(record?.modelTokens, { [SONNET]: { input: 1200, output: 340, cacheRead: 0, cacheWrite: 0, webSearches: 0 } });
+  assert.equal(record?.costUsd, 0.25);
+  const state = t.state();
+  assert.deepEqual(state.sessionModelTokens, { [SONNET]: chat }, "the chat's token baseline is untouched");
+  assert.equal(state.sessionCostUsd, 5);
+});

@@ -786,3 +786,53 @@ test("over the monthly cap a generation is refused with 409, and nothing is reco
   await sleep(50);
   assert.equal(t.agent.ideasCalls.length, 0);
 });
+
+/** What the fake model's result reports for sonnet: these tokens at this cost. */
+const sonnetUsage = (input: number, output: number, costUSD: number) => ({
+  [MODELS.sonnet]: { inputTokens: input, outputTokens: output, cacheReadInputTokens: 2000, cacheCreationInputTokens: 100, webSearchRequests: 0, costUSD },
+});
+const sonnetTokens = (input: number, output: number) => ({ [MODELS.sonnet]: { input, output, cacheRead: 2000, cacheWrite: 100, webSearches: 0 } });
+
+test("a generation records the cost and tokens of its call by model, when it succeeded", async () => {
+  const s = stack();
+  const t = start(s, { turn: () => ({ ...answers([idea()], 0.083), modelUsage: sonnetUsage(7000, 900, 0.083) }) });
+
+  const runId = t.generate();
+  await until("the run to end", () => t.ended(runId));
+
+  const record = readRunFile(runId);
+  assert.equal(record?.status, "done");
+  assert.deepEqual(record?.modelCostUsd, { [MODELS.sonnet]: 0.083 });
+  assert.deepEqual(record?.modelTokens, sonnetTokens(7000, 900));
+});
+
+test("a generation that failed after a result arrived records its cost and tokens by model all the same: an error result and a malformed answer", async () => {
+  const s = stack();
+  const turns: IdeasTurn[] = [
+    () => ({ subtype: "error_max_budget_usd", is_error: true, total_cost_usd: 0.21, errors: [], modelUsage: sonnetUsage(30_000, 2000, 0.21) }),
+    () => ({ structured_output: { ideas: [], note: "" }, total_cost_usd: 0.05, modelUsage: sonnetUsage(4000, 300, 0.05) }),
+  ];
+  const t = start(s, { turn: (prompt, options, signal) => turns.shift()?.(prompt, options, signal) });
+
+  const first = t.generate();
+  await until("the first run to end", () => t.ended(first));
+  assert.equal(readRunFile(first)?.status, "failed");
+  assert.deepEqual(readRunFile(first)?.modelCostUsd, { [MODELS.sonnet]: 0.21 });
+  assert.deepEqual(readRunFile(first)?.modelTokens, sonnetTokens(30_000, 2000));
+
+  const second = t.generate();
+  await until("the second run to end", () => t.ended(second));
+  assert.equal(readRunFile(second)?.status, "failed");
+  assert.deepEqual(readRunFile(second)?.modelCostUsd, { [MODELS.sonnet]: 0.05 });
+  assert.deepEqual(readRunFile(second)?.modelTokens, sonnetTokens(4000, 300));
+});
+
+test("a generation that ended without a result records no models", async () => {
+  const s = stack();
+  const t = start(s, { turn: () => undefined });
+  const runId = t.generate();
+  await until("the run to end", () => t.ended(runId));
+  assert.equal(readRunFile(runId)?.status, "failed");
+  assert.deepEqual(readRunFile(runId)?.modelCostUsd, {});
+  assert.deepEqual(readRunFile(runId)?.modelTokens, {});
+});

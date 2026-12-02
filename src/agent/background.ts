@@ -225,6 +225,9 @@ export class BackgroundRuns implements AgentAdmission {
     run.usage.read();
     const usd = run.usage.cost(prices);
     if (usd !== undefined && usd !== run.recorder.record.costUsd) run.recorder.update({ costUsd: usd, costEstimated: true });
+    // The tokens do not wait for a price. They are inside the parent run's too, as the cost is.
+    const tokens = run.usage.tokens();
+    if (Object.keys(tokens).length > 0 && JSON.stringify(tokens) !== JSON.stringify(run.recorder.record.modelTokens)) run.recorder.update({ modelTokens: tokens });
   }
 
   /** Drop a queued brief (by run id) before it starts. */

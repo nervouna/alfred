@@ -1,6 +1,7 @@
 import path from "node:path";
 
 import { log, mask } from "../log.ts";
+import type { ModelTokens } from "../runs.ts";
 import { STATE_DIR, readJson, writeJson } from "../store.ts";
 import { DEFAULT_MODEL, isModelKey } from "./config.ts";
 import type { ModelKey } from "./config.ts";
@@ -53,6 +54,7 @@ export interface SessionSnapshot {
   sessionId: string;
   sessionCostUsd: number;
   sessionModelCostUsd?: Record<string, number>;
+  sessionModelTokens?: Record<string, ModelTokens>;
   sessionStartedAt?: string;
 }
 
@@ -66,6 +68,8 @@ export interface AgentUserState {
   sessionCostUsd: number;
   /** The same running total per model (model id to USD), subagents included. */
   sessionModelCostUsd?: Record<string, number>;
+  /** The tokens of the same running total per model; absent for a session whose results were all booked before tokens were (see accountModels). */
+  sessionModelTokens?: Record<string, ModelTokens>;
   totalCostUsd: number;
   /** When the last task ended or /resume was sent; idle rotation counts from here. */
   lastRunAt?: string;

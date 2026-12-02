@@ -178,7 +178,12 @@ function summary(): void {
     );
   }
   for (const f of listRunFiles().filter((r) => r.kind === "task")) {
-    console.log(`[models] ${f.id} ${Object.entries(f.modelCostUsd ?? {}).map(([m, c]) => `${m} $${c.toFixed(4)}`).join(", ")}`);
+    const tokens = (m: string) => {
+      const t = f.modelTokens?.[m];
+      return t ? ` in=${t.input} out=${t.output} cacheRead=${t.cacheRead} cacheWrite=${t.cacheWrite} searches=${t.webSearches}${t.thinking === undefined ? "" : ` thinking=${t.thinking}`}` : " tokens unknown";
+    };
+    const models = [...new Set([...Object.keys(f.modelCostUsd ?? {}), ...Object.keys(f.modelTokens ?? {})])];
+    console.log(`[models] ${f.id} ${models.map((m) => `${m} $${(f.modelCostUsd?.[m] ?? 0).toFixed(4)}${tokens(m)}`).join(", ")}`);
   }
 }
 

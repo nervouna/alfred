@@ -10,6 +10,7 @@ import {
   ScanFailure,
   applyCandidates,
   describeScan,
+  failedScanModels,
   extractionPrompt,
   parseTranscript,
   readTranscript,
@@ -689,4 +690,39 @@ test("a transcript line still being written is not consumed: the scan takes the 
   assert.doesNotMatch(prompts[1] ?? "", /第二个问题/, "the complete lines are not read twice");
   assert.match(prompts[1] ?? "", /user: 第三个问题/, "the finished line is read");
   assert.equal(f.offset(), fs.statSync(f.transcript).size);
+});
+
+test("a scan's report and its failures carry the cost and tokens of the call by model, also a failure after the result arrived", async () => {
+  const ws = workspace();
+  const configDir = path.join(tmp, `config-${seq}`);
+  const projectDir = path.join(configDir, "projects", ws.replace(/[^a-zA-Z0-9]/g, "-"));
+  fs.mkdirSync(projectDir, { recursive: true });
+  const transcript = path.join(projectDir, "s1.jsonl");
+  fs.writeFileSync(transcript, `${taskLines("第一件事", "好。", "m1").join("\n")}\n`);
+  const stateFile = path.join(tmp, `scan-state-${seq}.json`);
+  const models = {
+    modelCostUsd: { "claude-haiku-5-5": 0.0012 },
+    modelTokens: { "claude-haiku-5-5": { input: 900, output: 80, cacheRead: 0, cacheWrite: 0, webSearches: 0 } },
+  };
+  const extractFn = async () => ({ candidates: [], costUsd: 0.0012, models });
+
+  const report = await scanTranscripts({ workspace: ws, memoryLock, configDir, stateFile, extractFn });
+  assert.deepEqual(report.models, models);
+
+  // The write step fails after the extraction's result: the failure carries what the call used.
+  fs.appendFileSync(transcript, `${taskLines("第二件事", "好。", "m2").join("\n")}\n`);
+  const lockFile = path.join(tmp, `held-${seq}.lock`);
+  assert.ok(new MemoryLock(lockFile).tryAcquire("task"), "a run holds memory.lock");
+  await assert.rejects(
+    scanTranscripts({ workspace: ws, memoryLock: new MemoryLock(lockFile), writeWaitMs: 20, configDir, stateFile, extractFn }),
+    (err: unknown) => err instanceof ScanFailure && err.costUsd === 0.0012 && failedScanModels(err) === err.models && JSON.stringify(err.models) === JSON.stringify(models),
+  );
+
+  // An extraction that failed with its tokens, three times on one batch: the error that skips it carries them too.
+  fs.appendFileSync(transcript, `${taskLines("第三件事", "好。", "m3").join("\n")}\n`);
+  const paid = { workspace: ws, memoryLock, configDir, stateFile, extractFn: async () => Promise.reject(new ScanFailure("malformed", 0.02, models)) };
+  await assert.rejects(scanTranscripts(paid), (err: unknown) => failedScanModels(err)?.modelTokens["claude-haiku-5-5"]?.input === 900);
+  await assert.rejects(scanTranscripts(paid), (err: unknown) => failedScanModels(err)?.modelTokens["claude-haiku-5-5"]?.input === 900);
+  await assert.rejects(scanTranscripts(paid), (err: unknown) => err instanceof ScanFailure && /failed 3 times/.test(err.message) && failedScanModels(err)?.modelTokens["claude-haiku-5-5"]?.input === 900);
+  assert.equal(failedScanModels(new Error("boom")), undefined);
 });
