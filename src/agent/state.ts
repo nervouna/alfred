@@ -49,7 +49,6 @@ export interface RevisionDelivery {
   summary: string;
 }
 
-/** A retired session, kept so /resume can switch back to it. */
 /** What a run cut short booked for responses that the session's running total holds all the same (see accountRun). */
 export interface SessionBooked {
   usd: number;
@@ -57,6 +56,7 @@ export interface SessionBooked {
   modelTokens: Record<string, ModelTokens>;
 }
 
+/** A retired session, kept so /resume can switch back to it. */
 export interface SessionSnapshot {
   sessionId: string;
   sessionCostUsd: number;
