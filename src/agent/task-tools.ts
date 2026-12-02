@@ -16,7 +16,9 @@ import { firstLine, localStamp } from "../files.ts";
 import { describeError, log } from "../log.ts";
 import { InvalidTask } from "../tasks/store.ts";
 import type { TaskChanges, TaskStore } from "../tasks/store.ts";
-import type { AskOwner } from "./questions.ts";
+import { escapeMarkdown } from "./literal-text.ts";
+import type { ConfirmationHeader } from "./literal-text.ts";
+import type { AskOwner, QuestionOutcome } from "./questions.ts";
 import { anySignal, callSignal, fail, ok } from "./tools.ts";
 
 export const TASK_TOOL_NAMES = ["mcp__alfred__task_list", "mcp__alfred__task_create", "mcp__alfred__task_update"];
@@ -76,11 +78,11 @@ export function cut(brief: string): string {
   return chars.length > BRIEF_CHARS ? `${chars.slice(0, BRIEF_CHARS).join("")}…（共 ${chars.length} 字）` : chars.join("");
 }
 
-/** The confirmation: one single-select question with the two answers and the text that says what will happen. */
-export function confirmation(header: "新任务" | "改任务" | "新 bot" | "改 bot" | "新监视" | "电脑权限", lines: string[]): Question {
+/** The confirmation: one single-select question with the two answers and the text that says what will happen. Its lines are shown literally (literal-text.ts). */
+export function confirmation(header: ConfirmationHeader, lines: string[]): Question {
   return {
     header,
-    question: lines.join("\n"),
+    question: lines.map(escapeMarkdown).join("\n"),
     options: [
       { label: CONFIRM, description: "" },
       { label: DECLINE, description: "" },
@@ -124,20 +126,29 @@ function needsTap(changes: TaskChanges): boolean {
   );
 }
 
+/** How the owner answered a confirmation: they confirmed, or `message` says what happened and the agent is told it. `failed` marks a cancelled question, which the agent sees as an error. */
+export type ConfirmReading = { confirmed: true } | { confirmed: false; message: string; failed: boolean };
+
+/** Reads the outcome of a confirmation card; `unchanged` says what did not happen when it was not confirmed. */
+export function readConfirmation(outcome: QuestionOutcome, question: Question, unchanged: string): ConfirmReading {
+  if ("cancelled" in outcome) return { confirmed: false, failed: true, message: `The question was cancelled (the run was stopped or ended), so ${unchanged}.` };
+  const answer = outcome.answers[question.question];
+  // Only a tap confirms or declines: a typed message that reads 确认 may be meant for the conversation, and the card is the one place the owner sees what will be written.
+  if (outcome.via === "tap") {
+    if (answer === CONFIRM) return { confirmed: true };
+    if (answer === DECLINE) return { confirmed: false, failed: false, message: `The owner declined (${DECLINE}), so ${unchanged}.` };
+  }
+  return { confirmed: false, failed: false, message: `The owner did not tap ${CONFIRM}, so ${unchanged}. They wrote this instead: ${JSON.stringify(answer ?? "")}` };
+}
+
 /**
  * Asks the owner to confirm. Undefined when they did; otherwise what the agent is told, and nothing was changed.
  * `signal` is the run's: a stop or the run's end cancels the question.
  */
 export async function askToConfirm(ask: AskOwner, signal: AbortSignal | undefined, question: Question, extra: unknown, unchanged: string) {
-  const outcome = await ask([question], anySignal(signal, callSignal(extra)) ?? new AbortController().signal);
-  if ("cancelled" in outcome) return fail(`The question was cancelled (the run was stopped or ended), so ${unchanged}.`);
-  const answer = outcome.answers[question.question];
-  // Only a tap confirms or declines: a typed message that reads 确认 may be meant for the conversation, and the card is the one place the owner sees what will be written.
-  if (outcome.via === "tap") {
-    if (answer === CONFIRM) return undefined;
-    if (answer === DECLINE) return ok(`The owner declined (${DECLINE}), so ${unchanged}.`);
-  }
-  return ok(`The owner did not tap ${CONFIRM}, so ${unchanged}. They wrote this instead: ${JSON.stringify(answer ?? "")}`);
+  const reading = readConfirmation(await ask([question], anySignal(signal, callSignal(extra)) ?? new AbortController().signal), question, unchanged);
+  if (reading.confirmed) return undefined;
+  return reading.failed ? fail(reading.message) : ok(reading.message);
 }
 
 // The fields are the contract's (src/api/schema.ts), so a tool refuses what a task.create or task.update would.

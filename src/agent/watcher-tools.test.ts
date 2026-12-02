@@ -15,6 +15,7 @@ import { EventLog } from "../events.ts";
 import { TaskStore } from "../tasks/store.ts";
 import { fetchJson } from "../watchers/fetch.ts";
 import { WatcherStore } from "../watchers/store.ts";
+import { escapeMarkdown } from "./literal-text.ts";
 import type { QuestionOutcome } from "./questions.ts";
 import { CHECK_LINE, MAX_WATCHERS_PER_BOT, WATCHER_TOOL_NAMES, watcherToolDefinitions } from "./watcher-tools.ts";
 import type { JsonFetch } from "./watcher-tools.ts";
@@ -112,7 +113,7 @@ test("a tap on 确认 creates exactly one watcher with the given rule and no bot
   assert.equal(card.multiSelect, false);
   assert.equal(
     card.question,
-    ["创建监视「价格」？", `网址：${URL_}`, "指针：/data/price", "条件：有变化", "间隔：每 30 分钟", CHECK_LINE].join("\n"),
+    ["创建监视「价格」？", `网址：${URL_}`, "指针：/data/price", "条件：有变化", "间隔：每 30 分钟", CHECK_LINE].map(escapeMarkdown).join("\n"),
   );
 });
 

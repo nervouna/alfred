@@ -13,6 +13,7 @@ import { apiSocketPath } from "../api/server.ts";
 import { EventSchema } from "../api/schema.ts";
 import { DEFAULT_BOT_ID } from "../api/schema.ts";
 import type { Event, Message, PushRegistration } from "../api/schema.ts";
+import { CONFIRMATION_HEADERS, unescapeMarkdown } from "../agent/literal-text.ts";
 import { describeError, log } from "../log.ts";
 import { readJson, writeJson } from "../store.ts";
 import { ApnsClient, apnsSettings } from "./apns.ts";
@@ -69,7 +70,9 @@ export function notificationFor(event: Event, botNameOf: BotNameOf = () => undef
     const botId = event.data.botId;
     const isBot = botId !== undefined && botId !== DEFAULT_BOT_ID;
     const name = isBot ? botNameOf(botId) : undefined;
-    return notify(`${name ?? "Alfred"} 想问你：${clip(first.question)}`, event.id, event.data.runId, botId, name);
+    // A confirmation card's text is escaped for the app's Markdown; a notification is plain text, so it gets the card's own characters.
+    const question = (CONFIRMATION_HEADERS as readonly string[]).includes(first.header) ? unescapeMarkdown(first.question) : first.question;
+    return notify(`${name ?? "Alfred"} 想问你：${clip(question)}`, event.id, event.data.runId, botId, name);
   }
   if (event.type !== "message.created") return undefined;
   const message = event.data;

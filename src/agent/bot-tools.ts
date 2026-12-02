@@ -76,7 +76,12 @@ export function botToolOffer(bot: Pick<Bot, "tools">, configured: readonly Exter
     watchers: named.has(WATCHER_PROPOSE_TOOL),
     servers: configured
       .filter((server) => server.name !== OWN_SERVER)
-      .map((server) => ({ ...server, tools: keep(server, server.tools), unattended: keep(server, server.unattended), subagents: keep(server, server.subagents) })),
+      .map((server) => {
+        const tools = keep(server, server.tools);
+        // A tool the bot is not given keeps no card either.
+        const confirm = Object.fromEntries(Object.entries(server.confirm ?? {}).filter(([tool]) => tools.includes(tool)));
+        return { ...server, tools, unattended: keep(server, server.unattended), subagents: keep(server, server.subagents), confirm };
+      }),
     ignored,
   };
 }

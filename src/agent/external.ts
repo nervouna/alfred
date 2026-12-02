@@ -3,7 +3,7 @@
 // $STATE_DIR/mcp-servers.json is read at every run start and never written by Alfred; it lives outside the workspace, so
 // nothing the agent can write reaches it. It maps a server name to its entry:
 //   { "name": { "type": "http", "url": "https://…", "headers": { "Authorization": "env:SOME_VARIABLE" },
-//               "tools": [...], "unattended": [...], "subagents": [...], "timeoutMs": 30000,
+//               "tools": [...], "unattended": [...], "subagents": [...], "confirm": { "tool": ["argument"] }, "timeoutMs": 30000,
 //               "spend": { "tool": { "priceUsd": 0.04, "maxPerRun": 5 } }, "mediaOrigins": ["https://…/media/"] } }
 // An entry may also have `oauth` ({ clientId, authorizeUrl, tokenUrl, redirectUri, scopes, clientSecret?: "env:VARIABLE" }) for a
 // server that wants an OAuth 2.0 user token: the owner signs in with `mcp-login`, Alfred keeps the token fresh and a run sends it as
@@ -11,6 +11,9 @@
 // A header value names an environment variable, so no secret is in the file. `tools` is what chat offers, `unattended`
 // what task and revision runs also get, `subagents` what subagents may call; the last two default to none and may only
 // name tools of `tools`. A subagent of an unattended run needs a name in both. Policy lives in `externalToolGuard`.
+// `confirm` names tools whose every call waits for the owner's tap on a card that shows the whole call (external-confirm.ts): a
+// map from the tool to the argument names a call may carry. Such a tool is in `tools` and in neither `unattended` nor `subagents`,
+// and is offered only to a run that has an owner to ask.
 // `spend` is about a tool that costs money outside Anthropic: `priceUsd` is the owner's estimate per call, recorded in the
 // external spend log (src/spend.ts) for each call that succeeds, and `maxPerRun` caps its calls in one run.
 // `mediaOrigins` marks a server whose tools return files as URLs: the URL prefixes whose files save_media may download
@@ -24,6 +27,9 @@ import type { HookCallbackMatcher, McpServerConfig } from "@anthropic-ai/claude-
 import { log } from "../log.ts";
 import { appendExternalSpend, releaseCall, reserveCall } from "../spend.ts";
 import { STATE_DIR, readJson } from "../store.ts";
+import { askAndReadCall, refuseCall } from "./external-confirm.ts";
+import { QUESTION_HOOK_TIMEOUT_SECONDS } from "./questions.ts";
+import type { AskOwner } from "./questions.ts";
 
 export const EXTERNAL_SERVERS_FILE = path.join(STATE_DIR, "mcp-servers.json");
 
@@ -56,6 +62,8 @@ export interface ExternalServer {
   tools: readonly string[];
   unattended: readonly string[];
   subagents: readonly string[];
+  /** The tools whose calls wait for the owner's tap, each with the argument names a call may carry; only tools of `tools`, none of `unattended` or `subagents`. */
+  confirm?: Readonly<Record<string, readonly string[]>>;
   /** By tool name; only tools of `tools`. */
   spend: Readonly<Record<string, ToolSpend>>;
   /** URL prefixes (https, ending in "/") whose files save_media may save; empty for a server that returns no files. */
@@ -70,9 +78,11 @@ type Env = Record<string, string | undefined>;
 
 const NAME = /^[A-Za-z0-9_-]+$/;
 const ENV_REF = /^env:([A-Za-z_][A-Za-z0-9_]*)$/;
+/** An argument name on a `confirm` list: it is printed on the card, so it holds nothing but name characters. */
+const ARGUMENT_NAME = /^[A-Za-z0-9_.-]+$/;
 const HEADER_NAME = /^[A-Za-z0-9-]+$/;
 const OAUTH_KNOWN = ["clientId", "authorizeUrl", "tokenUrl", "redirectUri", "scopes", "clientSecret"];
-const KNOWN = ["type", "url", "headers", "tools", "unattended", "subagents", "spend", "mediaOrigins", "timeoutMs", "oauth"];
+const KNOWN = ["type", "url", "headers", "tools", "unattended", "subagents", "confirm", "spend", "mediaOrigins", "timeoutMs", "oauth"];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -85,6 +95,22 @@ function toolList(name: string, key: string, value: unknown, required: boolean):
   }
   if (required && !value.length) throw new InvalidExternalServers(`${EXTERNAL_SERVERS_FILE}: "${name}": ${key} must name at least one tool`);
   return [...new Set(value as string[])];
+}
+
+/** The `confirm` entry of a server: for each tool, the list of argument names a call may carry (it may be empty). */
+function confirmMap(name: string, value: unknown, tools: readonly string[], unattended: readonly string[], subagents: readonly string[]): Record<string, string[]> {
+  const bad = (why: string) => new InvalidExternalServers(`${EXTERNAL_SERVERS_FILE}: "${name}": confirm ${why}`);
+  if (value === undefined) return {};
+  if (!isRecord(value)) throw bad("must be an object with one entry per tool");
+  const confirm: Record<string, string[]> = {};
+  for (const [tool, args] of Object.entries(value)) {
+    if (!tools.includes(tool)) throw bad(`names ${tool}, which tools does not offer`);
+    if (unattended.includes(tool)) throw bad(`names ${tool}, which unattended offers: nobody is there to tap`);
+    if (subagents.includes(tool)) throw bad(`names ${tool}, which subagents offers: only Alfred talks to the owner`);
+    if (!Array.isArray(args) || args.some((a) => typeof a !== "string" || !ARGUMENT_NAME.test(a))) throw bad(`for ${tool} must be a list of argument names`);
+    confirm[tool] = [...new Set(args as string[])];
+  }
+  return confirm;
 }
 
 /** The `spend` entry of a server: for each tool it offers, a price and a limit that are numbers fit for them. */
@@ -225,13 +251,14 @@ export function parseExternalServers(raw: unknown, env: Env = process.env): Exte
       const extra = list.find((t) => !tools.includes(t));
       if (extra) throw bad(name, `${key} names ${extra}, which tools does not offer`);
     }
+    const confirm = confirmMap(name, entry.confirm, tools, unattended, subagents);
     const spend = spendMap(name, entry.spend, tools);
     const mediaOrigins = mediaOriginList(name, entry.mediaOrigins);
     const { timeoutMs } = entry;
     if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs < 1000)) {
       throw bad(name, "timeoutMs must be a whole number of at least 1000");
     }
-    servers.push({ name, url: url.href, ...(oauth ? { oauth } : {}), headers, tools, unattended, subagents, spend, mediaOrigins, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    servers.push({ name, url: url.href, ...(oauth ? { oauth } : {}), headers, tools, unattended, subagents, ...(Object.keys(confirm).length ? { confirm } : {}), spend, mediaOrigins, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
   }
   return servers;
 }
@@ -261,22 +288,30 @@ export function externalServersForRun(): ExternalServer[] {
   }
 }
 
-/** What the main thread of a run may call on `server`. */
-function mainTools(server: ExternalServer, unattended: boolean): readonly string[] {
-  return unattended ? server.unattended : server.tools;
+/** Whether `tool` of `server` waits for the owner's tap. */
+export function needsConfirmation(server: ExternalServer, tool: string): boolean {
+  return server.confirm !== undefined && Object.hasOwn(server.confirm, tool);
+}
+
+/** What the main thread of a run may call on `server`; a tool that waits for a tap only when the run has an owner to ask (`canAsk`). */
+function mainTools(server: ExternalServer, unattended: boolean, canAsk: boolean): readonly string[] {
+  if (unattended) return server.unattended;
+  return canAsk ? server.tools : server.tools.filter((t) => !needsConfirmation(server, t));
 }
 
 /** What a subagent of a run may call on `server`: what the configuration names for subagents, and for an unattended run also what that run is offered. */
 function subagentTools(server: ExternalServer, unattended: boolean): readonly string[] {
-  return unattended ? server.subagents.filter((t) => server.unattended.includes(t)) : server.subagents;
+  const tools = unattended ? server.subagents.filter((t) => server.unattended.includes(t)) : server.subagents;
+  // The file refuses a tool in both lists, but a subagent must never be able to ask the owner, whatever built the server.
+  return tools.filter((t) => !needsConfirmation(server, t));
 }
 
 /** The servers to hand the SDK for this run and the tool names to allow: a server none of whose tools the run is offered is left out. */
-export function externalOffer(servers: readonly ExternalServer[], unattended: boolean): { mcpServers: Record<string, McpServerConfig>; allowedTools: string[] } {
+export function externalOffer(servers: readonly ExternalServer[], unattended: boolean, canAsk = false): { mcpServers: Record<string, McpServerConfig>; allowedTools: string[] } {
   const mcpServers: Record<string, McpServerConfig> = {};
   const allowedTools: string[] = [];
   for (const server of servers) {
-    const tools = mainTools(server, unattended);
+    const tools = mainTools(server, unattended, canAsk);
     if (!tools.length) continue;
     mcpServers[server.name] = {
       type: "http",
@@ -304,13 +339,13 @@ export interface MediaOffer {
   externalImage: boolean;
 }
 
-export function mediaOffer(servers: readonly ExternalServer[], unattended: boolean): MediaOffer {
-  const offering = servers.filter((s) => s.mediaOrigins.length && mainTools(s, unattended).length);
+export function mediaOffer(servers: readonly ExternalServer[], unattended: boolean, canAsk = false): MediaOffer {
+  const offering = servers.filter((s) => s.mediaOrigins.length && mainTools(s, unattended, canAsk).length);
   return {
     main: offering.length > 0,
     origins: [...new Set(offering.flatMap((s) => s.mediaOrigins))],
     subagents: servers.some((s) => s.mediaOrigins.length && subagentTools(s, unattended).length),
-    externalImage: servers.some((s) => mainTools(s, unattended).includes(IMAGE_TOOL)),
+    externalImage: servers.some((s) => mainTools(s, unattended, canAsk).includes(IMAGE_TOOL)),
   };
 }
 
@@ -336,7 +371,7 @@ function serverOfTool(servers: readonly ExternalServer[], toolName: string): { s
 }
 
 /** A denial reason when `toolName` is an MCP tool that is not Alfred's own and this run or thread is not offered, else undefined. */
-export function checkExternalTool(servers: readonly ExternalServer[], toolName: string, inSubagent: boolean, unattended: boolean): string | undefined {
+export function checkExternalTool(servers: readonly ExternalServer[], toolName: string, inSubagent: boolean, unattended: boolean, canAsk = false): string | undefined {
   // save_media is Alfred's own, but a subagent has it only when the file offers it a media tool.
   if (toolName === SAVE_MEDIA_TOOL && inSubagent && !mediaOffer(servers, unattended).subagents) {
     return `${toolName} is not offered to subagents: the owner's configuration names no media tool for that.`;
@@ -345,7 +380,7 @@ export function checkExternalTool(servers: readonly ExternalServer[], toolName: 
   const found = serverOfTool(servers, toolName);
   if (!found) return `${toolName} is not offered: no such server is configured.`;
   const { server, tool } = found;
-  const offered = inSubagent ? subagentTools(server, unattended) : mainTools(server, unattended);
+  const offered = inSubagent ? subagentTools(server, unattended) : mainTools(server, unattended, canAsk);
   if (offered.includes(tool)) return undefined;
   const where = inSubagent ? "to subagents" : unattended ? "to unattended runs" : "to this run";
   return `${toolName} is not offered ${where}: the owner's configuration does not name it for that.`;
@@ -363,30 +398,49 @@ function spendOf(servers: readonly ExternalServer[], toolName: string): { server
  * PreToolUse hook: denies any MCP tool of an external server that the owner's configuration does not offer to this run or, for a
  * subagent, to subagents. A call that is offered is also counted against the tool's `maxPerRun` in the run `runId` (a subagent's
  * calls count in the run that started it) and denied, with a reason that says not to retry, once the run has made that many.
+ * A tool the file lists under `confirm` is offered only when `ask` is given, and its call is held here, after those checks, for
+ * the owner's tap on a card (external-confirm.ts): this hook is the one place that asks, since hooks of one event run side by side.
  */
-export function externalToolGuard(servers: readonly ExternalServer[], options: { unattended: boolean; runId?: string }): HookCallbackMatcher {
+export function externalToolGuard(servers: readonly ExternalServer[], options: { unattended: boolean; runId?: string; ask?: AskOwner }): HookCallbackMatcher {
+  const deny = (input: { tool_name: string; agent_id?: string; agent_type?: string }, reason: string) => {
+    log.warn(`denied ${input.tool_name}${input.agent_id ? ` in subagent ${input.agent_type ?? input.agent_id}` : ""}: ${reason}`);
+    return { hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "deny" as const, permissionDecisionReason: reason } };
+  };
   return {
+    // A card waits as long as a question does: the SDK's default timeout would cut it off.
+    ...(servers.some((s) => Object.keys(s.confirm ?? {}).length) ? { timeout: QUESTION_HOOK_TIMEOUT_SECONDS } : {}),
     hooks: [
-      async (input) => {
+      async (input, _toolUseId, { signal }) => {
         if (input.hook_event_name !== "PreToolUse") return {};
-        const reason = checkExternalTool(servers, input.tool_name, Boolean(input.agent_id), options.unattended) ?? checkRunLimit(servers, input.tool_name, options.runId);
-        if (!reason) return {};
-        log.warn(`denied ${input.tool_name}${input.agent_id ? ` in subagent ${input.agent_type ?? input.agent_id}` : ""}: ${reason}`);
-        return {
-          hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason },
-        };
+        const notOffered = checkExternalTool(servers, input.tool_name, Boolean(input.agent_id), options.unattended, Boolean(options.ask));
+        if (notOffered) return deny(input, notOffered);
+        const found = serverOfTool(servers, input.tool_name);
+        const args = found && needsConfirmation(found.server, found.tool) ? found.server.confirm?.[found.tool] : undefined;
+        if (!found || !args || !options.ask) {
+          const limit = reserveRunCall(servers, input.tool_name, options.runId);
+          return limit.reason ? deny(input, limit.reason) : {};
+        }
+        // The input is copied before anything waits: what the owner reads is this copy, and this copy is what is allowed.
+        const checked = refuseCall(found.server.name, found.tool, args, input.tool_input);
+        if (!checked.ok) return deny(input, checked.reason);
+        const limit = reserveRunCall(servers, input.tool_name, options.runId);
+        if (limit.reason) return deny(input, limit.reason);
+        const answered = await askAndReadCall(options.ask, signal, checked.card);
+        if (answered.confirmed) return { hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "allow" as const, updatedInput: checked.input } };
+        limit.release?.();
+        return deny(input, answered.message);
       },
     ],
   };
 }
 
-/** A denial reason when this run has already made the `maxPerRun` calls the file allows of the tool; otherwise the call is counted. */
-function checkRunLimit(servers: readonly ExternalServer[], toolName: string, runId: string | undefined): string | undefined {
+/** Counts a call against the tool's `maxPerRun` in the run: a denial reason when the run has made that many, else `release` to give the call back (when one was counted). */
+function reserveRunCall(servers: readonly ExternalServer[], toolName: string, runId: string | undefined): { reason?: string; release?: () => void } {
   const found = spendOf(servers, toolName);
   const max = found?.spend.maxPerRun;
-  if (!found || max === undefined || runId === undefined) return undefined;
-  if (reserveCall(runId, toolName, max)) return undefined;
-  return `${toolName} has reached its limit of ${max} call${max === 1 ? "" : "s"} in this run, because each call costs money. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the limit stopped you.`;
+  if (!found || max === undefined || runId === undefined) return {};
+  if (reserveCall(runId, toolName, max)) return { release: () => releaseCall(runId, toolName) };
+  return { reason: `${toolName} has reached its limit of ${max} call${max === 1 ? "" : "s"} in this run, because each call costs money. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the limit stopped you.` };
 }
 
 /**

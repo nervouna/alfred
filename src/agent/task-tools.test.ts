@@ -24,6 +24,10 @@ Object.assign(process.env, {
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 const { TASK_TOOL_NAMES, taskToolDefinitions } = await import("./task-tools.ts");
+const { escapeMarkdown } = await import("./literal-text.ts");
+
+/** A card's text is escaped for the app's Markdown (literal-text.ts): what a test looks for in it is escaped the same way. */
+const shown = (text: string) => escapeMarkdown(text);
 const { EventLog } = await import("../events.ts");
 const { TaskStore } = await import("../tasks/store.ts");
 
@@ -102,10 +106,10 @@ test("task_create asks once, with one single-select question the owner can confi
   );
   const text = question?.question ?? "";
   assert.ok(text.includes("每日 AI 简报"), "the title");
-  assert.ok(text.includes("每天 08:00（Asia/Taipei）"), "the schedule in words, with the zone");
+  assert.ok(text.includes(shown("每天 08:00（Asia/Taipei）")), "the schedule in words, with the zone");
   assert.ok(text.includes("haiku"), "the model");
-  assert.ok(text.includes("$0.50"), "the per-run cap");
-  assert.ok(text.includes("Summarize the day's AI news in five bullets."), "the brief");
+  assert.ok(text.includes(shown("$0.50")), "the per-run cap");
+  assert.ok(text.includes(shown("Summarize the day's AI news in five bullets.")), "the brief");
 
   const [task] = s.store.list();
   assert.equal(s.store.list().length, 1);
@@ -128,8 +132,8 @@ test("a task without a model or a cap is asked about with the defaults, and crea
   const s = setup({ tap: "确认" });
   await s.call("task_create", { title: "周报", brief: "Weekly note.", schedule: { kind: "weekly", days: [1, 3], time: "09:30" } });
   const text = s.asked[0]?.question ?? "";
-  assert.ok(text.includes("每周一、三 09:30（Asia/Taipei）"), text);
-  assert.ok(text.includes("haiku") && text.includes("$2.00"), text);
+  assert.ok(text.includes(shown("每周一、三 09:30（Asia/Taipei）")), text);
+  assert.ok(text.includes("haiku") && text.includes(shown("$2.00")), text);
   const [task] = s.store.list();
   assert.deepEqual([task?.model, task?.budgetUsd], ["haiku", 2]);
 });
@@ -200,7 +204,7 @@ test("a one-time task in the past is refused after the tap, in one line, and not
 test("a one-time task asks with its time in the owner's zone", async () => {
   const s = setup({ tap: "确认" });
   await s.call("task_create", { ...briefing, schedule: { kind: "once", at: "2026-10-28T06:30:00Z" } });
-  assert.ok((s.asked[0]?.question ?? "").includes("仅一次，2026-10-28 14:30（Asia/Taipei）"), s.asked[0]?.question);
+  assert.ok((s.asked[0]?.question ?? "").includes(shown("仅一次，2026-10-28 14:30（Asia/Taipei）")), s.asked[0]?.question);
   assert.equal(s.store.list()[0]?.status, "active");
 });
 
@@ -263,12 +267,12 @@ test("task_update asks before a change of brief, schedule, model or cap, and sho
   assert.equal(s.asked.length, 4);
   assert.ok(s.asked.every((q) => q.header === "改任务" && !q.multiSelect && q.options.map((o) => o.label).join() === "确认,不要"));
   const [schedule, brief, model, cap] = s.asked.map((q) => q.question);
-  assert.ok(schedule?.includes("每天 08:00 → 每天 09:30（Asia/Taipei）"), schedule);
+  assert.ok(schedule?.includes(shown("每天 08:00 → 每天 09:30（Asia/Taipei）")), schedule);
   assert.ok(schedule?.includes("每日 AI 简报"), "which task");
   assert.ok(!schedule?.includes("模型") && !schedule?.includes("简报："), "only the changed field");
-  assert.ok(brief?.includes("Summarize the day's AI news. → Summarize the day's AI news, with links."), brief);
+  assert.ok(brief?.includes(shown("Summarize the day's AI news. → Summarize the day's AI news, with links.")), brief);
   assert.ok(model?.includes("模型：haiku → sonnet"), model);
-  assert.ok(cap?.includes("$1.00 → $3.00"), cap);
+  assert.ok(cap?.includes(shown("$1.00 → $3.00")), cap);
 
   const after = s.store.get(task.id);
   assert.deepEqual([after?.schedule, after?.brief, after?.model, after?.budgetUsd], [{ kind: "daily", time: "09:30" }, "Summarize the day's AI news, with links.", "sonnet", 3]);
