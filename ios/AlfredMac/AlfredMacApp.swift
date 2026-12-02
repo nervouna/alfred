@@ -14,7 +14,7 @@ struct AlfredMacApp: App {
         // One window, on purpose: the model tracks one visible chat, so a second window sharing it would leave the
         // surviving window's chat collecting unread badges once the other closed.
         Window("Alfred", id: "main") {
-            MacRootView(model: model, selection: selection, confirmsUnpairing: $confirmsUnpairing)
+            MacRootView(model: model, selection: selection, seen: delegate.seen, confirmsUnpairing: $confirmsUnpairing)
         }
         .commands {
             CommandGroup(after: .appInfo) {

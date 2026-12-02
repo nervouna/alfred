@@ -5,15 +5,9 @@ import SwiftUI
 struct MacRootView: View {
     @Bindable var model: AppModel
     let selection: ChatSelectionState
+    /// The window's visibility and chat, which the delegate reads too when a notification arrives.
+    let seen: MacChatSeen
     @Binding var confirmsUnpairing: Bool
-    @State private var seen: MacChatSeen
-
-    init(model: AppModel, selection: ChatSelectionState, confirmsUnpairing: Binding<Bool>) {
-        self.model = model
-        self.selection = selection
-        _confirmsUnpairing = confirmsUnpairing
-        _seen = State(initialValue: MacChatSeen(model: model))
-    }
 
     var body: some View {
         content
@@ -21,10 +15,7 @@ struct MacRootView: View {
             // Every link the app shows was written by the agent: only web addresses reach the system.
             .environment(\.openURL, OpenURLAction { WebLink.opens($0) ? .systemAction : .discarded })
             .background(WindowVisibilityReader { seen.windowVisibility($0) })
-            .task {
-                // The window is the app: the stream runs as long as it does.
-                model.foreground()
-            }
+            .task { MacLaunch.start(model) }
             .alert(model.actionFailure ?? "", isPresented: failureShown) {}
             .confirmationDialog("退出配对？", isPresented: $confirmsUnpairing, titleVisibility: .visible) {
                 Button("退出配对", role: .destructive) { model.unpair() }

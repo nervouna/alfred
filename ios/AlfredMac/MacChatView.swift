@@ -20,6 +20,12 @@ struct MacChatView: View {
     @State private var isReaderScrolling = false
     /// Whether files are being dragged over the chat.
     @State private var isDropTarget = false
+    /// The rows at least half on screen, by id.
+    @State private var visibleIds: Set<String> = []
+    /// A tapped notification names a row of one chat: this list acts on it only when it is that chat's.
+    private var revealRequest: AppModel.RevealRequest? {
+        model.revealRequest.flatMap { $0.chatId == Bot.chatId(of: botId) ? $0 : nil }
+    }
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -46,8 +52,10 @@ struct MacChatView: View {
                     Color.clear.frame(height: 1).id(bottom)
                 }
                 .padding(16)
+                .scrollTargetLayout()
             }
             .defaultScrollAnchor(.bottom)
+            .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.5) { visibleIds = Set($0) }
             .onScrollGeometryChange(for: Bool.self, of: Self.isNearEnd) { _, isNear in
                 isNearEnd = isNear
                 following.scrolled(isNearEnd: isNear, byReader: isReaderScrolling)
@@ -60,8 +68,9 @@ struct MacChatView: View {
                 }
             }
             .task { await followWhenTheReaderSends(using: proxy) }
+            .task(id: revealRequest) { await reveal(revealRequest, using: proxy) }
             .onChange(of: signature) {
-                if following.shouldScroll(readerScrolling: isReaderScrolling) {
+                if revealRequest == nil, following.shouldScroll(readerScrolling: isReaderScrolling) {
                     proxy.scrollTo(bottom, anchor: .bottom)
                 }
             }
@@ -114,11 +123,32 @@ struct MacChatView: View {
         for await now in Observations({ timeline.pending.count }) {
             if now > count {
                 following.readerSent()
-                if following.shouldScroll(readerScrolling: isReaderScrolling) {
+                if revealRequest == nil, following.shouldScroll(readerScrolling: isReaderScrolling) {
                     proxy.scrollTo(bottom, anchor: .bottom)
                 }
             }
             count = now
+        }
+    }
+
+    /// Shows the row a tapped notification names, and holds the request until the row has been seen (`RevealProgress`).
+    /// The model keeps a request that was not seen, so a row that arrives after a cold launch is shown when it does.
+    private func reveal(_ request: AppModel.RevealRequest?, using proxy: ScrollViewProxy) async {
+        guard let request else { return }
+        var progress = RevealProgress()
+        while true {
+            switch progress.next(rowVisible: visibleIds.contains(request.itemId)) {
+            case .scroll: proxy.scrollTo(request.itemId, anchor: .center)
+            case .wait: break
+            case .done:
+                // The row is where the owner wanted it, which is not the end of the list if it is an old one.
+                following.revealFinished(isNearEnd: isNearEnd)
+                model.revealHandled(request)
+                return
+            }
+            try? await Task.sleep(for: RevealProgress.interval)
+            // A newer request, or the list going away, ends this one; the model keeps a request that was not seen.
+            if Task.isCancelled { return }
         }
     }
 

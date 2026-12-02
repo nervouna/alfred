@@ -1,3 +1,4 @@
+import AlfredAppCore
 import AlfredKit
 import Foundation
 
@@ -13,6 +14,16 @@ enum SidebarItem: Hashable {
     /// The chat the item is, nil for the lists.
     var chatId: String? {
         if case let .chat(id) = self { id } else { nil }
+    }
+
+    /// The tab the model keeps for what the sidebar shows, so that what it decides by the tab (unread counts, notification
+    /// banners) follows the window: the lists are not the chat.
+    var tab: AppTab {
+        switch self {
+        case .chat: .chat
+        case .tasks: .tasks
+        case .documents: .documents
+        }
     }
 
     /// The item to show: a chat while it is listed, else Alfred's; the two lists always.

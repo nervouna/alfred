@@ -36,6 +36,8 @@ struct MacChatsView: View {
                 .id(current)
         }
         .frame(minWidth: 720, minHeight: 480)
+        // The model decides by its tab (unread counts, banners): keep it on what the sidebar shows.
+        .onChange(of: current, initial: true) { model.selectedTab = current.tab }
     }
 
     @ViewBuilder

@@ -12,6 +12,9 @@ final class MacChatSeen {
 
     init(model: AppModel) { self.model = model }
 
+    /// Whether the window is visible to the owner now.
+    var isWindowVisible: Bool { gate.isWindowVisible }
+
     func chatMounted(_ botId: String?) { apply(gate.chatMounted(botId)) }
     func chatUnmounted(_ botId: String?) { apply(gate.chatUnmounted(botId)) }
     func windowVisibility(_ visible: Bool) { apply(gate.windowVisibility(visible)) }
