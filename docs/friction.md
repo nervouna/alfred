@@ -1,6 +1,6 @@
 # Friction
 
-Friction is a case where something went wrong for the owner while using Alfred: a correction, the same question asked again, a run that failed, a card refused. Once a day Alfred's code has a model read what the owner and Alfred said since the last reading and records each case in a private ledger. **Nothing acts on the ledger**: no agent, tool, prompt or setting reads it, and nothing in Alfred's behaviour changes because of it. Code: `src/friction/` (`store.ts`, `read.ts`, `generate.ts`, `schedule.ts`, `summary.ts`), `readFriction` in `src/agent/handler.ts`, the clock in `src/daily.ts`.
+Friction is a case where something went wrong for the owner while using Alfred: a correction, the same question asked again, a run that failed, a card refused. Once a day Alfred's code has a model read what the owner and Alfred said since the last reading and records each case in a private ledger. **Nothing acts on the ledger**: nothing in Alfred's behaviour changes because of it, and only the owner's tools in Alfred's chat show it ([below](#the-owners-tools)). Code: `src/friction/` (`store.ts`, `read.ts`, `generate.ts`, `schedule.ts`, `summary.ts`), `readFriction` in `src/agent/handler.ts`, the clock in `src/daily.ts`.
 
 ## What is read
 

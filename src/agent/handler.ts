@@ -741,9 +741,9 @@ export function agentOptions(params: {
   const botTools = params.bots && params.ask && !unattended && botProposals !== "none" ? botProposalToolDefinitions(params.bots, params.ask, params.abortController?.signal, botProposals) : undefined;
   // The watcher tools: Alfred's chat always, a bot's chat when it names watcher_propose; the run's own bot owns what is proposed.
   const watcherTools = params.watchers && params.ask && !unattended && (offered ? offered.watchers : true) ? watcherToolDefinitions(params.watchers, params.ask, bot?.id, params.abortController?.signal, fetchJson, params.tasks) : undefined;
-  // The computer access tools: Alfred's own attended chat only, never a bot's chat (a bot may not propose its own grant).
   // The friction tools: Alfred's attended main thread only, with the ledger (friction-tools.ts). Never a bot's chat, a task or a revision run.
   const frictionTools = params.friction && params.ask && !unattended && !bot ? frictionToolDefinitions({ store: params.friction.store, ask: params.ask, quotable: params.friction.quotable, signal: params.abortController?.signal }) : undefined;
+  // The computer access tools: Alfred's own attended chat only, never a bot's chat (a bot may not propose its own grant).
   const computerTools = params.computerAccess && params.ask && !unattended && !bot ? computerAccessToolDefinitions(params.computerAccess.access, params.computerAccess.hub, params.bots, params.ask, params.abortController?.signal) : undefined;
   // The computer tools come with a grant: a run whose bot (Alfred is the bot "alfred") has one is offered them, with no entry in `tools`. An unattended run is offered them too, under `observe` only (computer-exec-tools.ts).
   const grantee = bot?.id ?? DEFAULT_BOT_ID;
