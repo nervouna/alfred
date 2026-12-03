@@ -165,7 +165,7 @@ test("a fact or a message that shows up again after the reading started it is no
   );
 });
 
-test("over 60,000 characters the oldest context goes first, then the oldest new messages, and the cut is counted", () => {
+test("over the cap the oldest context goes first, then the oldest new messages, and the cut is counted", () => {
   const long = (label: string) => `${label}${"字".repeat(1900)}`;
   const messages = Array.from({ length: 40 }, (_, i) => said(hoursAgo(47 - i), "in", long(`m${String(i).padStart(2, "0")}`)));
   const events = log(...messages);

@@ -154,7 +154,7 @@ test("the call has no tools, no workspace, no saved session, Sonnet and the read
   assert.deepEqual(options.allowedTools, []);
   assert.equal(options.persistSession, false);
   assert.equal(options.maxBudgetUsd, FRICTION_BUDGET_USD);
-  assert.equal(FRICTION_BUDGET_USD, 0.3);
+  assert.equal(FRICTION_BUDGET_USD, 0.5);
   assert.equal(options.cwd, STATE_DIR);
   assert.deepEqual(options.settingSources, []);
   assert.equal(options.permissionMode, "dontAsk");

@@ -52,7 +52,7 @@ Friction is one of these signals:
 - rejected: the owner rejected an idea (a fact line rejected-idea), with its reason and note.
 - cannot: Alfred said he cannot do what the owner asked ("我没有这个权限"), so the owner went without.
 - checked: the owner went elsewhere, or asked again, to check what Alfred said ("我去官网看了，不是这样").
-- broken-off: the owner sent a message before Alfred had finished, to change or drop what they had asked.
+- broken-off: a message of the owner's went out before it was finished, half a sentence, and the rest came in the next one ("帮我查一下明天从" and then "上海到杭州的车").
 - complained: the owner said Alfred was slow, wrong or hard to use.
 - other: friction that fits none of these.
 

@@ -132,8 +132,8 @@ export function parseIdeasAt(text: string): string | undefined {
   return value;
 }
 
-/** Spend cap for one reading of the day for friction (src/friction/). */
-export const FRICTION_BUDGET_USD = 0.3;
+/** Spend cap for one reading of the day for friction (src/friction/). Well above what a reading at MAX_READ_CHARS costs: one that hits the cap fails, and the next day would fail the same way. */
+export const FRICTION_BUDGET_USD = 0.5;
 
 /** The time of day (HH:MM) of the daily reading for friction; undefined for an empty one, which turns it off. Anything else throws. */
 export function parseFrictionAt(text: string): string | undefined {

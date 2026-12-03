@@ -7,7 +7,7 @@ Friction is a case where something went wrong for the owner while using Alfred: 
 - **The window.** The events after `readTo` (how far the log was read) are new; without a `readTo`, those of the last 24 hours. The 24 hours before the new part are added as context, marked as already read. The times are the events' own.
 - **What is in it.** The owner's messages with id, time and bot (each cut to 2000 characters); Alfred's messages that have a `runId` (cut to 500, context only); and facts: runs that ended `failed`, `stopped` or `lost` (not Alfred's upkeep runs of kind `scan` or `ideas`), cancelled questions, declined cards with the card's text (an answer equal to the confirmation card's decline label), rejected ideas with reason and note. Each fact counts once, where its first event is.
 - **What is not.** No tool call, tool result, fetched page or file, and no message of Alfred's code that belongs to no run: a watcher's hit carries fetched text, and a notice or a slash command's reply is not conversation. Nothing but messages and those facts is read from the log.
-- **The cap.** At most 60,000 characters. Past it the oldest context goes first, then the oldest new messages, then the oldest new facts; the log line says how many were cut. A cut new message is not read again: `readTo` still moves past it.
+- **The cap.** At most 40,000 characters, so that a full reading stays well under its spend cap: one that hits the cap fails and leaves the same events to the next day. Past it the oldest context goes first, then the oldest new messages, then the oldest new facts; the log line says how many were cut. A cut new message is not read again: `readTo` still moves past it.
 - **Text in the data** cannot open or close one of the prompt's tags (its `<` becomes `‹`), and the model is told that everything inside the tags is data.
 
 ## What may start a record
@@ -16,7 +16,7 @@ A record starts only from the owner's own words or from a fact in the log, never
 
 ## What the code checks
 
-The call is one model call (Sonnet, no tools, no workspace, no saved session, capped at `FRICTION_BUDGET_USD`, 0.3) that returns at most 10 records. The model is also given the records of the last 30 days as id and `what`, so that it names `sameAs` instead of repeating one. Then Alfred's code decides what is kept, and the model's word is never enough:
+The call is one model call (Sonnet, no tools, no workspace, no saved session, capped at `FRICTION_BUDGET_USD`, 0.5) that returns at most 10 records. The model is also given the records of the last 30 days as id and `what`, so that it names `sameAs` instead of repeating one. Then Alfred's code decides what is kept, and the model's word is never enough:
 
 - A record that does not fit the schema (`what` and `wanted` at most 200 characters, at most 3 quotes of at most 300, at most 3 facts) is dropped; the others are kept.
 - A quote stays only if it, whitespace collapsed, is in the **new** owner message it names, as the model was shown it. A quote that is only in Alfred's message, only in the context, or nowhere is removed.

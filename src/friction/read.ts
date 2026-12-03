@@ -20,7 +20,7 @@ export const MAX_OWNER_CHARS = 2000;
 /** Alfred's message is cut to this many characters. */
 export const MAX_ALFRED_CHARS = 500;
 /** The data in all: past it the oldest context goes first, then the oldest new messages. */
-export const MAX_READ_CHARS = 60_000;
+export const MAX_READ_CHARS = 40_000;
 /** A card's text, a title and a note are cut to this many characters. */
 const MAX_CARD_CHARS = 500;
 const MAX_TITLE_CHARS = 80;
