@@ -104,3 +104,21 @@ test("the installer names every unit it installs", () => {
   const script = fs.readFileSync(new URL("install.sh", DIR), "utf8");
   for (const name of fs.readdirSync(DIR).filter((f) => /\.(service|socket|slice)$/.test(f))) assert.ok(script.includes(name), name);
 });
+
+test("the installer takes a browser, checks it, installs no package, and writes a launcher that names the browser program and never its test entry", () => {
+  const script = fs.readFileSync(new URL("install.sh", DIR), "utf8");
+  assert.match(script, /--browser\)/);
+  assert.match(script, /--version/);
+  assert.ok(!/\bapt(-get)?\s+install|\bdpkg\s+-i|\bnpm\s+install|\bcurl\b|\bwget\b/.test(script), "it downloads and installs nothing");
+  assert.ok(script.includes("$INSTALL_DIR/runner/browser/main.ts") && fs.existsSync(new URL("../../runner/browser/main.ts", import.meta.url)));
+  assert.ok(!script.includes("main-test"), "the launcher never passes the check's switch");
+  assert.ok(script.includes("echo 'exit 4'") && script.includes("alfred-browse: no browser is installed on this computer"));
+  assert.match(script, /--browser must be an absolute path, or none/);
+});
+
+test("the observe unit keeps the limits the browser program was measured under", () => {
+  // 1 GiB and 512 tasks: the program's check fails above 900 MiB, and one renderer process keeps a heavy page within the tasks.
+  const unit = settings("alfred-job-observe@.service");
+  expectAll(unit, { MemoryMax: "1G", TasksMax: "512" });
+  assert.equal(unit.has("PrivateNetwork"), false, "the program reaches the web");
+});

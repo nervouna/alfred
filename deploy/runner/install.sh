@@ -2,7 +2,7 @@
 # Installs, updates or removes the Alfred runner on a Linux machine with systemd.
 # Run as root on the machine; running it again updates the files and restarts.
 #
-#   install.sh --node <Node 24 binary> [--config-stdin]
+#   install.sh --node <Node 24 binary> [--config-stdin] [--browser <absolute path>|none]
 #   install.sh --uninstall [--purge]
 #
 # --config-stdin reads the pairing JSON (`pair --computer --json`) from standard
@@ -10,6 +10,12 @@
 # else. Without it an existing config is kept; with neither, the units are
 # installed and the service is not started. docs/computers.md and runner/README.md
 # say what the units enforce.
+#
+# --browser names the headless browser that alfred-browse runs (the distribution's
+# chromium-headless-shell, for one); the script installs no package. It must be an
+# executable that answers --version. Without the flag the browser of an earlier run
+# is kept; `--browser none` forgets it, and alfred-browse then says that no browser
+# is installed (exit 4).
 
 set -euo pipefail
 
@@ -32,12 +38,14 @@ die() {
 }
 
 usage() {
-  echo "usage: install.sh --node <path to a Node 24 binary> [--config-stdin]" >&2
+  echo "usage: install.sh --node <path to a Node 24 binary> [--config-stdin] [--browser <absolute path>|none]" >&2
   echo "       install.sh --uninstall [--purge]" >&2
   exit 2
 }
 
 node=""
+browser=""
+browser_given=0
 config_stdin=0
 uninstall=0
 purge=0
@@ -48,6 +56,12 @@ while [ $# -gt 0 ]; do
       node="$2"
       shift 2
       ;;
+    --browser)
+      [ $# -ge 2 ] || usage
+      browser="$2"
+      browser_given=1
+      shift 2
+      ;;
     --config-stdin) config_stdin=1; shift ;;
     --uninstall) uninstall=1; shift ;;
     --purge) purge=1; shift ;;
@@ -55,7 +69,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 if [ "$uninstall" = 1 ]; then
-  [ -z "$node" ] && [ "$config_stdin" = 0 ] || usage
+  [ -z "$node" ] && [ "$config_stdin" = 0 ] && [ "$browser_given" = 0 ] || usage
 else
   [ "$purge" = 0 ] && [ -n "$node" ] || usage
 fi
@@ -75,6 +89,18 @@ if [ "$uninstall" = 0 ]; then
   node_major="$("$node" -p 'process.versions.node.split(".")[0]' 2> /dev/null)" || die "--node does not run"
   [ "$node_major" = 24 ] || die "--node must be Node 24 (found ${node_major})"
   [ -d "$REPO/runner" ] && [ -f "$HERE/alfred-runner.service" ] || die "run it from a checkout that has runner/ and deploy/runner/"
+
+  # The browser: the flag, else the one an earlier run kept, else none.
+  if [ "$browser_given" = 0 ] && [ -f "$INSTALL_DIR/browser" ]; then
+    browser="$(cat "$INSTALL_DIR/browser")"
+  fi
+  [ "$browser" != none ] || browser=""
+  if [ -n "$browser" ]; then
+    case "$browser" in /*) ;; *) die "--browser must be an absolute path, or none" ;; esac
+    [ -f "$browser" ] && [ -x "$browser" ] || die "--browser must be an executable file ($browser)"
+    browser_version="$(timeout 30 "$browser" --version 2> /dev/null)" || die "--browser does not answer --version"
+    [ -n "$browser_version" ] || die "--browser does not answer --version"
+  fi
 fi
 
 # --- Uninstall --------------------------------------------------------------------
@@ -131,6 +157,35 @@ mv "$INSTALL_DIR/runner" "$INSTALL_DIR/runner.old"
 mv "$staged/runner" "$INSTALL_DIR/runner"
 mv -f "$staged/node" "$INSTALL_DIR/node"
 rm -rf "$INSTALL_DIR/runner.old"
+
+# The launcher of the browser program: root's, naming the browser it runs, or saying there is none.
+# The path goes in single quotes, with each quote inside it written as '\''.
+install -d -m 0755 -o root -g root "$staged/bin"
+{
+  echo '#!/bin/sh'
+  echo '# Written by install.sh; running install.sh again replaces it.'
+  if [ -n "$browser" ]; then
+    quote="'"
+    printf "ALFRED_BROWSE_BROWSER='%s'\n" "${browser//$quote/$quote\\$quote$quote}"
+    echo 'export ALFRED_BROWSE_BROWSER'
+    echo "exec $INSTALL_DIR/node $INSTALL_DIR/runner/browser/main.ts \"\$@\""
+  else
+    echo "echo 'alfred-browse: no browser is installed on this computer' >&2"
+    echo 'exit 4'
+  fi
+} > "$staged/bin/alfred-browse"
+chmod 0755 "$staged/bin/alfred-browse"
+chown root:root "$staged/bin/alfred-browse"
+rm -rf "$INSTALL_DIR/bin.old"
+if [ -d "$INSTALL_DIR/bin" ]; then mv "$INSTALL_DIR/bin" "$INSTALL_DIR/bin.old"; fi
+mv "$staged/bin" "$INSTALL_DIR/bin"
+rm -rf "$INSTALL_DIR/bin.old"
+if [ -n "$browser" ]; then
+  printf '%s\n' "$browser" > "$INSTALL_DIR/browser"
+  chmod 0644 "$INSTALL_DIR/browser"
+else
+  rm -f "$INSTALL_DIR/browser"
+fi
 
 for unit in "${UNITS[@]}"; do install -m 0644 -o root -g root "$HERE/$unit" "$UNIT_DIR/$unit"; done
 systemctl daemon-reload

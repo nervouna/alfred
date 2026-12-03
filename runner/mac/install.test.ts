@@ -203,7 +203,7 @@ test("an install into a home with a space writes the config privately, copies th
   assert.equal(written.pairing.device.token, TOKEN);
   assert.equal(written.folders, undefined);
   const program = listing(path.join(f.app, "runner"));
-  for (const file of ["runner.ts", "core.ts", "mac/executor.ts", "mac/host-ops.ts", "mac/check.ts", "mac/agent-plist.ts", "mac/write-config.ts", "linux/executor.ts"]) assert.ok(program.includes(file), file);
+  for (const file of ["runner.ts", "core.ts", "mac/executor.ts", "mac/host-ops.ts", "mac/check.ts", "mac/agent-plist.ts", "mac/write-config.ts", "linux/executor.ts", "browser/main.ts", "browser/session.ts"]) assert.ok(program.includes(file), file);
   assert.deepEqual(program.filter((file) => file.endsWith(".test.ts")), []);
   assert.ok(program.every((file) => !file.includes(".stage")));
   assert.deepEqual(listing(f.app).filter((entry) => entry.startsWith(".stage") || entry.startsWith("runner.old")), []);

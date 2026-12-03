@@ -42,15 +42,46 @@ jobs:
           bash -n deploy/runner/install.sh
           bash -n deploy/runner/install-mac.sh
       - name: Install, without a config
-        run: sudo bash deploy/runner/install.sh --node "$(command -v node)"
+        run: sudo bash deploy/runner/install.sh --node "$(command -v node)" --browser "$(command -v google-chrome)"
       - name: Verify the units
         run: |
           cd /etc/systemd/system
           systemd-analyze verify alfred-runner.service alfred-job-observe.socket alfred-job-observe@.service alfred-jobs.slice
-      - name: Install again
-        run: sudo bash deploy/runner/install.sh --node "$(command -v node)"
+      - name: Install again, without --browser, which keeps the browser
+        run: |
+          sudo bash deploy/runner/install.sh --node "$(command -v node)"
+          cat /opt/alfred-runner/bin/alfred-browse
+          grep -qF "$(command -v google-chrome)" /opt/alfred-runner/bin/alfred-browse
+          code=0
+          /opt/alfred-runner/bin/alfred-browse '{}' 2> /dev/null || code=$?
+          echo "an invalid request exits $code"
+          [ "$code" = 2 ]
       - name: Confinement check
         run: cd / && sudo -u alfred-runner /opt/alfred-runner/node /opt/alfred-runner/runner/linux/check.ts
+      - name: Browser check, inside observe jobs
+        run: cd / && sudo -u alfred-runner /opt/alfred-runner/node /opt/alfred-runner/runner/browser/check.ts --browser "$(command -v google-chrome)" --observe
+      - name: A browser path with a quote and a space in it
+        run: |
+          real="$(readlink -f "$(command -v google-chrome)")"
+          sudo mkdir -p "/usr/local/lib/it's here"
+          sudo ln -sf "$real" "/usr/local/lib/it's here/chrome"
+          sudo bash deploy/runner/install.sh --node "$(command -v node)" --browser "/usr/local/lib/it's here/chrome"
+          cat /opt/alfred-runner/bin/alfred-browse
+          cd / && sudo -u alfred-runner /opt/alfred-runner/node /opt/alfred-runner/runner/browser/check.ts --browser "$real" --observe --only "script builds"
+      - name: --browser none makes the launcher say there is no browser
+        run: |
+          sudo bash deploy/runner/install.sh --node "$(command -v node)" --browser none
+          cat /opt/alfred-runner/bin/alfred-browse
+          for again in first second; do
+            code=0
+            line="$(/opt/alfred-runner/bin/alfred-browse '{"url":"http://127.0.0.1/"}' 2>&1 > /dev/null)" || code=$?
+            echo "exit $code: $line"
+            [ "$code" = 4 ]
+            [ "$line" = "alfred-browse: no browser is installed on this computer" ]
+            test ! -e /opt/alfred-runner/browser
+            # Installing again without the flag keeps "none".
+            sudo bash deploy/runner/install.sh --node "$(command -v node)"
+          done
       - name: End to end through the installed service
         run: node runner/linux/e2e.ts --node "$(command -v node)"
       - name: Uninstall and purge
