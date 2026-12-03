@@ -136,7 +136,9 @@ export class Session {
     await this.#dt.send("Browser.setDownloadBehavior", { behavior: "deny", eventsEnabled: true });
     await this.#dt.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
     const ready = new Promise<Tab>((resolve) => (this.#firstTab = resolve));
-    await this.#dt.send("Target.createTarget", { url: "about:blank" });
+    // Chrome opens a page of its own; a headless shell does not.
+    const { targetInfos } = await this.#dt.send("Target.getTargets");
+    if (!targetInfos.some((info: { type: string }) => info.type === "page")) await this.#dt.send("Target.createTarget", { url: "about:blank" });
     await ready;
   }
 

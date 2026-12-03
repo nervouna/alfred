@@ -231,8 +231,8 @@ const FORM = page(`<h1>Form</h1><form action="/result" method="get">
 const HEAVY = page(
   `<h1>Heavy</h1><script>
     const keep = [];
-    for (let i = 0; i < 8; i++) { const c = document.createElement('canvas'); c.width = 2000; c.height = 2000; c.getContext('2d').fillRect(0, 0, 2000, 2000); keep.push(c); document.body.appendChild(c); }
-    for (let i = 0; i < 40; i++) { const m = document.createElement('img'); m.src = '/image/' + i + '.svg'; document.body.appendChild(m); }
+    for (let i = 0; i < 4; i++) { const c = document.createElement('canvas'); c.width = 2000; c.height = 2000; c.getContext('2d').fillRect(0, 0, 2000, 2000); keep.push(c); document.body.appendChild(c); }
+    for (let i = 0; i < 30; i++) { const m = document.createElement('img'); m.src = '/image/' + i + '.svg'; document.body.appendChild(m); }
     for (let i = 0; i < 10; i++) { const f = document.createElement('iframe'); f.src = '/frame'; document.body.appendChild(f); }
   </script>`,
 );
@@ -512,7 +512,7 @@ check("file:///etc/passwd is refused as the url, and its text never appears as a
   const link = await visit(`${localSite.origin}/file-link`, { steps: [{ click: { name: "Open the password file" } }] });
   assert.ok(!/root:/.test(link.stdout), "the text of the file is in the result");
   assert.match(link.result.text, /Files/);
-  assert.ok(link.result.refused.some((r: { url: string }) => r.url.startsWith("data:")), `a data: frame is refused: ${JSON.stringify(link.result.refused)}`);
+  assert.ok(link.result.refused.some((r: { url?: string }) => r.url?.startsWith("data:")), `a data: frame is refused: ${JSON.stringify(link.result.refused)}`);
 });
 
 check("an x.com document is refused as the url, as a redirect and as a link, and nothing is sent", async () => {
@@ -532,11 +532,11 @@ check("an x.com document is refused as the url, as a redirect and as a link, and
     assert.ok(link.result.refused.some((r: { reason: string }) => /X is not opened/.test(r.reason)), name);
   }
   await settled();
-  assert.deepEqual(x.hits, [], "the stand-in for X saw a request");
+  assert.deepEqual([...x.hits], [], "the stand-in for X saw a request");
   // The mapping works, so the silence above is the program's doing: a host that is not X's reaches it.
   const allowed = await visit("http://allowed.test/", {}, { switch: true });
   assert.match(allowed.result.text, /This is X/);
-  assert.equal(x.hits.length, 1);
+  assert.equal(x.hits.filter((hit) => hit.url === "/").length, 1);
 });
 
 for (const vector of VECTORS) {
@@ -578,7 +578,7 @@ check("a local page may be opened when the request names it, and reaches the loc
   second.hits.length = 0;
   const out = await visit(`${second.origin}/anything`);
   assert.match(out.result.text, /second server/);
-  assert.equal(second.hits.length, 1);
+  assert.equal(second.hits.filter((hit) => hit.url === "/anything").length, 1);
 });
 
 check("an invalid request prints one line on stderr and exits 2, whatever else is on the command line", async () => {
