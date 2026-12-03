@@ -132,7 +132,8 @@ export class Session {
       if (!tab || url === undefined) return;
       tab.documents.delete(p.requestId);
       // A navigation that the program refused, or that another one replaced, is aborted: not a page that failed.
-      if (p.canceled || p.blockedReason !== undefined || p.errorText === "net::ERR_ABORTED") return;
+      // An empty answer with an error status is no failure of the document: the status says it, and the browser shows a page of its own.
+      if (p.canceled || p.blockedReason !== undefined || p.errorText === "net::ERR_ABORTED" || p.errorText === "net::ERR_HTTP_RESPONSE_CODE_FAILURE") return;
       let errorText = String(p.errorText ?? "");
       // The browser's only way out is the exit, and it sees every failure there as one proxy error: the exit knows the real one.
       if (/^net::ERR_(SOCKS|PROXY|TUNNEL)_/.test(errorText)) {

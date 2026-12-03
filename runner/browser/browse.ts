@@ -81,16 +81,18 @@ export async function browse(request: Request, config: Config): Promise<Outcome>
     let page: PageRead | undefined;
 
     const snapshot = (): Result => {
-      const text = cutText(page?.text ?? "");
       const tab = session.current;
+      // The page of a failed navigation is the browser's own error page: what it says is not the page's.
+      const shown = tab?.failure ? undefined : page;
+      const text = cutText(shown?.text ?? "");
       return {
         url: tab?.url ?? "",
         status: tab?.status ?? 0,
-        title: page?.title ?? "",
+        title: shown?.title ?? "",
         text: text.text,
-        textCut: text.cut || (page?.textCut ?? false),
-        elements: page?.elements ?? [],
-        elementsCut: page?.elementsCut ?? false,
+        textCut: text.cut || (shown?.textCut ?? false),
+        elements: shown?.elements ?? [],
+        elementsCut: shown?.elementsCut ?? false,
         steps,
         refused: session.refused,
         timedOut,

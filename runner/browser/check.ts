@@ -800,7 +800,7 @@ check("a page that cannot be loaded says why: a refused port, a name that does n
   assert.equal(refused.code, 0, refused.stderr);
   assert.equal(refused.result.url, `http://127.0.0.1:${port}/gone`);
   assert.equal(refused.result.status, 0);
-  assert.equal(refused.result.text, "");
+  assert.deepEqual([refused.result.text, refused.result.title, refused.result.elements], ["", "", []], "the browser's own error page is not the page");
   assert.equal(refused.result.error, "the connection was refused");
   const unresolved = await visit("http://alfred-no-such-name.invalid/");
   assert.equal(unresolved.result.url, "http://alfred-no-such-name.invalid/");
