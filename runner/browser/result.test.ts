@@ -102,3 +102,22 @@ test("the biggest allowed result, with a picture that has to be left out, stays 
   assert.ok(Buffer.byteLength(printed) <= MAX_RESULT_BYTES, `${Buffer.byteLength(printed)} bytes`);
   assert.match(JSON.parse(printed).screenshotLeftOut, /too large/);
 });
+
+test("a page's title, address, roles and names cannot make the result longer than the limit", async () => {
+  const long = "\u0001".repeat(1_100_000);
+  const result: Result = {
+    ...base(long),
+    url: `https://a.example/#${long}`,
+    title: long,
+    elements: Array.from({ length: 150 }, () => ({ role: long, name: long, value: long })),
+    steps: [{ step: "click", ok: false, reason: long, candidates: [long, long, long, long, long] }],
+    refused: Array.from({ length: 10 }, () => ({ kind: "frame", url: long, reason: "no" })),
+  };
+  const printed = await fit(result, undefined);
+  assert.ok(Buffer.byteLength(printed) <= MAX_RESULT_BYTES, `${Buffer.byteLength(printed)} bytes`);
+  const parsed = JSON.parse(printed);
+  assert.equal(parsed.title.length, 1024);
+  assert.equal(parsed.textCut, true);
+  assert.equal(parsed.elementsCut, true);
+  assert.ok(parsed.elements.length > 0);
+});

@@ -258,6 +258,10 @@ function pages(): http.RequestListener {
         return send(res, page(`<h1>Hello ${url.searchParams.get("name")}, ${url.searchParams.get("colour")}</h1><p>secret=${url.searchParams.get("secret")}</p>`));
       case "/popup-page":
         return send(res, page(`<a href="/popped" target="_blank">Open popped</a> <button onclick="window.open('/popped')">Open script</button>`));
+      case "/two-popups":
+        return send(res, page(`<button onclick="window.open('/popped'); window.open('/second-window')">Open two</button>`));
+      case "/long-title":
+        return send(res, page(`<h1>Short</h1><script>document.title = "t".repeat(1_100_000);</script>`));
       case "/popped":
         return send(res, page("<h1>Popped up</h1>"));
       case "/opens-itself":
@@ -462,11 +466,21 @@ check("a click that opens a new tab is followed, and a window the page opens by 
   assert.match(followed.result.url, /\/popped$/);
   const script = await visit(`${localSite.origin}/popup-page`, { steps: [{ click: { name: "Open script" } }] });
   assert.match(script.result.text, /Popped up/);
+  localSite.hits.length = 0;
+  const two = await visit(`${localSite.origin}/two-popups`, { steps: [{ click: { name: "Open two" } }] });
+  assert.match(two.result.url, /\/popped$/, "the first window of a click is the one that is followed");
+  assert.deepEqual(localSite.hits.filter((hit) => hit.url === "/second-window"), [], "the second window loaded something");
   const own = await visit(`${localSite.origin}/opens-itself`);
   assert.match(own.result.text, /Original/);
   assert.ok(!own.result.text.includes("Popped up"));
   // Some browsers refuse such a window themselves; where one opens it, the program closes it and says so.
   assert.ok(own.result.refused.every((r: { kind: string }) => r.kind === "popup"), JSON.stringify(own.result.refused));
+});
+
+check("a page with a title of a megabyte still gives one whole result", async () => {
+  const out = await visit(`${localSite.origin}/long-title`);
+  assert.equal(out.result.title.length, 1024);
+  assert.match(out.result.text, /Short/);
 });
 
 check("an ambiguous target lists the candidates, nth picks one, and a missing one fails the step and keeps the page", async () => {

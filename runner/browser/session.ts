@@ -34,7 +34,7 @@ export interface Tab {
   loadedAt: number;
   lastNet: number;
   inflight: Set<string>;
-  /** A window the page opened without a click: it runs only to be closed, and may request nothing. */
+  /** A window that is not followed (opened without a click, or a click's second one): it runs only to be closed, and may request nothing. */
   doomed: boolean;
 }
 
@@ -159,6 +159,8 @@ export class Session {
     const popup = this.current !== undefined || this.#firstSeen;
     this.#firstSeen = true;
     const doomed = popup && !this.#popupAllowed;
+    // Taken before the first await: a click that opens two windows is followed into one.
+    if (popup) this.#popupAllowed = false;
     const tab: Tab = { targetId: targetInfo.targetId, sessionId, frameId: targetInfo.targetId, url: "", status: 0, loading: false, loadedAt: 0, lastNet: Date.now(), inflight: new Set(), doomed };
     this.#tabs.set(sessionId, tab);
     const view = VIEWPORTS[this.#request.viewport];
@@ -183,11 +185,10 @@ export class Session {
     }
     if (doomed) {
       // It has to run before it can be closed, which the page that opened it may be waiting for.
-      this.#refuse({ kind: "popup", reason: "a page opened a window without a click; it was closed" });
+      this.#refuse({ kind: "popup", reason: "a page opened a window without a click, or more than one with it; it was closed" });
       await this.#dt.send("Target.closeTarget", { targetId: targetInfo.targetId }).catch(() => {});
       this.#tabs.delete(sessionId);
     } else if (popup) {
-      this.#popupAllowed = false;
       this.current = tab;
     } else if (this.current === undefined) {
       this.current = tab;
@@ -228,7 +229,7 @@ export class Session {
     const tab = this.#tab(sessionId);
     let reason: string | undefined;
     try {
-      if (tab?.doomed) reason = "a window opened without a click may not load anything";
+      if (tab?.doomed) reason = "a window that is not followed may not load anything";
       else reason = await this.#judge(p.request.url, tab !== undefined && p.frameId === tab.frameId);
     } catch {
       reason = "the address could not be checked";
