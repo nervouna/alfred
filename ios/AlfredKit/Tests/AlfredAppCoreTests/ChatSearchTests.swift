@@ -76,6 +76,23 @@ final class ChatSearchTests: XCTestCase {
         XCTAssertEqual(search.results(for: "紫色", in: [timeline]).map(\.itemId), ["q-q1"])
     }
 
+    func testAConfirmationMatchesAsItsCardShowsIt() throws {
+        var timeline = Timeline()
+        let text = #"创建定时任务「周报」？\n每次运行上限：$1\.00\n简报：看 notes/following\.md"#.replacingOccurrences(of: #"\n"#, with: "\n")
+        let asked: [String: Any] = [
+            "id": "q1", "runId": "r1",
+            "questions": [["question": text, "header": "新任务", "multiSelect": false,
+                           "options": [["label": "确认", "description": ""], ["label": "不要", "description": ""]]]],
+        ]
+        timeline.apply(try TestData.streamEvent(["id": 1, "at": time(1), "type": "question.asked", "data": asked]))
+        var search = ChatSearch()
+        let result = try XCTUnwrap(search.results(for: "$1.00 following.md", in: [timeline]).first)
+        XCTAssertFalse(result.snippet.text.contains("\\"), result.snippet.text)
+        let answered: [String: Any] = ["id": "q1", "runId": "r1", "answers": ["其他": "改成周一"]]
+        timeline.apply(try TestData.streamEvent(["id": 2, "at": time(2), "type": "question.answered", "data": answered]))
+        XCTAssertEqual(search.results(for: "周一", in: [timeline]).map(\.itemId), ["q-q1"])
+    }
+
     func testResultsOfTwoChatsComeNewestFirstWithTheirSender() throws {
         var alfred = Timeline()
         var bot = Timeline(botId: "helper")

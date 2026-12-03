@@ -151,13 +151,17 @@ public struct ChatSearch: Sendable {
             cache[key] = Cached(source: nil, text: text)
             return text
         case let .question(record):
-            var parts = record.asked.questions.map(\.question)
+            let asked = record.asked.questions.map(\.question)
+            var given: [String] = []
             if case let .answered(answers) = record.state {
-                parts += record.asked.questions.compactMap { answers[$0.question] }
+                given = asked.compactMap { answers[$0] }
+                // Free text can answer every question under its own text: the card shows that then.
+                if given.isEmpty { given = answers.values.sorted() }
             }
-            let source = parts.joined(separator: "\n")
+            let source = (asked + given).joined(separator: "\n")
             if let cached = cache[key], cached.source == source { return cached.text }
-            let text = Text(source)
+            // The card shows a question as inline Markdown, and a confirmation's text is escaped for that (`$1\.00`).
+            let text = Text((asked.map { MarkdownDocument.inline($0).plainText } + given).joined(separator: "\n"))
             cache[key] = Cached(source: source, text: text)
             return text
         }
