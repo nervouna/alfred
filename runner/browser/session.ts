@@ -12,6 +12,8 @@ import type { Request, Step } from "./request.ts";
 const SETTLE_CAP_MS = 10_000;
 const SETTLE_MIN_MS = 300;
 const QUIET_MS = 500;
+/** The same for a page that has not finished loading: its scripts may still be at work after the last request. */
+const LOADING_QUIET_MS = 3000;
 const WAIT_FOR_MS = 10_000;
 /** The tallest picture of a full page, in pixels. */
 const MAX_PICTURE_HEIGHT = 5000;
@@ -31,6 +33,8 @@ export interface Tab {
   url: string;
   status: number;
   loading: boolean;
+  /** Told to open the request's address, and nothing of it has begun: what the tab reports meanwhile is of the empty page before. */
+  opening: boolean;
   loadedAt: number;
   lastNet: number;
   inflight: Set<string>;
@@ -98,7 +102,7 @@ export class Session {
     });
     dt.on("Page.frameStoppedLoading", (p, sid) => {
       const tab = this.#tab(sid);
-      if (tab && p.frameId === tab.frameId) {
+      if (tab && !tab.opening && p.frameId === tab.frameId) {
         tab.loading = false;
         tab.loadedAt = Date.now();
       }
@@ -113,7 +117,10 @@ export class Session {
       if (!tab) return;
       tab.lastNet = Date.now();
       if (!NOT_BUSY.has(p.type)) tab.inflight.add(p.requestId);
-      if (p.type === "Document" && p.frameId === tab.frameId) tab.documents.set(p.requestId, p.request.url);
+      if (p.type === "Document" && p.frameId === tab.frameId) {
+        tab.opening = false;
+        tab.documents.set(p.requestId, p.request.url);
+      }
     });
     const finished = (p: { requestId: string }, sid: string | undefined) => {
       const tab = this.#tab(sid);
@@ -214,7 +221,7 @@ export class Session {
     const doomed = popup && !this.#popupAllowed;
     // Taken before the first await: a click that opens two windows is followed into one.
     if (popup) this.#popupAllowed = false;
-    const tab: Tab = { targetId: targetInfo.targetId, sessionId, frameId: targetInfo.targetId, url: "", status: 0, loading: false, loadedAt: 0, lastNet: Date.now(), inflight: new Set(), doomed, documents: new Map() };
+    const tab: Tab = { targetId: targetInfo.targetId, sessionId, frameId: targetInfo.targetId, url: "", status: 0, loading: false, opening: false, loadedAt: 0, lastNet: Date.now(), inflight: new Set(), doomed, documents: new Map() };
     this.#tabs.set(sessionId, tab);
     const view = VIEWPORTS[this.#request.viewport];
     const send = (method: string, params: Record<string, unknown> = {}) => this.#dt.send(method, params, sessionId);
@@ -334,12 +341,22 @@ export class Session {
   async navigate(): Promise<void> {
     const tab = this.current as Tab;
     tab.loading = true;
+    tab.opening = true;
+    tab.loadedAt = 0;
     // The answer comes with the response headers, which a stalled server never sends; settle() is what waits.
-    void this.#dt.send("Page.navigate", { url: this.#request.url }, tab.sessionId, 60_000).catch(() => {});
+    const answered = () => {
+      if (!tab.opening) return;
+      // Answered without a request: nothing is being loaded.
+      tab.opening = false;
+      tab.loading = false;
+      tab.loadedAt = Date.now();
+    };
+    void this.#dt.send("Page.navigate", { url: this.#request.url }, tab.sessionId, 60_000).then(answered, answered);
   }
 
   /**
-   * Waits for the page to settle: no request in flight for 500 ms, or the load event and then 500 ms.
+   * Waits for the page to settle: loaded, and no request in flight for 500 ms or 500 ms since the load event; or still
+   * loading, and no request in flight for 3 s.
    * Returns "deadline" when the steps' time ran out first.
    */
   async settle(): Promise<"settled" | "capped" | "deadline"> {
@@ -351,7 +368,8 @@ export class Session {
       const tab = this.current as Tab;
       if (now - began >= SETTLE_CAP_MS) return "capped";
       if (now - began < SETTLE_MIN_MS) continue;
-      const quiet = tab.inflight.size === 0 && now - tab.lastNet >= QUIET_MS;
+      if (tab.opening) continue;
+      const quiet = tab.inflight.size === 0 && now - tab.lastNet >= (tab.loading ? LOADING_QUIET_MS : QUIET_MS);
       const loaded = !tab.loading && tab.loadedAt > 0 && now - tab.loadedAt >= QUIET_MS;
       if (quiet || loaded) return "settled";
     }
