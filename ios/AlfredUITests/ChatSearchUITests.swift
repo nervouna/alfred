@@ -24,9 +24,10 @@ final class ChatSearchUITests: XCTestCase {
         snapshot("chat-search-results")
 
         result.tap()
+        // The row is tinted for about a second and a half once the list has seen it: shot at once.
+        snapshot("chat-search-after-tap")
         // #104 is a message of a run, and the second of it: its row in the list is not its item's id.
         assertOnScreen("message.out.seed-104", in: app)
-        snapshot("chat-search-after-tap")
 
         // Back shows the query and the results as they were.
         let back = element("chat.header.back", in: app)
