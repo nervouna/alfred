@@ -167,7 +167,7 @@ function locate(target: any): any {
 function opClick(target: any): any {
   const found = locate(target);
   if (found.error !== undefined) return found;
-  found.el.scrollIntoView({ block: "center", inline: "center" });
+  found.el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
   const box = found.el.getBoundingClientRect();
   return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
 }
@@ -180,7 +180,7 @@ function opFill(target: any): any {
   const typed = tag === "textarea" || (tag === "input" && TEXT_TYPES.includes((el.getAttribute("type") || "").toLowerCase()));
   if (!typed && !el.isContentEditable) return { error: "it is not a text field" };
   if (el.disabled || el.readOnly) return { error: "the field is disabled or read-only" };
-  el.scrollIntoView({ block: "center", inline: "center" });
+  el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
   el.focus();
   if (typed) el.select();
   else window.getSelection().selectAllChildren(el);
@@ -253,8 +253,8 @@ function opRead(): any {
 }
 
 function opScroll(how: string): any {
-  if (how === "down") window.scrollBy(0, window.innerHeight);
-  else window.scrollTo(0, Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0));
+  if (how === "down") window.scrollBy({ top: window.innerHeight, behavior: "instant" });
+  else window.scrollTo({ top: Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0), behavior: "instant" });
   return { ok: true };
 }
 

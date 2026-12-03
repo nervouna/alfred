@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { classify, connectedPublic, isPublicIp, isXHost, type Resolver } from "./address.ts";
+import { classify, isPublicIp, isXHost, type Resolver } from "./address.ts";
 
 test("public IPv4 addresses are public, and every reserved range is not", () => {
   for (const ip of ["8.8.8.8", "1.1.1.1", "93.184.216.34", "172.15.255.255", "172.32.0.1", "100.63.255.255", "100.128.0.1", "192.169.0.1", "169.253.1.1", "11.0.0.1", "223.255.255.255"]) assert.equal(isPublicIp(ip), true, ip);
@@ -87,8 +87,4 @@ test("a check on loopback can mark one host and port public, and only that one",
   assert.equal(await classify(new URL("http://127.0.0.1:5000/x"), rules), "public");
   assert.equal(await classify(new URL("http://127.0.0.1:5001/"), rules), "local");
   assert.equal(await classify(new URL("http://127.0.0.1/"), rules), "local");
-  assert.equal(connectedPublic("127.0.0.1", 5000, rules), true);
-  assert.equal(connectedPublic("127.0.0.1", 5001, rules), false);
-  assert.equal(connectedPublic("[::1]", 5000, rules), false);
-  assert.equal(connectedPublic("8.8.8.8", 443, rules), true);
 });

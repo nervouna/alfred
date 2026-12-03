@@ -11,8 +11,7 @@
 //       job `runner`), through the installed launcher wherever the case needs no
 //       switch, and reads the job's peak memory.
 //
-// Cases that need a "public" page mark one loopback port public, both for the
-// browser (--ip-address-space-overrides) and for the program's own rule, through
+// Cases that need a "public" page mark one loopback port public, through
 // main-test.ts: a switch that the installed launcher never passes and no request can set.
 
 import assert from "node:assert/strict";
@@ -258,6 +257,10 @@ function pages(): http.RequestListener {
         return send(res, page(`<h1>Hello ${url.searchParams.get("name")}, ${url.searchParams.get("colour")}</h1><p>secret=${url.searchParams.get("secret")}</p>`));
       case "/popup-page":
         return send(res, page(`<a href="/popped" target="_blank">Open popped</a> <button onclick="window.open('/popped')">Open script</button>`));
+      case "/smooth":
+        return send(res, page(`<style>html { scroll-behavior: smooth }</style><a href="/other" style="display:block;margin-top:4000px">Far down</a><div style="height:4000px"></div>`));
+      case "/holds-public-frame":
+        return send(res, page(`<h1>Local</h1><iframe src="${publicSite.origin}/v/fetch"></iframe>`));
       case "/two-popups":
         return send(res, page(`<button onclick="window.open('/popped'); window.open('/second-window')">Open two</button>`));
       case "/long-title":
@@ -334,12 +337,12 @@ const publicSite = await listen(pages());
 /** The same pages, not marked public: a local page. */
 const localSite = await listen(pages());
 
-const X_MAPPING = ["x.com", "*.x.com", "twitter.com", "*.twitter.com", "allowed.test"].map((host) => `MAP ${host} 127.0.0.1:${x.port}`).join(",");
+const NAMES = Object.fromEntries(["x.com", "www.x.com", "twitter.com", "api.twitter.com", "allowed.test"].map((host) => [host, { address: "127.0.0.1", port: x.port }]));
 const PUBLIC_PORTS = [publicSite.port, x.port];
 const SWITCH = JSON.stringify({
   browser: BROWSER,
   public: PUBLIC_PORTS.map((port) => `127.0.0.1:${port}`),
-  chromeArgs: [`--ip-address-space-overrides=${PUBLIC_PORTS.map((port) => `127.0.0.1:${port}=public`).join(",")}`, `--host-resolver-rules=${X_MAPPING}`],
+  names: NAMES,
 });
 
 interface Visit {
@@ -610,6 +613,20 @@ check("leaving a local page for a public one, the public rules apply from there 
   assert.ok(out.result.refused.some((r: { reason: string }) => /local one/.test(r.reason)), JSON.stringify(out.result.refused));
   await settled();
   assert.deepEqual(second.hits, []);
+});
+
+check("a local page's frame from a public address is not loaded", async () => {
+  second.hits.length = 0;
+  publicSite.hits.length = 0;
+  const out = await visit(`${localSite.origin}/holds-public-frame`, {}, { switch: true });
+  assert.ok(out.result.refused.some((r: { kind: string; reason: string }) => r.kind === "frame" && /public one/.test(r.reason)), JSON.stringify(out.result.refused));
+  await settled();
+  assert.deepEqual([...publicSite.hits, ...second.hits], []);
+});
+
+check("a click on something far down a page that scrolls smoothly lands on it", async () => {
+  const out = await visit(`${localSite.origin}/smooth`, { steps: [{ click: { name: "Far down" } }] });
+  assert.match(out.result.text, /Other page/);
 });
 
 check("a local page may be opened when the request names it, and reaches the local server like the job does", async () => {

@@ -4,6 +4,7 @@
 // passes, what there is gets printed.
 
 import { systemResolver, type Resolver, type Rules } from "./address.ts";
+import { Exit } from "./exit.ts";
 import { launch, newProfile, removeProfile, type Browser } from "./launch.ts";
 import type { Request } from "./request.ts";
 import { fit, cutText, type ElementInfo, type Result, type StepResult } from "./result.ts";
@@ -13,6 +14,8 @@ export interface Config {
   browser: string;
   /** For the check only: `host:port` pairs on loopback that count as public pages. */
   testPublic?: string[];
+  /** For the check only: names that go to a server of its own. */
+  testNames?: Record<string, { address: string; port: number }>;
   /** For the check only: more arguments for the browser. */
   chromeArgs?: string[];
   resolver?: Resolver;
@@ -45,17 +48,24 @@ interface PageRead {
 export async function browse(request: Request, config: Config): Promise<Outcome> {
   const began = Date.now();
   const profile = newProfile();
+  const rules: Rules = {
+    resolve: cachingResolver(config.resolver ?? systemResolver),
+    testPublic: new Set(config.testPublic ?? []),
+    ...(config.testNames ? { testNames: new Map(Object.entries(config.testNames)) } : {}),
+  };
+  const exit = new Exit(rules);
   let browser: Browser | undefined;
   let cleaning: Promise<void> | undefined;
   // Whoever asks for the cleanup, a signal or the end of the run, waits for the same one.
   activeCleanup = () =>
     (cleaning ??= (async () => {
       await browser?.kill();
+      exit.close();
       removeProfile(profile);
     })());
   try {
     try {
-      browser = await launch(profile, { browser: config.browser, images: request.images, ...(config.chromeArgs ? { extraArgs: config.chromeArgs } : {}) });
+      browser = await launch(profile, { browser: config.browser, images: request.images, exitPort: await exit.listen(), ...(config.chromeArgs ? { extraArgs: config.chromeArgs } : {}) });
     } catch {
       return { code: 3, stderr: "alfred-browse: the browser could not be started" };
     }
@@ -64,8 +74,7 @@ export async function browse(request: Request, config: Config): Promise<Outcome>
 
     const hardEnd = began + request.deadlineMs - 500;
     const stepsEnd = hardEnd - Math.min(3000, request.deadlineMs * 0.3);
-    const rules: Rules = { resolve: cachingResolver(config.resolver ?? systemResolver), testPublic: new Set(config.testPublic ?? []) };
-    const session = new Session(dt, request, rules, stepsEnd);
+    const session = new Session(dt, request, rules, exit, stepsEnd);
     const steps: StepResult[] = [];
     let timedOut = false;
     let page: PageRead | undefined;

@@ -100,6 +100,8 @@ export interface Rules {
   resolve: Resolver;
   /** `host:port` pairs, for a check on loopback: addresses that count as public. Empty in the installed program. */
   testPublic: ReadonlySet<string>;
+  /** Names that a check sends to a server of its own, in any mode. Absent in the installed program. */
+  testNames?: ReadonlyMap<string, { address: string; port: number }>;
 }
 
 /** `mixed`: a name with both kinds of address. `unknown`: it does not resolve. */
@@ -131,10 +133,4 @@ export async function classify(url: URL, rules: Rules): Promise<Verdict> {
   if (addresses.length === 0) return "unknown";
   const publics = addresses.filter((address) => isPublicIp(address)).length;
   return publics === addresses.length ? "public" : publics === 0 ? "local" : "mixed";
-}
-
-/** For an address the browser connected to, as DevTools reports it. */
-export function connectedPublic(address: string, port: number | undefined, rules: Rules): boolean {
-  const bare = address.replace(/^\[|\]$/g, "");
-  return rules.testPublic.has(`${bare}:${port}`) || isPublicIp(bare);
 }

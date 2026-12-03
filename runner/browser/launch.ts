@@ -11,6 +11,8 @@ import { DevTools } from "./pipe.ts";
 export interface LaunchOptions {
   browser: string;
   images: boolean;
+  /** The port of the program's own exit (exit.ts). */
+  exitPort: number;
   /** Only for the check, which maps names and marks loopback pages public. Never set by the installed launcher. */
   extraArgs?: string[];
 }
@@ -36,6 +38,11 @@ export function browserArgs(profile: string, options: LaunchOptions): string[] {
     "--disable-features=IsolateOrigins,site-per-process,SitePerProcess,Translate,MediaRouter,OptimizationHints",
     // Shared memory in the temporary directory, which is bigger than /dev/shm in the unit.
     "--disable-dev-shm-usage",
+    // Everything goes through the program's exit, the machine's own addresses too, and nothing goes around it.
+    `--proxy-server=socks5://127.0.0.1:${options.exitPort}`,
+    "--proxy-bypass-list=<-loopback>",
+    "--disable-quic",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
     "--disable-gpu",
     "--disable-extensions",
     "--disable-background-networking",

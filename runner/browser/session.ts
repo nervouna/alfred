@@ -1,10 +1,10 @@
 // One browser run: the pages (tabs) it has, what it refuses, and the steps it
-// does. Documents are the only thing the program judges: the browser itself
-// refuses a public page's images, frames, forms, fetches and sockets to local
-// addresses (Private Network Access), and that stays on.
+// does. It judges documents, so that a refusal has a reason the agent can read.
+// Where anything may connect to is decided in exit.ts.
 
 import type { DevTools } from "./pipe.ts";
-import { classify, connectedPublic, isXHost, type Rules } from "./address.ts";
+import { classify, isXHost, type Rules } from "./address.ts";
+import type { Exit } from "./exit.ts";
 import { PAGE_LIB } from "./page-lib.ts";
 import { MAX_REFUSED, type Refused, type StepResult } from "./result.ts";
 import type { Request, Step } from "./request.ts";
@@ -66,6 +66,7 @@ export class Session {
   #dt: DevTools;
   #request: Request;
   #rules: Rules;
+  #exit: Exit;
   #tabs = new Map<string, Tab>();
   #popupAllowed = false;
   #firstTab: ((tab: Tab) => void) | undefined;
@@ -75,10 +76,11 @@ export class Session {
   /** Ends the steps' time: a wait never goes beyond it. */
   stepsEnd: number;
 
-  constructor(dt: DevTools, request: Request, rules: Rules, stepsEnd: number) {
+  constructor(dt: DevTools, request: Request, rules: Rules, exit: Exit, stepsEnd: number) {
     this.#dt = dt;
     this.#request = request;
     this.#rules = rules;
+    this.#exit = exit;
     this.#startUrl = withoutFragment(request.url);
     this.stepsEnd = stepsEnd;
     dt.on("Target.attachedToTarget", (p) => void this.#attached(p));
@@ -116,7 +118,10 @@ export class Session {
     };
     dt.on("Network.loadingFinished", finished);
     dt.on("Network.loadingFailed", finished);
-    dt.on("Network.responseReceived", (p, sid) => void this.#responded(p, sid));
+    dt.on("Network.responseReceived", (p, sid) => {
+      const tab = this.#tab(sid);
+      if (tab && p.type === "Document" && p.frameId === tab.frameId) tab.status = p.response.status;
+    });
     dt.on("Page.javascriptDialogOpening", (p, sid) => {
       // A dialog is dismissed, except the one a page asks before it is left: that one lets the page go.
       void this.#dt.send("Page.handleJavaScriptDialog", { accept: p.type === "beforeunload" }, sid).catch(() => {});
@@ -128,6 +133,11 @@ export class Session {
     return sessionId === undefined ? undefined : this.#tabs.get(sessionId);
   }
 
+  #setMode(mode: "public" | "local"): void {
+    this.mode = mode;
+    this.#exit.setMode(mode);
+  }
+
   #refuse(entry: Refused): void {
     if (this.refused.length >= MAX_REFUSED) return;
     if (this.refused.some((other) => other.kind === entry.kind && other.url === entry.url && other.reason === entry.reason)) return;
@@ -137,7 +147,7 @@ export class Session {
   /** Decides the mode from the request's own address, opens the first page, and returns when it is ready. */
   async start(): Promise<void> {
     const verdict = await classify(new URL(this.#request.url), this.#rules);
-    this.mode = verdict === "local" ? "local" : "public";
+    this.#setMode(verdict === "local" ? "local" : "public");
     await this.#dt.send("Browser.setDownloadBehavior", { behavior: "deny", eventsEnabled: true });
     await this.#dt.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
     const ready = new Promise<Tab>((resolve) => (this.#firstTab = resolve));
@@ -217,7 +227,11 @@ export class Session {
       return undefined;
     }
     // From a local page to a public one: the page it lands on is public, and so is every page after it.
-    if (main && (verdict === "public" || verdict === "mixed")) this.mode = "public";
+    if (verdict === "public" || verdict === "mixed") {
+      // A frame from a public address would be a public page that may reach local ones.
+      if (!main) return "a page at a local address may not hold a frame from a public one";
+      this.#setMode("public");
+    }
     return undefined;
   }
 
@@ -241,19 +255,6 @@ export class Session {
     const main = tab !== undefined && p.frameId === tab.frameId;
     if (!tab?.doomed) this.#refuse({ kind: main ? "navigation" : "frame", url: shortUrl(p.request.url), reason });
     await this.#dt.send("Fetch.failRequest", { requestId: p.requestId, errorReason: "Aborted" }, sessionId).catch(() => {});
-  }
-
-  /** A document the browser connected to at an address that the name did not have for the program. */
-  async #responded(p: { type: string; frameId?: string; response: { url: string; status: number; remoteIPAddress?: string; remotePort?: number } }, sessionId: string | undefined): Promise<void> {
-    const tab = this.#tab(sessionId);
-    if (!tab || p.type !== "Document") return;
-    const main = p.frameId === tab.frameId;
-    if (main) tab.status = p.response.status;
-    const address = p.response.remoteIPAddress;
-    if (this.mode !== "public" || !address || connectedPublic(address, p.response.remotePort, this.#rules)) return;
-    this.#refuse({ kind: main ? "navigation" : "frame", url: shortUrl(p.response.url), reason: "the browser connected to a local address; the page was dropped" });
-    if (main) tab.status = 0;
-    await this.#dt.send("Page.navigate", { url: "about:blank", frameId: p.frameId }, sessionId).catch(() => {});
   }
 
   async #navigated(frame: { id: string; parentId?: string; url: string }, sessionId: string | undefined): Promise<void> {
