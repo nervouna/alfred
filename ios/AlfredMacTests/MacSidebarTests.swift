@@ -25,14 +25,20 @@ final class SidebarItemTests: XCTestCase {
     }
 
     func testShortcutsSelectChatsOnly() {
-        let many = ChatSelection.chatIds(botIds: (0..<11).map { "b\($0)" })
+        let many = (0..<11).map { "b\($0)" }
         for number in 1...ChatSelection.shortcutCount {
-            XCTAssertNotNil(SidebarItem.shortcut(number, chatIds: many)?.chatId)
+            XCTAssertNotNil(SidebarItem.shortcut(number, botIds: many, isPaired: true)?.chatId)
         }
-        XCTAssertEqual(SidebarItem.shortcut(1, chatIds: many), .alfred)
-        XCTAssertEqual(SidebarItem.shortcut(9, chatIds: many), .chat("b7"))
-        XCTAssertNil(SidebarItem.shortcut(10, chatIds: many))
-        XCTAssertNil(SidebarItem.shortcut(0, chatIds: many))
-        XCTAssertNil(SidebarItem.shortcut(3, chatIds: [Bot.alfredId]))
+        XCTAssertEqual(SidebarItem.shortcut(1, botIds: many, isPaired: true), .alfred)
+        XCTAssertEqual(SidebarItem.shortcut(9, botIds: many, isPaired: true), .chat("b7"))
+        XCTAssertNil(SidebarItem.shortcut(10, botIds: many, isPaired: true))
+        XCTAssertNil(SidebarItem.shortcut(0, botIds: many, isPaired: true))
+    }
+
+    func testAShortcutSelectsNothingPastTheLastChatOrWithoutAPairing() {
+        XCTAssertEqual(SidebarItem.shortcut(2, botIds: ["b0"], isPaired: true), .chat("b0"))
+        XCTAssertNil(SidebarItem.shortcut(2, botIds: [], isPaired: true), "the bot has not come yet")
+        XCTAssertNil(SidebarItem.shortcut(3, botIds: ["b0"], isPaired: true))
+        XCTAssertNil(SidebarItem.shortcut(1, botIds: ["b0"], isPaired: false))
     }
 }
