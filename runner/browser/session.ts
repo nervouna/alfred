@@ -142,12 +142,16 @@ export class Session {
         if (why !== undefined) errorText = why;
       }
       tab.failure = { url, errorText };
+      // It failed before an answer: the status still held is that of the page before.
+      tab.status = 0;
     });
     dt.on("Network.responseReceived", (p, sid) => {
       const tab = this.#tab(sid);
       if (tab && p.type === "Document" && p.frameId === tab.frameId) {
         tab.status = p.response.status;
         tab.failure = undefined;
+        // Answered: if the rest of it breaks off, the browser shows what came, and the result has that.
+        tab.documents.delete(p.requestId);
       }
     });
     dt.on("Page.javascriptDialogOpening", (p, sid) => {

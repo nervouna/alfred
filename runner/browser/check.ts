@@ -383,6 +383,12 @@ function pages(): http.RequestListener {
         return void res.end();
       case "/shadow-light":
         return send(res, SHADOW_LIGHT);
+      case "/to":
+        return send(res, page(`<h1>Before</h1><a href="http://127.0.0.1:${new URL(req.url ?? "", "http://x").search.slice(1)}/gone">Dead link</a>`));
+      case "/broken-off":
+        res.writeHead(200, { "content-type": "text/html", "content-length": "100000" });
+        res.write("<h1>What came</h1><p>before it broke off</p>" + " ".repeat(4096));
+        return void setTimeout(() => res.destroy(), 300);
       case "/light":
         return send(res, LIGHT);
       case "/shadow-huge":
@@ -805,6 +811,11 @@ check("a page that cannot be loaded says why: a refused port, a name that does n
   assert.equal(refused.result.status, 0);
   assert.deepEqual([refused.result.text, refused.result.title, refused.result.elements], ["", "", []], "the browser's own error page is not the page");
   assert.equal(refused.result.error, "the connection was refused");
+  const followed = await visit(`${localSite.origin}/to?${port}`, { steps: [{ click: { name: "Dead link" } }] });
+  assert.deepEqual([followed.result.url, followed.result.status, followed.result.text, followed.result.error], [`http://127.0.0.1:${port}/gone`, 0, "", "the connection was refused"], "nothing of the page before");
+  const broken = await visit(`${localSite.origin}/broken-off`);
+  assert.deepEqual([broken.result.status, "error" in broken.result], [200, false]);
+  assert.match(broken.result.text, /before it broke off/);
   const unresolved = await visit("http://alfred-no-such-name.invalid/");
   assert.equal(unresolved.result.url, "http://alfred-no-such-name.invalid/");
   assert.equal(unresolved.result.error, "the name does not resolve");
