@@ -5,8 +5,7 @@ enum MessageText {
     /// A message's text as inline Markdown, with its line breaks and spaces kept. Block syntax such as headings and
     /// lists stays as typed. Text that does not parse shows as it is.
     static func attributed(_ text: String) -> AttributedString {
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+        MarkdownDocument.inline(text)
     }
 
     /// A message's text as Markdown blocks, with its single line breaks kept. Only a link to a web page stays a link:
@@ -25,23 +24,9 @@ enum MessageText {
         }
     }
 
-    /// The text the blocks show, one block per line, as it goes on the pasteboard. A list item's first block starts with
-    /// its marker, a table row is its cells joined by a tab, a code block is its code, and a thematic break is left out.
+    /// The text the blocks show as it goes on the pasteboard (`MarkdownDocument.plainText`).
     static func plainText(_ blocks: [MarkdownBlock]) -> String {
-        blocks.compactMap { block -> String? in
-            switch block.kind {
-            case .thematicBreak:
-                nil
-            case let .table(table):
-                ([table.header] + table.rows)
-                    .filter { !$0.isEmpty }
-                    .map { $0.map(\.plainText).joined(separator: "\t") }
-                    .joined(separator: "\n")
-            case .paragraph, .heading, .code:
-                (block.marker.map { $0 + " " } ?? "") + block.text.plainText
-            }
-        }
-        .joined(separator: "\n")
+        MarkdownDocument.plainText(blocks)
     }
 
     private static func keepingWebLinks(_ text: AttributedString) -> AttributedString {

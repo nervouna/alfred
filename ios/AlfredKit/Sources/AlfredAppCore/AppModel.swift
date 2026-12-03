@@ -217,6 +217,8 @@ public final class AppModel {
     /// it. A notification names an event.
     @ObservationIgnored private var itemsByEvent: [Int64: (chatId: String, itemId: String)] = [:]
     @ObservationIgnored private var revealCount = 0
+    /// The folded text of the messages the search has read.
+    @ObservationIgnored private var search = ChatSearch()
     /// The event of a tapped notification that the timeline does not have yet (a cold launch taps before the stream has
     /// replayed it). It is revealed when that event is tracked, if its chat is still the one pushed; a later tap replaces it.
     @ObservationIgnored private var pendingRevealEventId: Int64?
@@ -359,6 +361,7 @@ public final class AppModel {
         isConnected = false
         registeredPush = nil
         itemsByEvent = [:]
+        search = ChatSearch()
         revealRequest = nil
         pendingRevealEventId = nil
         pendingTarget = nil
@@ -584,8 +587,7 @@ public final class AppModel {
         var chatId = Bot.alfredId
         if let botId = target.botId, bots.contains(where: { $0.id == botId }) {
             chatId = botId
-            selectedTab = .chat
-            chatPath = [ChatRoute(chatId: botId)]
+            showChat(botId)
         } else {
             if target.botId != nil { pendingTarget = target }
             showAlfredsChat()
@@ -597,6 +599,31 @@ public final class AppModel {
         }
         guard item.chatId == chatId else { return }
         revealItem(item)
+    }
+
+    /// The owner tapped a search result: show its chat, scrolled to the item. The way is the notification's.
+    public func openChat(for result: ChatSearchResult) {
+        pendingTarget = nil
+        pendingRevealEventId = nil
+        showChat(result.chatId)
+        revealItem((result.chatId, result.itemId))
+    }
+
+    /// The items of every listed chat (Alfred's and each bot's) that match `query`, newest first. It reads the chats, so a
+    /// view that calls it is drawn again when a message arrives.
+    public func searchChats(_ query: String) -> [ChatSearchResult] {
+        let listed = [chats.alfred] + bots.compactMap { chats.timeline(botId: $0.id) }
+        return search.results(for: query, in: listed)
+    }
+
+    /// Shows a chat: Alfred's, or a bot's pushed on the list.
+    private func showChat(_ chatId: String) {
+        if Bot.isAlfred(chatId) {
+            showAlfredsChat()
+        } else {
+            selectedTab = .chat
+            chatPath = [ChatRoute(chatId: chatId)]
+        }
     }
 
     private func revealItem(_ item: (chatId: String, itemId: String)) {

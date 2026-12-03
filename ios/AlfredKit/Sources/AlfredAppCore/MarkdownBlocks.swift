@@ -37,6 +37,32 @@ public struct MarkdownBlock: Identifiable, Equatable, Sendable {
 /// every run says which blocks it belongs to (its `presentationIntent`: a paragraph in a list item in a list, a
 /// header, a code block, a table cell). The blocks come from grouping consecutive runs of the same innermost block.
 public enum MarkdownDocument {
+    /// A text as inline Markdown, with its line breaks and spaces kept, as a question's card shows it. Block syntax stays as
+    /// typed, and text that does not parse shows as it is.
+    public static func inline(_ text: String) -> AttributedString {
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+    }
+
+    /// The text the blocks show, one block per line, as it goes on the pasteboard. A list item's first block starts with
+    /// its marker, a table row is its cells joined by a tab, a code block is its code, and a thematic break is left out.
+    public static func plainText(_ blocks: [MarkdownBlock]) -> String {
+        blocks.compactMap { block -> String? in
+            switch block.kind {
+            case .thematicBreak:
+                nil
+            case let .table(table):
+                ([table.header] + table.rows)
+                    .filter { !$0.isEmpty }
+                    .map { $0.map(\.plainText).joined(separator: "\t") }
+                    .joined(separator: "\n")
+            case .paragraph, .heading, .code:
+                (block.marker.map { $0 + " " } ?? "") + block.text.plainText
+            }
+        }
+        .joined(separator: "\n")
+    }
+
     /// `keepsLineBreaks` turns every soft break, a single newline inside a paragraph, a heading, a list item, a quote or
     /// a table cell, into a `"\n"` instead of a space, as a chat message shows it. A document reads it as a space.
     public static func blocks(from markdown: String, keepsLineBreaks: Bool = false) -> [MarkdownBlock] {

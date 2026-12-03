@@ -115,6 +115,16 @@ private struct MessageList: View {
     @State private var followedLayout: ListContent.Layout?
     private let bottom = "bottom"
 
+    /// The row a reveal has shown, tinted for a moment. Its own state, not the request's: the request ends when the row
+    /// has been seen, and a task that waits on it would end with it.
+    private struct Highlight: Equatable {
+        let rowId: String
+        let number: Int
+    }
+    @State private var highlight: Highlight?
+    @Environment(\.accessibilityReduceMotion) private var reducesMotion
+    private static let highlightDuration = Duration.milliseconds(1500)
+
     /// How often, and how many times, a tapped notification's row is scrolled to until it is seen.
     private static let revealInterval = Duration.milliseconds(100)
     private static let revealAttempts = 40
@@ -142,6 +152,13 @@ private struct MessageList: View {
                             case let .item(.question(record), _, _): QuestionCard(model: model, record: record)
                             case let .part(text, _, index, _): PartRow(text: text, index: index)
                             }
+                        }
+                        // Behind the row and past its edges, so that it changes nothing of the row's size or place.
+                        .background {
+                            RoundedRectangle(cornerRadius: 12)
+                                .fill(Color.accentColor.opacity(highlight?.rowId == row.id ? 0.18 : 0))
+                                .padding(-6)
+                                .allowsHitTesting(false)
                         }
                         .padding(.top, RowSender.gap(at: index, in: senders))
                         .modifier(Unfolding(isShown: row.isShown))
@@ -225,6 +242,17 @@ private struct MessageList: View {
             }
             .task(id: revealRequest) {
                 await reveal(revealRequest, using: proxy)
+            }
+            .task(id: highlight) {
+                guard highlight != nil else { return }
+                try? await Task.sleep(for: Self.highlightDuration)
+                guard !Task.isCancelled else { return }
+                // It comes on at once and fades away; with Reduce Motion it goes without the fade.
+                if reducesMotion {
+                    highlight = nil
+                } else {
+                    withAnimation(.easeOut(duration: 0.6)) { highlight = nil }
+                }
             }
             .task {
                 await followWhenTheOwnerSends()
@@ -359,14 +387,19 @@ private struct MessageList: View {
     /// have passed.
     private func reveal(_ request: AppModel.RevealRequest?, using proxy: ScrollViewProxy) async {
         guard let request else { return }
+        // The list's row of the item: a stored message of a run is not `m-<id>` there.
+        let rowId = ReplyKeys(timeline.messages).rowId(forItem: request.itemId)
         var seen = 0
         for _ in 0..<Self.revealAttempts {
-            if visibleIds.contains(request.itemId) {
+            if visibleIds.contains(rowId) {
                 seen += 1
-                if seen == 2 { break }
+                if seen == 2 {
+                    highlight = Highlight(rowId: rowId, number: request.number)
+                    break
+                }
             } else {
                 seen = 0
-                proxy.scrollTo(request.itemId, anchor: .center)
+                proxy.scrollTo(rowId, anchor: .center)
             }
             try? await Task.sleep(for: Self.revealInterval)
             // A newer request, or the list going away, ends this one; the model keeps a request that was not seen.
@@ -424,15 +457,22 @@ private struct MessageList: View {
     }
 }
 
-private extension ReplyPacing.Key {
+extension ReplyPacing.Key {
     /// The id of the list's row for this bubble: the same for the draft part and for the stored message.
     var rowId: String { "reply.\(runId).\(index)" }
 }
 
 /// The pacing key of each of Alfred's stored messages that a run sent, by message id, and how many each run has sent.
-private struct ReplyKeys {
+struct ReplyKeys {
     var keys: [String: ReplyPacing.Key] = [:]
     var counts: [String: Int] = [:]
+
+    /// The id of the list's row for a timeline item (`TimelineItem.id`): a stored message of a run is the row of its place in
+    /// the run's reply, anything else is the row of its own id.
+    func rowId(forItem itemId: String) -> String {
+        guard itemId.hasPrefix("m-"), let key = keys[String(itemId.dropFirst(2))] else { return itemId }
+        return key.rowId
+    }
 
     init(_ messages: [Message]) {
         for message in messages where message.direction == .outbound {
