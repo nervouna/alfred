@@ -32,8 +32,9 @@ enum SidebarItem: Hashable {
         return .chat(ChatSelection.resolved(id, in: chatIds))
     }
 
-    /// The item ⌘`number` selects: a chat only, never a list.
-    static func shortcut(_ number: Int, chatIds: [String]) -> SidebarItem? {
-        ChatSelection.chatId(forShortcut: number, in: chatIds).map(SidebarItem.chat)
+    /// The item ⌘`number` selects: a chat only, never a list; nil past the last chat and without a pairing.
+    static func shortcut(_ number: Int, botIds: [String], isPaired: Bool) -> SidebarItem? {
+        guard isPaired else { return nil }
+        return ChatSelection.chatId(forShortcut: number, in: ChatSelection.chatIds(botIds: botIds)).map(SidebarItem.chat)
     }
 }

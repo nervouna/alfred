@@ -60,7 +60,9 @@ final class RevealProgressTests: XCTestCase {
         var progress = RevealProgress()
         XCTAssertEqual(progress.next(rowVisible: false), .scroll)
         XCTAssertEqual(progress.next(rowVisible: true), .wait)
+        XCTAssertFalse(progress.rowWasSeen)
         XCTAssertEqual(progress.next(rowVisible: true), .done)
+        XCTAssertTrue(progress.rowWasSeen)
     }
 
     func testARowSeenOnceThenLostStartsOver() {
@@ -77,6 +79,7 @@ final class RevealProgressTests: XCTestCase {
             XCTAssertEqual(progress.next(rowVisible: false), .scroll)
         }
         XCTAssertEqual(progress.next(rowVisible: false), .done)
+        XCTAssertFalse(progress.rowWasSeen, "a row that never showed is not marked")
     }
 
     func testTheListFollowsAfterTheRevealOnlyNearItsEnd() {

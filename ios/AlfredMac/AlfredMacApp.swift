@@ -16,26 +16,34 @@ struct AlfredMacApp: App {
         Window("Alfred", id: "main") {
             MacRootView(model: model, selection: selection, seen: delegate.seen, confirmsUnpairing: $confirmsUnpairing)
         }
+        // No item is ever disabled, and each decides when it runs: SwiftUI gives an item its new state only when its menu is
+        // opened, so one that was off at launch (no pairing, or a bot the stream had not brought yet) would stay off.
         .commands {
             CommandGroup(after: .appInfo) {
-                Button("退出配对…") { confirmsUnpairing = true }
-                    .disabled(!model.isPaired)
+                Button("退出配对…") { if model.isPaired { confirmsUnpairing = true } }
+            }
+            CommandGroup(after: .textEditing) {
+                // Without a pairing there is no field, and nothing happens.
+                Button("搜索对话") { selection.searchRequests += 1 }
+                    .keyboardShortcut("f")
             }
             CommandMenu("对话") {
                 ForEach(1...ChatSelection.shortcutCount, id: \.self) { number in
-                    let ids = ChatSelection.chatIds(botIds: model.bots.map(\.id))
-                    let item = SidebarItem.shortcut(number, chatIds: ids)
-                    Button(item?.chatId.map { name(of: $0) } ?? "对话 \(number)") {
-                        if let item { selection.item = item }
+                    Button(shortcutItem(number)?.chatId.map { name(of: $0) } ?? "对话 \(number)") {
+                        if let item = shortcutItem(number) { selection.item = item }
                     }
                     .keyboardShortcut(KeyEquivalent(Character(String(number))), modifiers: .command)
-                    .disabled(item == nil || !model.isPaired)
                 }
             }
         }
         Settings {
             MacSettingsView(model: model)
         }
+    }
+
+    /// What ⌘`number` selects now.
+    private func shortcutItem(_ number: Int) -> SidebarItem? {
+        SidebarItem.shortcut(number, botIds: model.bots.map(\.id), isPaired: model.isPaired)
     }
 
     private func name(of chatId: String) -> String {
@@ -48,6 +56,8 @@ struct AlfredMacApp: App {
 @Observable
 final class ChatSelectionState {
     var item = SidebarItem.alfred
+    /// Counts the times ⌘F asked for the search field: each one puts the cursor in it.
+    var searchRequests = 0
 }
 
 extension AppModel {

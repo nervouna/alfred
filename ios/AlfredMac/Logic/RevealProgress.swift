@@ -21,6 +21,9 @@ struct RevealProgress: Equatable {
     private var tries = 0
     private var seen = 0
 
+    /// Whether the row was seen on screen twice in a row, as opposed to the tries running out: only then is it marked.
+    var rowWasSeen: Bool { seen >= 2 }
+
     /// What to do at this check, given whether the row is on screen now.
     mutating func next(rowVisible: Bool) -> Step {
         guard tries < Self.attempts else { return .done }
