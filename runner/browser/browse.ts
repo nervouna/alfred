@@ -46,13 +46,13 @@ export async function browse(request: Request, config: Config): Promise<Outcome>
   const began = Date.now();
   const profile = newProfile();
   let browser: Browser | undefined;
-  let cleaned = false;
-  activeCleanup = async () => {
-    if (cleaned) return;
-    cleaned = true;
-    await browser?.kill();
-    removeProfile(profile);
-  };
+  let cleaning: Promise<void> | undefined;
+  // Whoever asks for the cleanup, a signal or the end of the run, waits for the same one.
+  activeCleanup = () =>
+    (cleaning ??= (async () => {
+      await browser?.kill();
+      removeProfile(profile);
+    })());
   try {
     try {
       browser = await launch(profile, { browser: config.browser, images: request.images, ...(config.chromeArgs ? { extraArgs: config.chromeArgs } : {}) });

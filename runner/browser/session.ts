@@ -34,6 +34,8 @@ export interface Tab {
   loadedAt: number;
   lastNet: number;
   inflight: Set<string>;
+  /** A window the page opened without a click: it runs only to be closed, and may request nothing. */
+  doomed: boolean;
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -64,6 +66,7 @@ export class Session {
   #firstTab: ((tab: Tab) => void) | undefined;
   #startUrl: string;
   #startPending = true;
+  #firstSeen = false;
   /** Ends the steps' time: a wait never goes beyond it. */
   stepsEnd: number;
 
@@ -137,7 +140,7 @@ export class Session {
     await ready;
   }
 
-  async #attached(p: { sessionId: string; waitingForDebugger: boolean; targetInfo: { targetId: string; type: string; openerId?: string } }): Promise<void> {
+  async #attached(p: { sessionId: string; waitingForDebugger: boolean; targetInfo: { targetId: string; type: string } }): Promise<void> {
     const { sessionId, targetInfo } = p;
     const release = () => this.#dt.send("Runtime.runIfWaitingForDebugger", {}, sessionId).catch(() => {});
     if (targetInfo.type !== "page") {
@@ -145,32 +148,35 @@ export class Session {
       if (p.waitingForDebugger) await release();
       return;
     }
-    const popup = Boolean(targetInfo.openerId);
-    if (popup && !this.#popupAllowed) {
-      // Closed before it ran: it never asked for anything.
-      this.#refuse({ kind: "popup", reason: "a page opened a window without a click; it was closed" });
-      void this.#dt.send("Target.closeTarget", { targetId: targetInfo.targetId }).catch(() => {});
-      return;
-    }
-    const tab: Tab = { targetId: targetInfo.targetId, sessionId, frameId: targetInfo.targetId, url: "", status: 0, loading: false, loadedAt: 0, lastNet: Date.now(), inflight: new Set() };
+    // Every page after the first is a window some page opened (a link with target=_blank has no opener).
+    const popup = this.current !== undefined || this.#firstSeen;
+    this.#firstSeen = true;
+    const doomed = popup && !this.#popupAllowed;
+    const tab: Tab = { targetId: targetInfo.targetId, sessionId, frameId: targetInfo.targetId, url: "", status: 0, loading: false, loadedAt: 0, lastNet: Date.now(), inflight: new Set(), doomed };
     this.#tabs.set(sessionId, tab);
     const view = VIEWPORTS[this.#request.viewport];
     const send = (method: string, params: Record<string, unknown> = {}) => this.#dt.send(method, params, sessionId);
     try {
+      // The document filter is on before the page runs. The others are sent together with the release: a popup answers them only once it runs.
+      await send("Fetch.enable", { patterns: [{ urlPattern: "*", resourceType: "Document", requestStage: "Request" }] });
       await Promise.all([
         send("Page.enable"),
         send("Network.enable"),
-        send("Fetch.enable", { patterns: [{ urlPattern: "*", resourceType: "Document", requestStage: "Request" }] }),
         send("Emulation.setDeviceMetricsOverride", { ...view, screenWidth: view.width, screenHeight: view.height }),
         send("Emulation.setFocusEmulationEnabled", { enabled: true }),
+        release(),
       ]);
       const tree = await send("Page.getFrameTree");
       tab.frameId = tree.frameTree.frame.id;
     } catch {
       // The tab went away while it was being set up.
     }
-    await release();
-    if (popup) {
+    if (doomed) {
+      // It has to run before it can be closed, which the page that opened it may be waiting for.
+      this.#refuse({ kind: "popup", reason: "a page opened a window without a click; it was closed" });
+      await this.#dt.send("Target.closeTarget", { targetId: targetInfo.targetId }).catch(() => {});
+      this.#tabs.delete(sessionId);
+    } else if (popup) {
       this.#popupAllowed = false;
       this.current = tab;
     } else if (this.current === undefined) {
@@ -208,7 +214,8 @@ export class Session {
     const tab = this.#tab(sessionId);
     let reason: string | undefined;
     try {
-      reason = await this.#judge(p.request.url, tab !== undefined && p.frameId === tab.frameId);
+      if (tab?.doomed) reason = "a window opened without a click may not load anything";
+      else reason = await this.#judge(p.request.url, tab !== undefined && p.frameId === tab.frameId);
     } catch {
       reason = "the address could not be checked";
     }
@@ -217,8 +224,8 @@ export class Session {
       return;
     }
     const main = tab !== undefined && p.frameId === tab.frameId;
-    this.#refuse({ kind: main ? "navigation" : "frame", url: shortUrl(p.request.url), reason });
-    await this.#dt.send("Fetch.failRequest", { requestId: p.requestId, errorReason: "BlockedByClient" }, sessionId).catch(() => {});
+    if (!tab?.doomed) this.#refuse({ kind: main ? "navigation" : "frame", url: shortUrl(p.request.url), reason });
+    await this.#dt.send("Fetch.failRequest", { requestId: p.requestId, errorReason: "Aborted" }, sessionId).catch(() => {});
   }
 
   /** A document the browser connected to at an address that the name did not have for the program. */

@@ -68,6 +68,24 @@ cd / && sudo -u alfred-runner /opt/alfred-runner/node /opt/alfred-runner/runner/
 
 It prints one line per case and exits non-zero when any fails. CI runs the install, this check, an end-to-end run through the installed service (`runner/linux/e2e.ts`) and the removal on a real systemd (the job `runner`).
 
+### The browser (`alfred-browse`)
+
+`install.sh` always writes `/opt/alfred-runner/bin/alfred-browse`, the launcher of the program in `runner/browser/` ([docs/computers.md](../docs/computers.md#the-browser-program) has the request, the result and what is refused). It runs a headless browser that the installer does not provide:
+
+```sh
+sudo bash deploy/runner/install.sh --node /path/to/node --browser /usr/bin/chromium-headless-shell
+```
+
+- `--browser <absolute path>` must be an executable that answers `--version`; the script installs no package. On Debian, install `chromium-headless-shell` (the browser; the machine's normal updates keep it current) and `fonts-noto-cjk` (Chinese text in pictures), and pass the path `command -v chromium-headless-shell` prints. Chrome works as well, which is what CI uses.
+- The path is kept on later runs without the flag, and forgotten with `--browser none`. Without a browser the launcher exits 4 with `alfred-browse: no browser is installed on this computer`.
+- Check it, as the runner's user, inside real `observe` jobs (it prints one line per case, reads the job's peak memory, and fails above 900 MiB):
+
+  ```sh
+  cd / && sudo -u alfred-runner /opt/alfred-runner/node /opt/alfred-runner/runner/browser/check.ts --browser /usr/bin/chromium-headless-shell --observe
+  ```
+
+  Without `--observe` the same cases run the program directly, on any machine that has a browser binary (`node runner/browser/check.ts --browser <path>`); `--only <text>` runs the cases whose name contains the text.
+
 ## Install on a Mac
 
 For an Apple silicon Mac with Apple's `container` installed and its system service running (`container system start`, which the runner never does). [docs/computers.md](../docs/computers.md#observe-on-the-mac) says what a job can reach and why. Run as the owner, not as root, from a checkout, with a Node 24 binary (the script downloads nothing, and the agent runs that binary where it is):

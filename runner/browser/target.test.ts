@@ -33,7 +33,7 @@ test("a role narrows the match before the name is tried", () => {
 });
 
 test("without nth, one match is chosen and several are an error that lists up to 5", () => {
-  assert.deepEqual(choose([items[1]], undefined, (item) => item.name), { item: items[1] });
+  assert.deepEqual(choose([items[1]], undefined, (item) => String(item?.name)), { item: items[1] });
   assert.deepEqual(choose([], undefined, () => ""), { error: "no visible element fits" });
   const many = Array.from({ length: 8 }, (_, i) => `link ${i}`);
   const choice = choose(many, undefined, (item) => item) as { error: string; candidates: string[] };
