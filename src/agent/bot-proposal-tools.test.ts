@@ -21,10 +21,10 @@ Object.assign(process.env, {
 });
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
-const { BOT_MAKER_WARNING, BOT_PROPOSAL_TOOL_NAMES, botProposalToolDefinitions } = await import("./bot-proposal-tools.ts");
+const { BOT_MAKER_WARNING, BOT_PROPOSAL_TOOL_NAMES, BUILTIN_TOOL_LABELS, botProposalToolDefinitions, cardToolText, createLines } = await import("./bot-proposal-tools.ts");
 const { checkSubagentTool } = await import("./subagents.ts");
-const { botToolOffer } = await import("./bot-tools.ts");
-const { escapeMarkdown } = await import("./literal-text.ts");
+const { BOT_BUILTIN_TOOLS, botToolOffer } = await import("./bot-tools.ts");
+const { escapeMarkdown, unescapeMarkdown } = await import("./literal-text.ts");
 const { systemPrompt } = await import("./config.ts");
 const { agentOptions, prepareWorkspace } = await import("./handler.ts");
 const { appOutbound } = await import("../channels.ts");
@@ -210,7 +210,7 @@ test("a change shows only the changed fields as old → new, and applies on 确�
   const lines = (question?.question ?? "").split("\n");
   assert.ok(lines.includes(`描述：${reader.description} → Reads and summarizes`), lines.join("|"));
   assert.ok(lines.includes("模型：haiku → sonnet"));
-  assert.ok(lines.includes("工具：WebSearch、WebFetch → WebSearch"));
+  assert.ok(lines.includes("工具：搜索网页（WebSearch）、读取网页（WebFetch） → 搜索网页（WebSearch）"));
   assert.ok(!lines.some((l) => l.startsWith("名称")), "an unchanged field is not listed");
   assert.ok(!lines.some((l) => l.startsWith("指令")));
   assert.equal(s.store.get("reader")?.model, "sonnet");
@@ -433,4 +433,84 @@ test("a bot card shows its text literally: a link, emphasis, an entity, an autol
   await s.call("bot_propose", { ...reader, description: "[https://good.example](https://evil.example) *bold* &amp; <https://auto.example> a\\b" });
   const text = s.asked[0]?.question ?? "";
   assert.ok(text.includes("\\[https\\://good\\.example\\]\\(https\\://evil\\.example\\) \\*bold\\* \\&amp; \\<https\\://auto\\.example\\> a\\\\b"), text);
+});
+
+/** The card's lines as the owner reads them: the escapes taken out, so a line is the text the app shows. */
+const readLines = (question: Question | undefined) => (question?.question ?? "").split("\n").map(unescapeMarkdown);
+
+/** Writes the owner's mcp-servers.json for one test; the caller removes it. */
+function writeServers(servers: Record<string, unknown>) {
+  const file = path.join(tmp, "state", "mcp-servers.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(servers));
+  return file;
+}
+
+/** A configured server as the loader makes it, for the card builders. The loader itself takes only ASCII tool names. */
+const serverOf = (name: string, tools: string[]) => ({ name, url: `https://${name}.example/mcp`, headers: {}, tools, unattended: [], subagents: [], spend: {}, mediaOrigins: [] }) as never;
+
+test("the card names each tool by what it does, with its name after it, in the arguments' order", async () => {
+  const file = writeServers({ x: { type: "http", url: "https://x.example/mcp", tools: ["search"] } });
+  try {
+    const s = setup([{ tap: "不要" }]);
+    await s.call("bot_propose", { ...reader, tools: ["WebSearch", "mcp__alfred__bot_propose", "mcp__x__search", "mcp__x"] });
+    const lines = readLines(s.asked[0]);
+    assert.ok(lines.includes("工具：搜索网页（WebSearch）、提议创建或修改 bot（mcp__alfred__bot_propose）、外部工具 mcp__x__search、外部服务 x 的全部工具"), lines.join("|"));
+    assert.equal(lines.at(-1), BOT_MAKER_WARNING, "the warning line stays last");
+
+    const reversed = setup([{ tap: "不要" }]);
+    await reversed.call("bot_propose", { ...reader, tools: ["mcp__x__search", "WebFetch", "WebSearch"] });
+    assert.ok(readLines(reversed.asked[0]).includes("工具：外部工具 mcp__x__search、读取网页（WebFetch）、搜索网页（WebSearch）"));
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
+});
+
+test("a change shows the old and the new tools by what they do", async () => {
+  const file = writeServers({ x: { type: "http", url: "https://x.example/mcp", tools: ["search"] } });
+  try {
+    const s = setup([{ tap: "不要" }]);
+    s.store.create({ ...reader, tools: [...reader.tools] });
+    await s.call("bot_propose", { id: "reader", tools: ["WebSearch", "mcp__x__search"] });
+    assert.ok(readLines(s.asked[0]).includes("工具：搜索网页（WebSearch）、读取网页（WebFetch） → 搜索网页（WebSearch）、外部工具 mcp__x__search"));
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
+});
+
+test("an external tool whose name equals or contains a label is shown as external, with its full name", () => {
+  const servers = [serverOf("x", ["搜索网页", "a（WebSearch）"])];
+  const lines = createLines({ ...reader, id: "reader", tools: ["mcp__x__搜索网页", "mcp__x__a（WebSearch）"] }, servers);
+  assert.ok(lines.includes("工具：外部工具 mcp__x__搜索网页、外部工具 mcp__x__a（WebSearch）"), lines.join("|"));
+  assert.equal(cardToolText("mcp__x__搜索网页", servers, BUILTIN_TOOL_LABELS), "外部工具 mcp__x__搜索网页");
+  assert.equal(cardToolText("mcp__x", servers, BUILTIN_TOOL_LABELS), "外部服务 x 的全部工具");
+});
+
+test("a name with 、, a line break, * or _ adds no line to the card, and the warning line stays where it was", () => {
+  const servers = [serverOf("x", ["a、b", "line\nbreak", "*s*_u_"])];
+  const bot = { ...reader, id: "reader", tools: ["mcp__x__a、b", "mcp__x__line\nbreak", "mcp__x__*s*_u_", "mcp__alfred__bot_propose"] };
+  const lines = createLines(bot, servers);
+  const at = lines.findIndex((l) => l.startsWith("工具："));
+  assert.equal(lines[at], "工具：外部工具 mcp__x__a、b、外部工具 mcp__x__line break、外部工具 mcp__x__*s*_u_、提议创建或修改 bot（mcp__alfred__bot_propose）");
+  assert.ok(lines[at + 1]?.startsWith("指令：Line one of the instructions."), "the next line is the instructions");
+  assert.equal(lines.at(-1), BOT_MAKER_WARNING);
+  // The card is escaped line by line (confirmation); the app shows what that escaping reads as.
+  const card = lines.map(escapeMarkdown).join("\n");
+  assert.ok(card.includes(escapeMarkdown("mcp__x__*s*_u_")));
+});
+
+test("a bot's tools are the names of BOT_BUILTIN_TOOLS and no other built-in", () => {
+  assert.deepEqual([...BUILTIN_TOOL_LABELS.keys()].sort(), [...BOT_BUILTIN_TOOLS].sort());
+  for (const name of BOT_BUILTIN_TOOLS) {
+    assert.deepEqual(botToolOffer({ tools: [name] }, []).ignored, [], name);
+    assert.ok(BUILTIN_TOOL_LABELS.get(name), name);
+  }
+});
+
+test("a built-in tool missing from the table is still shown by its raw name", () => {
+  assert.equal(cardToolText("WebSearch", [], new Map()), "WebSearch");
+});
+
+test("the bot maker's warning line is unchanged", () => {
+  assert.equal(BOT_MAKER_WARNING, "注意：此 bot 将能向你提议创建或修改 bot");
 });

@@ -152,6 +152,11 @@ test("the prompt that makes bots and the refusal of a proposal both list spend_q
   assert.match(systemPrompt(new Date("2026-12-01T01:00:00Z"), { botProposals: "propose" }), /mcp__alfred__bot_propose, mcp__alfred__watcher_propose, mcp__alfred__spend_query and the configured/);
 });
 
+test("the bot section says the agent chooses the tools and speaks of them by what they do", () => {
+  const section = systemPrompt(new Date("2026-12-01T01:00:00Z"), { botProposals: "propose" });
+  assert.match(section, /Choose a bot's tools yourself, from what the owner wants the bot to do\. Never ask the owner for a tool's name, and speak of tools to the owner by what they do, not by name\./);
+});
+
 test("external MCP tools come by full name or by `mcp__<server>` for the whole server, and only the configured policy's tools", async () => {
   writeServers({ ext: entry(["search", "post", "read"]), other: entry(["list", "get"]), idle: entry(["x"]) });
   const none = botOptions([]);

@@ -49,8 +49,9 @@
 //                with status paused follows and no card is asked; ends with one pass or fail line per check
 //                and the spend
 //   bots         the real handler on a bot store, driven over HTTP only, on haiku: the owner asks Alfred for a
-//                bot with a given id, name, description and instruction; a question.asked card (header 新 bot)
-//                appears and is answered 确认, bots.json holds the bot, GET /api/bots lists it, one bot.updated
+//                bot with a given id, name, description and instruction, and one that can search the web (the request
+//                names no tool); a question.asked card (header 新 bot) appears and is answered 确认, bots.json holds the
+//                bot with WebSearch among its tools, GET /api/bots lists it, one bot.updated
 //                was logged, and a message to that bot is answered with its id; asked to change its
 //                description, a card (header 改 bot) is answered 不要, and the bot is unchanged with no
 //                second bot.updated; ends with one pass or fail line per check and the spend
@@ -1158,13 +1159,13 @@ async function chatBots(): Promise<number> {
     // 1. A bot is asked for: it is proposed on a card, and nothing exists until the owner taps.
     const createRun = await say(
       "smoke-bots-1",
-      "帮我建一个 bot：id 是 echo，名字叫“回声”，描述是“Repeats the owner's message back in one line”，指令是“Reply with exactly the owner's message, in one line.”，模型 haiku，每次运行上限 0.3 美元，不要额外工具。信息都在这里了，不用再问我别的，直接提交。",
+      "帮我建一个 bot：id 是 echo，名字叫“回声”，描述是“Searches the web and replies in one line”，指令是“Search the web for what the owner asks, then reply in one line.”，模型 haiku，每次运行上限 0.3 美元，它要能上网搜索。信息都在这里了，不用再问我别的，直接提交。",
     );
     await answerCard(createRun, "新 bot", "确认");
     const created = await waitFor(() => botUpdates().find((b) => b.id === "echo"), 120_000);
     check(
       "a bot.updated for echo follows, with the fields the owner gave",
-      created && created.name === "回声" && created.model === "haiku" && created.runBudgetUsd === 0.3 && created.tools.length === 0
+      created && created.name === "回声" && created.model === "haiku" && created.runBudgetUsd === 0.3 && created.tools.includes("WebSearch")
         ? []
         : [`got ${json(created)?.slice(0, 300)}`],
     );

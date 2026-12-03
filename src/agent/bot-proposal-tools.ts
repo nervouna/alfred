@@ -25,8 +25,9 @@ import { InvalidBot } from "../bots/store.ts";
 import type { BotChanges, BotInput, BotStore } from "../bots/store.ts";
 import { firstLine } from "../files.ts";
 import { describeError, log } from "../log.ts";
-import { botToolOffer } from "./bot-tools.ts";
+import { BOT_BUILTIN_TOOLS, botToolOffer } from "./bot-tools.ts";
 import { externalServersForRun } from "./external.ts";
+import type { ExternalServer } from "./external.ts";
 import type { AskOwner } from "./questions.ts";
 import { askToConfirm, confirmation, cut, money } from "./task-tools.ts";
 import { fail, ok } from "./tools.ts";
@@ -50,7 +51,38 @@ const FIELD_NAMES: Record<(typeof FIELDS)[number], string> = {
   tools: "工具",
 };
 
-const toolsText = (tools: readonly string[]) => (tools.length ? tools.join("、") : "无额外工具");
+/** The card's name for each built-in tool a bot may name: what it does, in Chinese; the card puts the tool's name after it. */
+export const BUILTIN_TOOL_LABELS: ReadonlyMap<string, string> = new Map([
+  ["WebSearch", "搜索网页"],
+  ["WebFetch", "读取网页"],
+  ["Agent", "派子任务"],
+  ["mcp__alfred__generate_image", "生成图片"],
+  ["mcp__alfred__bot_list", "查看 bot 列表"],
+  ["mcp__alfred__bot_propose", "提议创建或修改 bot"],
+  ["mcp__alfred__watcher_propose", "提议新监视"],
+  ["mcp__alfred__spend_query", "查询花费"],
+]);
+
+/** Control characters and the Unicode line and paragraph separators: a card line cannot hold one, so each reads as a space. */
+const CONTROL = /[\p{Cc}\u2028\u2029]/gu;
+
+/**
+ * One tool as the card's `工具：` line shows it. A built-in tool is its label and then its name (its name alone when the table has
+ * no label). A whole configured server is `外部服务 <name> 的全部工具`; any other tool, an external one, is `外部工具 <full name>`.
+ * An external name is the server's, not Alfred's text, so it is never matched against the table: only the exact built-in names are.
+ */
+export function cardToolText(tool: string, servers: readonly ExternalServer[], labels: ReadonlyMap<string, string> = BUILTIN_TOOL_LABELS): string {
+  if (BOT_BUILTIN_TOOLS.includes(tool)) {
+    const label = labels.get(tool);
+    return label ? `${label}（${tool}）` : tool;
+  }
+  const whole = servers.find((server) => tool === `mcp__${server.name}`);
+  if (whole) return `外部服务 ${whole.name.replace(CONTROL, " ")} 的全部工具`;
+  return `外部工具 ${tool.replace(CONTROL, " ")}`;
+}
+
+/** The tools in the order given, one card label each; no tool at all reads as none beyond the defaults. */
+const toolsText = (tools: readonly string[], servers: readonly ExternalServer[]) => (tools.length ? tools.map((tool) => cardToolText(tool, servers)).join("、") : "无额外工具");
 
 /** The would-be bot's problem in words, from the schema's first complaint; undefined when the schema accepts it. */
 function schemaProblem(bot: Omit<Bot, "createdAt" | "updatedAt">, stamp: string): string | undefined {
@@ -61,27 +93,27 @@ function schemaProblem(bot: Omit<Bot, "createdAt" | "updatedAt">, stamp: string)
 }
 
 /** What the card for a new bot says: every field, the instructions in full. */
-function createLines(bot: BotInput): string[] {
+export function createLines(bot: BotInput, servers: readonly ExternalServer[]): string[] {
   return [
     `创建 bot「${bot.name}」？`,
     `id：${bot.id}`,
     `描述：${bot.description}`,
     `模型：${bot.model}`,
     `每次运行上限：${money(bot.runBudgetUsd)}`,
-    `工具：${toolsText(bot.tools)}`,
+    `工具：${toolsText(bot.tools, servers)}`,
     `指令：${bot.instructions}`,
     ...(grantsBotTools(bot.tools) ? [BOT_MAKER_WARNING] : []),
   ];
 }
 
 /** The changed fields of a bot, old → new, one line each. */
-function changeLines(current: Bot, changes: BotChanges): string[] {
+export function changeLines(current: Bot, changes: BotChanges, servers: readonly ExternalServer[]): string[] {
   const lines: string[] = [];
   if (changes.name !== undefined) lines.push(`${FIELD_NAMES.name}：${current.name} → ${changes.name}`);
   if (changes.description !== undefined) lines.push(`${FIELD_NAMES.description}：${current.description} → ${changes.description}`);
   if (changes.model !== undefined) lines.push(`${FIELD_NAMES.model}：${current.model} → ${changes.model}`);
   if (changes.runBudgetUsd !== undefined) lines.push(`${FIELD_NAMES.runBudgetUsd}：${money(current.runBudgetUsd)} → ${money(changes.runBudgetUsd)}`);
-  if (changes.tools !== undefined) lines.push(`${FIELD_NAMES.tools}：${toolsText(current.tools)} → ${toolsText(changes.tools)}`);
+  if (changes.tools !== undefined) lines.push(`${FIELD_NAMES.tools}：${toolsText(current.tools, servers)} → ${toolsText(changes.tools, servers)}`);
   if (changes.instructions !== undefined) lines.push(`${FIELD_NAMES.instructions}：${cut(current.instructions)} → ${changes.instructions}`);
   // Only a grant is flagged: a change that removes the tools shows it in the old → new tools line.
   if (changes.tools !== undefined && BOT_PROPOSAL_TOOL_NAMES.some((t) => changes.tools?.includes(t) && !current.tools.includes(t))) lines.push(BOT_MAKER_WARNING);
@@ -163,9 +195,10 @@ export function botProposalToolDefinitions(store: BotStore, ask: AskOwner, signa
         const problem = schemaProblem({ ...current, ...changes }, stamp);
         if (problem) return fail(`No change was proposed: ${problem}.`);
       }
+      const servers = externalServersForRun();
       const tools = input?.tools ?? changes.tools;
       if (tools) {
-        const { ignored } = botToolOffer({ tools }, externalServersForRun());
+        const { ignored } = botToolOffer({ tools }, servers);
         if (ignored.length) {
           return fail(
             `No ${current ? "change" : "bot"} was proposed: these tools match nothing a bot can be given: ${ignored.join(", ")}. Use names from WebSearch, WebFetch, Agent, mcp__alfred__generate_image, mcp__alfred__bot_list, mcp__alfred__bot_propose, mcp__alfred__watcher_propose, mcp__alfred__spend_query and the configured external tools.`,
@@ -173,8 +206,8 @@ export function botProposalToolDefinitions(store: BotStore, ask: AskOwner, signa
         }
       }
 
-      if (input) question = confirmation("新 bot", createLines(input));
-      else if (current) question = confirmation("改 bot", [`修改 bot「${current.name}」（${current.id}）？`, ...changeLines(current, changes)]);
+      if (input) question = confirmation("新 bot", createLines(input, servers));
+      else if (current) question = confirmation("改 bot", [`修改 bot「${current.name}」（${current.id}）？`, ...changeLines(current, changes, servers)]);
       else return fail("No bot was proposed.");
       const unchanged = current ? `bot ${id} was not changed` : `no bot was created`;
       const refused = await askToConfirm(ask, signal, question, extra, unchanged);
