@@ -100,8 +100,9 @@
 //                only the prompt may change between runs
 //   friction-review  the real handler on Haiku with a seeded ledger of three unmarked records (one with a wish): the owner
 //                asks to look at the ledger (看看摩擦账本) and the script taps 对, 不对 and 先跳过 for the newest, the next and
-//                the oldest; the ledger must hold exactly that. Then the owner reports a case in a message, which must be in the
-//                ledger with the owner's words, counted as right; ends with one pass or fail line per check and the cost
+//                the oldest; the ledger must hold exactly that. Then the owner reports a case in a message, which is asked on a
+//                新摩擦记录 card and, once the tap on 确认 answers it, is in the ledger with the owner's words, counted as right;
+//                ends with one pass or fail line per check and the cost
 //   prompt <text>  one message on the default model, then the spend per model
 
 import { execFileSync, spawn } from "node:child_process";
@@ -2382,10 +2383,15 @@ async function frictionReview(): Promise<number> {
     check("先跳过 leaves the oldest unmarked", marked(ledger.get(oldest.id)) === undefined ? [] : [`got ${marked(ledger.get(oldest.id))}`]);
     check("the ledger holds the three seeded records and nothing else", ledger.records().length === 3 ? [] : [`${ledger.records().length} records`]);
 
-    await stack.send("订酒店的时候又漏了一晚，我要的是三晚，你只订了两晚。");
+    const said = "订酒店的时候又漏了一晚，我要的是三晚，你只订了两晚。";
+    await stack.send(said);
+    const card = await waitFor(() => asks().find((data) => data.questions.some((q) => q.header === "新摩擦记录")), 300_000);
+    check("the reported case is asked on a card, and nothing is stored before the tap", card && !ledger.records().some((record) => record.source === "owner") ? [] : [`card ${card ? "shown" : "missing"}`]);
+    for (const question of card?.questions ?? []) console.log(`[card] ${question.question.replace(/\n/g, " ⏎ ")}`);
+    const cardAnswer = await stack.post({ type: "question.answer", questionId: card?.id ?? "q-none", answers: Object.fromEntries((card?.questions ?? []).map((q) => [q.question, "确认"])) });
+    check("the card is answered 确认 with 202", cardAnswer.status === 202 ? [] : [`got ${cardAnswer.status} ${cardAnswer.body}`]);
     await idle(300_000);
     const owned = ledger.records().filter((record) => record.source === "owner");
-    const said = "订酒店的时候又漏了一晚，我要的是三晚，你只订了两晚。";
     const quote = owned[0]?.quotes[0]?.text ?? "";
     check(
       "the case the owner reported is in the ledger with the owner's words, counted as right",

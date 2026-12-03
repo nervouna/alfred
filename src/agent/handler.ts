@@ -191,7 +191,6 @@ const TOOL_LABELS: Record<string, string> = {
   AskUserQuestion: "提问",
   ToolSearch: "找工具",
   "mcp__alfred__friction_review": "看摩擦账本",
-  "mcp__alfred__friction_list": "列摩擦记录",
   "mcp__alfred__friction_add": "记摩擦",
 };
 
