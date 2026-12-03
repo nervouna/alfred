@@ -27,16 +27,36 @@ struct MacChatView: View {
         model.revealRequest.flatMap { $0.chatId == Bot.chatId(of: botId) ? $0 : nil }
     }
 
+    /// The row a reveal has shown, tinted for a moment. Its own state, not the request's: the request ends when the row
+    /// has been seen, and a task that waits on it would end with it. `number` is the request's, so a second reveal of the
+    /// same row tints again.
+    private struct Highlight: Equatable {
+        let rowId: String
+        let number: Int
+    }
+    @State private var highlight: Highlight?
+    @Environment(\.accessibilityReduceMotion) private var reducesMotion
+    private static let highlightDuration = Duration.milliseconds(1500)
+
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 12) {
                     ForEach(timeline.items) { item in
-                        switch item {
-                        case let .message(message):
-                            MacMessageRow(message: message, taskTitle: model.taskLabel(for: message))
-                        case let .question(record):
-                            QuestionCard(model: model, record: record)
+                        VStack(spacing: 0) {
+                            switch item {
+                            case let .message(message):
+                                MacMessageRow(message: message, taskTitle: model.taskLabel(for: message))
+                            case let .question(record):
+                                QuestionCard(model: model, record: record)
+                            }
+                        }
+                        // Behind the row and past its edges, so that it changes nothing of the row's size or place.
+                        .background {
+                            RoundedRectangle(cornerRadius: 12)
+                                .fill(Color.accentColor.opacity(highlight?.rowId == item.id ? 0.18 : 0))
+                                .padding(-6)
+                                .allowsHitTesting(false)
                         }
                     }
                     ForEach(liveParts) { part in
@@ -69,6 +89,17 @@ struct MacChatView: View {
             }
             .task { await followWhenTheReaderSends(using: proxy) }
             .task(id: revealRequest) { await reveal(revealRequest, using: proxy) }
+            .task(id: highlight) {
+                guard highlight != nil else { return }
+                try? await Task.sleep(for: Self.highlightDuration)
+                guard !Task.isCancelled else { return }
+                // It comes on at once and fades away; with Reduce Motion it goes without the fade.
+                if reducesMotion {
+                    highlight = nil
+                } else {
+                    withAnimation(.easeOut(duration: 0.6)) { highlight = nil }
+                }
+            }
             .onChange(of: signature) {
                 if revealRequest == nil, following.shouldScroll(readerScrolling: isReaderScrolling) {
                     proxy.scrollTo(bottom, anchor: .bottom)
@@ -143,6 +174,7 @@ struct MacChatView: View {
             case .done:
                 // The row is where the owner wanted it, which is not the end of the list if it is an old one.
                 following.revealFinished(isNearEnd: isNearEnd)
+                if progress.rowWasSeen { highlight = Highlight(rowId: request.itemId, number: request.number) }
                 model.revealHandled(request)
                 return
             }

@@ -75,11 +75,6 @@ private struct SearchResultRow: View {
         Bot.isAlfred(result.chatId) ? "Alfred" : (model.bots.first { $0.id == result.chatId }?.name ?? result.chatId)
     }
 
-    private var date: Text {
-        let sameYear = Calendar.current.isDate(result.at, equalTo: .now, toGranularity: .year)
-        return Text(result.at, format: sameYear ? .dateTime.month().day() : .dateTime.year().month().day())
-    }
-
     var body: some View {
         HStack(spacing: 12) {
             ChatAvatar(model: model, route: ChatRoute(chatId: result.chatId))
@@ -89,30 +84,17 @@ private struct SearchResultRow: View {
                         .font(.headline)
                         .lineLimit(1)
                     Spacer(minLength: 8)
-                    date
+                    SearchResultText.date(result.at)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                Text(Self.highlighted(result.snippet))
+                Text(SearchResultText.highlighted(result.snippet))
                     .font(.subheadline)
                     .lineLimit(2)
             }
         }
         .padding(.vertical, 4)
         .contentShape(.rect)
-    }
-
-    /// The snippet with its words in bold, and the rest in the secondary colour.
-    private static func highlighted(_ snippet: ChatSearchSnippet) -> AttributedString {
-        var text = AttributedString(snippet.text)
-        text.foregroundColor = .secondary
-        for range in snippet.matches {
-            let start = text.index(text.startIndex, offsetByCharacters: range.lowerBound)
-            let end = text.index(start, offsetByCharacters: range.count)
-            text[start..<end].font = .subheadline.bold()
-            text[start..<end].foregroundColor = .primary
-        }
-        return text
     }
 }
 
