@@ -1,6 +1,6 @@
 # Friction
 
-Friction is a case where something went wrong for the owner while using Alfred: a correction, the same question asked again, a run that failed, a card refused. Once a day Alfred's code has a model read what the owner and Alfred said since the last reading and records each case in a private ledger. **Nothing acts on the ledger**: no agent, tool, prompt or setting reads it, and nothing in Alfred's behaviour changes because of it. Code: `src/friction/` (`store.ts`, `read.ts`, `generate.ts`, `schedule.ts`, `summary.ts`), `readFriction` in `src/agent/handler.ts`, the clock in `src/daily.ts`.
+Friction is a case where something went wrong for the owner while using Alfred: a correction, the same question asked again, a run that failed, a card refused. Once a day Alfred's code has a model read what the owner and Alfred said since the last reading and records each case in a private ledger. **Nothing acts on the ledger**: nothing in Alfred's behaviour changes because of it, and only the owner's tools in Alfred's chat show it ([below](#the-owners-tools)). Code: `src/friction/` (`store.ts`, `read.ts`, `generate.ts`, `schedule.ts`, `summary.ts`), `readFriction` in `src/agent/handler.ts`, the clock in `src/daily.ts`.
 
 ## What is read
 
@@ -37,3 +37,14 @@ The call is one model call (Sonnet, no tools, no workspace, no saved session, ca
 The reading is a run of kind `scan` titled `摩擦账本`, recorded like the memory scan's, charged to the owner's day and total with the other spend, refused like an idea generation, and run beside any other run: it takes no lock. A shutdown ends it `lost`.
 
 `node src/cli.ts friction` prints counts only (records in all, by signal, by verdict, by week, how many name an earlier one) and works while Alfred runs. `node scripts/handler-smoke.ts friction` reads an invented day with the real model.
+
+## The owner's tools
+
+In Alfred's attended chat, and only there (never a bot's chat, a task, a revision or a subagent), two tools work on the ledger (`src/agent/friction-tools.ts`):
+
+- `friction_review` asks the owner about up to four unmarked records, newest first, one question each, with the owner's own words the record rests on. 对 and 不对 set the verdict; 先跳过 leaves the record unmarked, and the run does not ask about it again. A typed answer marks nothing and goes back to the agent as what the owner wrote. Its result gives counts and ids only.
+- `friction_add` records a case the owner names. Its quote must be the owner's words, whitespace collapsed, from one of their messages of the last 24 hours in Alfred's own chat (a bot's chat is not searched: an answer says whether the words were found), and both the quote and the draft's schema are checked before any card. The owner is then asked with a `新摩擦记录` card written by Alfred's code from the draft, and only a tap on 确认 stores it: as the owner's record, counted as right, with `readTo` where it was. 不要, a typed answer and a stop store nothing.
+
+The agent is never given a record's text, by either tool or any other: the ledger quotes private conversations, and the agent reads pages from the web.
+
+A verdict comes only from the owner's tap, on a review's question or on the card of a new case: no prompt and no reading sets one.

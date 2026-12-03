@@ -148,6 +148,8 @@ import type { AgentUserState, RevisionDelivery, RunRef, TaskDelivery } from "./s
 import { SubagentTracker, agentFailureHook, subagentGuard, subagentRulesHook, unattendedAdmission, writeScope } from "./subagents.ts";
 import type { AgentAdmission, LiveSubagent } from "./subagents.ts";
 import { TASK_TOOL_NAMES, taskToolDefinitions } from "./task-tools.ts";
+import { FRICTION_TOOL_NAMES, frictionToolDefinitions, quotableMessages } from "./friction-tools.ts";
+import type { QuotableMessage } from "./friction-tools.ts";
 import { BOT_PROPOSAL_TOOL_NAMES, botProposalToolDefinitions } from "./bot-proposal-tools.ts";
 import { WATCHER_TOOL_NAMES, watcherToolDefinitions } from "./watcher-tools.ts";
 import { COMPUTER_ACCESS_TOOL_NAMES, computerAccessToolDefinitions } from "./computer-access-tools.ts";
@@ -188,6 +190,8 @@ const TOOL_LABELS: Record<string, string> = {
   Agent: "派子任务",
   AskUserQuestion: "提问",
   ToolSearch: "找工具",
+  "mcp__alfred__friction_review": "看摩擦账本",
+  "mcp__alfred__friction_add": "记摩擦",
 };
 
 /** The /help text. Built at each use, since the idle hours it names can change while Alfred runs. */
@@ -662,6 +666,11 @@ export function agentOptions(params: {
   /** Holds the main agent's AskUserQuestion calls for the owner; without it the tool is not offered. */
   ask?: AskOwner;
   /**
+   * The friction ledger and the owner's messages the tools may quote: with `ask`, Alfred's attended chat is offered the
+   * friction tools (friction-tools.ts). Never a bot's chat, a task or a revision run.
+   */
+  friction?: { store: FrictionStore; quotable: () => QuotableMessage[] };
+  /**
    * The owner's tasks: with `ask`, to confirm, the run is offered the task tools (task-tools.ts). A run of a task is
    * never offered them, and neither is a run that could not ask the owner to confirm.
    */
@@ -731,6 +740,8 @@ export function agentOptions(params: {
   const botTools = params.bots && params.ask && !unattended && botProposals !== "none" ? botProposalToolDefinitions(params.bots, params.ask, params.abortController?.signal, botProposals) : undefined;
   // The watcher tools: Alfred's chat always, a bot's chat when it names watcher_propose; the run's own bot owns what is proposed.
   const watcherTools = params.watchers && params.ask && !unattended && (offered ? offered.watchers : true) ? watcherToolDefinitions(params.watchers, params.ask, bot?.id, params.abortController?.signal, fetchJson, params.tasks) : undefined;
+  // The friction tools: Alfred's attended main thread only, with the ledger (friction-tools.ts). Never a bot's chat, a task or a revision run.
+  const frictionTools = params.friction && params.ask && !unattended && !bot ? frictionToolDefinitions({ store: params.friction.store, ask: params.ask, quotable: params.friction.quotable, signal: params.abortController?.signal }) : undefined;
   // The computer access tools: Alfred's own attended chat only, never a bot's chat (a bot may not propose its own grant).
   const computerTools = params.computerAccess && params.ask && !unattended && !bot ? computerAccessToolDefinitions(params.computerAccess.access, params.computerAccess.hub, params.bots, params.ask, params.abortController?.signal) : undefined;
   // The computer tools come with a grant: a run whose bot (Alfred is the bot "alfred") has one is offered them, with no entry in `tools`. An unattended run is offered them too, under `observe` only (computer-exec-tools.ts).
@@ -779,7 +790,7 @@ export function agentOptions(params: {
       ...(bot ? { bot: { id: bot.id, name: bot.name, description: bot.description, instructions: bot.instructions }, botRules: rules.loadHome(botHome(bot.id)), unattended: Boolean(unattended) } : {}),
     }),
     tools,
-    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(watcherTools ? WATCHER_TOOL_NAMES : []), ...(computerTools ? COMPUTER_ACCESS_TOOL_NAMES : []), ...(execTools ? COMPUTER_EXEC_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES.filter((n) => botProposals === "propose" || n.endsWith("bot_list")) : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...(quiet ? QUIET_TOOL_NAMES : []), ...(search ? [SEARCH_TOOL] : []), ...offer.allowedTools],
+    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(frictionTools ? FRICTION_TOOL_NAMES : []), ...(watcherTools ? WATCHER_TOOL_NAMES : []), ...(computerTools ? COMPUTER_ACCESS_TOOL_NAMES : []), ...(execTools ? COMPUTER_EXEC_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES.filter((n) => botProposals === "propose" || n.endsWith("bot_list")) : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...(quiet ? QUIET_TOOL_NAMES : []), ...(search ? [SEARCH_TOOL] : []), ...offer.allowedTools],
     plugins: skillPlugins(),
     skills: "all",
     agents: subagents ? subagentDefinitions({ external: subagentExternalTools(external, Boolean(unattended)), generateImage, unattended: Boolean(unattended) }) : undefined,
@@ -788,7 +799,7 @@ export function agentOptions(params: {
     disallowedTools: ["Agent(fork)"],
     // Not a way to grant anything: the CLI enables AskUserQuestion only when a canUseTool is set (see questions.ts).
     canUseTool: params.ask ? denyPermissionPrompts : undefined,
-    mcpServers: { alfred: createAlfredTools(params.out, params.abortController?.signal, params.run, [...(taskTools ?? []), ...(watcherTools ?? []), ...(computerTools ?? []), ...(execTools ?? []), ...(botTools ?? [])], params.documents, replying, spendQuery, { mediaOrigins: media.main ? media.origins : [], generateImage }, quiet), ...offer.mcpServers },
+    mcpServers: { alfred: createAlfredTools(params.out, params.abortController?.signal, params.run, [...(taskTools ?? []), ...(frictionTools ?? []), ...(watcherTools ?? []), ...(computerTools ?? []), ...(execTools ?? []), ...(botTools ?? [])], params.documents, replying, spendQuery, { mediaOrigins: media.main ? media.origins : [], generateImage }, quiet), ...offer.mcpServers },
     // A server's headers travel in the initialize request, never on the command line.
     mcpServersDelivery: "initialize",
     hooks: {
@@ -1181,6 +1192,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       subagentRun: (agentId) => run.background.recorderOf(agentId),
       subagentRunId: (toolUseId) => run.background.runIdFor(toolUseId),
       ask: unattended ? undefined : (questions, signal) => askOwner(userId, run, questions, signal),
+      friction: unattended || !friction ? undefined : { store: friction, quotable: () => quotableMessages(events) },
       tasks,
       bots,
       watchers,

@@ -127,6 +127,36 @@ test("since gives the records of the last days, oldest first", () => {
   );
 });
 
+test("a case the owner names is stored as the owner's, counted as right, and moves nothing: how far the log was read stays", () => {
+  const file = fileOf();
+  const store = new FrictionStore({ file, now: () => new Date("2026-12-03T02:00:00.000Z") });
+  store.commit([draft({ what: "读出的一条。" })], 42);
+
+  const record = store.addOwned({ what: "我说的是周五，你订成了周四。", wanted: "订周五。", quotes: [{ messageId: "m9", text: "不是周四，是周五" }] });
+
+  assert.match(record.id, /^[2-9a-hjkmnp-z]{6}$/);
+  assert.equal(record.source, "owner");
+  assert.equal(record.signal, "other");
+  assert.deepEqual(record.verdict, { value: "right", at: "2026-12-03T02:00:00.000Z" });
+  assert.deepEqual(record.facts, []);
+  assert.equal(store.readTo(), 42, "readTo does not move");
+  const again = new FrictionStore({ file });
+  assert.deepEqual(again.get(record.id), record);
+  assert.equal(again.readTo(), 42);
+  assert.equal(again.records().length, 2);
+});
+
+test("a case the owner names that does not fit the schema is refused, with where and not what, and nothing is written", () => {
+  const file = fileOf();
+  const store = new FrictionStore({ file });
+  assert.throws(
+    () => store.addOwned({ what: "很长".repeat(120), quotes: [{ messageId: "m1", text: "原话" }] }),
+    (err: Error) => /what/.test(err.message) && !err.message.includes("很长"),
+  );
+  assert.throws(() => store.addOwned({ what: "  ", quotes: [{ messageId: "m1", text: "原话" }] }));
+  assert.equal(fs.existsSync(file), false);
+});
+
 test("an unreadable file is an error that names the file and the place, not what the file holds: starting over would lose the records", () => {
   const broken = fileOf();
   fs.mkdirSync(path.dirname(broken), { recursive: true });

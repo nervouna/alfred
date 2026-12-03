@@ -91,6 +91,26 @@ function where(error: z.ZodError): string {
   return `${issue?.path.map(String).join(".") ?? ""} ${issue?.code ?? "invalid"}`.trim();
 }
 
+/** A case the owner named, before the store gives it its id, time, source, signal and verdict. */
+export type OwnedDraft = Pick<FrictionRecord, "what" | "wanted" | "quotes">;
+
+/**
+ * Whether a case the owner named would be stored: the draft is checked against the schema as `addOwned` will store it,
+ * so a caller can refuse it before asking the owner. Throws, with where it is wrong and never its text.
+ */
+export function checkOwnedDraft(draft: OwnedDraft): void {
+  const checked = FrictionRecordSchema.safeParse({
+    ...draft,
+    id: "aaaaaa",
+    foundAt: "2026-01-01T00:00:00.000Z",
+    source: "owner",
+    signal: "other",
+    facts: [],
+    verdict: { value: "right", at: "2026-01-01T00:00:00.000Z" },
+  });
+  if (!checked.success) throw new Error(`not a friction record: ${where(checked.error)}`);
+}
+
 export class FrictionStore {
   private readonly file: string;
   private readonly now: () => Date;
@@ -151,6 +171,20 @@ export class FrictionStore {
     }
     this.save([...this.all, ...added], Math.max(readTo, this.through ?? 0));
     return added;
+  }
+
+  /**
+   * Adds a case the owner named, from the owner's own words: source `owner`, signal `other`, counted as right, with no
+   * facts. It moves nothing, `readTo` included. Throws, with where the draft is wrong and never its text, when it does
+   * not fit the schema; nothing is written then.
+   */
+  addOwned(draft: OwnedDraft): FrictionRecord {
+    checkOwnedDraft(draft);
+    const stamp = this.now().toISOString();
+    const id = newRunId((candidate) => this.all.some((record) => record.id === candidate));
+    const checked = FrictionRecordSchema.parse({ ...draft, id, foundAt: stamp, source: "owner", signal: "other", facts: [], verdict: { value: "right", at: stamp } });
+    this.save([...this.all, checked], this.through);
+    return checked;
   }
 
   /** Moves `readTo` with no record: a reading that found nothing to read, or nothing that counts. */
