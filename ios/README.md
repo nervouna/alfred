@@ -56,6 +56,10 @@ xcrun simctl push <udid> com.example.alfred payload.json
 
 Shares one web page, PDF or image: the activation rule in `project.yml` lets through exactly one item with exactly one such attachment. A page is one `message.send` (the note, a blank line, the title cut to 300 characters, the address); only `http` and `https` are pages. A PDF or image is copied by the file system into the extension's scratch area (never read into memory, an extension has little of it), uploaded with `upload(fileAt:)` and named in a `message.send`. A retry keeps the client id and uploads nothing twice (`ShareModel`).
 
+## Siri, Shortcuts and the Action button
+
+`SendToAlfredIntent` (`Alfred/Intents/`) sends a message to Alfred without opening the app: title 发消息给 Alfred, one required text (asked for with 要对 Alfred 说什么？), the device unlocked (`authenticationPolicy`). It runs in the app's process, which the system may start in the background with no scene and no event stream; the running app learns of the message from its stream, as of one the Mac sent, and the answer comes as a notification. `MessageSender` does the sending on the keychain's credentials: the text is trimmed, an empty one is asked for again, one over 20,000 code points (`MAX_TEXT_CHARS`) is refused before anything is sent. A request that got no answer (a timeout or a lost connection) is tried once more with the same `clientId`, so the message is stored once; each of the two ends after 10 s, inside the system's 30. A server's refusal is never tried again. Every failure, and an unpaired device, is an error whose text the system shows; the words are `SendFailureWords` (`Shared/`), the Share sheet's too. The `AppShortcutsProvider` offers the phrases `Ask Alfred` and `Message Alfred`, in Chinese `问 Alfred` and `发消息给 Alfred` (`AppShortcuts.xcstrings`, the app's only localization catalog: it adds the `en` and `zh-Hans` localizations to the bundle). Siri and the Action button are tried on the phone.
+
 ## Build
 
 For the simulator:
