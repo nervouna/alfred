@@ -36,6 +36,10 @@ export interface Tab {
   inflight: Set<string>;
   /** A window that is not followed (opened without a click, or a click's second one): it runs only to be closed, and may request nothing. */
   doomed: boolean;
+  /** Main-document requests in flight: id to address, so that a failure can say which address. */
+  documents: Map<string, string>;
+  /** Why the main document's last navigation did not load, when it did not. */
+  failure?: { url: string; errorText: string };
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -109,6 +113,7 @@ export class Session {
       if (!tab) return;
       tab.lastNet = Date.now();
       if (!NOT_BUSY.has(p.type)) tab.inflight.add(p.requestId);
+      if (p.type === "Document" && p.frameId === tab.frameId) tab.documents.set(p.requestId, p.request.url);
     });
     const finished = (p: { requestId: string }, sid: string | undefined) => {
       const tab = this.#tab(sid);
@@ -116,17 +121,55 @@ export class Session {
       tab.lastNet = Date.now();
       tab.inflight.delete(p.requestId);
     };
-    dt.on("Network.loadingFinished", finished);
-    dt.on("Network.loadingFailed", finished);
+    dt.on("Network.loadingFinished", (p, sid) => {
+      finished(p, sid);
+      this.#tab(sid)?.documents.delete(p.requestId);
+    });
+    dt.on("Network.loadingFailed", (p, sid) => {
+      finished(p, sid);
+      const tab = this.#tab(sid);
+      const url = tab?.documents.get(p.requestId);
+      if (!tab || url === undefined) return;
+      tab.documents.delete(p.requestId);
+      // A navigation that the program refused, or that another one replaced, is aborted: not a page that failed.
+      // An empty answer with an error status is no failure of the document: the status says it, and the browser shows a page of its own.
+      if (p.canceled || p.blockedReason !== undefined || p.errorText === "net::ERR_ABORTED" || p.errorText === "net::ERR_HTTP_RESPONSE_CODE_FAILURE") return;
+      let errorText = String(p.errorText ?? "");
+      // The browser's only way out is the exit, and it sees every failure there as one proxy error: the exit knows the real one.
+      if (/^net::ERR_(SOCKS|PROXY|TUNNEL)_/.test(errorText)) {
+        const why = this.#exitFailure(url);
+        if (why === "denied") return;
+        if (why !== undefined) errorText = why;
+      }
+      tab.failure = { url, errorText };
+      // It failed before an answer: the status still held is that of the page before.
+      tab.status = 0;
+    });
     dt.on("Network.responseReceived", (p, sid) => {
       const tab = this.#tab(sid);
-      if (tab && p.type === "Document" && p.frameId === tab.frameId) tab.status = p.response.status;
+      if (tab && p.type === "Document" && p.frameId === tab.frameId) {
+        tab.status = p.response.status;
+        tab.failure = undefined;
+        // Answered: if the rest of it breaks off, the browser shows what came, and the result has that.
+        tab.documents.delete(p.requestId);
+      }
     });
     dt.on("Page.javascriptDialogOpening", (p, sid) => {
       // A dialog is dismissed, except the one a page asks before it is left: that one lets the page go.
       void this.#dt.send("Page.handleJavaScriptDialog", { accept: p.type === "beforeunload" }, sid).catch(() => {});
     });
     dt.on("Browser.downloadWillBegin", (p) => this.#refuse({ kind: "download", url: shortUrl(p.url ?? ""), reason: "downloads are not kept" }));
+  }
+
+  /** What the exit says about the last connection for `url`: a `net::ERR_…` name, "denied" when the rules refused it, or undefined. */
+  #exitFailure(url: string): string | undefined {
+    try {
+      const parsed = new URL(url);
+      if (parsed.hostname.startsWith("[")) return undefined;
+      return this.#exit.failureOf(parsed.hostname.toLowerCase().replace(/\.+$/, ""), Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80)));
+    } catch {
+      return undefined;
+    }
   }
 
   #tab(sessionId: string | undefined): Tab | undefined {
@@ -171,7 +214,7 @@ export class Session {
     const doomed = popup && !this.#popupAllowed;
     // Taken before the first await: a click that opens two windows is followed into one.
     if (popup) this.#popupAllowed = false;
-    const tab: Tab = { targetId: targetInfo.targetId, sessionId, frameId: targetInfo.targetId, url: "", status: 0, loading: false, loadedAt: 0, lastNet: Date.now(), inflight: new Set(), doomed };
+    const tab: Tab = { targetId: targetInfo.targetId, sessionId, frameId: targetInfo.targetId, url: "", status: 0, loading: false, loadedAt: 0, lastNet: Date.now(), inflight: new Set(), doomed, documents: new Map() };
     this.#tabs.set(sessionId, tab);
     const view = VIEWPORTS[this.#request.viewport];
     const send = (method: string, params: Record<string, unknown> = {}) => this.#dt.send(method, params, sessionId);

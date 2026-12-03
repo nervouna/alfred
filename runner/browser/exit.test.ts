@@ -121,3 +121,24 @@ test("a name that does not resolve, a closed port and any command but connect ar
   assert.equal((await dial(port, v4("127.0.0.1"), 1)).code, 4);
   assert.equal((await dial(port, v4("127.0.0.1"), 80, { command: 2 })).code, 7);
 });
+
+test("the exit says why a connection was not made: a name, a refused port, an address the rules refuse", async (t) => {
+  const probe = net.createServer();
+  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const closedPort = (probe.address() as net.AddressInfo).port;
+  await new Promise((resolve) => probe.close(resolve));
+  const { exit, port } = await start(t, { resolve: async (host) => (host === "private.test" ? ["10.0.0.1"] : host === "nowhere.test" ? [] : ["127.0.0.1"]) });
+  exit.setMode("local");
+  for (const [address, to] of [[v4("127.0.0.1"), closedPort], [name("nowhere.test"), 80]] as const) {
+    const answer = await dial(port, address, to);
+    assert.notEqual(answer.code, 0);
+    answer.socket.destroy();
+  }
+  assert.equal(exit.failureOf("127.0.0.1", closedPort), "net::ERR_CONNECTION_REFUSED");
+  assert.equal(exit.failureOf("nowhere.test", 80), "net::ERR_NAME_NOT_RESOLVED");
+  exit.setMode("public");
+  const refused = await dial(port, name("private.test"), 80);
+  assert.notEqual(refused.code, 0);
+  refused.socket.destroy();
+  assert.equal(exit.failureOf("private.test", 80), "denied");
+});

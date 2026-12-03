@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { cutText, fit, MAX_RESULT_BYTES, MAX_TEXT_BYTES, type Result } from "./result.ts";
+import { cutText, describeFailure, fit, MAX_RESULT_BYTES, MAX_TEXT_BYTES, type Result } from "./result.ts";
 
 const base = (text = "hello"): Result => ({
   url: "https://a.example/",
@@ -120,4 +120,24 @@ test("a page's title, address, roles and names cannot make the result longer tha
   assert.equal(parsed.textCut, true);
   assert.equal(parsed.elementsCut, true);
   assert.ok(parsed.elements.length > 0);
+});
+
+test("a browser error name becomes one short line, and an unknown one is given as it is", () => {
+  assert.equal(describeFailure("net::ERR_NAME_NOT_RESOLVED"), "the name does not resolve");
+  assert.equal(describeFailure("net::ERR_CONNECTION_REFUSED"), "the connection was refused");
+  assert.equal(describeFailure("net::ERR_CERT_AUTHORITY_INVALID"), "the certificate is not valid");
+  assert.equal(describeFailure("net::ERR_SSL_PROTOCOL_ERROR"), "the secure connection failed");
+  assert.equal(describeFailure("net::ERR_SOCKS_CONNECTION_FAILED"), "the connection failed");
+  assert.equal(describeFailure("net::ERR_SOMETHING_NEW"), "net::ERR_SOMETHING_NEW");
+  // Anything that is not an error name of the browser is not repeated.
+  for (const odd of ["", "<script>alert(1)</script>", "net::ERR_" + "A".repeat(500), "line one\nline two"]) {
+    const line = describeFailure(odd);
+    assert.equal(line, "the page could not be loaded");
+  }
+});
+
+test("the error is kept in the printed result when there is one, and is not there when there is none", async () => {
+  const printed = JSON.parse(await fit({ ...base(""), status: 0, error: "the name does not resolve" }, undefined));
+  assert.equal(printed.error, "the name does not resolve");
+  assert.equal("error" in JSON.parse(await fit(base(), undefined)), false);
 });
