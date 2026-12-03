@@ -105,9 +105,13 @@ export class AccessVerifier {
   private async key(kid: string): Promise<crypto.KeyObject | undefined> {
     const known = this.keys.get(kid);
     if (known) return known;
-    // Access rotates keys; an unknown kid triggers a refetch, at most once a minute.
-    if (this.now() - this.lastFetch < KEY_REFETCH_MS) return undefined;
-    await (this.fetching ??= this.refresh().finally(() => (this.fetching = undefined)));
+    // A fetch already in flight may carry this key: wait for it and look again.
+    if (!this.fetching) {
+      // Access rotates keys; an unknown kid triggers a refetch, at most once a minute.
+      if (this.now() - this.lastFetch < KEY_REFETCH_MS) return undefined;
+      this.fetching = this.refresh().finally(() => (this.fetching = undefined));
+    }
+    await this.fetching;
     return this.keys.get(kid);
   }
 

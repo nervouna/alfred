@@ -129,3 +129,49 @@ test("a token with another person's email is not a service token, whatever its c
   const verdict = await v.verify(sign(claims({ email: "someone@example.com", common_name: "abc123.access" })));
   assert.deepEqual(verdict, { error: "not the owner" });
 });
+
+// A verifier whose key fetch waits until the test settles it, so requests can arrive while it is in flight.
+function heldVerifier(fetches: string[]): { v: AccessVerifier; settle: (ok: boolean) => void } {
+  let settle: (ok: boolean) => void = () => assert.fail("no fetch started");
+  const v = new AccessVerifier(config, {
+    now: () => NOW,
+    fetcher: (url) => {
+      fetches.push(url);
+      return new Promise((resolve, reject) => {
+        settle = (ok) => (ok ? resolve({ keys: [jwk] }) : reject(new Error("HTTP 503")));
+      });
+    },
+  });
+  return { v, settle: (ok) => settle(ok) };
+}
+
+test("tokens verified while the first key fetch is in flight all pass, with one fetch", async () => {
+  const fetches: string[] = [];
+  const { v, settle } = heldVerifier(fetches);
+  const pending = [v.verify(sign(claims())), v.verify(sign(claims())), v.verify(sign(claims({ aud: "aud-tag" })))];
+  assert.equal(fetches.length, 1, "the first request starts the fetch");
+  settle(true);
+  assert.deepEqual(await Promise.all(pending), [{ email: "owner@example.com" }, { email: "owner@example.com" }, { email: "owner@example.com" }]);
+  assert.equal(fetches.length, 1);
+});
+
+test("a token with an unknown key id that arrives during the fetch is refused once it is done, without a second fetch", async () => {
+  const fetches: string[] = [];
+  const { v, settle } = heldVerifier(fetches);
+  const first = v.verify(sign(claims()));
+  const unknown = v.verify(sign(claims(), { kid: "k2" }));
+  settle(true);
+  assert.deepEqual(await first, { email: "owner@example.com" });
+  assert.deepEqual(await unknown, { error: "unknown signing key" });
+  assert.deepEqual(await v.verify(sign(claims(), { kid: "k2" })), { error: "unknown signing key" });
+  assert.equal(fetches.length, 1);
+});
+
+test("requests waiting on a key fetch that fails are all refused, and none hangs", async () => {
+  const fetches: string[] = [];
+  const { v, settle } = heldVerifier(fetches);
+  const waiting = [v.verify(sign(claims())), v.verify(sign(claims(), { kid: "k2" })), v.verify(sign(claims()))];
+  settle(false);
+  assert.deepEqual(await Promise.all(waiting), [{ error: "unknown signing key" }, { error: "unknown signing key" }, { error: "unknown signing key" }]);
+  assert.equal(fetches.length, 1);
+});
