@@ -165,7 +165,10 @@ export class Session {
     const send = (method: string, params: Record<string, unknown> = {}) => this.#dt.send(method, params, sessionId);
     try {
       // The document filter is on before the page runs. The others are sent together with the release: a popup answers them only once it runs.
-      await send("Fetch.enable", { patterns: [{ urlPattern: "*", resourceType: "Document", requestStage: "Request" }] });
+      const patterns = [{ urlPattern: "*", resourceType: "Document", requestStage: "Request" }];
+      // The browser's own setting does not stop every kind of image from being asked for, so they are stopped here too.
+      if (!this.#request.images) patterns.push({ urlPattern: "*", resourceType: "Image", requestStage: "Request" });
+      await send("Fetch.enable", { patterns });
       await Promise.all([
         send("Page.enable"),
         send("Network.enable"),
@@ -217,7 +220,11 @@ export class Session {
     return undefined;
   }
 
-  async #paused(p: { requestId: string; frameId: string; request: { url: string } }, sessionId: string | undefined): Promise<void> {
+  async #paused(p: { requestId: string; frameId: string; resourceType?: string; request: { url: string } }, sessionId: string | undefined): Promise<void> {
+    if (p.resourceType === "Image") {
+      await this.#dt.send("Fetch.failRequest", { requestId: p.requestId, errorReason: "BlockedByClient" }, sessionId).catch(() => {});
+      return;
+    }
     const tab = this.#tab(sessionId);
     let reason: string | undefined;
     try {
