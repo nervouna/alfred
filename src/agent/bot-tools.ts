@@ -12,6 +12,8 @@ const BOT_LIST_TOOL = `mcp__${OWN_SERVER}__bot_list`;
 const BOT_PROPOSE_TOOL = `mcp__${OWN_SERVER}__bot_propose`;
 const WATCHER_PROPOSE_TOOL = `mcp__${OWN_SERVER}__watcher_propose`;
 const SPEND_TOOL = `mcp__${OWN_SERVER}__spend_query`;
+/** The names a bot's `tools` may name that are Alfred's own or built in: the ones botToolOffer takes, never an external tool. */
+export const BOT_BUILTIN_TOOLS: readonly string[] = [...WEB_TOOLS, "Agent", IMAGE_TOOL, BOT_LIST_TOOL, BOT_PROPOSE_TOOL, WATCHER_PROPOSE_TOOL, SPEND_TOOL];
 /** The tools Alfred's own server gives every bot's run. */
 const BOT_ALFRED_TOOLS = ["mcp__alfred__deliver", "mcp__alfred__move_file", "mcp__alfred__render_pdf"];
 
@@ -53,7 +55,7 @@ export function botToolOffer(bot: Pick<Bot, "tools">, configured: readonly Exter
   const wholeServers = new Set<string>();
   const toolsOf = new Map<string, Set<string>>();
   for (const name of bot.tools) {
-    if (WEB_TOOLS.includes(name) || name === "Agent" || name === IMAGE_TOOL || name === BOT_LIST_TOOL || name === BOT_PROPOSE_TOOL || name === WATCHER_PROPOSE_TOOL || name === SPEND_TOOL) continue;
+    if (BOT_BUILTIN_TOOLS.includes(name)) continue;
     const whole = configured.find((s) => name === `mcp__${s.name}`);
     if (whole) {
       wholeServers.add(whole.name);
