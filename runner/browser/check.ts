@@ -266,7 +266,9 @@ const SHADOW_PLAIN = page(
 
 /** A page with no shadow root, its text put in the title by the page itself. */
 const LIGHT_BODY = `<h1>Plain</h1><p>One paragraph<br>after a break</p><ul><li>First</li><li>Second</li></ul><pre>kept
-as is</pre><table><tr><td>a</td><td>b</td></tr></table><div style="display:none">gone</div><span style="visibility:hidden">unseen</span><div>last</div>`;
+as is</pre><table><tr><td>a</td><td>b</td></tr></table><div style="display:none">gone</div><span style="visibility:hidden">unseen</span>
+<details><summary>closed</summary>bare words<p>inside the closed one</p></details><details open><summary>open</summary><p>inside the open one</p></details>
+<canvas>canvas fallback <b>bold</b></canvas><video>video fallback</video><textarea>typed</textarea><select><option>one</option><option>two</option></select><svg width="60" height="20"><title>picture title</title><text x="0" y="15">drawn</text></svg><div style="content-visibility:hidden">skipped <i>words</i></div><div style="text-transform:uppercase">upper</div><div>last</div>`;
 const LIGHT = page(`${LIGHT_BODY}<script>document.title = JSON.stringify(document.body.innerText);</script>`);
 /** The same blocks, breaks, a list, a pre and a table, inside a shadow root. */
 const SHADOW_LIGHT = page(`<x-all style="display:block"></x-all><script>${component("x-all", LIGHT_BODY)}</script>`);
@@ -774,6 +776,7 @@ check("a page without a shadow root reads exactly as its innerText", async () =>
   const out = await visit(`${localSite.origin}/light`);
   assert.equal(out.result.text, JSON.parse(out.result.title));
   assert.match(out.result.text, /^Plain\n/);
+  for (const unwanted of ["bare words", "inside the closed one", "fallback", "typed", "picture title", "skipped"]) assert.ok(!out.result.text.includes(unwanted), `${unwanted} is not there`);
   const inShadow = await visit(`${localSite.origin}/shadow-light`);
   assert.equal(inShadow.result.text, out.result.text, "the same blocks inside a shadow root");
 });

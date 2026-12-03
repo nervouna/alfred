@@ -237,7 +237,7 @@ function valueFor(el: any, role: string): string | undefined {
  * composed tree, where `innerText` stops at a shadow boundary. A host shows its shadow root and not its
  * light children; a slot shows what is assigned to it, or its own children when nothing is. Block
  * elements break lines (a paragraph leaves a blank line), `<br>` ends one, `pre` keeps its spaces,
- * and `display: none` and `visibility: hidden` stay out. It stops after a count of characters or
+ * and what has no box on the page stays out (`display: none`, `visibility: hidden`, a closed `details`, a canvas's fallback). It stops after a count of characters or
  * a time, and says so (`cut`).
  */
 function shadowText(root: any): any {
@@ -257,10 +257,10 @@ function shadowText(root: any): any {
     }
     pending = 0;
   };
-  const addText = (data: any, style: any) => {
+  const addText = (node: any, style: any) => {
     if (style.visibility !== "visible") return;
     const space = style.whiteSpace;
-    let text = String(data);
+    let text = String(node.data);
     if (space === "pre" || space === "pre-wrap" || space === "break-spaces") {
       text = text.replace(/\r\n?/g, "\n");
     } else {
@@ -268,6 +268,14 @@ function shadowText(root: any): any {
       if (pending > 0 || endsWith(" \n\t")) text = text.replace(/^ /, "");
     }
     if (text === "") return;
+    if (text.trim() !== "" && node.parentNode.localName !== "option") {
+      // Text without a box is not on the page: what is inside a canvas, a video or a text area, for one.
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      if (range.getClientRects().length === 0) return;
+    }
+    if (style.textTransform === "uppercase") text = text.toUpperCase();
+    if (style.textTransform === "lowercase") text = text.toLowerCase();
     flush();
     out += text;
   };
@@ -277,11 +285,15 @@ function shadowText(root: any): any {
       cutShort = true;
       return;
     }
-    if (node.nodeType === 3) return addText(node.data, parent);
+    if (node.nodeType === 3) return addText(node, parent);
     if (node.nodeType !== 1) return;
     const style = getComputedStyle(node);
     const display = style.display;
     if (display === "none") return;
+    // No box (a fallback, an SVG's title), or inside something that skips its content (a closed `details`). An option has no
+    // box in a closed select, but a person can read it there; `display: contents` has none, but its children do.
+    const option = node.localName === "option" || node.localName === "optgroup";
+    if (display !== "contents" && !option && node.localName !== "br" && !node.checkVisibility()) return;
     if (node.localName === "br") {
       out = out.replace(/ +$/, "") + "\n";
       return;
@@ -301,6 +313,8 @@ function shadowText(root: any): any {
       const assigned = node.assignedNodes();
       if (assigned.length > 0) kids = assigned;
     }
+    if (style.contentVisibility === "hidden") kids = [];
+    if (node.localName === "details" && !node.open) kids = Array.from(node.children).filter((kid: any) => kid.localName === "summary").slice(0, 1);
     for (const kid of Array.from(kids)) visit(kid, style);
     if (block) pending = Math.max(pending, gap);
   };
