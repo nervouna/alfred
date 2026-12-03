@@ -73,7 +73,7 @@ async function setup(t: TestContext, opts: { hub?: HubOptions; profile?: "observ
 }
 
 test("the tools are named as the handler offers them", () => {
-  assert.deepEqual(COMPUTER_EXEC_TOOL_NAMES, ["list", "exec", "read", "write", "start", "status", "cancel"].map((n) => `mcp__alfred__computer_${n}`));
+  assert.deepEqual(COMPUTER_EXEC_TOOL_NAMES, ["list", "exec", "read", "write", "start", "status", "cancel", "browse"].map((n) => `mcp__alfred__computer_${n}`));
 });
 
 test("the profile sent is the grant's, and observe in every unattended run", () => {
@@ -114,7 +114,7 @@ test("the runs the agent is offered the tools in carry the lowering: an attended
     const s = await setup(t);
     const options = agentOptions({ out: appOutbound(), model: "sonnet", computerAccess: { access: s.access, hub: s.hub }, bot: bot("x"), ...run });
     const server = options.mcpServers?.alfred as unknown as { instance: { _registeredTools: Record<string, { handler: (args: unknown, extra: unknown) => Promise<unknown> }> } };
-    assert.deepEqual(Object.keys(server.instance._registeredTools).filter((name) => name.startsWith("computer_")), ["list", "exec", "read", "write", "start", "status", "cancel"].map((n) => `computer_${n}`), what);
+    assert.deepEqual(Object.keys(server.instance._registeredTools).filter((name) => name.startsWith("computer_")), ["list", "exec", "read", "write", "start", "status", "cancel", "browse"].map((n) => `computer_${n}`), what);
     for (const name of COMPUTER_EXEC_TOOL_NAMES) assert.ok(options.allowedTools?.includes(name), `${what} may call ${name}`);
     assert.match(String(options.systemPrompt), /^# Computers$/m, what);
     const running = server.instance._registeredTools.computer_exec?.handler({ computer: "laptop1", argv: ["id"] }, {});

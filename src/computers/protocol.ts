@@ -22,7 +22,8 @@ export const MAX_STDIN_BYTES = 1024 * 1024;
 /** The largest output cap a job may ask for, stdout and stderr together. */
 export const MAX_OUTPUT_CAP_BYTES = 16 * 1024 * 1024;
 const MAX_ARGV_ITEMS = 256;
-const MAX_ARG_CHARS = 8192;
+/** The longest one argument of a job may be, in UTF-16 units. */
+export const MAX_ARG_CHARS = 8192;
 const MAX_CWD_CHARS = 4096;
 const MAX_EVENTS_PER_BATCH = 1000;
 const MAX_REPORTED_JOBS = 1000;

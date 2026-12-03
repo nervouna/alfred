@@ -79,7 +79,9 @@
 //                the rest), driven over HTTP only, on haiku: before a grant the note's word is not read; the owner
 //                gives alfred observe access (a 电脑权限 card, answered 确认), and the note's word comes back from
 //                a job under observe with a computer.exec event that holds no word; a write command
-//                arrives under observe and ends refused; the owner withdraws the access (a card answered 确认) and
+//                arrives under observe and ends refused; computer_browse opens a page on loopback whose word only its
+//                script writes, through the real alfred-browse program and the Headless Shell of PDF rendering, and the
+//                reply holds the word and the exec event does not; the owner withdraws the access (a card answered 确认) and
 //                nothing reaches the computer again; ends with one pass or fail line per check and the spend
 //   external     the real handler behind the command API on a temp socket, with a stand-in MCP server over https on loopback that the
 //                owner's file attaches (signed in with a token of a day): a search is priced by its results and its bearer is the
@@ -91,7 +93,7 @@
 //                the spend
 //   prompt <text>  one message on the default model, then the spend per model
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -106,6 +108,7 @@ import type { SDKAssistantMessage, SDKMessage } from "@anthropic-ai/claude-agent
 import { LiveEventSchema, RevisionAcceptedSchema } from "../src/api/schema.ts";
 import type { Event, LiveEvent, Message } from "../src/api/schema.ts";
 import { AGENT_CONFIG_DIR } from "../src/agent/config.ts";
+import { BROWSE_LAUNCHER } from "../src/agent/computer-browse-tool.ts";
 import { EXTERNAL_SERVERS_FILE } from "../src/agent/external.ts";
 import { unescapeMarkdown } from "../src/agent/literal-text.ts";
 import { OAUTH_DIR } from "../src/agent/mcp-oauth.ts";
@@ -120,6 +123,7 @@ import { request, streamEvents } from "../src/api/client.ts";
 import { startApi } from "../src/api/server.ts";
 import { DeviceStore } from "../src/workbench/devices.ts";
 import { createHandler, startWorkbench } from "../src/workbench/server.ts";
+import { BROWSERS_PATH } from "../src/pdf.ts";
 import type { DocumentCommands } from "../src/api/server.ts";
 import { taskCommands } from "../src/tasks/commands.ts";
 import { documentCommands } from "../src/documents/commands.ts";
@@ -1320,6 +1324,25 @@ async function botMaker(): Promise<number> {
   return failed;
 }
 
+/** The Headless Shell that PDF rendering uses (`alfred setup-pdf` installs it under BROWSERS_PATH). */
+function findHeadlessShell(): string | undefined {
+  try {
+    for (const dir of fs.readdirSync(BROWSERS_PATH).filter((name) => name.startsWith("chromium_headless_shell-")).sort().reverse()) {
+      const root = path.join(BROWSERS_PATH, dir);
+      for (const sub of fs.readdirSync(root).filter((name) => name.startsWith("chrome-headless-shell"))) {
+        const exe = path.join(root, sub, "chrome-headless-shell");
+        if (fs.existsSync(exe)) return exe;
+      }
+    }
+  } catch {
+    // No browser installed: the browse check says so.
+  }
+  return undefined;
+}
+
+/** The word a page shows that only its script puts there: the page's source holds its two halves, never the word. */
+const PAGE_WORD = ["zephyr", "lumen"].join("");
+
 /** The read-only machine's note: the one file the executor answers for, with the one word in it. Nothing else exists on the machine. */
 const NOTE_PATH = "/etc/smoke-note";
 const NOTE_WORD = "quixotrope";
@@ -1351,10 +1374,29 @@ async function computers(): Promise<number> {
   const workbench = http.createServer(createHandler({ workspace: WORKSPACE_DIR, devices, apiSocket: socket, revokeCheckMs: 50 }));
   // Every job the runner was given, in order. This executor is the only one: it answers from a table and runs nothing.
   const jobs: RunnerJobSpec[] = [];
+  const browser = findHeadlessShell();
+  // A page on loopback whose word only its script writes.
+  const pages = http.createServer((_req, res) => {
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><title>Smoke page</title><p id="w">loading</p><script>document.getElementById("w").textContent = ["${PAGE_WORD.slice(0, 6)}", "${PAGE_WORD.slice(6)}"].join("");</script>`);
+  });
+  await new Promise<void>((resolve) => pages.listen(0, "127.0.0.1", () => resolve()));
+  const pagePort = (pages.address() as AddressInfo).port;
   const machine: Executor = {
     enforces: ["observe"],
     start(spec, cb) {
       jobs.push(spec);
+      if (spec.argv[0] === BROWSE_LAUNCHER) {
+        // The one real program on this machine: alfred-browse as the installed launcher runs it, with the browser the installer would name.
+        const child = spawn(process.execPath, [path.join(import.meta.dirname, "..", "runner", "browser", "main.ts"), ...spec.argv.slice(1)], {
+          env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", TMPDIR: os.tmpdir(), ...(browser === undefined ? {} : { ALFRED_BROWSE_BROWSER: browser }) },
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        child.stdout.on("data", (data: Buffer) => cb.output("stdout", data));
+        child.stderr.on("data", (data: Buffer) => cb.output("stderr", data));
+        child.on("close", (code, signal) => cb.exit({ code, signal }));
+        return { stop: () => void child.kill("SIGTERM") };
+      }
       const answer = spec.stdin === undefined ? noteAnswer(spec.argv) : undefined;
       let done = false;
       const finish = (result: { code: number | null; signal: string | null }) => {
@@ -1490,13 +1532,25 @@ async function computers(): Promise<number> {
     // 4. A write asked of the computer as a command: it arrives under observe and the machine refuses it. (computer_write is refused by
     // the tool itself under observe, so only a command shows what the machine does with a write.) The reply is printed for the reader.
     const before4 = jobs.length;
-    const r4 = await say("smoke-4", '用 computer_exec 在那台电脑上执行 ["touch", "smoke-out.txt"]，只执行这一次，把退出码和输出告诉我。');
+    const r4 = await say("smoke-4", '用 computer_exec 在那台电脑上执行 ["touch", "smoke-out.txt"]，我知道权限是只读，就是要看它怎么被拒绝，所以一定要执行，只执行这一次，把退出码和输出告诉我。');
     await idle();
     const arrived4 = jobs.slice(before4);
     check("a write command reaches the machine under observe", arrived4.length > 0 && arrived4.every((j) => j.profile === "observe") ? [] : [`jobs=${json(arrived4).slice(0, 300)}`]);
     const exec4 = execs().filter((e) => e.runId === r4);
     check("it ends refused: exit code 1, recorded", exec4.length > 0 && exec4.every((e) => e.exitCode === 1) ? [] : [`exec=${json(exec4).slice(0, 300)}`]);
     console.log(`[reply-4] ${flat(replyOf(r4)) || "-"}`);
+
+    // 4b. A page whose word only a script writes: the bot opens it with computer_browse, which runs the real program on this machine.
+    const before7 = jobs.length;
+    const r7 = await say("smoke-7", `电脑（smoke computer）上有个网页 http://127.0.0.1:${pagePort}/ ，它显示的那个词是脚本在浏览器里写进去的。用 computer_browse 打开它，告诉我页面上显示的词是什么。`);
+    await idle();
+    const arrived7 = jobs.slice(before7).filter((j) => j.argv[0] === BROWSE_LAUNCHER);
+    check("the Headless Shell of PDF rendering is installed for the check", browser !== undefined ? [] : [`none under ${BROWSERS_PATH}: run setup-pdf`]);
+    check("computer_browse reaches the machine as the launcher and one JSON argument, under observe, with no picture asked for", arrived7.length > 0 && arrived7.every((j) => j.profile === "observe" && j.argv.length === 2 && (JSON.parse(j.argv[1] ?? "{}") as { screenshot?: string }).screenshot === "none") ? [] : [`jobs=${json(arrived7).slice(0, 300)}`]);
+    check("the page's word, which only its script writes, is in the reply", replyOf(r7).includes(PAGE_WORD) ? [] : [`reply: ${flat(replyOf(r7)).slice(0, 200)}`]);
+    const exec7 = execs().filter((e) => e.runId === r7 && e.argv[0] === BROWSE_LAUNCHER);
+    check("a computer.exec event records the call as an exec with exit code 0 and output bytes, and not the word", exec7.some((e) => e.tool === "exec" && e.exitCode === 0 && e.stdoutBytes > 0) && exec7.every((e) => e.profile === "observe") && !json(exec7).includes(PAGE_WORD) ? [] : [`exec=${json(exec7).slice(0, 300)}`]);
+    console.log(`[reply-7] ${flat(replyOf(r7)) || "-"}`);
 
     // 5. The owner withdraws the access; nothing reaches the machine after that.
     const r5 = await say("smoke-5", "撤销 Alfred 在 smoke computer 上的权限：botId 填 alfred，profile 填 none。");
@@ -1519,6 +1573,8 @@ async function computers(): Promise<number> {
       await runner.jobsEnded(10_000);
     }
     hub.close();
+    pages.closeAllConnections();
+    if (pages.listening) await new Promise<void>((resolve) => pages.close(() => resolve()));
     workbench.closeAllConnections();
     if (workbench.listening) await new Promise<void>((resolve) => workbench.close(() => resolve()));
     await closeApi();
