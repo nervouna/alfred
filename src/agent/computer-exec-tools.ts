@@ -26,6 +26,7 @@ import type { LongOutcome } from "../computers/hub.ts";
 import { CANCEL_GRACE_MS, MAX_STDIN_BYTES } from "../computers/protocol.ts";
 import type { ExecProfile } from "../computers/protocol.ts";
 import { describeError, log } from "../log.ts";
+import { computerBrowseToolDefinition } from "./computer-browse-tool.ts";
 import { anySignal, callSignal, fail, ok } from "./tools.ts";
 
 export const COMPUTER_EXEC_TOOL_NAMES = [
@@ -36,6 +37,7 @@ export const COMPUTER_EXEC_TOOL_NAMES = [
   "mcp__alfred__computer_start",
   "mcp__alfred__computer_status",
   "mcp__alfred__computer_cancel",
+  "mcp__alfred__computer_browse",
 ];
 
 /** The wall time of a call that names none, and the longest one may name. */
@@ -178,7 +180,17 @@ const argvSchema = z
 const computerSchema = z.string().min(1).describe("The computer's name or id, from computer_list");
 const pathSchema = z.string().min(1).max(4096).refine((p) => !p.includes("\0"), "must not hold NUL").describe("The file's path on the computer: absolute, or relative to the runner's working directory");
 
-export function computerExecToolDefinitions({ access, hub, botId, unattended, runId, signal, cancelGraceMs = CANCEL_GRACE_MS }: ComputerExecToolOptions) {
+/** What the tools that send jobs share: the grant a call names, the recording of a call, and the sending of one job. */
+export interface ComputerCalls {
+  grants: () => Grant[];
+  connectedName: (computerId: string) => string | undefined;
+  displayName: (grant: Grant) => string;
+  grantFor: (computer: string) => { grant: Grant } | { refusal: string };
+  record: (grant: Grant, profile: ExecProfile, command: { argv: readonly string[]; cwd?: string }, started: number, kind: NonNullable<ComputerExecRecord["tool"]>, outcome: Outcome, extra?: Pick<ComputerExecRecord, "jobId" | "started" | "stdinBytes">) => void;
+  runJob: (grant: Grant, profile: ExecProfile, kind: "exec" | "read" | "write", command: { argv: string[]; cwd?: string }, timeoutMs: number, callExtra: unknown, stdin?: Buffer) => Promise<{ result: JobResult } | { failure: string }>;
+}
+
+export function computerCalls({ access, hub, botId, runId, signal, cancelGraceMs = CANCEL_GRACE_MS }: ComputerExecToolOptions): ComputerCalls {
   const grants = () => access.list().filter((g) => g.botId === botId);
   const connectedName = (computerId: string) => hub.connected().find((c) => c.id === computerId)?.name;
   const displayName = (grant: Grant) => connectedName(grant.computerId) ?? grant.computerName;
@@ -253,6 +265,14 @@ export function computerExecToolDefinitions({ access, hub, botId, unattended, ru
       return { failure: `Failed (${error}): ${err instanceof Error ? err.message : "the call was stopped"}. The command may or may not have run.` };
     }
   };
+
+  return { grants, connectedName, displayName, grantFor, record, runJob };
+}
+
+export function computerExecToolDefinitions(options: ComputerExecToolOptions) {
+  const { hub, botId, unattended } = options;
+  const calls = computerCalls(options);
+  const { grants, connectedName, displayName, grantFor, record, runJob } = calls;
 
   const exitLine = (result: Pick<JobResult, "code" | "signal" | "stoppedBy" | "truncated" | "durationMs">) =>
     [result.code === null ? `signal ${result.signal}` : `exit code ${result.code}`, `stopped by: ${result.stoppedBy ?? "nothing"}`, `output truncated: ${result.truncated ? "yes" : "no"}`, `${result.durationMs} ms`].join(" | ");
@@ -424,5 +444,5 @@ export function computerExecToolDefinitions({ access, hub, botId, unattended, ru
     },
   );
 
-  return [list, exec, read, write, start, status, cancel];
+  return [list, exec, read, write, start, status, cancel, computerBrowseToolDefinition(calls)];
 }
