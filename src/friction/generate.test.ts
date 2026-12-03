@@ -101,14 +101,20 @@ test("an unknown sameAs is removed and the record is kept; a known one stays", (
 test("a record that does not fit the schema is dropped and the others are kept", () => {
   const lines = mock.method(console, "error", () => {});
   const kept = keepRecords(
-    [rec({ signal: "annoyed" }), rec({ what: "字".repeat(201) }), rec({ quotes: [{ messageId: "new1", text: "字".repeat(301) }] }), rec({ wanted: 5 }), rec({ facts: ["a", "b", "c", "d"] }), "x", rec()],
+    [rec({ signal: "annoyed" }), rec({ what: "字".repeat(201) }), rec({ wanted: "字".repeat(201) }), rec({ quotes: [{ messageId: "new1", text: "字".repeat(301) }] }), rec({ wanted: 5 }), rec({ facts: ["a", "b", "c", "d"] }), "x", rec()],
     day(),
     known,
   );
   assert.equal(kept.drafts.length, 1);
-  assert.equal(kept.invalid, 6);
+  assert.equal(kept.invalid, 7);
   const said = lines.mock.calls.map((call) => String(call.arguments[0])).join("\n");
   assert.ok(!said.includes("字字字") && !said.includes("annoyed"), "the log says where, never what");
+});
+
+test("a blank wanted is no wanted, and a wanted that fits is kept", () => {
+  const kept = keepRecords([rec({ wanted: "  " }), rec({ wanted: "按周五订。" })], day(), known);
+  assert.equal(kept.drafts[0]?.wanted, undefined);
+  assert.equal(kept.drafts[1]?.wanted, "按周五订。");
 });
 
 test("at most ten records are read", () => {

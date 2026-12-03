@@ -211,7 +211,11 @@ const AnswerQuoteSchema = z.object({
 const AnswerRecordSchema = z.object({
   signal: SignalSchema,
   what: WhatSchema,
-  wanted: z.string().nullish(),
+  // Blank is no wish; too long does not fit, as with `what`.
+  wanted: z
+    .string()
+    .refine((text) => Array.from(text).length <= MAX_WANTED_CHARS, `must be at most ${MAX_WANTED_CHARS} characters`)
+    .nullish(),
   quotes: z.array(AnswerQuoteSchema).max(MAX_QUOTES),
   facts: z.array(z.string().min(1).max(64)).max(MAX_FACTS),
   sameAs: z.string().nullish(),
@@ -270,7 +274,7 @@ export function keepRecords(records: unknown[], inputs: FrictionInputs, known: P
     const botId = found[0] ? found[0].botId : grounding[0] ? fresh.get(grounding[0])?.botId : undefined;
     kept.drafts.push({
       ...rest,
-      ...(wanted ? { wanted } : {}),
+      ...(wanted?.trim() ? { wanted } : {}),
       quotes: found.map((entry) => entry.quote),
       facts: given_,
       ...(botId === undefined ? {} : { botId }),
