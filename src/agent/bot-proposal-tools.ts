@@ -55,7 +55,7 @@ const FIELD_NAMES: Record<(typeof FIELDS)[number], string> = {
 export const BUILTIN_TOOL_LABELS: ReadonlyMap<string, string> = new Map([
   ["WebSearch", "搜索网页"],
   ["WebFetch", "读取网页"],
-  ["Agent", "派出子代理"],
+  ["Agent", "派子任务"],
   ["mcp__alfred__generate_image", "生成图片"],
   ["mcp__alfred__bot_list", "查看 bot 列表"],
   ["mcp__alfred__bot_propose", "提议创建或修改 bot"],
