@@ -19,8 +19,9 @@ public struct AlfredClient: Sendable {
     }
 
     /// POST /api/commands. Any 2xx is success: Alfred answers 202 when it accepts a command and 200 for a duplicate.
-    public func send(_ command: Command) async throws {
-        _ = try await post(command)
+    /// `timeout` is how many seconds without an answer end the request, for a caller that has less than the system's 60.
+    public func send(_ command: Command, timeout: TimeInterval? = nil) async throws {
+        _ = try await post(command, timeout: timeout)
     }
 
     /// POST /api/commands with `task.create`. Alfred answers 201 with the task.
@@ -260,8 +261,9 @@ public struct AlfredClient: Sendable {
     }
 
     /// Posts a command and returns the response body. Any 2xx is success.
-    private func post(_ command: Command) async throws -> Data {
+    private func post(_ command: Command, timeout: TimeInterval? = nil) async throws -> Data {
         var request = authorized("POST", try endpoint("/api/commands"))
+        if let timeout { request.timeoutInterval = timeout }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(command)
         return try await fetch(request, success: Self.isSuccess)

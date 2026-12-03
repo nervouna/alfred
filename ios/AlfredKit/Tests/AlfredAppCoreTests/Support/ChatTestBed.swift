@@ -35,6 +35,7 @@ func makeChatTestBed(
     uploads: [String: [StubReply]] = [:],
     commands: [StubReply] = [StubReply(status: 202)],
     events: [StubReply] = [.stream()],
+    answerWaitLimit: Duration = .seconds(15),
     test: XCTestCase
 ) throws -> ChatTestBed {
     let uploadScripts = uploads.mapValues(ReplyScript.init)
@@ -53,7 +54,7 @@ func makeChatTestBed(
         }
     }
     var counter = 0
-    let model = AppModel(store: InMemoryCredentialStore(try server.credentials()), session: server.session) {
+    let model = AppModel(store: InMemoryCredentialStore(try server.credentials()), session: server.session, answerWaitLimit: answerWaitLimit) {
         counter += 1
         return "c-test-\(counter)"
     }

@@ -12,6 +12,8 @@ struct StubReply: Sendable {
     var chunks: [Data] = []
     var finish = true
     var failure: URLError.Code?
+    /// Seconds to wait before the reply goes out; the load stays open meanwhile and the handler still ran at once.
+    var delay: TimeInterval = 0
 }
 
 /// Answers a request with what the handler registered for the request's host returns. Each test registers its
@@ -41,6 +43,16 @@ final class StubURLProtocol: URLProtocol {
     override func startLoading() {
         let answer = request.url?.host.flatMap { host in StubURLProtocol.handlers.withLock { $0[host] } }
         let reply = answer?(request) ?? StubReply(status: 599)
+        if reply.delay > 0 {
+            var immediate = reply
+            immediate.delay = 0
+            DispatchQueue.global().asyncAfter(deadline: .now() + reply.delay) { [self] in deliver(immediate) }
+        } else {
+            deliver(reply)
+        }
+    }
+
+    private func deliver(_ reply: StubReply) {
         if let failure = reply.failure {
             client?.urlProtocol(self, didFailWithError: URLError(failure))
             return

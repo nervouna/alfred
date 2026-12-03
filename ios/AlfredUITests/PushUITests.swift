@@ -5,10 +5,14 @@ import XCTest
 /// the test writes `ready-<n>` into the directory named by `ALFRED_PUSH_DIR`, the driver pushes `payload.json` from
 /// that directory to the app. The test writes `payload.json` itself, with the event id of a message in the chat.
 ///
+/// Each test ends the loop with `done`, so each runs on a loop of its own (`-only-testing` one test, a fresh push
+/// directory). The question test asks Alfred a question, which costs a fraction of a cent (haiku).
+///
 /// Like the other UI tests it needs a running `scripts/app-dev.ts` (`ALFRED_PAIRING`) and skips itself without one.
 @MainActor
 final class PushUITests: XCTestCase {
     private let patience: TimeInterval = 30
+    private let modelPatience: TimeInterval = 120
     private let bannerText = "UI test push"
     private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
 
@@ -87,6 +91,94 @@ final class PushUITests: XCTestCase {
         FileManager.default.createFile(atPath: URL(filePath: handshake).appending(path: "done").path, contents: nil)
     }
 
+    /// A question that Alfred asks is pushed with its answer actions, the way the server does. The owner pulls the banner
+    /// open on the home screen, taps `选 2`, and the run goes on with that answer while the app stays in the background.
+    func testTappingAnActionOfAQuestionNotificationAnswersItInTheBackground() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let pairing = environment["ALFRED_PAIRING"], !pairing.isEmpty,
+              let handshake = environment["ALFRED_PUSH_DIR"], !handshake.isEmpty
+        else {
+            throw XCTSkip("ALFRED_PAIRING and ALFRED_PUSH_DIR are not set: see the iOS README for the push check")
+        }
+        continueAfterFailure = false
+        addTeardownBlock { FileManager.default.createFile(atPath: URL(filePath: handshake).appending(path: "done").path, contents: nil) }
+
+        let app = XCUIApplication()
+        app.launch()
+        unpairIfPaired(app)
+        UIPasteboard.general.string = pairing
+        app.buttons["粘贴配对信息"].tap()
+        XCTAssertTrue(app.tabBars.buttons["对话"].waitForExistence(timeout: patience), "the chat tab did not appear\n\(app.debugDescription)")
+        allowNotifications(waiting: 15)
+        XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
+        waitUntilStable { messageIds(in: app).count }
+
+        // Alfred asks, and the card appears.
+        let knownCards = cardIds(in: app)
+        send("请用 AskUserQuestion 工具问我喜欢红色还是蓝色（两个选项），等我回答后只回复我选的颜色。", in: app)
+        let card = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'question.card.' AND NOT (identifier IN %@)", knownCards)).firstMatch
+        XCTAssertTrue(card.waitForExistence(timeout: modelPatience), "no question card\n\(app.debugDescription)")
+        let questionId = String(card.identifier.dropFirst("question.card.".count))
+
+        // The payload is what the server would push for that question.
+        let asked = try await events(pairing: pairing, timeout: patience) { $0["type"] as? String == "question.asked" && ($0["data"] as? [String: Any])?["id"] as? String == questionId }
+        let event = try XCTUnwrap(asked.last)
+        let data = try XCTUnwrap(event["data"] as? [String: Any])
+        let first = try XCTUnwrap((data["questions"] as? [[String: Any]])?.first)
+        let text = try XCTUnwrap(first["question"] as? String)
+        let labels = try XCTUnwrap(first["options"] as? [[String: Any]]).compactMap { $0["label"] as? String }
+        XCTAssertEqual(labels.count, 2, "the model asked for \(labels.count) options")
+        let chosen = try XCTUnwrap(labels.last)
+        let payload: [String: Any] = [
+            "aps": ["alert": ["title": "Alfred", "body": bannerText + " question"], "sound": "default", "thread-id": "chat", "category": "question-2"],
+            "eventId": try XCTUnwrap(event["id"]),
+            "runId": try XCTUnwrap(data["runId"]),
+            "question": ["id": questionId, "text": text, "options": labels],
+        ]
+        try JSONSerialization.data(withJSONObject: payload).write(to: URL(filePath: handshake).appending(path: "payload.json"))
+
+        // The owner is on another tab, so the notification shows as a banner whether or not the system has put the app
+        // away yet. The banner is pulled open on the home screen and the second action tapped.
+        allowNotifications(waiting: 15)
+        dismissKeyboard(in: app)
+        app.tabBars.buttons["任务"].tap()
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(springboard.otherElements["Home screen icons"].waitForExistence(timeout: patience), "the home screen did not appear")
+        // The first push after a simulator boots is often not shown at all (a plain one was lost the same way), and a
+        // banner is gone within seconds, so the push is made up to four times, and the banner is pulled open by
+        // coordinates, at once, without resolving it first.
+        let shown = banner()
+        let action = springboard.buttons["选 2"]
+        for attempt in 1...4 where !action.exists {
+            push(attempt, handshake)
+            guard shown.waitForExistence(timeout: 10) else { continue }
+            let from = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1))
+            from.press(forDuration: 0.1, thenDragTo: springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)))
+            _ = action.waitForExistence(timeout: 5)
+        }
+        XCTAssertTrue(action.exists, "the banner shows no action 选 2\n\(springboard.debugDescription)")
+        action.tap()
+
+        // The answer reaches Alfred, the run goes on with it, and the app was never in front.
+        let answered = try await events(pairing: pairing, timeout: patience) { $0["type"] as? String == "question.answered" && ($0["data"] as? [String: Any])?["id"] as? String == questionId }
+        let answers = (answered.last?["data"] as? [String: Any])?["answers"] as? [String: String]
+        XCTAssertEqual(answers, [text: chosen])
+        XCTAssertTrue(springboard.otherElements["Home screen icons"].exists, "the action brought the app to the front\n\(app.debugDescription)")
+        let runId = try XCTUnwrap(data["runId"] as? String)
+        let reply = try await events(pairing: pairing, timeout: modelPatience) {
+            $0["type"] as? String == "message.created" && ($0["data"] as? [String: Any])?["runId"] as? String == runId
+                && (($0["data"] as? [String: Any])?["direction"] as? String == "out") && (($0["data"] as? [String: Any])?["text"] as? String)?.contains(chosen) == true
+        }
+        XCTAssertFalse(reply.isEmpty)
+        XCTAssertTrue(springboard.otherElements["Home screen icons"].exists, "the app came to the front")
+
+        // Opened again, the app is still on the tab it was left on: the action changed nothing that is shown.
+        app.activate()
+        XCTAssertTrue(app.tabBars.buttons["任务"].waitForExistence(timeout: patience), "the app did not come back\n\(app.debugDescription)")
+        XCTAssertTrue(app.tabBars.buttons["任务"].isSelected, "the action changed the tab\n\(app.debugDescription)")
+    }
+
     // MARK: The driver
 
     /// Asks the driver for push number `n`.
@@ -136,6 +228,45 @@ final class PushUITests: XCTestCase {
             }
         }
         throw XCTSkip("the stream has no message \(messageId)")
+    }
+
+    /// The events of the stream from the start, as the app reads them, until one satisfies `until` or `timeout` passes.
+    private func events(pairing: String, timeout: TimeInterval, until: @escaping @Sendable ([String: Any]) -> Bool) async throws -> [[String: Any]] {
+        let open = try XCTUnwrap(pairing.firstIndex(of: "{"))
+        let close = try XCTUnwrap(pairing.lastIndex(of: "}"))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(pairing[open...close].utf8)) as? [String: Any])
+        let server = try XCTUnwrap(object["server"] as? String)
+        let access = try XCTUnwrap(object["access"] as? [String: String])
+        let device = try XCTUnwrap(object["device"] as? [String: String])
+        var request = URLRequest(url: try XCTUnwrap(URL(string: server + "/api/events")))
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.setValue("0", forHTTPHeaderField: "Last-Event-ID")
+        request.setValue(access["clientId"], forHTTPHeaderField: "CF-Access-Client-Id")
+        request.setValue(access["clientSecret"], forHTTPHeaderField: "CF-Access-Client-Secret")
+        request.setValue("Bearer " + (device["token"] ?? ""), forHTTPHeaderField: "Authorization")
+        let found = Found()
+        let reader = Task {
+            let (bytes, _) = try await URLSession.shared.bytes(for: request)
+            var id: Int?
+            for try await line in bytes.lines {
+                if line.hasPrefix("id: ") {
+                    id = Int(line.dropFirst(4))
+                } else if line.hasPrefix("data: "), var event = try? JSONSerialization.jsonObject(with: Data(line.dropFirst(6).utf8)) as? [String: Any] {
+                    event["id"] = event["id"] ?? id
+                    if until(event) {
+                        found.set(event)
+                        return
+                    }
+                }
+            }
+        }
+        let timer = Task {
+            try await Task.sleep(for: .seconds(timeout))
+            reader.cancel()
+        }
+        _ = try? await reader.value
+        timer.cancel()
+        return found.events
     }
 
     // MARK: The app
@@ -194,6 +325,12 @@ final class PushUITests: XCTestCase {
         app.descendants(matching: .any).matching(identifier: identifier).firstMatch
     }
 
+    /// The identifiers of the question cards on screen: `question.card.<id>`.
+    private func cardIds(in app: XCUIApplication) -> [String] {
+        app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'question.card.'"))
+            .allElementsBoundByIndex.map(\.identifier)
+    }
+
     /// The identifiers of the stored messages on screen: `message.in.<id>` or `message.out.<id>`.
     private func messageIds(in app: XCUIApplication) -> [String] {
         app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'message.'"))
@@ -228,4 +365,16 @@ final class PushUITests: XCTestCase {
             last = now
         }
     }
+}
+
+/// The event a stream read stopped at.
+private final class Found: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [[String: Any]] = []
+
+    func set(_ event: [String: Any]) {
+        lock.withLock { items = [event] }
+    }
+
+    var events: [[String: Any]] { lock.withLock { items } }
 }
