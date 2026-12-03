@@ -261,6 +261,8 @@ function pages(): http.RequestListener {
         return send(res, page(`<style>html { scroll-behavior: smooth }</style><a href="/other" style="display:block;margin-top:4000px">Far down</a><div style="height:4000px"></div>`));
       case "/holds-public-frame":
         return send(res, page(`<h1>Local</h1><iframe src="${publicSite.origin}/v/fetch"></iframe>`));
+      case "/to-hang":
+        return send(res, page(`<h1>Start</h1><a href="/hang">Go on</a><form action="/hang"><input aria-label="Query" name="q"></form>`));
       case "/two-popups":
         return send(res, page(`<button onclick="window.open('/popped'); window.open('/second-window')">Open two</button>`));
       case "/long-title":
@@ -514,6 +516,11 @@ check("a page that never finishes loading ends by the deadline with timedOut, an
   assert.equal(out.result.timedOut, true);
   assert.ok(out.ms < 8000, `${out.ms} ms`);
   assert.match(out.result.text, /Partial/);
+  // The same when the last step is what opened it.
+  for (const steps of [[{ click: { name: "Go on" } }], [{ fill: { name: "Query" }, value: "a" }, { press: "Enter" }]]) {
+    const later = await visit(`${localSite.origin}/to-hang`, { steps, deadlineMs: 5000 });
+    assert.equal(later.result.timedOut, true, JSON.stringify(later.result.steps));
+  }
 });
 
 check("a page with an endless script ends by the deadline with timedOut", async () => {

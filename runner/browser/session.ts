@@ -341,13 +341,14 @@ export class Session {
         const spot = await this.page(`opClick(${arg})`);
         const refused = outcome(spot);
         if (refused) return refused;
-        await this.#withPopups(async () => {
+        const end = await this.#withPopups(async () => {
           const tab = this.current as Tab;
           const mouse = (type: string) => this.#dt.send("Input.dispatchMouseEvent", { type, x: spot.x, y: spot.y, button: "left", clickCount: 1 }, tab.sessionId, this.#budget());
           await this.#dt.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: spot.x, y: spot.y }, tab.sessionId, this.#budget());
           await mouse("mousePressed");
           await mouse("mouseReleased");
         });
+        if (end === "deadline") return { ...ok, deadline: true };
       } else if ("fill" in step) {
         const answer = await this.page(`opFill(${arg})`);
         const refused = outcome(answer);
@@ -358,7 +359,7 @@ export class Session {
         const refused = outcome(await this.page(`opSelect(${arg}, ${JSON.stringify(step.value)})`));
         if (refused) return refused;
       } else if ("press" in step) {
-        await this.#withPopups(() => this.#key(step.press));
+        if ((await this.#withPopups(() => this.#key(step.press))) === "deadline") return { ...ok, deadline: true };
       } else if ("waitFor" in step) {
         const until = Math.min(Date.now() + WAIT_FOR_MS, this.stepsEnd);
         for (;;) {
@@ -374,7 +375,7 @@ export class Session {
         if (end > this.stepsEnd) return { result: { step: name, ok: false, reason: "the time ran out" }, deadline: true };
       } else {
         await this.page(`opScroll(${JSON.stringify(step.scroll)})`);
-        if ((await this.settle()) === "deadline") return { result: { step: name, ok: true }, deadline: true };
+        if ((await this.settle()) === "deadline") return { ...ok, deadline: true };
       }
     } catch (err) {
       const late = Date.now() >= this.stepsEnd;
@@ -384,11 +385,11 @@ export class Session {
   }
 
   /** `act` may open a window; the first one it opens is followed. The page is then settled. */
-  async #withPopups(act: () => Promise<void>): Promise<void> {
+  async #withPopups(act: () => Promise<void>): Promise<"settled" | "capped" | "deadline"> {
     this.#popupAllowed = true;
     try {
       await act();
-      await this.settle();
+      return await this.settle();
     } finally {
       this.#popupAllowed = false;
     }
