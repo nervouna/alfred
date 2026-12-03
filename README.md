@@ -163,6 +163,7 @@ The variables are defaults. The app can override `ALFRED_MAX_BUDGET_USD`, `ALFRE
 | `ALFRED_MEMORY_SCAN_MINUTES` | `60` | interval between memory scans; `0` turns them off (`npm run memory-scan` still works) |
 | `ALFRED_MEMORY_SCAN_BUDGET_USD` | `0.1` | spend cap for one scan |
 | `ALFRED_IDEAS_AT` | `08:00` | time of the daily idea generation (`HH:MM`); empty turns it off |
+| `ALFRED_FRICTION_AT` | empty (off) | time of the daily reading of the conversation for friction (`HH:MM`); not an app setting ([docs/friction.md](docs/friction.md)) |
 | `ALFRED_API_SOCKET` | `$STATE_DIR/api/alfred.sock` | the command API's socket; `off` disables the API |
 | `ALFRED_WORKBENCH` | off | `on` when a workbench is deployed: the agent is told HTML reports can be read there |
 | `ALFRED_WORKBENCH_URL` | none | the workbench's https origin: card links in replies (implies `ALFRED_WORKBENCH=on`) and the server in the pairing QR code; `http://` only on loopback |
@@ -243,7 +244,7 @@ A server that wants an OAuth 2.0 user token (authorization code with PKCE) takes
 
 | Path | Content |
 | --- | --- |
-| `$XDG_STATE_HOME/alfred/` (default `~/.local/state/alfred/`, override with `ALFRED_STATE_DIR`; `…` below) | `agent-state.json` (the owner's record: sessions, model, spend, per-model unit prices, deliveries since the last message), `settings.json` (the owner's overrides of the settings, nothing else), `mcp-servers.json` (optional, written by the owner only: the external MCP servers and the tools each is offered to chat, unattended runs and subagents, and the tools of `confirm` whose every call waits for the owner's tap on a card showing the whole call; [docs/agent.md](docs/agent.md#agent-sandbox)), `mcp-oauth/<server>.json` (the OAuth token of an external server, written by `mcp-login` and the refresh; the folder is mode 700, the files mode 600, and both are in the backup), `memory-scan.json`, `ideas-schedule.json`, `memory.lock`, `memory-scan.lock`, `events/events.jsonl` (the append-only event log, kept for good), `api/alfred.sock`; files are mode 600 |
+| `$XDG_STATE_HOME/alfred/` (default `~/.local/state/alfred/`, override with `ALFRED_STATE_DIR`; `…` below) | `agent-state.json` (the owner's record: sessions, model, spend, per-model unit prices, deliveries since the last message), `settings.json` (the owner's overrides of the settings, nothing else), `mcp-servers.json` (optional, written by the owner only: the external MCP servers and the tools each is offered to chat, unattended runs and subagents, and the tools of `confirm` whose every call waits for the owner's tap on a card showing the whole call; [docs/agent.md](docs/agent.md#agent-sandbox)), `mcp-oauth/<server>.json` (the OAuth token of an external server, written by `mcp-login` and the refresh; the folder is mode 700, the files mode 600, and both are in the backup), `memory-scan.json`, `ideas-schedule.json`, `friction.json` (the friction ledger and how far the event log was read for it, mode 600, private: it quotes conversations; [docs/friction.md](docs/friction.md)), `friction-schedule.json`, `memory.lock`, `memory-scan.lock`, `events/events.jsonl` (the append-only event log, kept for good), `api/alfred.sock`; files are mode 600 |
 | `…/workbench/` | what the workbench reads: `runs.jsonl`, `external-spend.jsonl` (the estimated cost of calls to external tools, append-only, outside the caps), `runs/<id>.json` (kept 30 days), `status.json` (heartbeat), `alfred.log` (rotated at 5 MB), and `tasks.json`, `ideas.json`, `watchers.json`, `documents.json`, `settings.json` (the effective settings, which the workbench cannot work out for itself), each written only by its store, and `trash.json` (the time the sweep first saw each file in `.trash/`), written only by the sweep |
 | `…/workbench/versions.git/` | the workspace's git history (mode 700), a git dir outside the workspace, so the workspace holds no `.git` ([docs/documents.md](docs/documents.md)) |
 | `…/claude/` | isolated Claude Code config dir: session transcripts, used for resume |
@@ -256,14 +257,16 @@ A server that wants an OAuth 2.0 user token (authorization code with PKCE) takes
 ## Layout
 
 ```
-src/cli.ts          run | status | setup-pdf | pdf | memory-scan | workbench | apns-test | pair | devices | api
+src/cli.ts          run | status | setup-pdf | pdf | memory-scan | friction | workbench | apns-test | pair | devices | api
 src/channels.ts     the app channel boundary and the recording of every message as an event
+src/daily.ts        the daily clock the idea generation and the friction reading share
 src/events.ts       the append-only event log clients read
 src/runs.ts         run ids and records, the heartbeat the workbench reads
 src/api/            the client API: schema, the Unix-socket server, the client behind `api`
 src/agent/          the Agent SDK handler (intake queue, routing, stop), questions, guard, rules, skills, tools, sessions, memory
 src/computers/      the computer channel: protocol, job hub, a fake runner for tests
 src/documents/      workspace versions in git, the document store, the document commands
+src/friction/       the friction ledger, what a reading reads, its prompt and checks, its daily schedule and the counts `friction` prints
 src/ideas/          the idea store, its commands, archiving, generation and its daily schedule
 src/settings/       the settings store (the owner's overrides over the environment) and its command
 src/tasks/          schedule arithmetic, the task store, the task commands
@@ -292,7 +295,7 @@ node scripts/app-dev.ts --port 8787 # a local Alfred for the app in the simulato
 
 ## Docs
 
-[api](docs/api.md) (the app channel, command API, event stream, steering and stopping), [workbench](docs/workbench.md) (pages, device pairing, push, host setup), [agent](docs/agent.md) (sessions, memory, `ALFRED.md` rules, skills, sandbox, spend), [subagents](docs/subagents.md), [tasks](docs/tasks.md), [documents](docs/documents.md), [ideas](docs/ideas.md), [watchers](docs/watchers.md), [computers](docs/computers.md) (the channel a paired computer's runner holds open to Alfred, and the tools that use it).
+[api](docs/api.md) (the app channel, command API, event stream, steering and stopping), [workbench](docs/workbench.md) (pages, device pairing, push, host setup), [agent](docs/agent.md) (sessions, memory, `ALFRED.md` rules, skills, sandbox, spend), [subagents](docs/subagents.md), [tasks](docs/tasks.md), [documents](docs/documents.md), [ideas](docs/ideas.md), [friction](docs/friction.md) (the ledger of what went wrong for the owner), [watchers](docs/watchers.md), [computers](docs/computers.md) (the channel a paired computer's runner holds open to Alfred, and the tools that use it).
 
 ## License
 

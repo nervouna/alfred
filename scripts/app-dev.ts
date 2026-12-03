@@ -3,7 +3,7 @@
 // device. It opens the workspace's history and the document store as `run` does, so deliveries become documents and the
 // app's revisions and undos run. It prints the pairing to paste into the app, then every event as it happens: [event] for
 // stored ones, [live] for message deltas and steps. Ctrl-C or SIGTERM stops everything; it exits 0.
-// usage: node scripts/app-dev.ts [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-bot] [--seed-watcher] [--watcher-fixture <file>] [--ideas-at <HH:MM>]
+// usage: node scripts/app-dev.ts [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-bot] [--seed-watcher] [--watcher-fixture <file>] [--ideas-at <HH:MM>] [--friction-at <HH:MM>]
 //   --port            the workbench's loopback port (default 8787)
 //   --model           the model the owner's messages run on (default haiku)
 //   --repair          revoke the simulator's device and pair a new one. A device's token is shown once and
@@ -39,6 +39,8 @@
 //   --ideas-at        start the daily generation of ideas at this local time (HH:MM). Without it the stack never generates
 //                     ideas on its own, so it spends nothing on them; the app's button (idea.generate) works either way and
 //                     calls the model (Sonnet, at most $0.20 a generation).
+//   --friction-at     start the daily reading of the conversation for friction at this local time (HH:MM). Without it the
+//                     stack never reads on its own, whatever ALFRED_FRICTION_AT the shell has (Sonnet, at most $0.30 a reading).
 // ALFRED_STATE_DIR and ALFRED_WORKSPACE must name scratch directories, and ALFRED_ANTHROPIC_API_KEY
 // must be set. The pairing carries placeholder Access values: this workbench runs without the Access check.
 
@@ -48,7 +50,7 @@ import path from "node:path";
 
 import qrcode from "qrcode-terminal";
 
-import { envSettings, isModelKey, parseIdeasAt } from "../src/agent/config.ts";
+import { envSettings, isModelKey, parseFrictionAt, parseIdeasAt } from "../src/agent/config.ts";
 import { memoryCommands } from "../src/agent/memory-edit.ts";
 import { MEMORY_DIR, formatMemory, syncMemoryIndex } from "../src/agent/memory.ts";
 import { rulesCommands } from "../src/agent/rules.ts";
@@ -64,6 +66,8 @@ import { VERSIONS_GIT_DIR, Versions } from "../src/documents/versions.ts";
 import { type EventLog, isLiveEvent, sharedEventLog } from "../src/events.ts";
 import { startArchiving } from "../src/ideas/archive.ts";
 import { ideaCommands } from "../src/ideas/commands.ts";
+import { startDailyFriction } from "../src/friction/schedule.ts";
+import { FrictionStore } from "../src/friction/store.ts";
 import { startDailyIdeas } from "../src/ideas/schedule.ts";
 import { IDEAS_FILE, IdeaStore, type IdeaDraft } from "../src/ideas/store.ts";
 import { describeError, log } from "../src/log.ts";
@@ -84,7 +88,7 @@ import { createLocalHandler } from "./local-stack.ts";
 
 const REQUIRED = ["ALFRED_STATE_DIR", "ALFRED_WORKSPACE", "ALFRED_ANTHROPIC_API_KEY"];
 const USAGE =
-  "usage: node scripts/app-dev.ts [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-bot] [--seed-watcher] [--watcher-fixture <file>] [--ideas-at <HH:MM>]";
+  "usage: node scripts/app-dev.ts [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-bot] [--seed-watcher] [--watcher-fixture <file>] [--ideas-at <HH:MM>] [--friction-at <HH:MM>]";
 const DEVICE_NAME = "simulator";
 /** Placeholder Access values for the pairing. Nothing checks them: the workbench runs here without the Access check. */
 const ACCESS_CLIENT_ID = "app-dev.access";
@@ -105,6 +109,8 @@ interface Options {
   watcherFixture?: string;
   /** The local time (HH:MM) of the daily generation of ideas; none means the stack never generates them on its own. */
   ideasAt?: string;
+  /** The local time (HH:MM) of the daily reading for friction; none means the stack never reads on its own. */
+  frictionAt?: string;
 }
 
 function parseArgs(args: string[]): Options {
@@ -154,6 +160,16 @@ function parseArgs(args: string[]): Options {
       }
       if (time === undefined) throw new Error(`--ideas-at must be a 24-hour time as HH:MM, got "${value}"`);
       options.ideasAt = time;
+      i++;
+    } else if (arg === "--friction-at" && value !== undefined) {
+      let time: string | undefined;
+      try {
+        time = parseFrictionAt(value);
+      } catch {
+        // Reported below, in this flag's own words.
+      }
+      if (time === undefined) throw new Error(`--friction-at must be a 24-hour time as HH:MM, got "${value}"`);
+      options.frictionAt = time;
       i++;
     } else if (arg === "--port" && value !== undefined && /^\d+$/.test(value)) {
       options.port = Number(value);
@@ -624,6 +640,7 @@ async function main(options: Options): Promise<void> {
     const documents = await startDocuments();
     const tasks = new TaskStore();
     const ideas = new IdeaStore();
+    const friction = new FrictionStore();
     // The one settings store. Its environment layer has the daily generation of ideas off unless --ideas-at says when: the
     // stack does not spend on ideas on its own, whatever ALFRED_IDEAS_AT the shell has. The app can still turn it on.
     const settings = new SettingsStore({ env: () => ({ ...envSettings(), ideasAt: options.ideasAt ?? null }) });
@@ -632,7 +649,7 @@ async function main(options: Options): Promise<void> {
     // fixture option only exists here: src/ has no way around the address check, so the proposal tool fetches for real.
     const watchers = new WatcherStore();
     if (options.seedWatcher) seedWatcher(watchers, bots);
-    const handler = createLocalHandler({ tasks, documents, ideas, settings, bots, watchers });
+    const handler = createLocalHandler({ tasks, documents, ideas, friction, settings, bots, watchers });
     cleanups.push(() => handler.shutdown());
     const fixture = options.watcherFixture;
     cleanups.push(
@@ -652,6 +669,8 @@ async function main(options: Options): Promise<void> {
     cleanups.push(startArchiving(ideas));
     // Read at each check, as in `run`. The app's button (idea.generate) works without a time.
     cleanups.push(startDailyIdeas({ at: () => settings.get().ideasAt, ideas, generate: (trigger) => handler.generateIdeas(trigger) }));
+    // Off without --friction-at, whatever ALFRED_FRICTION_AT the shell has: the stack does not spend on readings on its own.
+    cleanups.push(startDailyFriction({ at: () => options.frictionAt, read: () => handler.readFriction() }));
     // The job hub, so a runner paired with `pair --computer` can dial in; it ends after the API, as in `run`.
     const computers = new JobHub();
     cleanups.push(() => computers.close());

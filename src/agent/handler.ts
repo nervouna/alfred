@@ -78,6 +78,11 @@ import type { Documents } from "../documents/register.ts";
 import { DocumentRefused, TRASH_DIR } from "../documents/store.ts";
 import { type EventLog, sharedEventLog } from "../events.ts";
 import { firstLine, humanAge, localDate, localMonth, localStamp } from "../files.ts";
+import { FrictionFailed, KNOWN_DAYS, askFriction, describeFailure, keepRecords } from "../friction/generate.ts";
+import type { FrictionReply } from "../friction/generate.ts";
+import { collectFriction, describeInputs, hasNews } from "../friction/read.ts";
+import type { FrictionInputs } from "../friction/read.ts";
+import type { FrictionStore } from "../friction/store.ts";
 import { IdeaGenerationFailed, collectInputs, generateIdeas as askForIdeas, inputsLine } from "../ideas/generate.ts";
 import type { IdeaStore } from "../ideas/store.ts";
 import { describeError, log } from "../log.ts";
@@ -157,6 +162,8 @@ const INTERRUPT_GRACE_MS = 10_000;
 const RUN_TITLE_CHARS = 60;
 /** The title of the run record of a generation of ideas. */
 const IDEAS_RUN_TITLE = "想法";
+/** The title of the run record of a reading for friction. */
+const FRICTION_RUN_TITLE = "摩擦账本";
 /** Built-in tools whose file_path a run creates or changes. */
 const FILE_WRITE_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
 const WORKSPACE_SUBDIRS = ["inbox", "reports", "notes", "images", "memory", SKILLS_DIR, TRASH_DIR];
@@ -360,6 +367,8 @@ export interface AgentHandlerOptions {
   documents?: Documents;
   /** The owner's ideas: with them the handler generates ideas (generateIdeas). Without them it refuses to. */
   ideas?: IdeaStore;
+  /** The friction ledger: with it the handler reads the day for friction (readFriction). Without it it refuses to. */
+  friction?: FrictionStore;
   /**
    * The owner's settings: with them every cap, the idle hours, the compaction size and the memory scan follow what the
    * owner sets, and the handler gives the store its model and restarts the scan timer when its interval changes. Without
@@ -389,6 +398,14 @@ export interface AgentHandler extends Intake {
    * the day's spend cap is reached, and while a generation is running. A refusal leaves nothing behind.
    */
   generateIdeas(trigger: IdeaTrigger): IdeaReply<IdeaGenerationAccepted>;
+  /**
+   * Reads what the owner and Alfred said since the last reading for friction and records each case where something went
+   * wrong (src/friction/), beside everything else, without waiting for it: a run of kind scan, which takes no lock and says
+   * nothing to the owner. With nothing new to read it makes no call and no run: the reading moves on and the reply has no
+   * run. Refused with 503 without a ledger, 409 while Alfred is shutting down, when the day's spend cap is reached, and
+   * while a reading runs. A refusal leaves nothing behind.
+   */
+  readFriction(): FrictionReply;
   /**
    * The one model switch, for /model and the settings command: keeps the key for the owner's next runs and moves the live
    * query, if there is one, to the model from its next turn on, with the run's record. Resolves to whether a query was
@@ -925,6 +942,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
   const tasks = opts.tasks;
   const documents = opts.documents;
   const ideas = opts.ideas;
+  const friction = opts.friction;
   const bots = opts.bots;
   const watchers = opts.watchers;
   const computerAccess = opts.computerAccess;
@@ -943,6 +961,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
   let wakeSide: (() => void) | undefined;
   /** The generation of ideas in progress; it has no lane, so it is not one of the side runs. */
   let ideasRun: { recorder: RunRecorder; abort: AbortController; shutdown: boolean } | undefined;
+  /** The reading for friction in progress; it has no lane either. */
+  let frictionRun: { recorder: RunRecorder; abort: AbortController; shutdown: boolean } | undefined;
   /** Set once a shutdown has begun: nothing new starts. */
   let closing = false;
   let pollTimer: NodeJS.Timeout | undefined;
@@ -2175,6 +2195,82 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     }
   }
 
+  function readFriction(): FrictionReply {
+    if (!friction) return { ok: false, status: 503, error: "the friction ledger is not available" };
+    if (closing) return { ok: false, status: 409, error: "Alfred is shutting down" };
+    const cap = capReached(owner);
+    if (cap) return { ok: false, status: 409, error: capError(cap) };
+    if (frictionRun) return { ok: false, status: 409, error: "friction is being read" };
+    const inputs = collectFriction({ events, readTo: friction.readTo() });
+    log.info(`friction inputs: ${describeInputs(inputs)}`);
+    if (!hasNews(inputs)) {
+      // Nothing the owner said and no fact is new: no call, and the next reading starts after what this one saw.
+      friction.advance(inputs.through);
+      log.info(`friction: nothing new to read, read to event ${inputs.through}`);
+      return { ok: true, body: {} };
+    }
+    // Recorded as the memory scan is, without the handler's event log.
+    const recorder = new RunRecorder({ kind: "scan", title: FRICTION_RUN_TITLE, model: MODELS.sonnet });
+    const run = { recorder, abort: new AbortController(), shutdown: false };
+    frictionRun = run;
+    const reading = runFriction(run, friction, inputs);
+    inFlight.add(reading);
+    void reading.finally(() => inFlight.delete(reading));
+    return { ok: true, body: { runId: recorder.id } };
+  }
+
+  /**
+   * Reads one reading's inputs with the model, stores the records it keeps together with how far the log was read, charges
+   * the cost and ends the run, done or failed, or lost when a shutdown aborted it. The records and `readTo` are written
+   * once, after the call: a failed call, a shutdown or a crash leaves the same events to the next reading. Nothing of the
+   * conversation reaches the log, the run's error or the record: counts and ids only. It never throws.
+   */
+  async function runFriction(run: NonNullable<typeof frictionRun>, store: FrictionStore, inputs: FrictionInputs): Promise<void> {
+    const { recorder } = run;
+    let status: SideEnd["status"] = "done";
+    let failure: string | undefined;
+    let cost = 0;
+    let models: ModelSpend | undefined;
+    let added = 0;
+    try {
+      const known = store.since(KNOWN_DAYS).map(({ id, what }) => ({ id, what }));
+      const answer = await askFriction(inputs, known, { abortController: run.abort, runQuery });
+      cost = answer.costUsd;
+      models = answer.models;
+      // A call that answers after the shutdown began stores nothing: the run is lost.
+      if (!run.shutdown) {
+        const kept = keepRecords(answer.records, inputs, known);
+        added = store.commit(kept.drafts, inputs.through).length;
+        log.info(
+          `friction kept run=${recorder.id} records=${added} of ${answer.records.length}, invalid=${kept.invalid} ungrounded=${kept.ungrounded} quotes removed=${kept.quotesRemoved} references removed=${kept.referencesRemoved}`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof FrictionFailed) {
+        cost = err.costUsd;
+        models = err.models;
+      }
+      status = "failed";
+      failure = describeFailure(err);
+    } finally {
+      if (run.shutdown) {
+        status = "lost";
+        failure = "Alfred 重启，摩擦账本阅读中断";
+      }
+      try {
+        chargeSpend(owner, cost);
+      } catch (err) {
+        log.error(`saving the cost of run ${recorder.id} failed: ${describeFailure(err)}`);
+      }
+      recorder.update({ costUsd: cost, ...(models ? models : {}) });
+      recorder.finish(status, failure);
+      frictionRun = undefined;
+      if (status === "done") log.info(`friction done run=${recorder.id} cost=${usd(cost)} records=${added}`);
+      else if (status === "lost") log.warn(`friction lost run=${recorder.id} cost=${usd(cost)}: ${failure}`);
+      else log.error(`friction failed run=${recorder.id} cost=${usd(cost)}: ${failure}`);
+    }
+  }
+
   async function drain(userId: string, first: Start, botId?: string): Promise<void> {
     const rt = runtime(userId);
     rt.busy = true;
@@ -2550,6 +2646,11 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       ideasRun.shutdown = true;
       ideasRun.abort.abort();
     }
+    if (frictionRun) {
+      log.info(`stopping run ${frictionRun.recorder.id} (friction) for shutdown`);
+      frictionRun.shutdown = true;
+      frictionRun.abort.abort();
+    }
     scheduler.stop();
     stopListeningToSettings?.();
     const timeout = new Promise<void>((resolve) => setTimeout(resolve, SHUTDOWN_STOP_MS).unref());
@@ -2577,6 +2678,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     taskBusy,
     reviseDocument,
     generateIdeas,
+    readFriction,
     setModel,
     withMemoryLock,
     shutdown,

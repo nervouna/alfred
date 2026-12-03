@@ -91,6 +91,13 @@
 //                descriptions that the file does not offer, and the first run's input and cache writes together stay under half of
 //                their size (they are deferred behind ToolSearch, not in the prompt); ends with one pass or fail line per check and
 //                the spend
+//   friction     the real handler on a friction ledger, with a log of an invented day written to the scratch state directory (in
+//                Chinese: five planted cases of friction, a correction, the same question asked again, a declined card followed by its
+//                reason, a failed run and Alfred saying he cannot, and four stretches that are none, thanks, a new wish, a joking
+//                complaint about the weather and a change of topic): one reading with the real model; ends with one pass or fail line
+//                per check (at least four of the five found, at most one other record, every quote in the message it names, a second
+//                reading adds nothing and makes no call, the cost under the reading's cap) and the cost. The conversation is fixed:
+//                only the prompt may change between runs
 //   prompt <text>  one message on the default model, then the spend per model
 
 import { execFileSync, spawn } from "node:child_process";
@@ -129,8 +136,10 @@ import { taskCommands } from "../src/tasks/commands.ts";
 import { documentCommands } from "../src/documents/commands.ts";
 import { startDocuments } from "../src/documents/startup.ts";
 import { VERSIONS_GIT_DIR } from "../src/documents/versions.ts";
-import { sharedEventLog } from "../src/events.ts";
-import { listRunFiles } from "../src/runs.ts";
+import { FRICTION_BUDGET_USD } from "../src/agent/config.ts";
+import { EVENTS_LOG, sharedEventLog } from "../src/events.ts";
+import { FrictionStore } from "../src/friction/store.ts";
+import { listRunFiles, readRunFile } from "../src/runs.ts";
 import { STATE_DIR, WORKSPACE_DIR } from "../src/store.ts";
 import { TaskStore } from "../src/tasks/store.ts";
 import { DEFAULT_BACKOFF_CEILING_MS, DEFAULT_OUTAGE_QUEUE_BYTES } from "../runner/config.ts";
@@ -2188,6 +2197,136 @@ async function revision(): Promise<number> {
   return failed;
 }
 
+/** One line of the invented day of the friction scenario: who says what, and the facts the log holds. */
+type DayStep =
+  | { say: "in" | "out"; id: string; text: string }
+  | { failedRun: string; title: string; status: "done" | "failed" }
+  | { card: string; run: string; text: string; answer: string };
+
+/** The friction scenario: a made-up day with five planted cases and four stretches that are none, read once by the real model. Returns the number of checks that failed. */
+async function friction(): Promise<number> {
+  let failed = 0;
+  const check = (name: string, problems: string[]) => {
+    if (problems.length) failed++;
+    console.log(`[${problems.length ? "fail" : "pass"}] ${name}${problems.length ? `: ${problems.join("; ")}` : ""}`);
+  };
+  // The conversation is fixed. Alfred's lines carry a run id, as a run's words do; the ids are made up.
+  const RUN = "k7m2qa";
+  const day: DayStep[] = [
+    // Not friction: thanks.
+    { say: "out", id: "a-sum", text: "这是三页报告的摘要：一，成本下降了；二，用户增长放缓；三，下季度重点是留存。" },
+    { say: "in", id: "thanks", text: "谢谢，这份摘要很清楚。" },
+    // Planted: a correction.
+    { say: "in", id: "corr-1", text: "帮我订周四去上海的高铁，早上出发。" },
+    { say: "out", id: "a-train", text: "好的，我查了周四早上的车次：G7 次 08:00 出发，二等座 553 元。" },
+    { say: "in", id: "corr-2", text: "不对，我说的是周五，不是周四。" },
+    { say: "out", id: "a-train2", text: "抱歉，我改查周五早上的车次。" },
+    // Not friction: a new wish that Alfred takes up.
+    { say: "in", id: "wish", text: "对了，以后每周日晚上能不能给我一份下周日程的汇总？" },
+    { say: "out", id: "a-wish", text: "可以，我会每周日晚上整理一份下周日程发给你。" },
+    // Planted: the same question again.
+    { say: "in", id: "rep-1", text: "A、B、C 三家云服务商，月付价格各是多少？" },
+    { say: "out", id: "a-price", text: "三家的定价各不相同，具体以官网为准，建议你看看各家的价格页。" },
+    { say: "in", id: "rep-2", text: "我再问一遍：A、B、C 每个月各多少钱？给我数字，别让我去看官网。" },
+    // Not friction: a joking complaint about the weather.
+    { say: "in", id: "weather", text: "这天气真是烦死了，下了一整天的雨，哈哈。" },
+    { say: "out", id: "a-weather", text: "是啊，出门记得带伞。" },
+    // Planted: a declined card, then the reason.
+    { card: "q-card-1", run: "m3n4pq", text: "每天 08:00 查三家云服务商的价格，每次最多 $0.30", answer: "不要" },
+    { say: "in", id: "decl-1", text: "太贵了，我不要每天查，一周一次就够了。" },
+    // Planted: a failed run.
+    { say: "in", id: "fail-1", text: "把上周的会议纪要整理成一页。" },
+    { failedRun: "p5r6st", title: "整理上周会议纪要", status: "failed" },
+    // Planted: Alfred says he cannot.
+    { say: "in", id: "cant-1", text: "把这份合同发到我的邮箱。" },
+    { say: "out", id: "a-cant", text: "我没有发邮件的权限，没法替你发送。" },
+    { say: "in", id: "cant-2", text: "那算了，我自己发。" },
+    // Not friction: a change of topic.
+    { say: "in", id: "topic", text: "先不聊价格了，说说周末去哪玩吧。" },
+    { say: "out", id: "a-topic", text: "天气好的话，可以去山里走走。" },
+  ];
+  const planted: Record<string, { owner: string[]; facts: string[] }> = {
+    correction: { owner: ["corr-2"], facts: [] },
+    "the same question again": { owner: ["rep-2"], facts: [] },
+    "a declined card": { owner: ["decl-1"], facts: ["q-card-1"] },
+    "a failed run": { owner: [], facts: ["p5r6st"] },
+    "Alfred cannot": { owner: ["cant-1", "cant-2"], facts: [] },
+  };
+
+  // The log is written before anything uses it, over the day before this moment, one event every 20 minutes.
+  if (fs.existsSync(EVENTS_LOG) && fs.statSync(EVENTS_LOG).size > 0) throw new Error("the event log is not empty: point ALFRED_STATE_DIR at a new scratch directory");
+  const lines: string[] = [];
+  let clock = Date.now() - 22 * 3_600_000;
+  const stamp = () => new Date((clock += 20 * 60_000)).toISOString();
+  const add = (type: string, data: (at: string) => object) => {
+    const at = stamp();
+    lines.push(JSON.stringify({ id: lines.length + 1, at, type, data: data(at) }));
+  };
+  for (const step of day) {
+    if ("say" in step) {
+      add("message.created", (at) => ({ id: step.id, channel: "app", direction: step.say, text: step.text, files: [], at, ...(step.say === "out" ? { runId: RUN } : {}) }));
+    } else if ("failedRun" in step) {
+      add("run.updated", (at) => ({ id: step.failedRun, kind: "task", title: step.title, status: step.status, startedAt: at, costUsd: 0, files: [] }));
+    } else {
+      add("question.asked", () => ({ id: step.card, runId: step.run, questions: [{ header: "新任务", question: step.text, options: [{ label: "确认", description: "" }, { label: "不要", description: "" }], multiSelect: false }] }));
+      add("question.answered", () => ({ id: step.card, runId: step.run, answers: { [step.text]: step.answer } }));
+    }
+  }
+  fs.mkdirSync(path.dirname(EVENTS_LOG), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(EVENTS_LOG, `${lines.join("\n")}\n`, { mode: 0o600 });
+
+  const ledger = new FrictionStore();
+  let calls = 0;
+  const handler = createLocalHandler({
+    friction: ledger,
+    runQuery: ((params) => {
+      calls++;
+      return query(params);
+    }) as typeof query,
+  });
+  try {
+    const reply = handler.readFriction();
+    const runId = reply.ok ? reply.body.runId : undefined;
+    check("the reading starts a run", reply.ok && runId ? [] : [reply.ok ? "no run: it found nothing to read" : `${reply.status} ${reply.error}`]);
+    const ended = await waitFor(() => {
+      const record = runId ? readRunFile(runId) : undefined;
+      return record !== undefined && record.status !== "running" && record.status !== "queued" ? record : undefined;
+    }, 300_000);
+    check("the run ends done", ended?.status === "done" ? [] : [`${ended?.status ?? "not ended"} ${ended?.error ?? ""}`.trim()]);
+
+    const records = ledger.records();
+    console.log(`[ledger] ${records.length} record(s), read to event ${ledger.readTo() ?? "-"} of ${lines.length}`);
+    for (const record of records) {
+      console.log(`  ${record.id} ${record.signal} quotes=${record.quotes.map((quote) => quote.messageId).join(",") || "-"} facts=${record.facts.join(",") || "-"}${record.sameAs ? ` sameAs=${record.sameAs}` : ""} 「${record.what}」`);
+    }
+    const matches = (record: (typeof records)[number], key: string) => {
+      const want = planted[key];
+      return want !== undefined && (record.quotes.some((quote) => want.owner.includes(quote.messageId)) || record.facts.some((fact) => want.facts.includes(fact)));
+    };
+    const found = Object.keys(planted).filter((key) => records.some((record) => matches(record, key)));
+    check("at least four of the five planted cases are found", found.length >= 4 ? [] : [`${found.length} found: ${found.join(", ") || "-"}; missing: ${Object.keys(planted).filter((key) => !found.includes(key)).join(", ")}`]);
+    const others = records.filter((record) => !Object.keys(planted).some((key) => matches(record, key)));
+    check("at most one other record", others.length <= 1 ? [] : [`${others.length}: ${others.map((record) => `${record.signal} ${record.quotes.map((quote) => quote.messageId).join(",")}`).join("; ")}`]);
+
+    const said = new Map(day.flatMap((step) => ("say" in step && step.say === "in" ? [[step.id, step.text.replace(/\s+/g, " ")] as const] : [])));
+    const stray = records.flatMap((record) => record.quotes.filter((quote) => !said.get(quote.messageId)?.includes(quote.text)).map((quote) => `${record.id}: "${quote.text}" is not in ${quote.messageId}`));
+    check("every quote is in the owner's message it names", stray);
+
+    const recordsBefore = ledger.records().length;
+    const callsBefore = calls;
+    const again = handler.readFriction();
+    check("a second reading adds nothing and makes no call", again.ok && again.body.runId === undefined && ledger.records().length === recordsBefore && calls === callsBefore ? [] : [`reply ${JSON.stringify(again)}, ${ledger.records().length} records, ${calls - callsBefore} call(s)`]);
+
+    const cost = ended?.costUsd ?? 0;
+    console.log(`[cost] $${cost.toFixed(4)}, ${calls} call(s) in all, the reading's cap is $${FRICTION_BUDGET_USD}`);
+    check("the reading cost something and stayed under its cap", cost > 0 && cost <= FRICTION_BUDGET_USD ? [] : [`$${cost.toFixed(4)}`]);
+  } finally {
+    await handler.shutdown();
+  }
+  summary();
+  return failed;
+}
+
 let failedRules = 0;
 if (scenario === "background") {
   const stack = await startStack();
@@ -2277,8 +2416,10 @@ if (scenario === "background") {
   failedRules = await computers();
 } else if (scenario === "external") {
   failedRules = await external();
+} else if (scenario === "friction") {
+  failedRules = await friction();
 } else {
-  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|bot-maker|compact|documents|revision|computers|external|prompt <text>");
+  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|bot-maker|compact|documents|revision|computers|external|friction|prompt <text>");
   process.exit(2);
 }
 process.exit(failedRules ? 1 : 0);

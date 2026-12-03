@@ -132,6 +132,24 @@ export function parseIdeasAt(text: string): string | undefined {
   return value;
 }
 
+/** Spend cap for one reading of the day for friction (src/friction/). Well above what a reading at MAX_READ_CHARS costs: one that hits the cap fails, and the next day would fail the same way. */
+export const FRICTION_BUDGET_USD = 0.5;
+
+/** The time of day (HH:MM) of the daily reading for friction; undefined for an empty one, which turns it off. Anything else throws. */
+export function parseFrictionAt(text: string): string | undefined {
+  const value = text.trim();
+  if (value === "") return undefined;
+  if (!/^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(value)) {
+    throw new Error(`ALFRED_FRICTION_AT must be a 24-hour time as HH:MM, or empty to turn the daily reading off, got "${text}"`);
+  }
+  return value;
+}
+
+/** When the day's reading for friction runs: read from the environment at each use; unset or empty means off (undefined). The owner's app settings do not change it. */
+export function frictionAt(env: Env = process.env): string | undefined {
+  return parseFrictionAt(env.ALFRED_FRICTION_AT ?? "");
+}
+
 /** When the day's ideas are generated: unset means 08:00, empty turns the daily generation off (null). */
 function parseIdeasAtVariable(env: Env): string | null {
   return parseIdeasAt(env.ALFRED_IDEAS_AT ?? "08:00") ?? null;
