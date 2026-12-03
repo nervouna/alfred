@@ -157,8 +157,12 @@ private struct MessageList: View {
                     }
                     // Always in the list, folded away when Alfred is not typing. When the last bubble of a reply shows, the
                     // bubble unfolds as this folds, in one animation: the list's height goes from one to the other.
+                    // The gap above it is to the row that shows above it: rows that wait to unfold have no height yet, and
+                    // counting one as the neighbour would take the gap from 12 to 4 at once, a step in the list's height.
+                    let typingSenders = rows.filter(\.isShown).map(sender) + pending.map { _ in RowSender.owner }
+                        + steps.map { _ in RowSender.alfred } + [RowSender.alfred]
                     TypingRow(steps: content.typingSteps, isTyping: content.isTyping)
-                        .padding(.top, RowSender.gap(at: senders.count - 1, in: senders))
+                        .padding(.top, RowSender.gap(at: typingSenders.count - 1, in: typingSenders))
                         .modifier(Unfolding(isShown: content.isTyping, keepsContent: true))
                         .animation(BubbleArrival.animation, value: content.isTyping)
                     Color.clear
@@ -189,13 +193,16 @@ private struct MessageList: View {
             }
             .onScrollGeometryChange(
                 for: [CGFloat].self,
-                of: { [$0.containerSize.height, $0.contentInsets.bottom, $0.contentSize.height] }
-            ) { _, _ in
+                of: { [$0.containerSize.height, $0.contentInsets.bottom, $0.contentSize.height, $0.contentSize.height + topMargin <= $0.containerSize.height ? 1 : 0] }
+            ) { _, new in
                 // The keyboard or the composer changed the room the list has, or its content grew or shrank: a list that
                 // follows keeps its end in view. A bubble of Alfred's grows into the list over a few frames, and the list
                 // follows it frame by frame, without an animation of its own (the anchor at the end does not follow
-                // content that grows, and an animated scroll aims at an end that has not settled yet).
-                guard follows, !isOwnerScrolling, revealRequest == nil else { return }
+                // content that grows, and an animated scroll aims at an end that has not settled yet). Content that
+                // fits is not scrolled to: the anchor at the end keeps it at the bottom, and a scroll made in the pass
+                // where the content changed, before the anchor's room above it has, put the whole list a screen low
+                // for a frame (a first chat, with nothing in it yet).
+                guard follows, !isOwnerScrolling, revealRequest == nil, new[3] == 0 else { return }
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
                 withTransaction(transaction) { proxy.scrollTo(bottom, anchor: .bottom) }
