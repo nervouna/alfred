@@ -59,6 +59,8 @@ export function browserArgs(profile: string, options: LaunchOptions): string[] {
     "--hide-scrollbars",
     ...(options.images ? [] : ["--blink-settings=imagesEnabled=false"]),
     ...(options.extraArgs ?? []),
+    // Without an address Chrome opens its new tab page, which the session's filter would sometimes catch and report as refused.
+    "about:blank",
   ];
 }
 
