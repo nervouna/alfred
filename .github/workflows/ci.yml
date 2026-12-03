@@ -51,6 +51,8 @@ jobs:
         run: sudo bash deploy/runner/install.sh --node "$(command -v node)"
       - name: Confinement check
         run: cd / && sudo -u alfred-runner /opt/alfred-runner/node /opt/alfred-runner/runner/linux/check.ts
+      - name: Probe
+        run: cd / && sudo -u alfred-runner /opt/alfred-runner/node /opt/alfred-runner/runner/linux/probe-browser.ts
       - name: End to end through the installed service
         run: node runner/linux/e2e.ts --node "$(command -v node)"
       - name: Uninstall and purge
