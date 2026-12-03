@@ -23,6 +23,26 @@ final class EventFixtureTests: XCTestCase {
         }
     }
 
+    func testAskRunFixtureNamesTheBotAndTheCallersRun() throws {
+        let event = try decode(Fixtures.directory.appending(path: "events/run-updated-ask.json"))
+        guard case let .runUpdated(run) = event.payload else {
+            return XCTFail("expected a run.updated event, got \(event.payload)")
+        }
+        XCTAssertEqual(run.kind, RunKind.ask)
+        XCTAssertEqual(run.botId, "x")
+        XCTAssertEqual(run.parentRunId, "k7m2qa")
+        XCTAssertEqual(run.askedBy, "alfred")
+        XCTAssertEqual(run.status, RunStatus.done)
+    }
+
+    func testRunWithoutAskedByDecodesWithNil() throws {
+        let event = try decode(Fixtures.directory.appending(path: "events/run-updated-done.json"))
+        guard case let .runUpdated(run) = event.payload else {
+            return XCTFail("expected a run.updated event, got \(event.payload)")
+        }
+        XCTAssertNil(run.askedBy)
+    }
+
     func testMessageFixtureFieldsAreDecoded() throws {
         let event = try decode(Fixtures.directory.appending(path: "events/message-created-app-in.json"))
         XCTAssertEqual(event.id, 1)

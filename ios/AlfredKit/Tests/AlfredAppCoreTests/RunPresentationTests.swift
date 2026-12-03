@@ -33,6 +33,7 @@ final class RunPresentationTests: XCTestCase {
     func testAGenerationOfIdeasHasItsOwnLabelAndSoDoesASubagent() {
         XCTAssertEqual(RunPresentation.kindLabel(.ideas), "想法")
         XCTAssertEqual(RunPresentation.kindLabel(.subagent), "子任务")
+        XCTAssertEqual(RunPresentation.kindLabel(.ask), "被问")
         XCTAssertNil(RunPresentation.kindLabel(.task))
         XCTAssertNil(RunPresentation.kindLabel(.scan))
         XCTAssertNil(RunPresentation.kindLabel(.revision))

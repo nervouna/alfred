@@ -118,6 +118,8 @@ A bot is a role with its own instructions, model, run budget and tools. Alfred i
 - `GET /api/bots` is a `BotList`: the bots, oldest created first, Alfred not included. `bot.updated` carries a whole `Bot`. The route is served from the bot store's file, and the store appends `bot.updated` on every change; nothing creates a bot until the proposal card (#275 item 5).
 - A bot's proposal card needs no shape of its own: it is a `question.asked`, as the confirmation of `task_create` is.
 
+An ask run is a run of kind `ask` that another bot's run started by asking this bot. It is a run of the asked bot, so `botId` names that bot, and `parentRunId` names the caller's run. `askedBy` names the caller's bot (`alfred` for Alfred) and is set on an ask run only. An ask run has all three; a run whose `askedBy` equals its own `botId` is refused. A run of kind `task` with a `parentRunId` and no `taskId` is a chat run, not an ask run. `events/run-updated-ask.json` is Alfred's run `k7m2qa` asking bot `x`, which is done with a cost. The `invalid/run-ask-*.json` and `invalid/run-asked-by-on-task.json` files are refused for a missing parent, a missing bot, and an `askedBy` on a task.
+
 The fixtures tell one story around the bot `x` ("X"): `commands/message-send-bot.json` is the owner's message to it, `events/message-created-bot-in.json` its stored message (same `clientId`), `events/run-updated-bot.json` and `live/message-delta-bot.json` its run, `events/question-asked-bot.json` a question that run asks, `commands/task-create-bot.json` and `events/task-updated-bot.json` a task for it, and `events/bot-updated.json` and `responses/bot-list.json` the bot itself. `responses/bot-list-empty.json` is the list before any bot exists.
 
 ## Watchers

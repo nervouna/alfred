@@ -42,7 +42,7 @@ public struct FileKind: ExtensibleString {
     public static let file = FileKind(rawValue: "file")
 }
 
-/// What started a run: a task from the owner, a scheduled scan, a subagent of another run, a revision of a document, or a generation of ideas.
+/// What started a run: a task from the owner, a scheduled scan, a subagent of another run, a revision of a document, a generation of ideas, or a question another bot asked.
 public struct RunKind: ExtensibleString {
     public let rawValue: String
 
@@ -55,6 +55,7 @@ public struct RunKind: ExtensibleString {
     public static let subagent = RunKind(rawValue: "subagent")
     public static let revision = RunKind(rawValue: "revision")
     public static let ideas = RunKind(rawValue: "ideas")
+    public static let ask = RunKind(rawValue: "ask")
 }
 
 /// The APNs environment a device token belongs to. A development-signed build uses the sandbox.

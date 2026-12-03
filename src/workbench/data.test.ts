@@ -34,3 +34,12 @@ test("daily spend leaves subagent runs out: their cost is part of their task's",
   assert.ok(Math.abs((day?.costUsd ?? 0) - 1.51) < 1e-9);
   assert.deepEqual(day?.byModel, { opus: 0.5, sonnet: 1 });
 });
+
+test("an ask run is spend of its own: only a subagent's cost is inside another run's", () => {
+  const [day] = spendByDay([
+    { id: "b7x4kq", kind: "ask", botId: "x", parentRunId: "k7m2qa", askedBy: "alfred", title: "ask", status: "done", startedAt: "2026-10-25T01:00:00Z", costUsd: 0.2, toolCalls: 0, files: [] },
+    { id: "k7m2qa", kind: "task", title: "chat", status: "done", startedAt: "2026-10-25T01:00:00Z", costUsd: 1, toolCalls: 0, files: [] },
+  ]);
+  assert.equal(day?.runs, 2);
+  assert.ok(Math.abs((day?.costUsd ?? 0) - 1.2) < 1e-9);
+});

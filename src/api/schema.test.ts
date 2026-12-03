@@ -95,6 +95,7 @@ const SCHEMAS_BY_NAME: Record<string, ZodType> = {
   "memory-list": MemoryListSchema,
   "memory-result": MemoryResultSchema,
   rules: RulesSchema,
+  run: RunSchema,
   "run-detail": RunDetailSchema,
   "run-list": RunListSchema,
   "task-detail": TaskDetailSchema,
@@ -1067,7 +1068,7 @@ test("no other command takes a botId", () => {
 });
 
 test("every fixture that is not about a bot carries no botId, and parses to an object without one", () => {
-  const about = (name: string) => /(^|-)bot(-|\.)/.test(name) || name.startsWith("computer-access-") || name.startsWith("computer-exec-");
+  const about = (name: string) => /(^|-)(bot|ask)(-|\.)/.test(name) || name.startsWith("computer-access-") || name.startsWith("computer-exec-");
   let checked = 0;
   for (const dir of ["commands", "events", "live", "responses"]) {
     for (const name of fixtureNames(dir).filter((n) => !about(n))) {
@@ -1206,4 +1207,32 @@ test("a run's tokens by model are not part of the contract: RunSchema drops them
   const record = { id: "h6w4tz", kind: "task", title: "t", status: "done", startedAt: "2026-10-25T08:30:05.000Z", costUsd: 0.1, toolCalls: 0, files: [] };
   const withTokens = { ...record, modelTokens: { "claude-sonnet-5-5": { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, webSearches: 0 } } };
   assert.deepEqual(RunSchema.parse(withTokens), RunSchema.parse(record));
+});
+
+test("an ask run names the bot it asked, the caller's run and the bot that asked: the fixture's three refusals", () => {
+  const ask = eventData("run-updated-ask.json");
+  assert.equal(RunSchema.parse(ask).kind, "ask");
+  assert.equal(RunSchema.parse(ask).askedBy, "alfred");
+  for (const name of ["run-ask-no-parent.json", "run-ask-no-bot.json", "run-asked-by-on-task.json"]) {
+    assert.equal(RunSchema.safeParse(JSON.parse(readFixture("invalid", name))).success, false, name);
+  }
+});
+
+test("an ask run without askedBy is refused, and askedBy on any other kind of run is refused", () => {
+  const ask = eventData("run-updated-ask.json");
+  const { askedBy: _omitted, ...withoutAskedBy } = ask;
+  assert.equal(RunSchema.safeParse(withoutAskedBy).success, false, "an ask run with no askedBy");
+  assert.equal(RunSchema.safeParse({ ...ask, kind: "subagent" }).success, false, "askedBy on a subagent run");
+});
+
+test("an ask run asked by the bot it runs in is refused", () => {
+  const ask = eventData("run-updated-ask.json");
+  assert.equal(RunSchema.safeParse({ ...ask, askedBy: "x" }).success, false, "askedBy equal to botId");
+  assert.equal(RunSchema.safeParse({ ...ask, askedBy: "tax" }).success, true, "another bot asked it");
+});
+
+test("a task run with parentRunId and no taskId is an ordinary run, not an ask run", () => {
+  const chat = { id: "h6w4tz", kind: "task", parentRunId: "k7m2qa", title: "t", status: "done", startedAt: "2026-10-25T08:30:05.000Z", costUsd: 0.1, files: [] };
+  assert.equal(RunSchema.parse(chat).kind, "task");
+  assert.equal(RunSchema.parse(chat).askedBy, undefined);
 });

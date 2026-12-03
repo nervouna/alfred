@@ -394,3 +394,20 @@ test("spend_query refuses a period that does not fit, and is only in the tools o
   assert.ok(!alfredToolDefinitions(out).some((d) => d.name === "spend_query"), "a run that is not a chat run does not get it");
   assert.ok(!alfredToolDefinitions(out, undefined, undefined, undefined, true).some((d) => d.name === "spend_query"), "nor does a revision run");
 });
+
+test("an ask run is a row of its own under the asked bot, and leaves its caller's cost as it is", () => {
+  const caller = run("alfred-chat", { costUsd: 1, model: "claude-opus-5-5", startedAt: at(11, 26) });
+  const ask = run("ask1", { kind: "ask", botId: "x", parentRunId: "alfred-chat", askedBy: "alfred", costUsd: 0.2, model: "claude-haiku-5-5", startedAt: at(11, 26) });
+  // A chat run of its own that has a parent and no task is still a chat run.
+  const lookalike = run("chat2", { parentRunId: "alfred-chat", costUsd: 0.1, startedAt: at(11, 26) });
+  const runs = [caller, ask, lookalike];
+
+  const byKind = spend.querySpend({ ...NOVEMBER, groupBy: "kind" }, runs, []);
+  assert.deepEqual(rowsOf(byKind.runRecords.rows), { chat: 1.1, ask: 0.2 });
+  const byBot = spend.querySpend({ ...NOVEMBER, groupBy: "bot" }, runs, []);
+  assert.deepEqual(rowsOf(byBot.runRecords.rows), { alfred: 1.1, x: 0.2 });
+  const byRun = spend.querySpend({ ...NOVEMBER, groupBy: "run" }, runs, []);
+  assert.deepEqual(rowsOf(byRun.runRecords.rows), { "alfred-chat": 1, ask1: 0.2, chat2: 0.1 });
+  assert.deepEqual(byRun.runRecords.rows.find((r) => r.key === "ask1")?.run, { id: "ask1", day: "2026-11-26", kind: "ask", bot: "x", model: "claude-haiku-5-5" });
+  assert.equal(Math.round(byRun.runRecords.totalUsd * 1e6) / 1e6, 1.3, "the ask run is counted once, as its own run");
+});

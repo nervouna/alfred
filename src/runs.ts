@@ -28,8 +28,11 @@ const WRITE_INTERVAL_MS = 2_000;
 const MAX_STEPS = 400;
 const DAY_MS = 86_400_000;
 
-/** A subagent run is a background subagent a task started; it has a card of its own. */
-export type RunKind = "task" | "scan" | "subagent" | "revision" | "ideas";
+/**
+ * A subagent run is a background subagent a task started; it has a card of its own. An ask run is a run of the asked bot that
+ * another bot's run started by asking it: its `parentRunId` is the caller's run and its `askedBy` the caller's bot.
+ */
+export type RunKind = "task" | "scan" | "subagent" | "revision" | "ideas" | "ask";
 /** `queued`: a subagent waiting for a background slot. `lost`: the process ended while the run was live, e.g. a restart. */
 export type RunStatus = "queued" | "running" | "done" | "stopped" | "failed" | "lost";
 
@@ -63,8 +66,10 @@ export interface RunRecord {
   status: RunStatus;
   model?: string;
   sessionId?: string;
-  /** For a subagent run: the run that started it, its role, and its SDK task id while it runs. */
+  /** For a subagent run: the run that started it, its role, and its SDK task id while it runs. For an ask run: the caller's run. */
   parentRunId?: string;
+  /** For an ask run: the bot whose run asked this one (`alfred` for Alfred). */
+  askedBy?: string;
   role?: string;
   agentId?: string;
   /** True when costUsd is estimated from tokens rather than reported. */
