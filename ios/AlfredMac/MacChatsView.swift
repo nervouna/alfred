@@ -15,6 +15,7 @@ struct MacChatsView: View {
     /// The result the arrow keys are on, by `ChatSearchResult.id`. It is not the sidebar's selection, which stays the item
     /// the detail shows.
     @State private var highlighted: String?
+    @FocusState private var isSearchFocused: Bool
 
     var body: some View {
         NavigationSplitView {
@@ -26,6 +27,9 @@ struct MacChatsView: View {
                 .id(current)
         }
         .searchable(text: $query, placement: .sidebar, prompt: "搜索对话")
+        .searchFocused($isSearchFocused)
+        // `searchable` brings no ⌘F of its own on the Mac.
+        .onChange(of: selection.searchRequests) { isSearchFocused = true }
         .frame(minWidth: 720, minHeight: 480)
         // The model decides by its tab (unread counts, banners): keep it on what the sidebar shows.
         .onChange(of: current, initial: true) { model.selectedTab = current.tab }
@@ -53,6 +57,11 @@ struct MacChatsView: View {
                 let id = MacSearch.chosen(highlighted: highlighted, listed: results.map(\.id))
                 guard let result = results.first(where: { $0.id == id }) else { return .ignored }
                 open(result)
+                return .handled
+            }
+            // The field clears itself on Escape only while the cursor is in it.
+            .onKeyPress(.escape) {
+                query = ""
                 return .handled
             }
             .overlay {
