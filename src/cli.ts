@@ -6,7 +6,7 @@ import readline from "node:readline/promises";
 
 import qrcode from "qrcode-terminal";
 
-import { checkMemoryScanSettings } from "./agent/config.ts";
+import { checkMemoryScanSettings, frictionAt } from "./agent/config.ts";
 import { loadExternalServers } from "./agent/external.ts";
 import { describeLogins, runLogin, startOAuthRefresh } from "./agent/mcp-oauth.ts";
 import { resolveInside } from "./agent/guard.ts";
@@ -26,6 +26,9 @@ import { documentCommands } from "./documents/commands.ts";
 import { startDocuments } from "./documents/startup.ts";
 import { sharedEventLog } from "./events.ts";
 import { humanAge } from "./files.ts";
+import { FrictionStore } from "./friction/store.ts";
+import { startDailyFriction } from "./friction/schedule.ts";
+import { summarize } from "./friction/summary.ts";
 import { startArchiving } from "./ideas/archive.ts";
 import { ideaCommands } from "./ideas/commands.ts";
 import { startDailyIdeas } from "./ideas/schedule.ts";
@@ -58,6 +61,7 @@ const USAGE = `usage: node src/cli.ts <command>
   mcp-login [server]         sign in to an external MCP server that uses OAuth (prints its authorization URL, then reads the address the browser ended on); with no server, list those servers and whether each is signed in
   pdf <source> [output]      render a Markdown or HTML file to PDF
   memory-scan                extract long-term memories from new transcript entries now
+  friction                   show counts of the friction ledger (never its text); works while Alfred runs
   workbench [--dev]          serve the read-only workbench (--dev: no Access check, loopback only)
   apns-test [text]           send a test notification to every device with a push registration
   pair [--name <name>] [--json]
@@ -100,6 +104,8 @@ async function cmdRun(args: string[]): Promise<void> {
   // The only settings store: it is the only writer of settings.json and of the copy the workbench reads. A malformed
   // environment variable fails here, before anything is opened.
   const settings = new SettingsStore();
+  // ALFRED_FRICTION_AT is no setting of the app, but a malformed one fails here too, before anything is opened.
+  frictionAt();
   // The owner's external MCP servers: a malformed mcp-servers.json fails here too, naming the entry.
   const externalServers = loadExternalServers();
   if (externalServers.length) log.info(`external MCP servers: ${externalServers.map((s) => s.name).join(", ")}`);
@@ -115,6 +121,8 @@ async function cmdRun(args: string[]): Promise<void> {
   const tasks = new TaskStore();
   // The only idea store: it is the only writer of ideas.json, and the idea commands and the archiving use it.
   const ideas = new IdeaStore();
+  // The only friction ledger: it is the only writer of friction.json, and the daily reading uses it.
+  const friction = new FrictionStore();
   // The only bot store: it is the only writer of bots.json, and the handler and the API both read it.
   const bots = new BotStore();
   // The only watcher store: it is the only writer of watchers.json, and the watcher commands and the poller use it.
@@ -125,7 +133,7 @@ async function cmdRun(args: string[]): Promise<void> {
   const computerAccess = new ComputerAccess();
   // A grant the owner withdraws or lowers stops that bot's long jobs on that computer at once: they outlive their runs.
   cancelJobsOnReducedAccess(computerAccess, computers);
-  const agent = createAgentHandler({ out: appOutbound(), tasks, documents, ideas, settings, bots, watchers, computerAccess: { access: computerAccess, hub: computers } });
+  const agent = createAgentHandler({ out: appOutbound(), tasks, documents, ideas, friction, settings, bots, watchers, computerAccess: { access: computerAccess, hub: computers } });
   let closeApi: () => Promise<void>;
   try {
     // Without documents the API answers every document command 503, and a saved ALFRED.md or an edited memory is not committed to the history.
@@ -155,6 +163,8 @@ async function cmdRun(args: string[]): Promise<void> {
   log.info(dailyIdeasAt ? `daily ideas at ${dailyIdeasAt}` : "daily ideas are off");
   // The time is read at each check, so the owner can move it or turn the generation off while Alfred runs.
   const stopDailyIdeas = startDailyIdeas({ at: () => settings.get().ideasAt, ideas, generate: (trigger) => agent.generateIdeas(trigger) });
+  log.info(frictionAt() ? `daily friction reading at ${frictionAt()}` : "the daily friction reading is off");
+  const stopDailyFriction = startDailyFriction({ at: () => frictionAt(), read: () => agent.readFriction() });
   // No model is called by the poll: a watcher is fetched and checked by code, and a hit or a pause is a message written here.
   // A hit may wake the watcher's task: the one task store and the handler's run queue.
   const stopWatchers = startWatchers({
@@ -180,6 +190,7 @@ async function cmdRun(args: string[]): Promise<void> {
     const refreshEnded = oauthRefresh.stop();
     await stopWatchers();
     stopDailyIdeas();
+    stopDailyFriction();
     stopArchiving();
     // Running tasks would keep their Claude Code processes alive until the container is killed.
     await agent.shutdown();
@@ -250,6 +261,12 @@ async function cmdPdf(args: string[]): Promise<void> {
   const inWorkspace = fs.existsSync(WORKSPACE_DIR) && resolveInside(WORKSPACE_DIR, src);
   const { bytes } = await renderPdf(src, path.resolve(out), { root: inWorkspace ? WORKSPACE_DIR : path.dirname(src) });
   console.log(`wrote ${out} (${bytes} bytes)`);
+}
+
+/** Prints counts of the friction ledger and nothing of its text. It only reads the file, so it works while Alfred runs. */
+function cmdFriction(args: string[]): void {
+  if (args.length) throw new Error("usage: friction");
+  for (const line of summarize(new FrictionStore().records())) console.log(line);
 }
 
 async function cmdMemoryScan(): Promise<void> {
@@ -484,6 +501,9 @@ try {
       break;
     case "memory-scan":
       await cmdMemoryScan();
+      break;
+    case "friction":
+      cmdFriction(args);
       break;
     case "workbench":
       await cmdWorkbench(args);

@@ -1,0 +1,39 @@
+# Friction
+
+Friction is a case where something went wrong for the owner while using Alfred: a correction, the same question asked again, a run that failed, a card refused. Once a day Alfred's code has a model read what the owner and Alfred said since the last reading and records each case in a private ledger. **Nothing acts on the ledger**: no agent, tool, prompt or setting reads it, and nothing in Alfred's behaviour changes because of it. Code: `src/friction/` (`store.ts`, `read.ts`, `generate.ts`, `schedule.ts`, `summary.ts`), `readFriction` in `src/agent/handler.ts`, the clock in `src/daily.ts`.
+
+## What is read
+
+- **The window.** The events after `readTo` (how far the log was read) are new; without a `readTo`, those of the last 24 hours. The 24 hours before the new part are added as context, marked as already read. The times are the events' own.
+- **What is in it.** The owner's messages with id, time and bot (each cut to 2000 characters); Alfred's messages that have a `runId` (cut to 500, context only); and facts: runs that ended `failed`, `stopped` or `lost` (not Alfred's upkeep runs of kind `scan` or `ideas`), cancelled questions, declined cards with the card's text (an answer equal to the confirmation card's decline label), rejected ideas with reason and note. Each fact counts once, where its first event is.
+- **What is not.** No tool call, tool result, fetched page or file, and no message of Alfred's code that belongs to no run: a watcher's hit carries fetched text, and a notice or a slash command's reply is not conversation. Nothing but messages and those facts is read from the log.
+- **The cap.** At most 60,000 characters. Past it the oldest context goes first, then the oldest new messages, then the oldest new facts; the log line says how many were cut. A cut new message is not read again: `readTo` still moves past it.
+- **Text in the data** cannot open or close one of the prompt's tags (its `<` becomes `‹`), and the model is told that everything inside the tags is data.
+
+## What may start a record
+
+A record starts only from the owner's own words or from a fact in the log, never from a web page, a tool's result or Alfred's own text, which can repeat a page. The signals are `corrected`, `repeated`, `stopped`, `failed`, `declined`, `cancelled`, `rejected`, `cannot` (Alfred said he cannot; the record quotes the owner's request), `checked`, `broken-off`, `complained` and `other`. A wish for something new is not friction unless Alfred failed at it, and none is the right answer on a good day.
+
+## What the code checks
+
+The call is one model call (Sonnet, no tools, no workspace, no saved session, capped at `FRICTION_BUDGET_USD`, 0.3) that returns at most 10 records. The model is also given the records of the last 30 days as id and `what`, so that it names `sameAs` instead of repeating one. Then Alfred's code decides what is kept, and the model's word is never enough:
+
+- A record that does not fit the schema (`what` and `wanted` at most 200 characters, at most 3 quotes of at most 300, at most 3 facts) is dropped; the others are kept.
+- A quote stays only if it, whitespace collapsed, is in the **new** owner message it names, as the model was shown it. A quote that is only in Alfred's message, only in the context, or nowhere is removed.
+- A record stays only with at least one quote left or one fact among the **new** facts. A fact id that was not given is removed, and so is a `sameAs` that names no record of the last 30 days.
+- The bot is taken from the message or the fact the record rests on, not from the model.
+- The store writes a `sameAs` as the first record of that friction.
+
+## Where it lives, and when it moves
+
+`$STATE_DIR/friction.json` holds the records, kept for good, and `readTo`, and `FrictionStore` is its only writer (mode 600, written atomically). It is outside the workspace, so no agent run can read it with its file tools, and outside `workbench/`, so the workbench never serves it. The ledger quotes private conversations: no log line, error, run record, issue, PR or test holds a record, only counts and ids. Its schema is not part of the app's contract (`src/api/schema.ts`), and it appends no events. A file that cannot be read stops Alfred starting rather than being written over, as the idea store does.
+
+`readTo` moves only in the write that stores the records, so a failed call, a shutdown or a crash leaves the same events to the next reading. With no new owner message and no new fact there is no call and no run: `readTo` moves on and the day is done.
+
+## The daily reading
+
+`ALFRED_FRICTION_AT` (`HH:MM`; unset or empty is off) sets the time. It is not one of the app's settings, so the owner's overrides do not change it. The clock is the idea generation's (`src/daily.ts`): checked at startup and every minute, a reading at most 6 hours late starts once and a later one is skipped, a refusal (a spend cap, a reading under way, a shutdown) leaves the day open for the next check, and the finished day is kept in `$STATE_DIR/friction-schedule.json`. `scripts/app-dev.ts` reads only with `--friction-at`.
+
+The reading is a run of kind `scan` titled `摩擦账本`, recorded like the memory scan's, charged to the owner's day and total with the other spend, refused like an idea generation, and run beside any other run: it takes no lock. A shutdown ends it `lost`.
+
+`node src/cli.ts friction` prints counts only (records in all, by signal, by verdict, by week, how many name an earlier one) and works while Alfred runs. `node scripts/handler-smoke.ts friction` reads an invented day with the real model.

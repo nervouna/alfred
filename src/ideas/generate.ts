@@ -138,7 +138,7 @@ export interface InputSources {
 }
 
 /** The text on one line, its whitespace collapsed and cut to `max` characters, the last of them an ellipsis when it was cut. */
-function oneLine(text: string, max: number): string {
+export function oneLine(text: string, max: number): string {
   const chars = Array.from(text.replace(/\s+/g, " ").trim());
   return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : chars.join("");
 }
@@ -248,12 +248,14 @@ export function inputsLine(runId: string, inputs: IdeaInputs): string {
 
 // The tags that wrap the inputs in the prompt. Text inside them cannot close or open one.
 const TAGS = ["memory-index", "conversation", "tasks", "documents", "ideas", "open", "rejected", "accepted", "archived", "reference-costs"];
-const TAG_RE = new RegExp(`<(/?)(${TAGS.join("|")})\\b`, "gi");
 
-/** Defuses text that would open or close one of the prompt's tags. */
-function escapeTags(text: string): string {
-  return text.replace(TAG_RE, "‹$1$2");
+/** A function that defuses text that would open or close one of the tags: the `<` of a tag-like opening becomes `‹`. */
+export function tagEscaper(tags: string[]): (text: string) => string {
+  const re = new RegExp(`<(/?)(${tags.join("|")})\\b`, "gi");
+  return (text) => text.replace(re, "‹$1$2");
 }
+/** Defuses text that would open or close one of the prompt's tags. */
+const escapeTags = tagEscaper(TAGS);
 
 /** One entry as a line of JSON: quotes and line breaks in its text cannot pass for the layout around it. */
 function jsonLine(entry: object): string {
