@@ -109,7 +109,7 @@ final class PushUITests: XCTestCase {
         UIPasteboard.general.string = pairing
         app.buttons["粘贴配对信息"].tap()
         XCTAssertTrue(app.tabBars.buttons["对话"].waitForExistence(timeout: patience), "the chat tab did not appear\n\(app.debugDescription)")
-        allowNotifications(waiting: 5)
+        allowNotifications(waiting: 15)
         XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
         waitUntilStable { messageIds(in: app).count }
 
@@ -138,15 +138,23 @@ final class PushUITests: XCTestCase {
         ]
         try JSONSerialization.data(withJSONObject: payload).write(to: URL(filePath: handshake).appending(path: "payload.json"))
 
-        // The app is in the background; the banner is pulled open and the second action tapped.
-        allowNotifications(waiting: 5)
+        // The owner is on another tab, so the notification shows as a banner whether or not the system has put the app
+        // away yet. The banner is pulled open on the home screen and the second action tapped.
+        allowNotifications(waiting: 15)
+        dismissKeyboard(in: app)
+        app.tabBars.buttons["任务"].tap()
         XCUIDevice.shared.press(.home)
-        push(1, handshake)
+        XCTAssertTrue(springboard.otherElements["Home screen icons"].waitForExistence(timeout: patience), "the home screen did not appear")
+        // The first push after a simulator boots is often not shown at all (a plain one was lost the same way), and a
+        // banner is gone within seconds, so the push is made up to four times, and the banner is pulled open by
+        // coordinates, at once, without resolving it first.
         let shown = banner()
-        XCTAssertTrue(shown.waitForExistence(timeout: patience), "no banner on the home screen\n\(springboard.debugDescription)")
         let action = springboard.buttons["选 2"]
-        for _ in 0..<3 where !action.exists {
-            shown.swipeDown()
+        for attempt in 1...4 where !action.exists {
+            push(attempt, handshake)
+            guard shown.waitForExistence(timeout: 10) else { continue }
+            let from = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1))
+            from.press(forDuration: 0.1, thenDragTo: springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)))
             _ = action.waitForExistence(timeout: 5)
         }
         XCTAssertTrue(action.exists, "the banner shows no action 选 2\n\(springboard.debugDescription)")
@@ -156,14 +164,19 @@ final class PushUITests: XCTestCase {
         let answered = try await events(pairing: pairing, timeout: patience) { $0["type"] as? String == "question.answered" && ($0["data"] as? [String: Any])?["id"] as? String == questionId }
         let answers = (answered.last?["data"] as? [String: Any])?["answers"] as? [String: String]
         XCTAssertEqual(answers, [text: chosen])
-        XCTAssertNotEqual(app.state, .runningForeground, "the action brought the app to the front")
+        XCTAssertTrue(springboard.otherElements["Home screen icons"].exists, "the action brought the app to the front\n\(app.debugDescription)")
         let runId = try XCTUnwrap(data["runId"] as? String)
         let reply = try await events(pairing: pairing, timeout: modelPatience) {
             $0["type"] as? String == "message.created" && ($0["data"] as? [String: Any])?["runId"] as? String == runId
                 && (($0["data"] as? [String: Any])?["direction"] as? String == "out") && (($0["data"] as? [String: Any])?["text"] as? String)?.contains(chosen) == true
         }
         XCTAssertFalse(reply.isEmpty)
-        XCTAssertNotEqual(app.state, .runningForeground)
+        XCTAssertTrue(springboard.otherElements["Home screen icons"].exists, "the app came to the front")
+
+        // Opened again, the app is still on the tab it was left on: the action changed nothing that is shown.
+        app.activate()
+        XCTAssertTrue(app.tabBars.buttons["任务"].waitForExistence(timeout: patience), "the app did not come back\n\(app.debugDescription)")
+        XCTAssertTrue(app.tabBars.buttons["任务"].isSelected, "the action changed the tab\n\(app.debugDescription)")
     }
 
     // MARK: The driver
