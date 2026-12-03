@@ -410,6 +410,11 @@ export class RunRecorder {
     return this.file.files.length > 0;
   }
 
+  /** How many files the run has delivered (sent to the owner) so far. */
+  get deliveredFiles(): number {
+    return this.delivered;
+  }
+
   /** The paths (workspace-relative) the run moved files away from, kept beside `files`: both are what its end commits. */
   get movedFrom(): readonly string[] {
     return [...this.movedAway];

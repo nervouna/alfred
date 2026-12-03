@@ -516,14 +516,35 @@ function interruptedTurn(result: SDKResultMessage): boolean {
   return result.subtype === "error_during_execution" && (result.terminal_reason === "aborted_streaming" || result.terminal_reason === "aborted_tools");
 }
 
-/** Sends a successful reply as one message per part, in order, with the footer on the last; a reply with no parts is "完成。". A failed send does not stop the later parts. */
-async function sendReply(run: { out: Outbound; recorder: RunRecorder }, reply: string, footer: string): Promise<void> {
+/** The answer to a chat turn that ended with no text, when the run did nothing that needs words. */
+const NO_ANSWER = "这次没有得到回答，请再发一次。";
+
+/**
+ * Logs one empty result: the run, its model, its tool calls and the output tokens of this turn (undefined when the SDK did not
+ * say which tokens are new). Logged in chat and in unattended runs alike.
+ */
+function logEmptyResult(recorder: RunRecorder, outputTokens: number | undefined): void {
+  log.warn(`empty result run=${recorder.id} model=${recorder.record.model ?? "unknown"} tools=${recorder.record.toolCalls} output_tokens=${outputTokens ?? "unknown"}`);
+}
+
+/** Whether the run did something that needs no words: a tool call, a written file or a delivered file. */
+function didSomething(recorder: RunRecorder): boolean {
+  return recorder.record.toolCalls > 0 || recorder.wroteFiles || recorder.deliveredFiles > 0;
+}
+
+/** Sends a successful reply as one message per part, in order, with the footer on the last; a reply with no parts is `fallback`. A failed send does not stop the later parts. */
+async function sendReply(run: { out: Outbound; recorder: RunRecorder }, reply: string, footer: string, fallback = "完成。"): Promise<void> {
   const parts = splitReply(reply);
-  if (!parts.length) parts.push("完成。");
+  if (!parts.length) parts.push(fallback);
   for (const [i, part] of parts.entries()) {
     const text = i === parts.length - 1 ? part + footer : part;
     await run.out.text(text).catch((err) => log.error(`reply failed run=${run.recorder.id}: ${describeError(err)}`));
   }
+}
+
+/** The output tokens of one turn's per-model tokens. */
+function outputOf(tokens: Readonly<Record<string, ModelTokens>>): number {
+  return Object.values(tokens).reduce((sum, t) => sum + t.output, 0);
 }
 
 /** The reply for one result of a run that was capped at `budgetUsd`. */
@@ -1515,7 +1536,10 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       const footer = (notification ? "" : runFooter(recorder)) + backgroundFooter(dispatched, reports);
       // A failed send must not end the query while later turns are still coming.
       if (result.subtype === "success" && !result.is_error) {
-        await sendReply(run, result.result, footer);
+        // A result with no text says that no answer came, unless the run did something: then it is 完成。 as before.
+        const empty = result.result.trim() === "";
+        if (empty) logEmptyResult(recorder, models.tokensKnown ? outputOf(models.deltaTokens) : undefined);
+        await sendReply(run, result.result, footer, empty && !didSomething(recorder) ? NO_ANSWER : "完成。");
       } else {
         await run.out.text(resultReply(result, run.budgetUsd) + footer).catch((err) => log.error(`reply failed run=${recorder.id}: ${describeError(err)}`));
       }
@@ -1711,6 +1735,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       log.info(`unattended turn done run=${recorder.id} ${hooks.label} subtype=${result.subtype} turns=${result.num_turns} cost=${usd(deltaUsd)}`);
       if (interruptedTurn(result)) return;
       if (result.subtype === "success" && !result.is_error) {
+        if (result.result.trim() === "") logEmptyResult(recorder, outputOf(models.deltaTokens));
         reply = result.result.trim() || "完成。";
         await hooks.onReply?.(reply);
         return;
