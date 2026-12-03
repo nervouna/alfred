@@ -291,6 +291,36 @@ final class AppModelChatListTests: XCTestCase {
         XCTAssertNil(bed.model.revealRequest)
     }
 
+    func testASearchResultOpensItsChatAtItsItemThroughTheSameRequest() async throws {
+        let bed = try makeBed()
+        let stream = await start(bed)
+        await bed.model.refreshBots()
+        stream.yield(.received(try message(1, bot: "helper", text: "蓝色的杯子")))
+        stream.yield(.received(try message(2, bot: nil, text: "红色的杯子")))
+        await eventually { bed.model.chats.lastEventId == 2 }
+        bed.model.selectedTab = .tasks
+
+        let results = bed.model.searchChats("杯子")
+        XCTAssertEqual(Set(results.map(\.chatId)), [Bot.alfredId, "helper"])
+        let helperResult = try XCTUnwrap(results.first { $0.chatId == "helper" })
+        let alfredResult = try XCTUnwrap(results.first { $0.chatId == Bot.alfredId })
+
+        bed.model.openChat(for: helperResult)
+        XCTAssertEqual(bed.model.selectedTab, .chat)
+        XCTAssertEqual(bed.model.chatPath, [ChatRoute(chatId: "helper")])
+        XCTAssertEqual(bed.model.revealRequest?.chatId, "helper")
+        XCTAssertEqual(bed.model.revealRequest?.itemId, "m-m1")
+
+        bed.model.openChat(for: alfredResult)
+        XCTAssertEqual(bed.model.chatPath, [.alfred])
+        XCTAssertEqual(bed.model.revealRequest?.itemId, "m-m2")
+
+        // A message that arrives afterwards is found by the next search.
+        stream.yield(.received(try message(3, bot: "helper", text: "又一个杯子")))
+        await eventually { bed.model.chats.lastEventId == 3 }
+        XCTAssertEqual(bed.model.searchChats("杯子").count, 3)
+    }
+
     func testATapOnAnUnknownBotsNotificationOpensAlfredsChat() async throws {
         let bed = try makeBed()
         _ = await start(bed)

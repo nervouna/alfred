@@ -25,23 +25,9 @@ enum MessageText {
         }
     }
 
-    /// The text the blocks show, one block per line, as it goes on the pasteboard. A list item's first block starts with
-    /// its marker, a table row is its cells joined by a tab, a code block is its code, and a thematic break is left out.
+    /// The text the blocks show as it goes on the pasteboard (`MarkdownDocument.plainText`).
     static func plainText(_ blocks: [MarkdownBlock]) -> String {
-        blocks.compactMap { block -> String? in
-            switch block.kind {
-            case .thematicBreak:
-                nil
-            case let .table(table):
-                ([table.header] + table.rows)
-                    .filter { !$0.isEmpty }
-                    .map { $0.map(\.plainText).joined(separator: "\t") }
-                    .joined(separator: "\n")
-            case .paragraph, .heading, .code:
-                (block.marker.map { $0 + " " } ?? "") + block.text.plainText
-            }
-        }
-        .joined(separator: "\n")
+        MarkdownDocument.plainText(blocks)
     }
 
     private static func keepingWebLinks(_ text: AttributedString) -> AttributedString {
