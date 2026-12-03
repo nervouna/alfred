@@ -373,6 +373,98 @@ test("a run replies on the app channel, and the reply is a message event of the 
   assert.deepEqual([reply?.channel, reply?.text, reply?.runId], ["app", "echo: 你好", t.taskId()]);
 });
 
+/** Keeps the WARN lines about empty results that the handler logs while the test runs (they go to console.error). */
+function keepWarnings(t: { after(fn: () => void): void }): string[] {
+  const warned: string[] = [];
+  const error = console.error;
+  console.error = (...args: unknown[]) => {
+    const line = args.join(" ");
+    if (line.includes(" WARN ") && line.includes("empty result")) warned.push(line);
+  };
+  t.after(() => (console.error = error));
+  return warned;
+}
+
+const NO_ANSWER = "这次没有得到回答，请再发一次。";
+
+test("an empty result of a run that did nothing says that no answer came, and logs a WARN with the run's facts", async (t) => {
+  const warned = keepWarnings(t);
+  const h = setup({ turn: async () => "" });
+  await h.send("法国大革命哪年开始");
+  await until("the run to finish", () => h.finished());
+
+  assert.deepEqual(h.app.texts, [NO_ANSWER]);
+  assert.equal(warned.length, 1, warned.join("\n"));
+  assert.match(warned[0] ?? "", new RegExp(`empty result run=${h.taskId()} model=\\S+ tools=0 output_tokens=0$`));
+});
+
+test("a result of only whitespace is an empty result too", async (t) => {
+  const warned = keepWarnings(t);
+  const h = setup({ turn: async () => "  \n\t " });
+  await h.send("你好");
+  await until("the run to finish", () => h.finished());
+
+  assert.deepEqual(h.app.texts, [NO_ANSWER]);
+  assert.equal(warned.length, 1, warned.join("\n"));
+});
+
+test("an empty result after a delivery says 完成。, and still logs a WARN", async (t) => {
+  const warned = keepWarnings(t);
+  put("notes/delivered.md", "正文");
+  const h = setup({
+    turn: async (_prompt, _signal, turn) => {
+      assert.match(await callTool(turn.options, "deliver", { path: "notes/delivered.md" }), /Delivered/);
+      return "";
+    },
+  });
+  await h.send("把笔记发给我");
+  await until("the run to finish", () => h.finished());
+
+  assert.deepEqual(h.app.texts, ["完成。"]);
+  assert.equal(h.app.files.length, 1);
+  assert.equal(warned.length, 1, warned.join("\n"));
+});
+
+test("an empty result after a written file says 完成。, and still logs a WARN", async (t) => {
+  const warned = keepWarnings(t);
+  const h = setup({
+    turn: async (_prompt, _signal, turn) => {
+      await wrote(turn, "notes/written.md", "正文");
+      return "";
+    },
+  });
+  await h.send("记一笔");
+  await until("the run to finish", () => h.finished());
+
+  assert.equal(h.app.texts.length, 1);
+  assert.match(h.app.texts[0] ?? "", /^完成。/);
+  assert.equal(warned.length, 1, warned.join("\n"));
+});
+
+test("an empty second turn of a run whose first turn used a tool says 完成。, and logs a WARN with its tool calls", async (t) => {
+  const warned = keepWarnings(t);
+  const hold = held();
+  let turns = 0;
+  const h = setup({
+    turn: (prompt, signal, live) => {
+      turns++;
+      if (turns > 1) return Promise.resolve("");
+      live.emit(toolCalls([{ name: "Read", input: { file_path: "notes/a.md" } }]));
+      return hold.turn(prompt, signal, live);
+    },
+  });
+  await h.send("查一下");
+  await until("the first turn to start", () => hold.waiting === 1);
+  await h.send("再说一句", { clientId: "c-2" });
+  hold.release("第一轮");
+  await until("the run to finish", () => h.finished());
+
+  assert.deepEqual(h.app.texts, [STEERED, "第一轮", "完成。"]);
+  assert.equal(h.agent.prompts.length, 2, "one run, two turns");
+  assert.equal(warned.length, 1, warned.join("\n"));
+  assert.match(warned[0] ?? "", /tools=1 output_tokens=0$/);
+});
+
 test("a command is answered at once, during a run too", async () => {
   const hold = held();
   const t = setup({ turn: hold.turn });
