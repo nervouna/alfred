@@ -1,0 +1,182 @@
+// The friction ledger's tools for Alfred's own attended chat (agentOptions): review the records the owner has not marked,
+// list them, and add a case the owner names. Only the owner's tap marks a record right or wrong: a typed answer marks
+// nothing and is handed to the agent as what the owner wrote. The question's text is written here from the record, never
+// by the agent. A subagent's call is denied (subagents.ts), and a bot, a task or a revision never gets these tools.
+
+import { tool } from "@anthropic-ai/claude-agent-sdk";
+import { z } from "zod";
+
+import type { Question } from "../api/schema.ts";
+import type { EventLog } from "../events.ts";
+import { localDate } from "../files.ts";
+import type { FrictionRecord, FrictionStore } from "../friction/store.ts";
+import { describeError, log } from "../log.ts";
+import { escapeMarkdown } from "./literal-text.ts";
+import type { AskOwner } from "./questions.ts";
+import { anySignal, callSignal, fail, ok } from "./tools.ts";
+
+export const FRICTION_TOOL_NAMES = ["mcp__alfred__friction_review", "mcp__alfred__friction_list", "mcp__alfred__friction_add"];
+
+const DAY_MS = 86_400_000;
+/** How many unmarked records one review asks about. */
+const REVIEW_AT_ONCE = 4;
+const LIST_DEFAULT = 20;
+const LIST_MAX = 50;
+const LABEL_RIGHT = "对";
+const LABEL_WRONG = "不对";
+const LABEL_SKIP = "先跳过";
+
+/** One of the owner's messages the owner's words can be quoted from. */
+export interface QuotableMessage {
+  id: string;
+  text: string;
+  at: string;
+  botId?: string;
+}
+
+/** The owner's messages of the last 24 hours, oldest first, from the event log. */
+export function quotableMessages(events: Pick<EventLog, "readSince">, now: Date = new Date()): QuotableMessage[] {
+  const from = now.getTime() - DAY_MS;
+  return events.readSince(0, Number.POSITIVE_INFINITY).flatMap((event) => {
+    if (event.type !== "message.created" || event.data.direction !== "in" || Date.parse(event.at) < from) return [];
+    const message = event.data;
+    return [{ id: message.id, text: message.text, at: event.at, ...(message.botId === undefined ? {} : { botId: message.botId }) }];
+  });
+}
+
+/** Whitespace collapsed to single spaces, at both ends trimmed: how a quote is compared with the owner's message. */
+const collapse = (text: string): string => text.replace(/\s+/g, " ").trim();
+
+/** The question for one record: written from the record, so that each question has its own text (answers are keyed by it). */
+function reviewQuestion(record: FrictionRecord): Question {
+  const lines = [`摩擦记录 ${record.id}（${localDate(new Date(record.foundAt))}）：${record.what}`];
+  if (record.wanted !== undefined) lines.push(`应该是：${record.wanted}`);
+  for (const quote of record.quotes) lines.push(`你的原话：「${quote.text}」`);
+  return {
+    header: "摩擦账本",
+    question: lines.map(escapeMarkdown).join("\n"),
+    options: [LABEL_RIGHT, LABEL_WRONG, LABEL_SKIP].map((label) => ({ label, description: "" })),
+    multiSelect: false,
+  };
+}
+
+/**
+ * The friction tools over the ledger. `ask` holds a question for the owner (the handler's askOwner) and `signal` is the
+ * run's: a stop cancels a question that is open, and the review then marks nothing. `quotable` gives the owner's
+ * messages that friction_add may quote. A record skipped in a run is not asked again in that run: the set is the run's.
+ */
+export function frictionToolDefinitions({
+  store,
+  ask,
+  quotable,
+  signal,
+}: {
+  store: FrictionStore;
+  ask: AskOwner;
+  quotable: () => QuotableMessage[];
+  signal?: AbortSignal;
+}) {
+  const skipped = new Set<string>();
+  const unmarkedCount = () => store.records().filter((record) => record.verdict === undefined).length;
+
+  const review = tool(
+    "friction_review",
+    "Ask the owner, by a tap in the app, whether each of up to four records of the friction ledger that are not yet marked is right, newest first. Use it when the owner asks to look at the ledger (看看摩擦账本). Only a tap on 对 or 不对 marks a record; 先跳过 leaves it unmarked and it is not asked again in this run. A typed answer marks nothing and is handed back to you as what the owner wrote. Reviewing changes no memory, rule or task, and nothing acts on the ledger.",
+    {},
+    async (_args, extra) => {
+      const candidates = store
+        .records()
+        .reverse()
+        .filter((record) => record.verdict === undefined && !skipped.has(record.id))
+        .slice(0, REVIEW_AT_ONCE);
+      if (candidates.length === 0) return ok("No unmarked friction record is left to review.");
+      const questions = candidates.map(reviewQuestion);
+      const outcome = await ask(questions, anySignal(signal, callSignal(extra)) ?? new AbortController().signal);
+      if ("cancelled" in outcome) return fail("The question was cancelled (the run was stopped or ended), so no record was marked.");
+      if (outcome.via !== "tap") {
+        const wrote = outcome.answers[questions[0]?.question ?? ""] ?? "";
+        return ok(`No record was marked: the owner did not tap an answer but wrote this instead: ${JSON.stringify(wrote)}. ${unmarkedCount()} unmarked record(s) are left.`);
+      }
+      const marked: string[] = [];
+      const passed: string[] = [];
+      const unanswered: string[] = [];
+      candidates.forEach((record, i) => {
+        const label = outcome.answers[questions[i]?.question ?? ""];
+        if (label === LABEL_RIGHT || label === LABEL_WRONG) {
+          const verdict = label === LABEL_RIGHT ? "right" : "wrong";
+          store.mark(record.id, verdict);
+          marked.push(`${record.id} ${verdict}`);
+        } else if (label === LABEL_SKIP) {
+          skipped.add(record.id);
+          passed.push(record.id);
+        } else {
+          unanswered.push(record.id);
+        }
+      });
+      log.info(`friction review: marked ${marked.length}, skipped ${passed.length}, unanswered ${unanswered.length}`);
+      const parts = [
+        `Marked ${marked.length}${marked.length ? `: ${marked.join(", ")}` : ""}.`,
+        `Skipped ${passed.length}.`,
+        ...(unanswered.length ? [`No answer for ${unanswered.length}.`] : []),
+        `${unmarkedCount()} unmarked record(s) left.`,
+      ];
+      return ok(parts.join(" "));
+    },
+  );
+
+  const list = tool(
+    "friction_list",
+    "List the friction ledger's records, newest first: id, day, signal, what, wanted, verdict, and how often the same friction was recorded. Reading only: it changes nothing, and no record is acted on.",
+    {
+      marked: z.boolean().optional().describe("true for the records the owner has marked, false for those not yet marked; left out for both"),
+      limit: z.number().int().min(1).max(LIST_MAX).optional().describe(`How many to list, newest first: ${LIST_DEFAULT} by default, at most ${LIST_MAX}`),
+    },
+    async ({ marked, limit }) => {
+      const all = store.records();
+      const shown = all
+        .filter((record) => marked === undefined || (record.verdict !== undefined) === marked)
+        .reverse()
+        .slice(0, limit ?? LIST_DEFAULT);
+      if (shown.length === 0) return ok("No records.");
+      const group = (record: FrictionRecord) => record.sameAs ?? record.id;
+      const lines = shown.map((record) => {
+        const wanted = record.wanted === undefined ? "" : ` wanted ${JSON.stringify(record.wanted)}`;
+        const count = all.filter((other) => group(other) === group(record)).length;
+        return `- ${record.id} ${localDate(new Date(record.foundAt))} ${record.signal} ${JSON.stringify(record.what)}${wanted} verdict ${record.verdict?.value ?? "none"}, ${count} 次`;
+      });
+      return ok(lines.join("\n"));
+    },
+  );
+
+  const add = tool(
+    "friction_add",
+    "Record a case the owner names, where something went wrong for them: what went wrong, what would have been right (wanted, optional), and quote, the owner's words exactly as they wrote them in one of their messages of the last 24 hours. Use it when the owner says that something went wrong and should be noted. The case counts as right. It changes no memory, rule or task, and nothing acts on it.",
+    {
+      what: z.string().describe("One sentence, in Chinese, on what went wrong"),
+      wanted: z.string().optional().describe("One sentence on what would have been right"),
+      quote: z.string().describe("The owner's words, exactly as written in one of their messages of the last 24 hours"),
+    },
+    async ({ what, wanted, quote }) => {
+      const text = collapse(quote);
+      if (text === "") return fail("No record was added: the quote is blank.");
+      const found = [...quotable()].reverse().find((message) => collapse(message.text).includes(text));
+      if (!found) {
+        return fail("No record was added: the quote is not in one of the owner's messages of the last 24 hours. Quote the owner's words as they wrote them.");
+      }
+      try {
+        const record = store.addOwned({
+          what,
+          ...(wanted === undefined ? {} : { wanted }),
+          quotes: [{ messageId: found.id, text }],
+          ...(found.botId === undefined ? {} : { botId: found.botId }),
+        });
+        log.info(`friction: the owner added record ${record.id}`);
+        return ok(`Recorded ${record.id}: the owner's case, counted as right. ${unmarkedCount()} unmarked record(s) left.`);
+      } catch (err) {
+        return fail(`No record was added: ${describeError(err)}`);
+      }
+    },
+  );
+
+  return [review, list, add];
+}

@@ -153,6 +153,28 @@ export class FrictionStore {
     return added;
   }
 
+  /**
+   * Adds a case the owner named, from the owner's own words: source `owner`, signal `other`, counted as right, with no
+   * facts. It moves nothing, `readTo` included. Throws, with where the draft is wrong and never its text, when it does
+   * not fit the schema; nothing is written then.
+   */
+  addOwned(draft: Pick<FrictionRecord, "what" | "wanted" | "quotes" | "botId">): FrictionRecord {
+    const stamp = this.now().toISOString();
+    const id = newRunId((candidate) => this.all.some((record) => record.id === candidate));
+    const checked = FrictionRecordSchema.safeParse({
+      ...draft,
+      id,
+      foundAt: stamp,
+      source: "owner",
+      signal: "other",
+      facts: [],
+      verdict: { value: "right", at: stamp },
+    });
+    if (!checked.success) throw new Error(`not a friction record: ${where(checked.error)}`);
+    this.save([...this.all, checked.data], this.through);
+    return checked.data;
+  }
+
   /** Moves `readTo` with no record: a reading that found nothing to read, or nothing that counts. */
   advance(readTo: number): void {
     this.commit([], readTo);

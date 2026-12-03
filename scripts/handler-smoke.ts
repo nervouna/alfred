@@ -98,6 +98,10 @@
 //                per check (at least four of the five found, at most one other record, every quote in the message it names, a second
 //                reading adds nothing and makes no call, the cost under the reading's cap) and the cost. The conversation is fixed:
 //                only the prompt may change between runs
+//   friction-review  the real handler on Haiku with a seeded ledger of three unmarked records (one with a wish): the owner
+//                asks to look at the ledger (看看摩擦账本) and the script taps 对, 不对 and 先跳过 for the newest, the next and
+//                the oldest; the ledger must hold exactly that. Then the owner reports a case in a message, which must be in the
+//                ledger with the owner's words, counted as right; ends with one pass or fail line per check and the cost
 //   prompt <text>  one message on the default model, then the spend per model
 
 import { execFileSync, spawn } from "node:child_process";
@@ -139,6 +143,7 @@ import { VERSIONS_GIT_DIR } from "../src/documents/versions.ts";
 import { FRICTION_BUDGET_USD } from "../src/agent/config.ts";
 import { EVENTS_LOG, sharedEventLog } from "../src/events.ts";
 import { FrictionStore } from "../src/friction/store.ts";
+import type { FrictionRecord } from "../src/friction/store.ts";
 import { listRunFiles, readRunFile } from "../src/runs.ts";
 import { STATE_DIR, WORKSPACE_DIR } from "../src/store.ts";
 import { TaskStore } from "../src/tasks/store.ts";
@@ -2327,6 +2332,77 @@ async function friction(): Promise<number> {
   return failed;
 }
 
+/** The friction-review scenario: three seeded records, the owner asks to look at the ledger and taps 对, 不对 and 先跳过, then reports a case in a message. Returns the number of checks that failed. */
+async function frictionReview(): Promise<number> {
+  let failed = 0;
+  const check = (name: string, problems: string[]) => {
+    if (problems.length) failed++;
+    console.log(`[${problems.length ? "fail" : "pass"}] ${name}${problems.length ? `: ${problems.join("; ")}` : ""}`);
+  };
+  if (fs.existsSync(EVENTS_LOG) && fs.statSync(EVENTS_LOG).size > 0) throw new Error("the event log is not empty: point ALFRED_STATE_DIR at a new scratch directory");
+  const eventsNow = () => sharedEventLog().readSince(0, Number.POSITIVE_INFINITY);
+  const asks = () => eventsNow().flatMap((event) => (event.type === "question.asked" ? [event.data] : []));
+  const replies = () => eventsNow().flatMap((event) => (event.type === "message.created" && event.data.direction === "out" ? [event.data.text] : []));
+
+  // The ledger is seeded oldest first, so the newest is the last one. The newest has a wish, the other two have none.
+  const ledger = new FrictionStore();
+  const seeds = [
+    { what: "把周五的车票订成了周四。", quote: "不是周四，是周五。" },
+    { what: "同一个价格问题被问了第二遍。", quote: "我再问一遍：A、B、C 每个月各多少钱？" },
+    { what: "订酒店时漏订了一个晚上。", quote: "酒店只订了两晚，我要的是三晚。", wanted: "订三晚。" },
+  ];
+  seeds.forEach((seed, n) => ledger.commit([{ signal: "corrected", what: seed.what, ...(seed.wanted ? { wanted: seed.wanted } : {}), quotes: [{ messageId: `seed-${n}`, text: seed.quote }], facts: [] }], 0));
+  const [oldest, middle, newest] = ledger.records();
+  if (!oldest || !middle || !newest) throw new Error("the ledger was not seeded");
+
+  const handler = createLocalHandler({ friction: ledger });
+  const stack = await startStack(handler);
+  try {
+    await stack.send("/model haiku");
+    await waitFor(() => replies().find((text) => text.startsWith("已切换到 haiku")), 30_000);
+
+    await stack.send("看看摩擦账本");
+    const asked = await waitFor(() => asks().find((data) => data.questions.some((q) => /摩擦记录/.test(q.question))), 300_000);
+    check("the ledger review asks about the three unmarked records", asked?.questions.length === 3 ? [] : [`${asked?.questions.length ?? "no"} question(s)`]);
+    for (const question of asked?.questions ?? []) console.log(`[question] ${question.question.replace(/\n/g, " ⏎ ")}`);
+    const verdict: Record<string, string> = { [newest.id]: "对", [middle.id]: "不对", [oldest.id]: "先跳过" };
+    const answers = Object.fromEntries(
+      (asked?.questions ?? []).map((q) => {
+        const id = /摩擦记录 ([2-9a-hjkmnp-z]{6})/.exec(q.question)?.[1] ?? "";
+        return [q.question, verdict[id] ?? "先跳过"];
+      }),
+    );
+    const answer = await stack.post({ type: "question.answer", questionId: asked?.id ?? "q-none", answers });
+    check("the taps are answered 202", answer.status === 202 ? [] : [`got ${answer.status} ${answer.body}`]);
+    await idle(300_000);
+
+    const marked = (record: FrictionRecord | undefined) => record?.verdict?.value;
+    check("对 marks the newest right", marked(ledger.get(newest.id)) === "right" ? [] : [`got ${marked(ledger.get(newest.id)) ?? "none"}`]);
+    check("不对 marks the next one wrong", marked(ledger.get(middle.id)) === "wrong" ? [] : [`got ${marked(ledger.get(middle.id)) ?? "none"}`]);
+    check("先跳过 leaves the oldest unmarked", marked(ledger.get(oldest.id)) === undefined ? [] : [`got ${marked(ledger.get(oldest.id))}`]);
+    check("the ledger holds the three seeded records and nothing else", ledger.records().length === 3 ? [] : [`${ledger.records().length} records`]);
+
+    await stack.send("订酒店的时候又漏了一晚，我要的是三晚，你只订了两晚。");
+    await idle(300_000);
+    const owned = ledger.records().filter((record) => record.source === "owner");
+    const said = "订酒店的时候又漏了一晚，我要的是三晚，你只订了两晚。";
+    const quote = owned[0]?.quotes[0]?.text ?? "";
+    check(
+      "the case the owner reported is in the ledger with the owner's words, counted as right",
+      owned.length === 1 && quote !== "" && said.includes(quote) && owned[0]?.verdict?.value === "right" ? [] : [`${owned.length} owned record(s), quote ${JSON.stringify(quote)}`],
+    );
+    for (const record of owned) console.log(`[owned] ${record.id} quote=${JSON.stringify(record.quotes[0]?.text)} 「${record.what}」`);
+
+    const cost = listRunFiles().reduce((sum, run) => sum + run.costUsd, 0);
+    console.log(`[cost] $${cost.toFixed(4)} over ${listRunFiles().length} run(s)`);
+    check("the scenario costs under $0.05", cost < 0.05 ? [] : [`$${cost.toFixed(4)}`]);
+  } finally {
+    await stack.stop();
+  }
+  summary();
+  return failed;
+}
+
 let failedRules = 0;
 if (scenario === "background") {
   const stack = await startStack();
@@ -2418,8 +2494,10 @@ if (scenario === "background") {
   failedRules = await external();
 } else if (scenario === "friction") {
   failedRules = await friction();
+} else if (scenario === "friction-review") {
+  failedRules = await frictionReview();
 } else {
-  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|bot-maker|compact|documents|revision|computers|external|friction|prompt <text>");
+  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|bot-maker|compact|documents|revision|computers|external|friction|friction-review|prompt <text>");
   process.exit(2);
 }
 process.exit(failedRules ? 1 : 0);

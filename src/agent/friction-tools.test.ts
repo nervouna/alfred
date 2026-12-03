@@ -1,0 +1,296 @@
+// The friction tools on a temp ledger and a fake owner: no model is called. A question the review asks is answered by a
+// script, a tool is called the way the SDK calls it, and who is offered the tools is read from agentOptions.
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
+
+import { z } from "zod";
+
+import type { Bot, Event, Question } from "../api/schema.ts";
+import { appOutbound } from "../channels.ts";
+
+// store.ts reads these at import time, so set them before loading the modules under test.
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "alfred-friction-tools-")));
+const workspace = path.join(tmp, "workspace");
+process.env.ALFRED_WORKSPACE = workspace;
+process.env.ALFRED_STATE_DIR = path.join(tmp, "state");
+process.env.ALFRED_ANTHROPIC_API_KEY = "sk-test";
+process.env.ALFRED_WORKBENCH = "";
+process.env.ALFRED_WORKBENCH_URL = "";
+after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+const { FRICTION_TOOL_NAMES, frictionToolDefinitions, quotableMessages } = await import("./friction-tools.ts");
+const { FrictionStore } = await import("../friction/store.ts");
+const { checkSubagentTool } = await import("./subagents.ts");
+const { agentOptions, prepareWorkspace } = await import("./handler.ts");
+const { ensureBotHome } = await import("../bots/home.ts");
+const { escapeMarkdown } = await import("./literal-text.ts");
+
+interface Result {
+  content: { type: string; text: string }[];
+  isError?: boolean;
+}
+const textOf = (result: Result) => result.content.map((c) => c.text).join("\n");
+
+/** What the fake owner does with the next question: taps an option for each question, writes text, or cancels. */
+type Answer = { taps: (string | undefined)[] } | { write: string } | "cancel";
+
+const T0 = new Date("2026-12-03T09:00:00.000Z");
+const HOUR = 3_600_000;
+let clock = T0;
+let stacks = 0;
+
+/** A ledger in a directory of its own, the owner's messages the tools can quote, and the tools with an owner who answers in `answers`, in order. */
+function stack(answers: Answer[] = []) {
+  clock = T0;
+  const dir = path.join(tmp, `stack-${stacks++}`);
+  const store = new FrictionStore({ file: path.join(dir, "friction.json"), now: () => clock });
+  const script = [...answers];
+  const asked: Question[][] = [];
+  const messages: { id: string; text: string; at: string; botId?: string }[] = [];
+  const tools = frictionToolDefinitions({
+    store,
+    ask: async (questions) => {
+      asked.push(questions);
+      const answer = script.shift();
+      assert.ok(answer, `an unexpected question: ${questions.map((q) => q.question).join(" / ")}`);
+      if (answer === "cancel") return { cancelled: true as const };
+      if ("write" in answer) return { answers: Object.fromEntries(questions.map((q) => [q.question, answer.write])), via: "typed" as const };
+      const pairs = questions.map((q, i) => [q.question, answer.taps[i]] as const).filter((pair): pair is readonly [string, string] => pair[1] !== undefined);
+      return { answers: Object.fromEntries(pairs), via: "tap" as const };
+    },
+    quotable: () => messages,
+  });
+  const call = async (name: string, input: Record<string, unknown>, extra: unknown = {}) => {
+    const def = tools.find((t) => t.name === name);
+    assert.ok(def, name);
+    return (await def.handler(z.object(def.inputSchema).parse(input) as never, extra)) as Result;
+  };
+  /** Adds a record of Alfred's reading, one hour after the last. */
+  const record = (what: string, extra: { sameAs?: string } = {}) => {
+    clock = new Date(clock.getTime() + HOUR);
+    const [added] = store.commit([{ signal: "corrected", what, quotes: [], facts: [], ...extra }], 1);
+    assert.ok(added);
+    return added;
+  };
+  return { store, tools, asked, messages, call, record, remaining: () => script.length };
+}
+
+const ids = (questions: Question[]) => questions.map((q) => /摩擦记录 ([2-9a-hjkmnp-z]{6})/.exec(q.question)?.[1]);
+
+test("the three tools have the names the agent's server gives them", () => {
+  assert.deepEqual(FRICTION_TOOL_NAMES, ["mcp__alfred__friction_review", "mcp__alfred__friction_list", "mcp__alfred__friction_add"]);
+  assert.deepEqual(stack().tools.map((t) => t.name), ["friction_review", "friction_list", "friction_add"]);
+});
+
+test("the review asks about the four newest unmarked records, newest first, and each question is written from its record", async () => {
+  const s = stack([{ taps: ["先跳过", "先跳过", "先跳过", "先跳过"] }]);
+  const records = [1, 2, 3, 4, 5].map((n) => s.record(`第 ${n} 条的摩擦。`));
+  const newest = [...records].reverse();
+
+  await s.call("friction_review", {});
+
+  assert.equal(s.asked.length, 1);
+  const questions = s.asked[0] ?? [];
+  assert.equal(questions.length, 4);
+  assert.deepEqual(ids(questions), newest.slice(0, 4).map((r) => r.id));
+  assert.deepEqual(questions[0]?.options.map((o) => o.label), ["对", "不对", "先跳过"]);
+  assert.ok(questions[0]?.question.includes(escapeMarkdown("第 5 条的摩擦。")));
+});
+
+test("a tap on 对 or 不对 sets the verdict, 先跳过 leaves the record unmarked and it is not asked again in the same run", async () => {
+  const s = stack([{ taps: ["对", "不对", "先跳过", "对"] }, { taps: ["先跳过"] }]);
+  const [r1, r2, r3, r4, r5] = [1, 2, 3, 4, 5].map((n) => s.record(`第 ${n} 条的摩擦。`));
+  assert.ok(r1 && r2 && r3 && r4 && r5);
+
+  const first = await s.call("friction_review", {});
+  assert.equal(first.isError, undefined);
+  assert.match(textOf(first), /marked 3/i);
+  assert.match(textOf(first), /skipped 1/i);
+  assert.match(textOf(first), /2 unmarked/);
+  assert.equal(s.store.get(r5.id)?.verdict?.value, "right");
+  assert.equal(s.store.get(r4.id)?.verdict?.value, "wrong");
+  assert.equal(s.store.get(r3.id)?.verdict, undefined);
+  assert.equal(s.store.get(r2.id)?.verdict?.value, "right");
+
+  // r3 was skipped and r4, r5, r2 are marked: the only unmarked record left that is not skipped is r1.
+  await s.call("friction_review", {});
+  assert.deepEqual(ids(s.asked[1] ?? []), [r1.id]);
+  assert.equal(s.remaining(), 0);
+  assert.equal(s.store.get(r1.id)?.verdict, undefined);
+});
+
+test("a typed answer marks nothing and is handed to the agent as what the owner wrote", async () => {
+  const s = stack([{ write: "先别标，我想想" }]);
+  const record = s.record("重复问了同一个问题。");
+
+  const result = await s.call("friction_review", {});
+
+  assert.equal(result.isError, undefined);
+  assert.match(textOf(result), /先别标，我想想/);
+  assert.equal(s.store.get(record.id)?.verdict, undefined);
+});
+
+test("a stop while the question is open marks nothing and the tool says so", async () => {
+  const s = stack(["cancel"]);
+  const record = s.record("用户停止了运行。");
+
+  const result = await s.call("friction_review", {});
+
+  assert.equal(result.isError, true);
+  assert.match(textOf(result), /cancelled/);
+  assert.equal(s.store.get(record.id)?.verdict, undefined);
+});
+
+test("with no unmarked record there is no question at all", async () => {
+  const s = stack();
+  const record = s.record("已经标过了。");
+  s.store.mark(record.id, "wrong");
+
+  const result = await s.call("friction_review", {});
+
+  assert.equal(result.isError, undefined);
+  assert.equal(s.asked.length, 0);
+});
+
+test("two records with the same text are two questions with different texts, so each answer goes to its own record", async () => {
+  const s = stack([{ taps: ["对", "不对"] }]);
+  const first = s.record("同一句话的摩擦。");
+  const second = s.record("同一句话的摩擦。");
+
+  await s.call("friction_review", {});
+
+  const questions = s.asked[0] ?? [];
+  assert.equal(questions.length, 2);
+  assert.notEqual(questions[0]?.question, questions[1]?.question);
+  assert.equal(s.store.get(second.id)?.verdict?.value, "right");
+  assert.equal(s.store.get(first.id)?.verdict?.value, "wrong");
+});
+
+test("friction_list lists the newest first, 20 by default, filters by verdict, and counts how often a friction was recorded", async () => {
+  const s = stack();
+  const many = Array.from({ length: 25 }, (_, n) => s.record(`第 ${n} 条。`));
+  const first = many[0];
+  assert.ok(first);
+  s.store.mark(many[24]?.id ?? "", "right");
+  const again = s.record("第 0 条又出现了。", { sameAs: first.id });
+  assert.ok(again);
+
+  const listed = textOf(await s.call("friction_list", {}));
+  const lines = listed.split("\n").filter((line) => line.startsWith("- "));
+  assert.equal(lines.length, 20);
+  assert.ok(lines[0]?.includes(again.id), "the newest comes first");
+  assert.match(lines[0] ?? "", /2 次/, "the same friction, recorded twice");
+
+  const right = textOf(await s.call("friction_list", { marked: true }));
+  assert.equal(right.split("\n").filter((line) => line.startsWith("- ")).length, 1);
+  assert.match(right, /right/);
+
+  const unmarked = textOf(await s.call("friction_list", { marked: false, limit: 50 }));
+  // 26 records, one of them marked: the 25 unmarked ones all fit under the limit of 50.
+  assert.equal(unmarked.split("\n").filter((line) => line.startsWith("- ")).length, 25);
+  const list = s.tools.find((t) => t.name === "friction_list");
+  assert.ok(list);
+  assert.throws(() => z.object(list.inputSchema).parse({ limit: 51 }));
+});
+
+test("friction_add records the owner's case in the owner's words, counted as right, and moves nothing", async () => {
+  const s = stack();
+  s.messages.push({ id: "m7", text: "不是周四，\n是周五。", at: new Date(clock.getTime() - HOUR).toISOString() });
+  const before = s.store.readTo();
+
+  const result = await s.call("friction_add", { what: "把周五订成了周四。", quote: "不是周四， 是周五。" });
+
+  assert.equal(result.isError, undefined);
+  const [record] = s.store.records();
+  assert.ok(record);
+  assert.equal(record.source, "owner");
+  assert.equal(record.verdict?.value, "right");
+  assert.deepEqual(record.quotes, [{ messageId: "m7", text: "不是周四， 是周五。" }]);
+  assert.equal(s.store.readTo(), before);
+});
+
+test("friction_add refuses a quote that is not in one of the owner's messages, and records nothing", async () => {
+  const s = stack();
+  s.messages.push({ id: "m8", text: "今天天气不错。", at: clock.toISOString(), botId: "scout" });
+
+  const result = await s.call("friction_add", { what: "一件事。", quote: "一句没说过的话" });
+
+  assert.equal(result.isError, true);
+  assert.equal(s.store.records().length, 0);
+  assert.equal((await s.call("friction_add", { what: "一件事。", quote: "   " })).isError, true, "a blank quote is refused");
+});
+
+test("friction_add refuses a record that does not fit, with where and never the owner's text, and records nothing", async () => {
+  const s = stack();
+  const long = "很长".repeat(150);
+  s.messages.push({ id: "m9", text: long, at: clock.toISOString() });
+
+  const result = await s.call("friction_add", { what: "很长".repeat(120), quote: long.slice(0, 100) });
+
+  assert.equal(result.isError, true);
+  assert.equal(textOf(result).includes("很长很长"), false);
+  assert.equal(s.store.records().length, 0);
+});
+
+test("quotableMessages gives the owner's messages of the last 24 hours and no others", () => {
+  const at = (hours: number) => new Date(T0.getTime() - hours * HOUR).toISOString();
+  const message = (id: string, direction: "in" | "out", hours: number) =>
+    ({ id: 1, at: at(hours), type: "message.created", data: { id, channel: "app", direction, text: `t-${id}`, files: [], at: at(hours) } }) as unknown as Event;
+  const events = [message("old", "in", 25), message("mine", "in", 2), message("alfred", "out", 1), message("bot", "in", 3)];
+  const fake = { readSince: () => events };
+
+  const found = quotableMessages(fake, T0);
+
+  assert.deepEqual(found.map((m) => m.id), ["mine", "bot"]);
+  assert.equal(found[0]?.text, "t-mine");
+});
+
+test("a subagent's call to a friction tool is denied with a reason", () => {
+  for (const name of FRICTION_TOOL_NAMES) assert.equal(typeof checkSubagentTool(name), "string", name);
+});
+
+test("the friction tools are offered only to Alfred's attended main thread with a ledger", () => {
+  prepareWorkspace();
+  const bot: Bot = {
+    id: "tax",
+    name: "报税助手",
+    description: "Helps the owner with tax filing",
+    instructions: "Answer only about tax.",
+    model: "haiku",
+    runBudgetUsd: 0.5,
+    tools: [],
+    createdAt: "2026-11-28T08:00:00.000Z",
+    updatedAt: "2026-11-28T08:00:00.000Z",
+  };
+  ensureBotHome(workspace, bot.id);
+  const store = new FrictionStore({ file: path.join(tmp, "offer", "friction.json") });
+  const ask = async () => ({ cancelled: true as const });
+  const quotable = () => [];
+  const offered = (options: ReturnType<typeof agentOptions>) => {
+    const registered = (options.mcpServers?.alfred as unknown as { instance: { _registeredTools: Record<string, unknown> } }).instance._registeredTools;
+    return {
+      allowed: FRICTION_TOOL_NAMES.filter((name) => options.allowedTools?.includes(name)),
+      registered: Object.keys(registered).filter((name) => name.startsWith("friction_")),
+    };
+  };
+  const all = ["friction_review", "friction_list", "friction_add"];
+
+  const chat = offered(agentOptions({ out: appOutbound(), model: "opus", ask, friction: { store, quotable } }));
+  assert.deepEqual(chat.allowed, FRICTION_TOOL_NAMES);
+  assert.deepEqual(chat.registered, all);
+
+  const refused: [string, ReturnType<typeof agentOptions>][] = [
+    ["no ledger", agentOptions({ out: appOutbound(), model: "opus", ask })],
+    ["no owner to ask", agentOptions({ out: appOutbound(), model: "opus", friction: { store, quotable } })],
+    ["a bot's chat", agentOptions({ out: appOutbound(), model: "opus", ask, bot, friction: { store, quotable } })],
+    ["a task run", agentOptions({ out: appOutbound(), model: "opus", ask, task: { budgetUsd: 0.5 }, friction: { store, quotable } })],
+    ["a revision run", agentOptions({ out: appOutbound(), model: "opus", ask, revision: { budgetUsd: 1 }, friction: { store, quotable } })],
+  ];
+  for (const [what, options] of refused) {
+    assert.deepEqual(offered(options), { allowed: [], registered: [] }, what);
+  }
+});

@@ -37,3 +37,13 @@ The call is one model call (Sonnet, no tools, no workspace, no saved session, ca
 The reading is a run of kind `scan` titled `摩擦账本`, recorded like the memory scan's, charged to the owner's day and total with the other spend, refused like an idea generation, and run beside any other run: it takes no lock. A shutdown ends it `lost`.
 
 `node src/cli.ts friction` prints counts only (records in all, by signal, by verdict, by week, how many name an earlier one) and works while Alfred runs. `node scripts/handler-smoke.ts friction` reads an invented day with the real model.
+
+## The owner's tools
+
+In Alfred's attended chat, and only there (never a bot's chat, a task, a revision or a subagent), three tools work on the ledger (`src/agent/friction-tools.ts`):
+
+- `friction_review` asks the owner about up to four unmarked records, newest first, one question each, with the owner's own words the record rests on. 对 and 不对 set the verdict; 先跳过 leaves the record unmarked, and the run does not ask about it again. A typed answer marks nothing and goes back to the agent as what the owner wrote.
+- `friction_list` lists records, newest first, optionally only the marked or only the unmarked ones.
+- `friction_add` records a case the owner names. Its quote must be the owner's words, whitespace collapsed, from one of their messages of the last 24 hours. The record's source is `owner` and it counts as right; `readTo` stays where it was.
+
+A verdict comes only from a tap on the review's question: no other tool, prompt or reading sets one.
