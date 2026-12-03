@@ -133,7 +133,7 @@ final class NotificationAnswerTests: XCTestCase {
         let bed = try bed()
         _ = await bed.model.answerQuestion(fromNotification: try userInfo(Self.two), category: "question-2", action: "answer-1")
         let request = try XCTUnwrap(bed.requests(to: "/api/commands").first).request
-        XCTAssertEqual(request.timeoutInterval, 20)
+        XCTAssertEqual(request.timeoutInterval, 10)
     }
 
     func testAnActionOnABotsQuestionSendsTheSameCommand() async throws {
@@ -223,6 +223,31 @@ final class NotificationAnswerTests: XCTestCase {
         let reason = await action.value
         XCTAssertEqual(reason, "这个问题已不在等待回答")
         XCTAssertEqual(bed.commands.count, 2)
+    }
+
+    func testAnAnswerThatFollowsAFailedOneIsOnItsWayOnTheCard() async throws {
+        let bed = try bed(commands: [StubReply(failure: .networkConnectionLost, delay: 0.3), StubReply(status: 202, delay: 0.6)])
+        let first = Task { @MainActor in await bed.model.answerQuestion(fromNotification: self.twoInfo(), category: "question-2", action: "answer-1") }
+        await eventually { bed.commands.count == 1 }
+        let second = Task { @MainActor in await bed.model.answerQuestion(fromNotification: self.twoInfo(), category: "question-2", action: "answer-2") }
+        let failed = await first.value
+        XCTAssertEqual(failed, "没有网络连接")
+        await eventually { bed.commands.count == 2 }
+        XCTAssertTrue(bed.model.answeringQuestions.contains("q-41"), "the card is off while the second is on its way")
+        XCTAssertNil(bed.model.answerFailures["q-41"], "and does not show the first one's failure")
+        let sent = await second.value
+        XCTAssertNil(sent)
+    }
+
+    func testAnAnswerThatWaitedTooLongForTheOneBeforeIsGivenUp() async throws {
+        let bed = try makeChatTestBed(commands: [StubReply(status: 404, delay: 0.6)], answerWaitLimit: .milliseconds(100), test: self)
+        let first = Task { @MainActor in await bed.model.answerQuestion(fromNotification: self.twoInfo(), category: "question-2", action: "answer-1") }
+        await eventually { bed.commands.count == 1 }
+        let reason = await bed.model.answerQuestion(fromNotification: twoInfo(), category: "question-2", action: "answer-2")
+        XCTAssertEqual(reason, "没有网络连接")
+        XCTAssertEqual(bed.commands.count, 1, "it was not sent")
+        XCTAssertFalse(bed.model.answeringQuestions.contains("q-41"))
+        _ = await first.value
     }
 
     func testAnActionShowsOnTheCardAsOneFromTheCardDoes() async throws {

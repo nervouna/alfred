@@ -196,6 +196,8 @@ public final class AppModel {
 
     /// How long a settings stepper waits after a tap before it sends, so several taps make one command.
     @ObservationIgnored private let settingsCoalescing: Duration
+    /// How long an answer may wait for another one to the same question before it is given up.
+    @ObservationIgnored private let answerWaitLimit: Duration
     /// The wait that follows a tap on a stepper, and the calls that send what is staged, while either runs.
     @ObservationIgnored private var settingsTimer: Task<Void, Never>?
     @ObservationIgnored private var settingsSender: Task<Void, Never>?
@@ -247,6 +249,7 @@ public final class AppModel {
         seenIdeas: SeenIdeas = SeenIdeas(),
         seenChats: SeenChats = SeenChats(),
         settingsCoalescing: Duration = .milliseconds(500),
+        answerWaitLimit: Duration = .seconds(15),
         makeClientId: @escaping () -> String = { "c-" + UUID().uuidString.lowercased() },
         openStream: @escaping StreamOpener = AppModel.openEventStream
     ) {
@@ -255,6 +258,7 @@ public final class AppModel {
         self.seenIdeas = seenIdeas
         self.seenChats = seenChats
         self.settingsCoalescing = settingsCoalescing
+        self.answerWaitLimit = answerWaitLimit
         self.session = session
         self.push = push
         self.pushEnvironment = pushEnvironment
@@ -1366,16 +1370,16 @@ public final class AppModel {
             return QuestionNotification.unreadable
         }
         guard isPaired else { return QuestionNotification.notPaired }
-        guard let error = await sendAnswers([answer.key: answer.label], to: answer.questionId, timeout: Self.actionTimeout) else { return nil }
+        guard let error = await sendAnswers([answer.key: answer.label], to: answer.questionId) else { return nil }
         if let urlError = error as? URLError, Self.connectionCodes.contains(urlError.code) {
             return QuestionNotification.noConnection
         }
         return Self.answerFailure(of: error)
     }
 
-    /// The system gives an app about 30 seconds for a notification's action: the request ends before that, so that the
-    /// owner is told when there was no answer.
-    private static let actionTimeout: TimeInterval = 20
+    /// The system gives an app about 30 seconds for a notification's action. An answer has to end before that, its wait for
+    /// another one to the same question included (`answerWaitLimit`), so that the owner is told when it did not go through.
+    private static let answerTimeout: TimeInterval = 10
 
     private static let connectionCodes: Set<URLError.Code> = [
         .notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotConnectToHost, .cannotFindHost,
@@ -1383,16 +1387,24 @@ public final class AppModel {
     ]
 
     /// Sends the answers to a question, after any that is on its way for the same question, and returns the error or nil.
+    /// One that has waited for longer than `answerWaitLimit` is not sent.
     /// The card is off from here until the question closes, and shows the failure if there is one.
-    private func sendAnswers(_ answers: [String: String], to questionId: String, timeout: TimeInterval? = nil) async -> (any Error)? {
+    private func sendAnswers(_ answers: [String: String], to questionId: String) async -> (any Error)? {
         answeringQuestions.insert(questionId)
         answerFailures[questionId] = nil
         let previous = answerChains[questionId]
+        let began = ContinuousClock.now
         let task = Task { @MainActor [self] () -> (any Error)? in
-            _ = await previous?.value
+            if let previous {
+                _ = await previous.value
+                // The one before may have failed, which turned the card on again and put its error there.
+                answeringQuestions.insert(questionId)
+                answerFailures[questionId] = nil
+            }
             do {
+                if ContinuousClock.now - began > answerWaitLimit { throw URLError(.timedOut) }
                 guard let client else { throw URLError(.userAuthenticationRequired) }
-                try await client.send(.questionAnswer(questionId: questionId, answers: answers), timeout: timeout)
+                try await client.send(.questionAnswer(questionId: questionId, answers: answers), timeout: Self.answerTimeout)
                 // The card stays disabled until the question.answered event arrives, which may have come already.
                 forgetClosedQuestions()
                 return nil
