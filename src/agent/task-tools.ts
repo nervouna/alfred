@@ -158,6 +158,11 @@ export async function askToConfirm(ask: AskOwner, signal: AbortSignal | undefine
   return reading.failed ? fail(reading.message) : ok(reading.message);
 }
 
+/** What a task's run can do (taskPrompt, `quiet` in agentOptions), so that the agent that proposes one does not have to guess. */
+const TASK_RUN_FACTS = "A task's run, a bot's too, can end without sending anything (end_quietly) when nothing is new, unless the brief asks for a report, and can read memory/ but not change it.";
+/** What the cap covers. An external server's limits are in the owner's file (external.ts). */
+const CAP_FACT = "It covers the model's cost only: what an external service such as X charges is limited by the owner's own settings";
+
 // The fields are the contract's (src/api/schema.ts), so a tool refuses what a task.create or task.update would.
 const createFields = TaskCreateSchema.shape;
 // The flag is left out: marking a task webhook-triggerable is the owner's act in the app, never the agent's.
@@ -190,14 +195,14 @@ export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: Ab
 
   const taskCreate = tool(
     "task_create",
-    "Propose a scheduled task: a brief that Alfred runs on a schedule, unattended, sending the owner a report each time. The owner is asked in the app to confirm it, and the task exists only if they tap 确认. Call this only when the owner asked for scheduled or recurring work. Write the brief so that a run with no other context can do the work. For one of the owner's bots, give its id from bot_list as botId; the brief is then for that bot.",
+    `Propose a scheduled task: a brief that Alfred runs on a schedule, unattended, sending the owner a report. The owner is asked in the app to confirm it, and the task exists only if they tap 确认. Call this only when the owner asked for scheduled or recurring work. Write the brief so that a run with no other context can do the work. For one of the owner's bots, give its id from bot_list as botId; the brief is then for that bot. ${TASK_RUN_FACTS}`,
     {
       botId: z.string().optional().describe(`The bot's id, from bot_list, to run the task as that bot; left out, or "${DEFAULT_BOT_ID}", for Alfred's own task`),
       title: createFields.title.describe("Short name, shown in the app and on each report"),
       brief: createFields.brief.describe("What each run does, written for an agent that sees nothing of this conversation: the topic, where to look, the shape of the report"),
       schedule: createFields.schedule.describe(scheduleHelp),
       model: createFields.model.describe(`Default ${DEFAULT_TASK_MODEL}; haiku is cheapest`),
-      budgetUsd: createFields.budgetUsd.describe(`Per-run spend cap in USD; default ${DEFAULT_TASK_BUDGET_USD}, at most 20. A run that reaches it is stopped, so give a realistic one`),
+      budgetUsd: createFields.budgetUsd.describe(`Per-run spend cap in USD; default ${DEFAULT_TASK_BUDGET_USD}, at most 20. A run that reaches it is stopped, so give a realistic one. ${CAP_FACT}`),
     },
     async ({ botId, title, brief, schedule, model, budgetUsd }, extra) => {
       // Alfred's own task is the one with no bot, whether botId is left out or names Alfred.
@@ -235,6 +240,7 @@ export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: Ab
     'Change a task by its id, or pause it (status "paused"), resume it ("active") or end it ("done"). Only the fields you give change. Pausing, ending and a new title apply at once. A new brief, schedule, model or cap, and resuming, are confirmed by the owner in the app first, and apply only if they tap 确认.',
     {
       ...updateFields,
+      budgetUsd: updateFields.budgetUsd.describe(`Per-run spend cap in USD, at most 20. ${CAP_FACT}`),
       schedule: updateFields.schedule.describe(scheduleHelp),
       status: updateFields.status.describe("paused and done apply at once; active (resuming) is confirmed by the owner first"),
     },

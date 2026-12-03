@@ -115,6 +115,16 @@ test("the name list says which tools there are, as the agent's server names them
   );
 });
 
+test("the descriptions say what a task's run can do, and what its cap covers", () => {
+  const defs = setup().tools;
+  const create = defs.find((def) => def.name === "task_create");
+  const update = defs.find((def) => def.name === "task_update");
+  assert.match(create?.description ?? "", /a bot's too, can end without sending anything \(end_quietly\).*can read memory\/ but not change it/);
+  for (const def of [create, update]) {
+    assert.match((def?.inputSchema as Record<string, z.ZodType>)["budgetUsd"]?.description ?? "", /covers the model's cost only.*external service/);
+  }
+});
+
 test("task_create asks once, with one single-select question the owner can confirm or refuse, and creates on 确认 with the origin chat", async () => {
   const s = setup({ tap: "确认" });
   const result = await s.call("task_create", briefing);
