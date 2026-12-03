@@ -52,6 +52,11 @@ function shortUrl(url: string): string {
   return url.length > 200 ? `${url.slice(0, 199)}…` : url;
 }
 
+function withoutFragment(href: string): string {
+  const at = href.indexOf("#");
+  return at < 0 ? href : href.slice(0, at);
+}
+
 export class Session {
   readonly refused: Refused[] = [];
   current: Tab | undefined;
@@ -74,7 +79,7 @@ export class Session {
     this.#dt = dt;
     this.#request = request;
     this.#rules = rules;
-    this.#startUrl = request.url;
+    this.#startUrl = withoutFragment(request.url);
     this.stepsEnd = stepsEnd;
     dt.on("Target.attachedToTarget", (p) => void this.#attached(p));
     dt.on("Fetch.requestPaused", (p, sid) => void this.#paused(p, sid));
@@ -197,7 +202,7 @@ export class Session {
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") return "only http and https documents are opened";
     if (isXHost(url.hostname)) return "X is not opened in the browser: it goes through its own tools";
-    if (this.#startPending && url.href === this.#startUrl) {
+    if (this.#startPending && withoutFragment(url.href) === this.#startUrl) {
       this.#startPending = false;
       return undefined;
     }
