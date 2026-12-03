@@ -43,8 +43,8 @@ The reading is a run of kind `scan` titled `摩擦账本`, recorded like the mem
 In Alfred's attended chat, and only there (never a bot's chat, a task, a revision or a subagent), two tools work on the ledger (`src/agent/friction-tools.ts`):
 
 - `friction_review` asks the owner about up to four unmarked records, newest first, one question each, with the owner's own words the record rests on. 对 and 不对 set the verdict; 先跳过 leaves the record unmarked, and the run does not ask about it again. A typed answer marks nothing and goes back to the agent as what the owner wrote. Its result gives counts and ids only.
-- `friction_add` records a case the owner names. Its quote must be the owner's words, whitespace collapsed, from one of their messages of the last 24 hours, and both the quote and the draft's schema are checked before any card. The owner is then asked with a `新摩擦记录` card written by Alfred's code from the draft, and only a tap on 确认 stores it: as the owner's record, counted as right, with `readTo` where it was. 不要, a typed answer and a stop store nothing.
+- `friction_add` records a case the owner names. Its quote must be the owner's words, whitespace collapsed, from one of their messages of the last 24 hours in Alfred's own chat (a bot's chat is not searched: an answer says whether the words were found), and both the quote and the draft's schema are checked before any card. The owner is then asked with a `新摩擦记录` card written by Alfred's code from the draft, and only a tap on 确认 stores it: as the owner's record, counted as right, with `readTo` where it was. 不要, a typed answer and a stop store nothing.
 
 The agent is never given a record's text, by either tool or any other: the ledger quotes private conversations, and the agent reads pages from the web.
 
-A verdict comes only from a tap on the review's question: no other tool, prompt or reading sets one.
+A verdict comes only from the owner's tap, on a review's question or on the card of a new case: no prompt and no reading sets one.

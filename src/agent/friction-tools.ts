@@ -33,16 +33,18 @@ export interface QuotableMessage {
   id: string;
   text: string;
   at: string;
-  botId?: string;
 }
 
-/** The owner's messages of the last 24 hours, oldest first, from the event log. */
+/**
+ * The owner's messages of the last 24 hours in Alfred's own chat, oldest first, from the event log. Not those in a bot's
+ * chat: whether a quote is found can be seen from outside the tool, and Alfred's chat does not hold what was said there.
+ */
 export function quotableMessages(events: Pick<EventLog, "readSince">, now: Date = new Date()): QuotableMessage[] {
   const from = now.getTime() - DAY_MS;
   return events.readSince(0, Number.POSITIVE_INFINITY).flatMap((event) => {
-    if (event.type !== "message.created" || event.data.direction !== "in" || Date.parse(event.at) < from) return [];
+    if (event.type !== "message.created" || event.data.direction !== "in" || event.data.botId !== undefined || Date.parse(event.at) < from) return [];
     const message = event.data;
-    return [{ id: message.id, text: message.text, at: event.at, ...(message.botId === undefined ? {} : { botId: message.botId }) }];
+    return [{ id: message.id, text: message.text, at: event.at }];
   });
 }
 
@@ -128,24 +130,23 @@ export function frictionToolDefinitions({
 
   const add = tool(
     "friction_add",
-    "Record a case the owner names, where something went wrong for them: what went wrong, what would have been right (wanted, optional), and quote, the owner's words exactly as they wrote them in one of their messages of the last 24 hours. The owner is asked in the app to confirm it, and it is recorded only if they tap 确认; the card shows what you gave. Use it when the owner says that something went wrong and should be noted. The case counts as right once recorded. It changes no memory, rule or task, and nothing acts on it.",
+    "Record a case the owner names, where something went wrong for them: what went wrong, what would have been right (wanted, optional), and quote, the owner's words exactly as they wrote them in one of their messages in this chat of the last 24 hours. The owner is asked in the app to confirm it, and it is recorded only if they tap 确认; the card shows what you gave. Use it when the owner says that something went wrong and should be noted. The case counts as right once recorded. It changes no memory, rule or task, and nothing acts on it.",
     {
       what: z.string().describe("One sentence, in Chinese, on what went wrong"),
       wanted: z.string().optional().describe("One sentence on what would have been right"),
-      quote: z.string().describe("The owner's words, exactly as written in one of their messages of the last 24 hours"),
+      quote: z.string().describe("The owner's words, exactly as written in one of their messages in this chat of the last 24 hours"),
     },
     async ({ what, wanted, quote }, extra) => {
       const text = collapse(quote);
       if (text === "") return fail("No record was added: the quote is blank.");
       const found = [...quotable()].reverse().find((message) => collapse(message.text).includes(text));
       if (!found) {
-        return fail("No record was added: the quote is not in one of the owner's messages of the last 24 hours. Quote the owner's words as they wrote them.");
+        return fail("No record was added: the quote is not in one of the owner's messages in this chat of the last 24 hours. Quote the owner's words as they wrote them.");
       }
       const draft: OwnedDraft = {
         what,
         ...(wanted === undefined ? {} : { wanted }),
         quotes: [{ messageId: found.id, text }],
-        ...(found.botId === undefined ? {} : { botId: found.botId }),
       };
       try {
         checkOwnedDraft(draft);

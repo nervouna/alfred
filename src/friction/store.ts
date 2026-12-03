@@ -92,7 +92,7 @@ function where(error: z.ZodError): string {
 }
 
 /** A case the owner named, before the store gives it its id, time, source, signal and verdict. */
-export type OwnedDraft = Pick<FrictionRecord, "what" | "wanted" | "quotes" | "botId">;
+export type OwnedDraft = Pick<FrictionRecord, "what" | "wanted" | "quotes">;
 
 /**
  * Whether a case the owner named would be stored: the draft is checked against the schema as `addOwned` will store it,

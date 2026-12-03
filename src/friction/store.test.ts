@@ -132,7 +132,7 @@ test("a case the owner names is stored as the owner's, counted as right, and mov
   const store = new FrictionStore({ file, now: () => new Date("2026-12-03T02:00:00.000Z") });
   store.commit([draft({ what: "读出的一条。" })], 42);
 
-  const record = store.addOwned({ what: "我说的是周五，你订成了周四。", wanted: "订周五。", quotes: [{ messageId: "m9", text: "不是周四，是周五" }], botId: "scout" });
+  const record = store.addOwned({ what: "我说的是周五，你订成了周四。", wanted: "订周五。", quotes: [{ messageId: "m9", text: "不是周四，是周五" }] });
 
   assert.match(record.id, /^[2-9a-hjkmnp-z]{6}$/);
   assert.equal(record.source, "owner");

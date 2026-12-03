@@ -50,7 +50,7 @@ function stack(answers: Answer[] = []) {
   const store = new FrictionStore({ file: path.join(dir, "friction.json"), now: () => clock });
   const script = [...answers];
   const asked: Question[][] = [];
-  const messages: { id: string; text: string; at: string; botId?: string }[] = [];
+  const messages: { id: string; text: string; at: string }[] = [];
   const tools = frictionToolDefinitions({
     store,
     ask: async (questions) => {
@@ -264,16 +264,16 @@ test("no result of either tool holds the text of a record already in the ledger"
   }
 });
 
-test("quotableMessages gives the owner's messages of the last 24 hours and no others", () => {
+test("quotableMessages gives the owner's messages of the last 24 hours in Alfred's own chat, and none of a bot's chat", () => {
   const at = (hours: number) => new Date(T0.getTime() - hours * HOUR).toISOString();
-  const message = (id: string, direction: "in" | "out", hours: number) =>
-    ({ id: 1, at: at(hours), type: "message.created", data: { id, channel: "app", direction, text: `t-${id}`, files: [], at: at(hours) } }) as unknown as Event;
-  const events = [message("old", "in", 25), message("mine", "in", 2), message("alfred", "out", 1), message("bot", "in", 3)];
+  const message = (id: string, direction: "in" | "out", hours: number, botId?: string) =>
+    ({ id: 1, at: at(hours), type: "message.created", data: { id, channel: "app", direction, text: `t-${id}`, files: [], at: at(hours), ...(botId ? { botId } : {}) } }) as unknown as Event;
+  const events = [message("old", "in", 25), message("mine", "in", 2), message("alfred", "out", 1), message("bot", "in", 3, "tax"), message("later", "in", 1)];
   const fake = { readSince: () => events };
 
   const found = quotableMessages(fake, T0);
 
-  assert.deepEqual(found.map((m) => m.id), ["mine", "bot"]);
+  assert.deepEqual(found.map((m) => m.id), ["mine", "later"]);
   assert.equal(found[0]?.text, "t-mine");
 });
 
