@@ -263,6 +263,8 @@ function pages(): http.RequestListener {
         return send(res, page(`<h1>Local</h1><iframe src="${publicSite.origin}/v/fetch"></iframe>`));
       case "/to-hang":
         return send(res, page(`<h1>Start</h1><a href="/hang">Go on</a><form action="/hang"><input aria-label="Query" name="q"></form>`));
+      case "/two-passwords":
+        return send(res, page(`<input type="password" value="hunter2-first"><label>Again <input type="password" value="hunter2-second"></label>`));
       case "/two-popups":
         return send(res, page(`<button onclick="window.open('/popped'); window.open('/second-window')">Open two</button>`));
       case "/long-title":
@@ -462,6 +464,9 @@ check("a password field's value is not in the result, typed or prefilled", async
   assert.equal(out.result.steps[0].ok, true);
   assert.ok(!out.stdout.includes("typed-secret-value") && !out.stdout.includes("hunter2-prefilled"));
   assert.deepEqual(out.result.elements.find((e: { name: string }) => e.name === "Secret"), { role: "textbox", name: "Secret" });
+  const both = await visit(`${localSite.origin}/two-passwords`, { steps: [{ fill: { css: "input" }, value: "x" }] });
+  assert.deepEqual(both.result.steps[0].candidates, ['input ""', 'input "Again"']);
+  assert.ok(!both.stdout.includes("hunter2"));
 });
 
 check("a click that opens a new tab is followed, and a window the page opens by itself is closed", async () => {

@@ -146,7 +146,7 @@ function findAll(target: any): any[] {
     } catch {
       throw new Error("the selector is not valid");
     }
-    return found.filter(isVisible).map((el: any) => ({ role: el.localName, name: clean(textOf(el) || el.getAttribute("aria-label") || el.value || ""), el }));
+    return found.filter(isVisible).map((el: any) => ({ role: el.localName, name: clean(textOf(el)) || clean(nameOf(el)), el }));
   }
   const matches = pickMatches(collectRoled(), target.role, target.name);
   if (matches.length > 0 || !(target.role === undefined || String(target.role).toLowerCase() === "text")) return matches;
