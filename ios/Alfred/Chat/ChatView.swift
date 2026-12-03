@@ -157,12 +157,10 @@ private struct MessageList: View {
                     }
                     // Always in the list, folded away when Alfred is not typing. When the last bubble of a reply shows, the
                     // bubble unfolds as this folds, in one animation: the list's height goes from one to the other.
-                    // The gap above it is to the row that shows above it: rows that wait to unfold have no height yet, and
-                    // counting one as the neighbour would take the gap from 12 to 4 at once, a step in the list's height.
-                    let typingSenders = rows.filter(\.isShown).map(sender) + pending.map { _ in RowSender.owner }
-                        + steps.map { _ in RowSender.alfred } + [RowSender.alfred]
+                    let typingGap = RowSender.typingGap(above: rows.map { (sender($0), $0.isShown) }
+                        + pending.map { _ in (RowSender.owner, true) } + steps.map { _ in (RowSender.alfred, true) })
                     TypingRow(steps: content.typingSteps, isTyping: content.isTyping)
-                        .padding(.top, RowSender.gap(at: typingSenders.count - 1, in: typingSenders))
+                        .padding(.top, typingGap)
                         .modifier(Unfolding(isShown: content.isTyping, keepsContent: true))
                         .animation(BubbleArrival.animation, value: content.isTyping)
                     Color.clear
@@ -193,7 +191,10 @@ private struct MessageList: View {
             }
             .onScrollGeometryChange(
                 for: [CGFloat].self,
-                of: { [$0.containerSize.height, $0.contentInsets.bottom, $0.contentSize.height, $0.contentSize.height + topMargin <= $0.containerSize.height ? 1 : 0] }
+                of: {
+                    let fits = ListEnd.fits(contentHeight: $0.contentSize.height, topMargin: topMargin, containerHeight: $0.containerSize.height)
+                    return [$0.containerSize.height, $0.contentInsets.bottom, $0.contentSize.height, fits ? 1 : 0]
+                }
             ) { _, new in
                 // The keyboard or the composer changed the room the list has, or its content grew or shrank: a list that
                 // follows keeps its end in view. A bubble of Alfred's grows into the list over a few frames, and the list
@@ -489,7 +490,7 @@ private enum ListRow: Identifiable {
 }
 
 /// Who a row of the list is from, for the gap above it.
-private enum RowSender: Equatable {
+enum RowSender: Equatable {
     case owner, alfred
     /// A row that is in no group: a question card, or a message under a task's label.
     case other
@@ -505,15 +506,30 @@ private enum RowSender: Equatable {
         let sender = senders[index]
         return sender != .other && sender == senders[index - 1] ? groupGap : gap
     }
+
+    /// The gap above the typing bubble at the end of the list, from the rows above it: it is to the last row that shows.
+    /// A row that waits to unfold has no height yet, and counting it as the neighbour would take the gap from 12 to 4 at
+    /// once when the reply's first bubble is added, a step in the list's height that moves a list sitting at the bottom.
+    static func typingGap(above rows: [(sender: RowSender, isShown: Bool)]) -> CGFloat {
+        guard let last = rows.last(where: \.isShown)?.sender else { return 0 }
+        return last == .alfred ? groupGap : gap
+    }
 }
 
 /// Where the end of the list is.
-private enum ListEnd {
+enum ListEnd {
     /// Whether the end of the content is at most a quarter of the visible height below the bottom of the visible area.
     /// The visible area is the container inside the bars' insets: `visibleRect` reaches under them.
     static func isNear(_ geometry: ScrollGeometry) -> Bool {
         let bottomOfVisibleArea = geometry.visibleRect.maxY - geometry.contentInsets.bottom
         return geometry.contentSize.height - bottomOfVisibleArea <= geometry.containerSize.height / 4
+    }
+
+    /// Whether the content, with the margin above it, fits in the container: the anchor at the end then keeps it at the
+    /// bottom, and there is nothing to scroll to. A scroll made in the pass where such content changed was made before
+    /// the anchor's room above it had, and put the whole list a screen low for a frame.
+    static func fits(contentHeight: CGFloat, topMargin: CGFloat, containerHeight: CGFloat) -> Bool {
+        contentHeight + topMargin <= containerHeight
     }
 }
 

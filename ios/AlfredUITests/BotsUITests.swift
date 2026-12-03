@@ -6,10 +6,6 @@ import XCTest
 /// from its chat's header, shows its settings and calls no model. The pairing comes from
 /// `ALFRED_PAIRING` (pass `TEST_RUNNER_ALFRED_PAIRING` to xcodebuild); without it the test skips itself.
 ///
-/// The first message to a bot that has said nothing yet (`testTheFirstMessageStaysPutWhileTheReplyComesIn`, which needs a
-/// stack with no message in 助手's chat: it runs before the test that sends one) calls the model too, with a reply of
-/// three bubbles.
-///
 /// When `ALFRED_SHOTS` names a directory (pass `TEST_RUNNER_ALFRED_SHOTS`), the test saves screenshots of the list and of
 /// 助手's chat there.
 final class BotsUITests: XCTestCase {
@@ -62,70 +58,6 @@ final class BotsUITests: XCTestCase {
         XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience))
         sleep(2)
         XCTAssertFalse(messageIds(in: app).contains(replyId), "the bot's reply is in Alfred's chat")
-    }
-
-    /// In a chat with nothing in it the list is shorter than the screen and sits at the bottom, so a row that changes height
-    /// moves the owner's bubble. Sends the first message to 助手, asks for a reply of three bubbles and samples the owner's
-    /// bubble while it comes in: it never moves down, and when the reply is in it has moved up by the height the rows below it
-    /// gained. The step a sample can see is the one the list's typing bubble made when its gap to the reply took away 8 pt at
-    /// once, which lasted the whole reply; a flash of one frame (the list scrolling to an end it had not laid out yet, which
-    /// put the bubble 90 to 120 pt low) is shorter than a sample and is not seen here.
-    @MainActor
-    func testTheFirstMessageStaysPutWhileTheReplyComesIn() throws {
-        let app = try launchPaired()
-        element("chats.row.helper", in: app).tap()
-        XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience))
-        XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
-        XCTAssertTrue(messageIds(in: app).isEmpty, "助手's chat is not empty: this test needs a stack of its own\n\(app.debugDescription)")
-
-        send("分三条消息回复，每条一句话。相邻两条之间单独写一行 <!-- split -->。内容依次是：打招呼、介绍自己、问我需要什么。", in: app)
-        let owner = app.descendants(matching: .any)
-            .matching(NSPredicate(format: "identifier == 'message.pending' OR identifier BEGINSWITH 'message.in.'")).firstMatch
-        let typing = element("chat.typing", in: app)
-        XCTAssertTrue(owner.waitForExistence(timeout: patience), "the message was not shown\n\(app.debugDescription)")
-        XCTAssertTrue(typing.waitForExistence(timeout: modelPatience), "Alfred never started typing\n\(app.debugDescription)")
-        // The typing bubble has unfolded and the list has settled.
-        var settled = typing.frame
-        for _ in 0..<40 {
-            usleep(100_000)
-            let now = typing.frame
-            if now == settled { break }
-            settled = now
-        }
-
-        let replies = app.descendants(matching: .any)
-            .matching(NSPredicate(format: "identifier BEGINSWITH 'message.draft' OR identifier BEGINSWITH 'message.out.'"))
-        // The part of the list below the owner's bubble: from its bottom to the lowest bubble of Alfred's.
-        func below() -> CGFloat {
-            let ownerBottom = owner.frame.maxY
-            let lowest = replies.allElementsBoundByIndex.map(\.frame.maxY).max() ?? 0
-            return max(lowest, typing.exists ? typing.frame.maxY : 0) - ownerBottom
-        }
-        let start = owner.frame.minY
-        let startBelow = below()
-        var previous = start
-        var lowestY = start
-        var worst: CGFloat = 0
-        var samples = 0
-        let deadline = Date().addingTimeInterval(modelPatience)
-        while Date() < deadline {
-            let y = owner.frame.minY
-            worst = max(worst, y - previous)
-            lowestY = max(lowestY, y)
-            previous = y
-            samples += 1
-            if replies.count >= 3, !typing.exists { break }
-        }
-        usleep(500_000)
-        let end = owner.frame.minY
-        XCTAssertGreaterThanOrEqual(replies.count, 3, "the reply has fewer than three bubbles\n\(app.debugDescription)")
-        XCTAssertGreaterThan(samples, 20, "too few samples to tell")
-        // A point and a half is the typing bubble's height against the last bubble's, which is not a step the list makes.
-        XCTAssertLessThanOrEqual(worst, 2, "the owner's bubble moved down by \(worst) pt between two samples (\(samples) samples, from \(start) to \(end))")
-        XCTAssertLessThanOrEqual(end, start + 2, "the owner's bubble ended below where it began: \(start) to \(end)")
-        let rise = start - end
-        let gained = below() - startBelow
-        XCTAssertEqual(rise, gained, accuracy: 6, "the owner's bubble rose by \(rise) pt, the rows below it gained \(gained) pt")
     }
 
     /// 助手's page opens from its chat's header and shows its settings, read-only; back returns to the chat. No model call.
