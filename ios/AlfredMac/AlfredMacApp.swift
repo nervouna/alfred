@@ -21,6 +21,12 @@ struct AlfredMacApp: App {
                 Button("退出配对…") { confirmsUnpairing = true }
                     .disabled(!model.isPaired)
             }
+            CommandGroup(after: .textEditing) {
+                // Never disabled: SwiftUI gives an item its new state only when its menu is opened, so one that was off at
+                // launch would keep its shortcut off. Without a pairing there is no field, and nothing happens.
+                Button("搜索对话") { selection.searchRequests += 1 }
+                    .keyboardShortcut("f")
+            }
             CommandMenu("对话") {
                 ForEach(1...ChatSelection.shortcutCount, id: \.self) { number in
                     let ids = ChatSelection.chatIds(botIds: model.bots.map(\.id))
@@ -48,6 +54,8 @@ struct AlfredMacApp: App {
 @Observable
 final class ChatSelectionState {
     var item = SidebarItem.alfred
+    /// Counts the times ⌘F asked for the search field: each one puts the cursor in it.
+    var searchRequests = 0
 }
 
 extension AppModel {
