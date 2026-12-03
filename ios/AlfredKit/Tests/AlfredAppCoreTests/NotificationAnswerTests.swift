@@ -129,6 +129,13 @@ final class NotificationAnswerTests: XCTestCase {
         XCTAssertTrue(bed.model.timeline.items.isEmpty, "the timeline is empty")
     }
 
+    func testAnActionsRequestEndsBeforeTheSystemStopsTheApp() async throws {
+        let bed = try bed()
+        _ = await bed.model.answerQuestion(fromNotification: try userInfo(Self.two), category: "question-2", action: "answer-1")
+        let request = try XCTUnwrap(bed.requests(to: "/api/commands").first).request
+        XCTAssertEqual(request.timeoutInterval, 20)
+    }
+
     func testAnActionOnABotsQuestionSendsTheSameCommand() async throws {
         let bed = try bed()
         let reason = await bed.model.answerQuestion(fromNotification: try userInfo(Self.bot), category: "question-2", action: "answer-1")

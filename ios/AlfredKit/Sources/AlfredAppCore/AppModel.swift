@@ -1366,12 +1366,16 @@ public final class AppModel {
             return QuestionNotification.unreadable
         }
         guard isPaired else { return QuestionNotification.notPaired }
-        guard let error = await sendAnswers([answer.key: answer.label], to: answer.questionId) else { return nil }
+        guard let error = await sendAnswers([answer.key: answer.label], to: answer.questionId, timeout: Self.actionTimeout) else { return nil }
         if let urlError = error as? URLError, Self.connectionCodes.contains(urlError.code) {
             return QuestionNotification.noConnection
         }
         return Self.answerFailure(of: error)
     }
+
+    /// The system gives an app about 30 seconds for a notification's action: the request ends before that, so that the
+    /// owner is told when there was no answer.
+    private static let actionTimeout: TimeInterval = 20
 
     private static let connectionCodes: Set<URLError.Code> = [
         .notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotConnectToHost, .cannotFindHost,
@@ -1380,7 +1384,7 @@ public final class AppModel {
 
     /// Sends the answers to a question, after any that is on its way for the same question, and returns the error or nil.
     /// The card is off from here until the question closes, and shows the failure if there is one.
-    private func sendAnswers(_ answers: [String: String], to questionId: String) async -> (any Error)? {
+    private func sendAnswers(_ answers: [String: String], to questionId: String, timeout: TimeInterval? = nil) async -> (any Error)? {
         answeringQuestions.insert(questionId)
         answerFailures[questionId] = nil
         let previous = answerChains[questionId]
@@ -1388,7 +1392,7 @@ public final class AppModel {
             _ = await previous?.value
             do {
                 guard let client else { throw URLError(.userAuthenticationRequired) }
-                try await client.send(.questionAnswer(questionId: questionId, answers: answers))
+                try await client.send(.questionAnswer(questionId: questionId, answers: answers), timeout: timeout)
                 // The card stays disabled until the question.answered event arrives, which may have come already.
                 forgetClosedQuestions()
                 return nil
