@@ -386,4 +386,20 @@ final class PushTests: XCTestCase {
         model.openChat(for: NotificationTarget(eventId: 1, runId: nil))
         XCTAssertNil(model.revealRequest)
     }
+
+    // MARK: The question categories
+
+    func testThreeCategoriesAreRegisteredWithAnActionPerOption() {
+        let categories = QuestionCategories.all.sorted { $0.identifier < $1.identifier }
+        XCTAssertEqual(categories.map(\.identifier), ["question-2", "question-3", "question-4"])
+        for category in categories {
+            let count = Int(category.identifier.dropFirst("question-".count)) ?? 0
+            XCTAssertEqual(category.actions.map(\.identifier), (1...count).map { "answer-\($0)" }, category.identifier)
+            XCTAssertEqual(category.actions.map(\.title), (1...count).map { "选 \($0)" }, category.identifier)
+            for action in category.actions {
+                XCTAssertEqual(action.options, [.authenticationRequired], "\(category.identifier) \(action.identifier): unlocked, and not in front")
+            }
+            XCTAssertTrue(category.intentIdentifiers.isEmpty)
+        }
+    }
 }

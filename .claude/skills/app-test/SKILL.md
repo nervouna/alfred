@@ -102,7 +102,7 @@ TEST_RUNNER_ALFRED_PAIRING="$PAIRING" simq run --device "$UDID" -- \
   n=1; until [ -e "$S/push/done" ]; do if [ -e "$S/push/ready-$n" ]; then xcrun simctl push "$UDID" com.example.alfred "$S/push/payload.json"; n=$((n+1)); fi; sleep 0.5; done
   ```
 
-  and pass `TEST_RUNNER_ALFRED_PUSH_DIR="$S/push"` to the run. Stop the loop if the run ends without `done`.
+  and pass `TEST_RUNNER_ALFRED_PUSH_DIR="$S/push"` to the run. Stop the loop if the run ends without `done`. `PushUITests` has two tests and each ends the loop with `done`: run each with its own `-only-testing:AlfredUITests/PushUITests/<test>`, a fresh push directory and a loop of its own. The question test asks Alfred a question (haiku).
 - Do not load every core during a UI test (see `CLAUDE.md` on timer tests): with every core busy one test sent two messages in 500 s. A few `nice -n 10 yes` at most.
 
 ## Read the result
