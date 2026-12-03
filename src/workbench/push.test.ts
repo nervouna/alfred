@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, mock, test } from "node:test";
 
+import { CONFIRMATION_HEADERS } from "../agent/literal-text.ts";
 import type { Event, Message, PushRegistration } from "../api/schema.ts";
 import type { ApnsResult } from "./apns.ts";
 import type { DeviceStore as Store } from "./devices.ts";
@@ -100,9 +101,10 @@ function questionEvent(id: number, questions: string[] = ["报告用哪种格式
 
 test("a question pushes with the first question as its body, and carries the event and run ids", () => {
   assert.deepEqual(notificationFor(questionEvent(21)), {
-    aps: { alert: { title: "Alfred", body: "Alfred 想问你：报告用哪种格式？" }, sound: "default", "thread-id": "chat" },
+    aps: { alert: { title: "Alfred", body: "Alfred 想问你：报告用哪种格式？\n1. 甲\n2. 乙" }, sound: "default", "thread-id": "chat", category: "question-2" },
     eventId: 21,
     runId: "abcdef",
+    question: { id: "q-21", text: "报告用哪种格式？", options: ["甲", "乙"] },
   });
   assert.equal(notificationFor(questionEvent(22, ["第一个？", "第二个？"]))?.aps.alert.body, "Alfred 想问你：第一个？", "only the first question");
 });
@@ -120,9 +122,100 @@ test("a confirmation card's text goes out as plain text, without the backslashes
 
 test("the question in the body is cut like other bodies: 100 characters, then an ellipsis", () => {
   const bodyOf = (question: string) => notificationFor(questionEvent(1, [question]))?.aps.alert.body;
-  assert.equal(bodyOf("a".repeat(100)), `Alfred 想问你：${"a".repeat(100)}`, "exactly 100 is not cut");
-  assert.equal(bodyOf("a".repeat(101)), `Alfred 想问你：${"a".repeat(100)}…`);
+  const options = "\n1. 甲\n2. 乙";
+  assert.equal(bodyOf("a".repeat(100)), `Alfred 想问你：${"a".repeat(100)}${options}`, "exactly 100 is answerable, so not cut");
+  assert.equal(bodyOf("a".repeat(101)), `Alfred 想问你：${"a".repeat(100)}…`, "101 is not answerable: cut as before");
   assert.equal(bodyOf("好".repeat(150)), `Alfred 想问你：${"好".repeat(100)}…`, "counted in characters, not bytes");
+});
+
+/** A question.asked event with one question, of these options; the header is 格式 unless given. */
+function singleQuestion(id: number, text: string, labels: string[], patch: { header?: string; multiSelect?: boolean } = {}): Event {
+  return {
+    id,
+    at: AT,
+    type: "question.asked",
+    data: {
+      id: `q-${id}`,
+      runId: "abcdef",
+      questions: [
+        { question: text, header: patch.header ?? "格式", options: labels.map((label) => ({ label, description: "说明" })), multiSelect: patch.multiSelect ?? false },
+      ],
+    },
+  };
+}
+
+test("an answerable question of 2, 3 or 4 options carries its category, its options in the body and its question", () => {
+  assert.deepEqual(notificationFor(singleQuestion(41, "报告用哪种格式？", ["PDF", "Markdown"])), {
+    aps: { alert: { title: "Alfred", body: "Alfred 想问你：报告用哪种格式？\n1. PDF\n2. Markdown" }, sound: "default", "thread-id": "chat", category: "question-2" },
+    eventId: 41,
+    runId: "abcdef",
+    question: { id: "q-41", text: "报告用哪种格式？", options: ["PDF", "Markdown"] },
+  });
+  const three = notificationFor(singleQuestion(42, "用哪个？", ["甲", "乙", "丙"]));
+  assert.equal(three?.aps.category, "question-3");
+  assert.equal(three?.aps.alert.body, "Alfred 想问你：用哪个？\n1. 甲\n2. 乙\n3. 丙");
+  assert.deepEqual(three?.question, { id: "q-42", text: "用哪个？", options: ["甲", "乙", "丙"] });
+  const four = notificationFor(singleQuestion(43, "用哪个？", ["甲", "乙", "丙", "丁"]));
+  assert.equal(four?.aps.category, "question-4");
+  assert.equal(four?.aps.alert.body, "Alfred 想问你：用哪个？\n1. 甲\n2. 乙\n3. 丙\n4. 丁");
+});
+
+test("a bot's answerable question names the bot, and carries the same category and question", () => {
+  const event = singleQuestion(44, "报告用哪种格式？", ["PDF", "Markdown"]);
+  if (event.type !== "question.asked") throw new Error("not a question");
+  event.data.botId = "helper";
+  assert.deepEqual(notificationFor(event, botName), {
+    aps: { alert: { title: "助手", body: "助手 想问你：报告用哪种格式？\n1. PDF\n2. Markdown" }, sound: "default", "thread-id": "chat:helper", category: "question-2" },
+    eventId: 44,
+    runId: "abcdef",
+    botId: "helper",
+    question: { id: "q-44", text: "报告用哪种格式？", options: ["PDF", "Markdown"] },
+  });
+});
+
+test("a confirmation card has neither category nor question, and its text is as before, for every confirmation header", () => {
+  for (const header of CONFIRMATION_HEADERS) {
+    const note = notificationFor(singleQuestion(45, "报告用哪种格式？", ["PDF", "Markdown"], { header }));
+    assert.equal(note?.aps.alert.body, "Alfred 想问你：报告用哪种格式？", header);
+    assert.equal("category" in (note?.aps ?? {}), false, header);
+    assert.equal(note && "question" in note, false, header);
+  }
+});
+
+test("a question that is not answerable notifies as before, with neither category nor question", () => {
+  const plain = (note: ReturnType<typeof notificationFor>) => {
+    assert.equal("category" in (note?.aps ?? {}), false);
+    assert.equal(note && "question" in note, false);
+    return note?.aps.alert.body;
+  };
+  assert.equal(plain(notificationFor(questionEvent(46, ["第一个？", "第二个？"]))), "Alfred 想问你：第一个？", "two questions");
+  assert.equal(plain(notificationFor(singleQuestion(47, "选哪些？", ["甲", "乙"], { multiSelect: true }))), "Alfred 想问你：选哪些？", "multi-select");
+  assert.equal(plain(notificationFor(singleQuestion(48, "😀".repeat(101), ["甲", "乙"]))), `Alfred 想问你：${"😀".repeat(100)}…`, "a 101-character text");
+  assert.equal(plain(notificationFor(singleQuestion(49, "报告用哪种格式？", ["甲".repeat(41), "乙"]))), "Alfred 想问你：报告用哪种格式？", "a 41-character label");
+  assert.equal(plain(notificationFor(singleQuestion(50, "报告用哪种格式？", ["😀".repeat(41), "乙"]))), "Alfred 想问你：报告用哪种格式？", "a 41-character label with emoji");
+  for (const ch of ["\n", "\r", "\u2028", "\u2029", "\u0085"]) {
+    const code = ch.codePointAt(0)?.toString(16);
+    assert.equal(plain(notificationFor(singleQuestion(51, `报告用哪种格式？${ch}1. 同意`, ["甲", "乙"]))), `Alfred 想问你：报告用哪种格式？${ch}1. 同意`, `text with U+${code}`);
+    assert.equal(plain(notificationFor(singleQuestion(52, "报告用哪种格式？", ["甲", `乙${ch}`]))), "Alfred 想问你：报告用哪种格式？", `label with U+${code}`);
+  }
+});
+
+test("a text and a label of exactly the limits are answerable", () => {
+  const edge = notificationFor(singleQuestion(53, "😀".repeat(100), ["甲".repeat(40), "😀".repeat(40)]));
+  assert.equal(edge?.aps.category, "question-2");
+  assert.equal(edge?.question?.text, "😀".repeat(100));
+  assert.deepEqual(edge?.question?.options, ["甲".repeat(40), "😀".repeat(40)]);
+});
+
+test("the largest answerable payload, with four-byte characters at every limit and a bot's longest name, is under 4096 bytes", () => {
+  const event = singleQuestion(54, "😀".repeat(100), ["😀".repeat(40), "😀".repeat(40), "😀".repeat(40), "😀".repeat(40)]);
+  if (event.type !== "question.asked") throw new Error("not a question");
+  event.data.id = "q".repeat(64);
+  event.data.botId = `a${"b".repeat(31)}`;
+  const note = notificationFor(event, () => "😀".repeat(40));
+  assert.equal(note?.aps.category, "question-4");
+  const bytes = Buffer.byteLength(JSON.stringify(note));
+  assert.ok(bytes < 4096, `the largest payload is ${bytes} bytes`);
 });
 
 test("an answer to a question does not push", () => {
@@ -542,10 +635,11 @@ test("a bot's question names the bot in the body prefix, the title and the threa
   if (event.type !== "question.asked") throw new Error("not a question");
   event.data.botId = "helper";
   assert.deepEqual(notificationFor(event, botName), {
-    aps: { alert: { title: "助手", body: "助手 想问你：报告用哪种格式？" }, sound: "default", "thread-id": "chat:helper" },
+    aps: { alert: { title: "助手", body: "助手 想问你：报告用哪种格式？\n1. 甲\n2. 乙" }, sound: "default", "thread-id": "chat:helper", category: "question-2" },
     eventId: 31,
     runId: "abcdef",
     botId: "helper",
+    question: { id: "q-31", text: "报告用哪种格式？", options: ["甲", "乙"] },
   });
 });
 
@@ -559,7 +653,7 @@ test("a bot id not in the list is titled Alfred, and the thread and botId still 
   event.data.botId = "ghost";
   const question = notificationFor(event, botName);
   assert.equal(question?.aps.alert.title, "Alfred");
-  assert.equal(question?.aps.alert.body, "Alfred 想问你：报告用哪种格式？");
+  assert.equal(question?.aps.alert.body, "Alfred 想问你：报告用哪种格式？\n1. 甲\n2. 乙");
   assert.equal(question?.aps["thread-id"], "chat:ghost");
   assert.equal(question?.botId, "ghost");
 });
@@ -572,9 +666,10 @@ test("Alfred's own message and question are as before, with no botId key, with o
   const asked = questionEvent(35);
   if (asked.type !== "question.asked") throw new Error("not a question");
   const expected = {
-    aps: { alert: { title: "Alfred", body: "Alfred 想问你：报告用哪种格式？" }, sound: "default", "thread-id": "chat" },
+    aps: { alert: { title: "Alfred", body: "Alfred 想问你：报告用哪种格式？\n1. 甲\n2. 乙" }, sound: "default", "thread-id": "chat", category: "question-2" },
     eventId: 35,
     runId: "abcdef",
+    question: { id: "q-35", text: "报告用哪种格式？", options: ["甲", "乙"] },
   };
   assert.deepEqual(notificationFor(asked, never), expected);
   asked.data.botId = "alfred";

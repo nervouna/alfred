@@ -23,12 +23,14 @@ import { DeviceStore, deviceStateDir } from "./devices.ts";
 
 /** What the APNs payload carries: the alert, the sound and thread, and the app's own keys. */
 export interface Notification {
-  aps: { alert: { title: string; body: string }; sound: "default"; "thread-id": string };
+  aps: { alert: { title: string; body: string }; sound: "default"; "thread-id": string; category?: string };
   /** The event the notification is about, so the app can open it. */
   eventId?: number;
   runId?: string;
   /** The bot whose chat the notification is from; absent for Alfred's. */
   botId?: string;
+  /** An answerable question's id, text and option labels, so the app can answer it with one tap. */
+  question?: { id: string; text: string; options: string[] };
 }
 
 /** The part of the APNs client the dispatcher uses. */
@@ -36,6 +38,11 @@ export type Sender = Pick<ApnsClient, "send">;
 
 const TITLE = "Alfred";
 const BODY_CHARS = 100;
+/** The longest question text and option label an answerable question has, in characters. */
+const ANSWER_TEXT_CHARS = 100;
+const ANSWER_LABEL_CHARS = 40;
+/** A control character, or a line break: U+2028 and U+2029 are not in the Cc category. */
+const CONTROL = /[\p{Cc}\u2028\u2029]/u;
 
 /** The name of the bot with this id, or undefined when it is not known (yet). */
 export type BotNameOf = (botId: string) => string | undefined;
@@ -70,15 +77,41 @@ export function notificationFor(event: Event, botNameOf: BotNameOf = () => undef
     const botId = event.data.botId;
     const isBot = botId !== undefined && botId !== DEFAULT_BOT_ID;
     const name = isBot ? botNameOf(botId) : undefined;
+    const prefix = `${name ?? "Alfred"} 想问你：`;
+    const options = answerableOptions(event.data.questions);
+    if (options) {
+      // The options are numbered on lines of their own, so the owner reads them in the notification and taps one of the buttons.
+      const body = [`${prefix}${first.question}`, ...options.map((label, i) => `${i + 1}. ${label}`)].join("\n");
+      const note = notify(body, event.id, event.data.runId, botId, name);
+      note.aps.category = `question-${options.length}`;
+      note.question = { id: event.data.id, text: first.question, options };
+      return note;
+    }
     // A confirmation card's text is escaped for the app's Markdown; a notification is plain text, so it gets the card's own characters.
     const question = (CONFIRMATION_HEADERS as readonly string[]).includes(first.header) ? unescapeMarkdown(first.question) : first.question;
-    return notify(`${name ?? "Alfred"} 想问你：${clip(question)}`, event.id, event.data.runId, botId, name);
+    return notify(`${prefix}${clip(question)}`, event.id, event.data.runId, botId, name);
   }
   if (event.type !== "message.created") return undefined;
   const message = event.data;
   if (message.direction !== "out" || message.channel !== "app") return undefined;
   const name = message.botId !== undefined && message.botId !== DEFAULT_BOT_ID ? botNameOf(message.botId) : undefined;
   return notify(clip(bodyText(message)), event.id, message.runId, message.botId, name);
+}
+
+/**
+ * The option labels of a question the app can answer with a tap, or undefined. It needs exactly one question that is single-select,
+ * is not a confirmation card (a tap there would confirm a change), and whose text and labels fit a notification: at most 100 and 40
+ * characters, and no line break or other control character, since the options are numbered on lines of their own.
+ */
+function answerableOptions(questions: { question: string; header: string; multiSelect: boolean; options: { label: string }[] }[]): string[] | undefined {
+  const [only] = questions;
+  if (questions.length !== 1 || !only || only.multiSelect) return undefined;
+  if ((CONFIRMATION_HEADERS as readonly string[]).includes(only.header)) return undefined;
+  if ([...only.question].length > ANSWER_TEXT_CHARS || CONTROL.test(only.question)) return undefined;
+  for (const { label } of only.options) {
+    if ([...label].length > ANSWER_LABEL_CHARS || CONTROL.test(label)) return undefined;
+  }
+  return only.options.map((option) => option.label);
 }
 
 /** The message's text, or for a file-only message the name of its first file. */
