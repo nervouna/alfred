@@ -169,7 +169,7 @@ export const MessageSchema = z
   })
   .refine((message) => message.text !== "" || message.files.length > 0, "text or files must not both be empty");
 
-export const RunKindSchema = z.enum(["task", "scan", "subagent", "revision", "ideas"]);
+export const RunKindSchema = z.enum(["task", "scan", "subagent", "revision", "ideas", "ask"]);
 export const RunStatusSchema = z.enum(["queued", "running", "done", "stopped", "failed", "lost"]);
 
 // Compile-time check that the enums above are exactly RunKind and RunStatus in src/runs.ts.
@@ -190,6 +190,8 @@ export const RunSchema = z.object({
   taskId: TaskIdSchema.optional(),
   documentId: DocumentIdSchema.optional(),
   parentRunId: RunIdSchema.optional(),
+  /** Set on an ask run only: the bot whose run asked it (`alfred` for Alfred). */
+  askedBy: BotIdSchema.optional(),
   title: z.string(),
   status: RunStatusSchema,
   model: z.string().optional(),
@@ -204,6 +206,17 @@ export const RunSchema = z.object({
     .min(1, "must not be empty")
     .refine((note) => [...note].length <= MAX_QUIET_NOTE_CHARS, `must be at most ${MAX_QUIET_NOTE_CHARS} characters`)
     .optional(),
+}).superRefine((run, ctx) => {
+  if (run.kind === "ask") {
+    if (run.botId === undefined) ctx.addIssue({ code: "custom", path: ["botId"], message: "an ask run names the bot it asked" });
+    if (run.parentRunId === undefined) ctx.addIssue({ code: "custom", path: ["parentRunId"], message: "an ask run names the caller's run" });
+    if (run.askedBy === undefined) ctx.addIssue({ code: "custom", path: ["askedBy"], message: "an ask run names the bot that asked" });
+    if (run.askedBy !== undefined && run.askedBy === run.botId) {
+      ctx.addIssue({ code: "custom", path: ["askedBy"], message: "a bot does not ask itself" });
+    }
+  } else if (run.askedBy !== undefined) {
+    ctx.addIssue({ code: "custom", path: ["askedBy"], message: "only an ask run has askedBy" });
+  }
 });
 
 /** One step of a run's timeline: a tool the run used, and what it was used on. */

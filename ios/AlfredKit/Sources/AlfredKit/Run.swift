@@ -16,6 +16,8 @@ public struct Run: Decodable, Hashable, Sendable {
     /// Set on a revision run: the document it revised.
     public let documentId: String?
     public let parentRunId: String?
+    /// Set on an ask run only: the bot whose run asked it (`alfred` for Alfred).
+    public let askedBy: String?
     public let title: String
     public let status: RunStatus
     public let model: String?
@@ -28,7 +30,7 @@ public struct Run: Decodable, Hashable, Sendable {
     public let quietNote: String?
 
     private enum CodingKeys: String, CodingKey {
-        case id, botId, kind, taskId, documentId, parentRunId, title, status, model, startedAt, endedAt, costUsd, files, error, quietNote
+        case id, botId, kind, taskId, documentId, parentRunId, askedBy, title, status, model, startedAt, endedAt, costUsd, files, error, quietNote
     }
 
     public init(from decoder: any Decoder) throws {
@@ -39,6 +41,7 @@ public struct Run: Decodable, Hashable, Sendable {
         taskId = try container.decodeIfPresent(String.self, forKey: .taskId)
         documentId = try container.decodeIfPresent(String.self, forKey: .documentId)
         parentRunId = try container.decodeIfPresent(String.self, forKey: .parentRunId)
+        askedBy = try container.decodeIfPresent(String.self, forKey: .askedBy)
         title = try container.decode(String.self, forKey: .title)
         status = try container.decode(RunStatus.self, forKey: .status)
         model = try container.decodeIfPresent(String.self, forKey: .model)

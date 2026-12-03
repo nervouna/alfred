@@ -18,11 +18,12 @@ public enum RunPresentation {
         }
     }
 
-    /// The label of a run that is not an ordinary task run: `子任务` for a subagent and `想法` for a generation of ideas.
+    /// The label of a run that is not an ordinary task run: `子任务` for a subagent, `想法` for a generation of ideas and `被问` for a question another bot asked.
     public static func kindLabel(_ kind: RunKind) -> String? {
         switch kind {
         case .subagent: "子任务"
         case .ideas: "想法"
+        case .ask: "被问"
         default: nil
         }
     }
