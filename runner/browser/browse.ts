@@ -7,7 +7,7 @@ import { systemResolver, type Resolver, type Rules } from "./address.ts";
 import { Exit } from "./exit.ts";
 import { launch, newProfile, removeProfile, type Browser } from "./launch.ts";
 import type { Request } from "./request.ts";
-import { fit, cutText, type ElementInfo, type Result, type StepResult } from "./result.ts";
+import { describeFailure, fit, cutText, type ElementInfo, type Result, type StepResult } from "./result.ts";
 import { Session } from "./session.ts";
 
 export interface Config {
@@ -41,6 +41,7 @@ function cachingResolver(resolve: Resolver): Resolver {
 interface PageRead {
   title: string;
   text: string;
+  textCut?: boolean;
   elements: ElementInfo[];
   elementsCut: boolean;
 }
@@ -87,12 +88,13 @@ export async function browse(request: Request, config: Config): Promise<Outcome>
         status: tab?.status ?? 0,
         title: page?.title ?? "",
         text: text.text,
-        textCut: text.cut,
+        textCut: text.cut || (page?.textCut ?? false),
         elements: page?.elements ?? [],
         elementsCut: page?.elementsCut ?? false,
         steps,
         refused: session.refused,
         timedOut,
+        ...(tab?.failure ? { url: tab.failure.url, error: describeFailure(tab.failure.errorText) } : {}),
       };
     };
 

@@ -15,9 +15,10 @@
 // main-test.ts: a switch that the installed launcher never passes and no request can set.
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import type { Duplex } from "node:stream";
@@ -236,6 +237,50 @@ const HEAVY = page(
   </script>`,
 );
 
+/** Defines a component whose shadow root holds `html`. */
+const component = (name: string, html: string) => `customElements.define(${JSON.stringify(name)}, class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = ${JSON.stringify(html)}; } });`;
+
+/** Components with headings and paragraphs, slotted text, a fallback, a slot nothing fills, and things that must stay out. */
+const SHADOW = page(
+  `<h1>Components</h1>
+   <x-card><span slot="title">Slotted title</span><x-inner slot="body">Inner slotted words</x-inner><p>Light child no slot takes</p></x-card>
+   <x-gone style="display:none"></x-gone><x-unseen style="visibility:hidden"></x-unseen>
+   <p>After components</p>
+   <script>
+     ${component("x-inner", "<h3>Inner heading</h3><p>Inner paragraph</p><p><slot></slot></p>")}
+     ${component("x-gone", "<p>Secret from a hidden host</p>")}
+     ${component("x-unseen", "<p>Secret from an unseen host</p>")}
+     ${component(
+       "x-card",
+       `<h2>Card heading</h2><div><slot name="title">Fallback title</slot></div><section><slot name="body"></slot></section><div><slot name="extra">Fallback extra</slot></div>
+        <p style="visibility:hidden">Secret unseen</p><div style="display:none">Secret gone</div><div style="display:contents">Contents text</div>`,
+     )}
+   </script>`,
+);
+
+/** What SHADOW should read as, written out without any shadow root. */
+const SHADOW_PLAIN = page(
+  `<h1>Components</h1><h2>Card heading</h2><div><span>Slotted title</span></div><section><h3>Inner heading</h3><p>Inner paragraph</p><p>Inner slotted words</p></section><div>Fallback extra</div>Contents text<p>After components</p>
+   <script>document.title = JSON.stringify(document.body.innerText);</script>`,
+);
+
+/** A page with no shadow root, its text put in the title by the page itself. */
+const LIGHT_BODY = `<h1>Plain</h1><p>One paragraph<br>after a break</p><ul><li>First</li><li>Second</li></ul><pre>kept
+as is</pre><table><tr><td>a</td><td>b</td></tr></table><div style="display:none">gone</div><span style="visibility:hidden">unseen</span><div>last</div>`;
+const LIGHT = page(`${LIGHT_BODY}<script>document.title = JSON.stringify(document.body.innerText);</script>`);
+/** The same blocks, breaks, a list, a pre and a table, inside a shadow root. */
+const SHADOW_LIGHT = page(`<x-all style="display:block"></x-all><script>${component("x-all", LIGHT_BODY)}</script>`);
+
+const SHADOW_HUGE = page(
+  `<h1>Huge</h1><script>
+     ${component("x-row", "<p>row <slot></slot></p>")}
+     document.head.appendChild(document.createElement("style")).textContent = "x-row { display: block }";
+     const box = document.createDocumentFragment();
+     for (let i = 0; i < 20000; i++) { const row = document.createElement("x-row"); row.textContent = String(i); box.appendChild(row); }
+     document.body.appendChild(box);
+   </script>`,
+);
+
 function pages(): http.RequestListener {
   return (req, res) => {
     const url = new URL(req.url ?? "/", "http://placeholder");
@@ -327,6 +372,19 @@ function pages(): http.RequestListener {
         return send(res, page(`<h1>Picture</h1><img src="/image/3.svg" width="50" height="50">`));
       case "/heavy":
         return send(res, HEAVY);
+      case "/shadow":
+        return send(res, SHADOW);
+      case "/shadow-plain":
+        return send(res, SHADOW_PLAIN);
+      case "/empty-500":
+        res.writeHead(500);
+        return void res.end();
+      case "/shadow-light":
+        return send(res, SHADOW_LIGHT);
+      case "/light":
+        return send(res, LIGHT);
+      case "/shadow-huge":
+        return send(res, SHADOW_HUGE);
       case "/frame":
         return send(res, page("<p>frame</p>"));
       default:
@@ -340,6 +398,16 @@ function pages(): http.RequestListener {
 const publicSite = await listen(pages());
 /** The same pages, not marked public: a local page. */
 const localSite = await listen(pages());
+
+/** A server with a certificate that no browser trusts, for a page that fails on it. */
+const tlsDir = path.join(scratch, "tls");
+fs.mkdirSync(tlsDir);
+const openssl = spawnSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "key.pem", "-out", "cert.pem", "-days", "2", "-subj", "/CN=alfred-check.invalid"], { cwd: tlsDir });
+if (openssl.status !== 0) throw new Error(`openssl could not make a certificate: ${openssl.stderr}`);
+const tlsSite = await new Promise<{ server: https.Server; port: number }>((resolve) => {
+  const server = https.createServer({ key: fs.readFileSync(path.join(tlsDir, "key.pem")), cert: fs.readFileSync(path.join(tlsDir, "cert.pem")) }, (_req, res) => send(res, page("<h1>Never seen</h1>")));
+  server.listen(0, "127.0.0.1", () => resolve({ server, port: (server.address() as { port: number }).port }));
+});
 
 const NAMES = Object.fromEntries(["x.com", "www.x.com", "twitter.com", "api.twitter.com", "allowed.test"].map((host) => [host, { address: "127.0.0.1", port: x.port }]));
 const PUBLIC_PORTS = [publicSite.port, x.port];
@@ -688,6 +756,77 @@ check("the heaviest local page stays under 900 MiB", async () => {
   }
 });
 
+check("text inside shadow roots: nested components, slotted text once, a fallback, and what is hidden stays out", async () => {
+  const shadow = await visit(`${localSite.origin}/shadow`);
+  const plain = await visit(`${localSite.origin}/shadow-plain`);
+  assert.equal(shadow.code, 0, shadow.stderr);
+  // The same page written without shadow roots: its own innerText, which the title carries, is what the shadow page must read as.
+  assert.equal(shadow.result.text, JSON.parse(plain.result.title));
+  assert.equal(shadow.result.text, plain.result.text);
+  for (const wanted of ["Card heading", "Slotted title", "Inner heading", "Inner paragraph", "Inner slotted words", "Fallback extra", "Contents text", "After components"]) {
+    assert.equal(shadow.result.text.split(wanted).length - 1, 1, `${wanted} once`);
+  }
+  for (const unwanted of ["Secret", "Fallback title", "Light child"]) assert.ok(!shadow.result.text.includes(unwanted), `${unwanted} is not there`);
+  assert.ok("error" in shadow.result === false);
+});
+
+check("a page without a shadow root reads exactly as its innerText", async () => {
+  const out = await visit(`${localSite.origin}/light`);
+  assert.equal(out.result.text, JSON.parse(out.result.title));
+  assert.match(out.result.text, /^Plain\n/);
+  const inShadow = await visit(`${localSite.origin}/shadow-light`);
+  assert.equal(inShadow.result.text, out.result.text, "the same blocks inside a shadow root");
+});
+
+check("a page with 20000 shadow hosts is read inside the deadline", async () => {
+  const out = await visit(`${localSite.origin}/shadow-huge`, { deadlineMs: 20_000 });
+  assert.equal(out.code, 0, out.stderr);
+  assert.match(out.result.text, /^Huge\n/);
+  assert.match(out.result.text, /row 0\b/);
+  assert.equal(out.result.textCut, true);
+  assert.ok(out.ms < 20_000, `${out.ms} ms`);
+});
+
+/** A port that nothing listens on. */
+async function closedPort(): Promise<number> {
+  const probe = await listen((_req, res) => res.end());
+  await new Promise((resolve) => probe.server.close(resolve));
+  return probe.port;
+}
+
+check("a page that cannot be loaded says why: a refused port, a name that does not resolve, a bad certificate", async () => {
+  const port = await closedPort();
+  const refused = await visit(`http://127.0.0.1:${port}/gone`);
+  assert.equal(refused.code, 0, refused.stderr);
+  assert.equal(refused.result.url, `http://127.0.0.1:${port}/gone`);
+  assert.equal(refused.result.status, 0);
+  assert.equal(refused.result.text, "");
+  assert.equal(refused.result.error, "the connection was refused");
+  const unresolved = await visit("http://alfred-no-such-name.invalid/");
+  assert.equal(unresolved.result.url, "http://alfred-no-such-name.invalid/");
+  assert.equal(unresolved.result.error, "the name does not resolve");
+  const secure = await visit(`https://127.0.0.1:${tlsSite.port}/`);
+  assert.equal(secure.result.url, `https://127.0.0.1:${tlsSite.port}/`);
+  assert.equal(secure.result.error, "the certificate is not valid");
+  for (const out of [refused, unresolved, secure]) assert.ok(Buffer.byteLength(out.result.error) <= 200 && !out.result.error.includes("\n"));
+});
+
+check("an empty answer with an error status is a page that loaded: it has its status and no error", async () => {
+  const out = await visit(`${localSite.origin}/empty-500`);
+  assert.equal(out.result.status, 500);
+  assert.equal("error" in out.result, false, JSON.stringify(out.result));
+});
+
+check("a page that loads has no error, and a navigation the program refused is not a failed page", async () => {
+  const fine = await visit(`${localSite.origin}/other`);
+  assert.equal("error" in fine.result, false);
+  const refusedRedirect = await visit(`${publicSite.origin}/to-x`);
+  assert.ok(refusedRedirect.result.refused.length > 0);
+  assert.equal("error" in refusedRedirect.result, false, JSON.stringify(refusedRedirect.result));
+  const toLocal = await visit(`${publicSite.origin}/v/redirect`);
+  assert.equal("error" in toLocal.result, false, JSON.stringify(toLocal.result));
+});
+
 let failed = 0;
 const selected = cases.filter((c) => ONLY === undefined || c.name.includes(ONLY));
 for (const { name, run } of selected) {
@@ -709,6 +848,6 @@ if (heaviest.bytes > 0) {
   }
 }
 console.log(failed === 0 ? `all ${selected.length} cases passed` : `${failed} of ${selected.length} cases failed`);
-for (const site of [second, x, publicSite, localSite]) site.server.closeAllConnections();
+for (const site of [second, x, publicSite, localSite, tlsSite]) site.server.closeAllConnections();
 fs.rmSync(scratch, { recursive: true, force: true });
 process.exit(failed === 0 ? 0 : 1);

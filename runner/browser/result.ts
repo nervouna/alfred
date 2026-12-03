@@ -36,6 +36,8 @@ export interface Result {
   steps: StepResult[];
   refused: Refused[];
   timedOut: boolean;
+  /** One line: why the page's own document could not be loaded. Absent when it was. */
+  error?: string;
   screenshot?: string;
   screenshotLeftOut?: string;
 }
@@ -102,4 +104,28 @@ export async function fit(base: Result, capture: ((quality: number) => Promise<s
     if (reason !== "") result.screenshotLeftOut = reason;
   }
   return printed(result);
+}
+
+const FAILURES: Record<string, string> = {
+  ERR_NAME_NOT_RESOLVED: "the name does not resolve",
+  ERR_CONNECTION_REFUSED: "the connection was refused",
+  ERR_CONNECTION_TIMED_OUT: "the connection timed out",
+  ERR_TIMED_OUT: "the connection timed out",
+  ERR_CONNECTION_RESET: "the connection was reset",
+  ERR_CONNECTION_CLOSED: "the connection was closed",
+  ERR_EMPTY_RESPONSE: "the server closed the connection without an answer",
+  ERR_ADDRESS_UNREACHABLE: "the address cannot be reached",
+  ERR_UNSAFE_PORT: "the browser does not open that port",
+  ERR_TOO_MANY_REDIRECTS: "too many redirects",
+};
+
+/** The one line for a browser error name (`net::ERR_…`); a name not known is given as it is. */
+export function describeFailure(errorText: string): string {
+  const name = errorText.replace(/^net::/, "");
+  const known = FAILURES[name];
+  if (known !== undefined) return known;
+  if (/^ERR_CERT_/.test(name)) return "the certificate is not valid";
+  if (/^ERR_SSL_/.test(name)) return "the secure connection failed";
+  if (/^ERR_(SOCKS|PROXY|TUNNEL)_/.test(name)) return "the connection failed";
+  return /^ERR_[A-Z0-9_]{1,80}$/.test(name) ? `net::${name}` : "the page could not be loaded";
 }

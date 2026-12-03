@@ -11,6 +11,15 @@ import { isPublicIp, type Rules } from "./address.ts";
 const CONNECT_MS = 15_000;
 const HANDSHAKE_LIMIT = 1024;
 
+const MAX_FAILURES = 200;
+
+/** The browser's own name for what a failed connection was, which it cannot tell from a SOCKS reply: all of them are one error to it. */
+const DIAL_FAILURES: Record<string, string> = {
+  ECONNREFUSED: "net::ERR_CONNECTION_REFUSED",
+  ETIMEDOUT: "net::ERR_CONNECTION_TIMED_OUT",
+  ECONNRESET: "net::ERR_CONNECTION_RESET",
+};
+
 const REPLY = { ok: 0, refused: 2, unreachable: 4, command: 7 } as const;
 
 export class Exit {
@@ -20,6 +29,8 @@ export class Exit {
   #sockets = new Set<net.Socket>();
   /** Connections that are up and go to an address that is not public. */
   #local = new Set<net.Socket>();
+  /** Why the last connection to `host:port` was not made, as a `net::ERR_…` name, or "denied" when the rules did not allow it. */
+  #failures = new Map<string, string>();
 
   constructor(rules: Rules) {
     this.#rules = rules;
@@ -47,6 +58,18 @@ export class Exit {
     if (mode === "public") for (const socket of this.#local) socket.destroy();
   }
 
+  /** Why the last connection to `host` and `port` (a name or an IPv4 address, lower case) was not made, if it was not. */
+  failureOf(host: string, port: number): string | undefined {
+    return this.#failures.get(`${host}:${port}`);
+  }
+
+  #fail(host: string, port: number, reason: string): void {
+    const key = `${host}:${port}`;
+    this.#failures.delete(key);
+    this.#failures.set(key, reason);
+    if (this.#failures.size > MAX_FAILURES) this.#failures.delete(this.#failures.keys().next().value as string);
+  }
+
   #track(socket: net.Socket): void {
     this.#sockets.add(socket);
     socket.on("error", () => socket.destroy());
@@ -58,6 +81,7 @@ export class Exit {
     const mapped = this.#rules.testNames?.get(host);
     if (mapped) return [{ ...mapped, local: false }];
     const all = net.isIP(host) !== 0 ? [host] : host === "localhost" || host.endsWith(".localhost") ? ["127.0.0.1", "::1"] : await this.#rules.resolve(host);
+    if (all.length === 0) throw new Error("the name has no address");
     const known = all.map((address) => ({ address, port, local: !(isPublicIp(address) || this.#rules.testPublic.has(`${address}:${port}`)) }));
     return this.#mode === "local" ? known : known.filter((a) => !a.local);
   }
@@ -81,10 +105,18 @@ export class Exit {
       return void client.end();
     }
 
-    const candidates = await this.#addresses(host, port).catch(() => []);
+    let unresolved = false;
+    const candidates = await this.#addresses(host, port).catch(() => {
+      unresolved = true;
+      return [];
+    });
+    let why = unresolved ? "net::ERR_NAME_NOT_RESOLVED" : "denied";
     for (const { address, port: to, local } of candidates) {
       const upstream = await this.#dial(address, to);
-      if (!upstream) continue;
+      if (typeof upstream === "string") {
+        why = DIAL_FAILURES[upstream] ?? "net::ERR_ADDRESS_UNREACHABLE";
+        continue;
+      }
       // The page may have become public while this was connecting.
       if (client.destroyed || (local && this.#mode === "public")) {
         upstream.destroy();
@@ -96,27 +128,35 @@ export class Exit {
       }
       client.once("close", () => upstream.destroy());
       upstream.once("close", () => client.destroy());
+      this.#failures.delete(`${host}:${port}`);
       answer(REPLY.ok);
       read.rest(upstream);
       upstream.pipe(client);
       return;
     }
+    this.#fail(host, port, why);
     answer(candidates.length === 0 ? REPLY.refused : REPLY.unreachable);
     client.end();
   }
 
-  #dial(host: string, port: number): Promise<net.Socket | undefined> {
+  /** The connection, or the error code (or "ETIMEDOUT") that it was not made with. */
+  #dial(host: string, port: number): Promise<net.Socket | string> {
     return new Promise((resolve) => {
       const socket = net.connect({ host, port });
       this.#track(socket);
-      const timer = setTimeout(() => socket.destroy(), CONNECT_MS);
+      let code = "";
+      socket.on("error", (err: NodeJS.ErrnoException) => (code ||= err.code ?? "EUNKNOWN"));
+      const timer = setTimeout(() => {
+        code ||= "ETIMEDOUT";
+        socket.destroy();
+      }, CONNECT_MS);
       socket.once("connect", () => {
         clearTimeout(timer);
         resolve(socket);
       });
       socket.once("close", () => {
         clearTimeout(timer);
-        resolve(undefined);
+        resolve(code || "EUNKNOWN");
       });
     });
   }

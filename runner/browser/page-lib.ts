@@ -232,10 +232,88 @@ function valueFor(el: any, role: string): string | undefined {
   return undefined;
 }
 
+/**
+ * The visible text of a page that has open shadow roots, in reading order: a short walk over the
+ * composed tree, where `innerText` stops at a shadow boundary. A host shows its shadow root and not its
+ * light children; a slot shows what is assigned to it, or its own children when nothing is. Block
+ * elements break lines (a paragraph leaves a blank line), `<br>` ends one, `pre` keeps its spaces,
+ * and `display: none` and `visibility: hidden` stay out. It stops after a count of characters or
+ * a time, and says so (`cut`).
+ */
+function shadowText(root: any): any {
+  const END = Date.now() + 1500;
+  const LIMIT = 200000;
+  let out = "";
+  let pending = 0;
+  let cutShort = false;
+  let steps = 0;
+  const endsWith = (chars: string) => out === "" || chars.includes(out.charAt(out.length - 1));
+  const flush = () => {
+    if (pending > 0 && out !== "") {
+      out = out.replace(/ +$/, "");
+      let have = 0;
+      while (have < out.length && out[out.length - 1 - have] === "\n") have++;
+      if (pending > have) out += "\n".repeat(pending - have);
+    }
+    pending = 0;
+  };
+  const addText = (data: any, style: any) => {
+    if (style.visibility !== "visible") return;
+    const space = style.whiteSpace;
+    let text = String(data);
+    if (space === "pre" || space === "pre-wrap" || space === "break-spaces") {
+      text = text.replace(/\r\n?/g, "\n");
+    } else {
+      text = space === "pre-line" ? text.replace(/[ \t\f\r]+/g, " ") : text.replace(/[ \t\n\r\f]+/g, " ");
+      if (pending > 0 || endsWith(" \n\t")) text = text.replace(/^ /, "");
+    }
+    if (text === "") return;
+    flush();
+    out += text;
+  };
+  const visit = (node: any, parent: any) => {
+    if (cutShort) return;
+    if (out.length > LIMIT || ((++steps & 255) === 0 && Date.now() > END)) {
+      cutShort = true;
+      return;
+    }
+    if (node.nodeType === 3) return addText(node.data, parent);
+    if (node.nodeType !== 1) return;
+    const style = getComputedStyle(node);
+    const display = style.display;
+    if (display === "none") return;
+    if (node.localName === "br") {
+      out = out.replace(/ +$/, "") + "\n";
+      return;
+    }
+    // Like `innerText`, an element that is not visible leaves no line breaks, though its children may show.
+    const shown = style.visibility === "visible";
+    const cell = shown && display === "table-cell";
+    const block = shown && display !== "table-cell" && display !== "contents" && !display.startsWith("inline") && !display.startsWith("ruby");
+    const gap = node.localName === "p" ? 2 : 1;
+    if (block) pending = Math.max(pending, gap);
+    if (cell && node.previousElementSibling) {
+      flush();
+      out = out.replace(/ +$/, "") + "\t";
+    }
+    let kids = node.shadowRoot ? node.shadowRoot.childNodes : node.childNodes;
+    if (node.localName === "slot") {
+      const assigned = node.assignedNodes();
+      if (assigned.length > 0) kids = assigned;
+    }
+    for (const kid of Array.from(kids)) visit(kid, style);
+    if (block) pending = Math.max(pending, gap);
+  };
+  const style = getComputedStyle(root);
+  for (const kid of Array.from(root.childNodes)) visit(kid, style);
+  return { text: out.replace(/[ \t]+$/, ""), cut: cutShort };
+}
+
 function opRead(): any {
   const elements: any[] = [];
   let elementsCut = false;
-  for (const el of allElements()) {
+  const all = allElements();
+  for (const el of all) {
     const role = roleOf(el);
     if (!ELEMENT_ROLES.includes(role) || !isVisible(el)) continue;
     if (elements.length === MAX_ELEMENTS) {
@@ -249,7 +327,19 @@ function opRead(): any {
     elements.push(item);
   }
   const body = document.body || document.documentElement;
-  return { title: document.title || "", text: body ? body.innerText || "" : "", elements, elementsCut };
+  // A page without an open shadow root reads as `innerText` does; with one, `innerText` leaves its content out.
+  let text = body ? body.innerText || "" : "";
+  let textCut = false;
+  if (body && all.some((el: any) => el.shadowRoot)) {
+    try {
+      const read = shadowText(body);
+      text = read.text;
+      textCut = read.cut;
+    } catch {
+      // A tree too deep to walk keeps what `innerText` gives.
+    }
+  }
+  return { title: document.title || "", text, textCut, elements, elementsCut };
 }
 
 function opScroll(how: string): any {
@@ -259,7 +349,7 @@ function opScroll(how: string): any {
 }
 
 const FUNCTIONS = [
-  normalize, pickMatches, choose, clean, cut, textOf, roleOf, nameOf, isVisible, allElements, collectRoled, collectText, describeItem,
+  normalize, pickMatches, choose, clean, cut, textOf, roleOf, nameOf, isVisible, allElements, shadowText, collectRoled, collectText, describeItem,
   findAll, locate, opClick, opFill, opSelect, opExists, valueFor, opRead, opScroll,
 ];
 
