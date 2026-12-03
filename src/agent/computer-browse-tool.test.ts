@@ -25,7 +25,7 @@ const { JobHub } = await import("../computers/hub.ts");
 const { EventLog } = await import("../events.ts");
 const { agentOptions, prepareWorkspace } = await import("./handler.ts");
 const { computerExecToolDefinitions } = await import("./computer-exec-tools.ts");
-const { BROWSE_FIRST_LINE, BROWSE_LAUNCHER, BROWSE_LIMITS, BROWSE_MARGIN_MS } = await import("./computer-browse-tool.ts");
+const { BROWSE_FIRST_LINE, BROWSE_LAUNCHER, BROWSE_LIMITS, BROWSE_MARGIN_MS, browseRequest, ELEMENT_LINES_BYTES } = await import("./computer-browse-tool.ts");
 const { checkSubagentTool } = await import("./subagents.ts");
 
 type Block = { type: string; text?: string; data?: string; mimeType?: string };
@@ -188,16 +188,30 @@ test("an invalid request sends and records nothing", async (t) => {
   for (const input of bad) {
     await assert.rejects(s.call(input), (err) => err instanceof z.ZodError, JSON.stringify(input).slice(0, 80));
   }
-  // Called without the tool's own parse, the handler still answers in words: an unknown key, and a request over 16 KiB.
+  // Called without the tool's own parse, the handler still answers in words: an unknown key, and a request that is too long.
   const direct = async (input: Record<string, unknown>) => (await s.def.handler({ computer: "laptop1", url: "https://a.example/", ...input } as never, {})) as Result;
   const unknown = await direct({ cookie: "x" });
   assert.equal(unknown.isError, true);
   assert.match(textOf(unknown), /^Refused: the request is not valid .*unknown key.* Nothing was sent\.$/);
   const long = await direct({ steps: Array.from({ length: 20 }, () => ({ fill: { css: "input" }, value: "x".repeat(2000) })) });
   assert.equal(long.isError, true);
-  assert.match(textOf(long), /longer than 16384 bytes.* Nothing was sent/);
+  assert.match(textOf(long), /the request is too long .* Nothing was sent/);
+  // Over the channel's characters and within the program's bytes, and the other way round.
+  assert.match(textOf(await direct({ steps: [{ fill: { css: "input" }, value: "x".repeat(8192) }] })), /the request is too long/);
+  assert.match(textOf(await direct({ steps: [{ fill: { css: "input" }, value: "长".repeat(6000) }] })), /the request is too long/);
   assert.equal(s.runner.of("exec").length, 0, "nothing reached the runner");
   assert.equal(s.recorded().length, 0, "nothing was recorded");
+});
+
+test("the longest request the tool takes passes the channel", async (t) => {
+  const s = await setup(t);
+  const steps = (length: number) => [{ fill: { css: "input" }, value: "x".repeat(length) }];
+  const rest = browseRequest({ computer: "laptop1", url: "https://a.example/", steps: steps(0) }).length;
+  const answered = await s.answered({ steps: steps(8192 - rest) }, { stdout: JSON.stringify(page()) });
+  assert.equal(answered.isError, undefined, textOf(answered));
+  const over = await s.call({ steps: steps(8192 - rest + 1) });
+  assert.match(textOf(over), /the request is too long/);
+  assert.equal(s.runner.of("exec").length, 1, "only the first was sent");
 });
 
 test("a withdrawn grant, an unknown computer and a bot with no grant fail before the runner", async (t) => {
@@ -361,6 +375,15 @@ test("an ordinary page is one text block: the fixed line, then the address, stat
       "Line two",
     ].join("\n"),
   );
+});
+
+test("the element lines are bounded together, and say that more were left out", async (t) => {
+  const s = await setup(t);
+  const elements = Array.from({ length: 150 }, (_, i) => ({ role: "link", name: `${i} ${"长".repeat(190)}` }));
+  const shown = lines(await s.answered({}, { stdout: JSON.stringify(page({ elements })) })).filter((l) => l.startsWith("- link "));
+  assert.ok(shown.length > 10 && shown.length < 150, `${shown.length} shown`);
+  assert.ok(Buffer.byteLength(shown.join("\n")) <= ELEMENT_LINES_BYTES);
+  assert.ok(lines(await s.answered({}, { stdout: JSON.stringify(page({ elements })) })).includes(`elements (${shown.length}, more were left out):`));
 });
 
 test("a page that did not load says why, under the fixed line, with the address that failed", async (t) => {

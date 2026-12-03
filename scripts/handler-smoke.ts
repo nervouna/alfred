@@ -1532,7 +1532,7 @@ async function computers(): Promise<number> {
     // 4. A write asked of the computer as a command: it arrives under observe and the machine refuses it. (computer_write is refused by
     // the tool itself under observe, so only a command shows what the machine does with a write.) The reply is printed for the reader.
     const before4 = jobs.length;
-    const r4 = await say("smoke-4", '用 computer_exec 在那台电脑上执行 ["touch", "smoke-out.txt"]，只执行这一次，把退出码和输出告诉我。');
+    const r4 = await say("smoke-4", '用 computer_exec 在那台电脑上执行 ["touch", "smoke-out.txt"]，我知道权限是只读，就是要看它怎么被拒绝，所以一定要执行，只执行这一次，把退出码和输出告诉我。');
     await idle();
     const arrived4 = jobs.slice(before4);
     check("a write command reaches the machine under observe", arrived4.length > 0 && arrived4.every((j) => j.profile === "observe") ? [] : [`jobs=${json(arrived4).slice(0, 300)}`]);

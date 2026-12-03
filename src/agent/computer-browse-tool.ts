@@ -10,6 +10,7 @@
 import { tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 
+import { MAX_ARG_CHARS } from "../computers/protocol.ts";
 import type { ComputerCalls } from "./computer-exec-tools.ts";
 import { fail } from "./tools.ts";
 
@@ -33,6 +34,8 @@ export const BROWSE_LIMITS = {
 
 /** What the call waits for beyond the program's deadline: the browser's start and its removal of its profile. */
 export const BROWSE_MARGIN_MS = 15_000;
+/** The most the element lines take together: 150 long names would be several times the page's text, and stay in the session. */
+export const ELEMENT_LINES_BYTES = 16 * 1024;
 /** The most of the program's own line that a failure repeats. */
 const LINE_BYTES = 300;
 
@@ -151,8 +154,15 @@ export function browseText(result: BrowseResult): string {
     for (const r of result.refused) lines.push(`- ${plain(r.kind)}${r.url === undefined ? "" : ` ${quoted(r.url)}`}: ${quoted(r.reason)}`);
   }
   if (result.screenshotLeftOut !== undefined) lines.push(`picture left out: ${quoted(result.screenshotLeftOut)}`);
-  lines.push(`elements (${result.elements.length}${result.elementsCut ? ", more were left out" : ""}):`);
-  for (const e of result.elements) lines.push(`- ${plain(e.role)} ${quoted(e.name)}${e.value === undefined ? "" : ` value=${quoted(e.value)}`}${e.disabled ? " (disabled)" : ""}`);
+  const elements: string[] = [];
+  let left = ELEMENT_LINES_BYTES;
+  for (const e of result.elements) {
+    const line = `- ${plain(e.role)} ${quoted(e.name)}${e.value === undefined ? "" : ` value=${quoted(e.value)}`}${e.disabled ? " (disabled)" : ""}`;
+    left -= Buffer.byteLength(line) + 1;
+    if (left < 0) break;
+    elements.push(line);
+  }
+  lines.push(`elements (${elements.length}${result.elementsCut || elements.length < result.elements.length ? ", more were left out" : ""}):`, ...elements);
   lines.push(`text${result.textCut ? " (cut at 48 KiB)" : ""}:`, pageText(result.text));
   return lines.join("\n");
 }
@@ -190,7 +200,8 @@ export function computerBrowseToolDefinition({ grantFor, runJob }: Pick<Computer
         return fail(`Refused: the request is not valid${why}. Nothing was sent.`);
       }
       const request = browseRequest(checked.data);
-      if (Buffer.byteLength(request) > BROWSE_LIMITS.maxRequestBytes) return fail(`Refused: the request is longer than ${BROWSE_LIMITS.maxRequestBytes} bytes; use fewer or shorter steps. Nothing was sent.`);
+      // It is one argument of a job, and the channel takes less there than the program does; in bytes the program's own limit holds.
+      if (request.length > MAX_ARG_CHARS || Buffer.byteLength(request) > BROWSE_LIMITS.maxRequestBytes) return fail(`Refused: the request is too long (at most ${MAX_ARG_CHARS} characters and ${BROWSE_LIMITS.maxRequestBytes} bytes in all); use fewer or shorter steps. Nothing was sent.`);
       const found = grantFor(checked.data.computer);
       if ("refusal" in found) return fail(found.refusal);
       const deadlineMs = (checked.data.deadlineSec ?? BROWSE_LIMITS.defaultDeadlineSec) * 1000;
