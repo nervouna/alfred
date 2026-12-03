@@ -1,0 +1,27 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "Ask ${applicationName}" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Ask ${applicationName}" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "问 ${applicationName}" } }
+      }
+    },
+    "Message ${applicationName}" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Message ${applicationName}" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "发消息给 ${applicationName}" } }
+      }
+    },
+    "Message Alfred" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Message Alfred" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "发消息给 Alfred" } }
+      }
+    }
+  },
+  "version" : "1.0"
+}
