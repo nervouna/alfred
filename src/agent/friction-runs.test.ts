@@ -134,7 +134,7 @@ function start(s: Stack, options: { turn?: Turn; friction?: boolean } = {}) {
 const say = (s: Stack, direction: "in" | "out", text: string, extra: Record<string, unknown> = {}) =>
   s.events.append("message.created", { id: `m-${Math.random().toString(36).slice(2, 8)}`, channel: "app", direction, text, files: [], at: new Date().toISOString(), ...(direction === "out" ? { runId: "k7m2qa" } : {}), ...extra });
 
-const rec = (messageId: string, quote: string, extra: Record<string, unknown> = {}) => ({ signal: "corrected", what: "你纠正了 Alfred。", wanted: null, quotes: [{ messageId, text: quote }], facts: [], sameAs: null, ...extra });
+const rec = (message: unknown, excerpt: string, extra: Record<string, unknown> = {}) => ({ signal: "corrected", what: "你纠正了 Alfred。", wanted: null, quotes: [{ message, excerpt }], facts: [], sameAs: null, ...extra });
 const answers = (records: unknown[], cost = 0.09): Ended => ({ structured_output: { records }, total_cost_usd: cost, modelUsage: { [MODELS.sonnet]: { costUSD: cost } } });
 
 /** The lines the log wrote while a test ran. */
@@ -148,7 +148,7 @@ test("a reading is a run of kind scan titled 摩擦账本 on Sonnet, ends done, 
   const s = stack();
   const owner = say(s, "in", "不对，我说的是周五，不是周四");
   say(s, "out", "好的，按周四订");
-  const t = start(s, { turn: (prompt) => answers([rec(prompt.match(/\[owner id=(\S+)/)?.[1] ?? "?", "我说的是周五"), rec("made-up", "不存在的原话")], 0.083) });
+  const t = start(s, { turn: () => answers([rec(1, "我说的是周五"), rec(99, "不存在的原话")], 0.083) });
 
   const runId = t.read();
 
@@ -194,7 +194,7 @@ test("a second reading adds nothing and makes no call: what was read is not read
   const s = stack();
   const hold = say(s, "in", "不对，我说的是周五");
   assert.ok(hold);
-  const t = start(s, { turn: (prompt) => answers([rec(prompt.match(/\[owner id=(\S+)/)?.[1] ?? "?", "我说的是周五")]) });
+  const t = start(s, { turn: () => answers([rec(1, "我说的是周五")]) });
   const first = t.read();
   await until("the first run to end", () => t.ended(first));
   assert.equal(s.friction.records().length, 1);
@@ -209,9 +209,9 @@ test("a call that fails ends the run failed, charges what it cost, stores nothin
   say(s, "in", "我再问一遍：三家的价格各是多少？");
   let n = 0;
   const t = start(s, {
-    turn: (prompt) => {
+    turn: () => {
       n++;
-      return n === 1 ? { subtype: "error_max_budget_usd", errors: ["too much"], total_cost_usd: 0.3, modelUsage: {} } : answers([rec(prompt.match(/\[owner id=(\S+)/)?.[1] ?? "?", "三家的价格各是多少")]);
+      return n === 1 ? { subtype: "error_max_budget_usd", errors: ["too much"], total_cost_usd: 0.3, modelUsage: {} } : answers([rec(1, "三家的价格各是多少")]);
     },
   });
   const first = t.read();
@@ -233,7 +233,7 @@ test("a call that fails ends the run failed, charges what it cost, stores nothin
 test("an answer that is not an answer, a call without a result, a call that throws and a ledger that cannot be written all end the run failed with readTo as it was", async () => {
   const s = stack();
   say(s, "in", "今天的天气真好");
-  const turns: Turn[] = [() => ({ structured_output: { records: "x" }, total_cost_usd: 0.02 }), () => undefined, () => Promise.reject(new Error("boom")), () => answers([rec("nope", "x")], 0.01)];
+  const turns: Turn[] = [() => ({ structured_output: { records: "x" }, total_cost_usd: 0.02 }), () => undefined, () => Promise.reject(new Error("boom")), () => answers([rec(5, "x")], 0.01)];
   let n = 0;
   const t = start(s, { turn: (...args) => (turns[n++] ?? (() => undefined))(...args) });
   for (const [i, pattern] of [/malformed answer/, /without a result/, /^Error$/].entries()) {
@@ -319,10 +319,10 @@ test("a call that answers after the shutdown began stores nothing and leaves rea
   say(s, "in", "答案来得太晚");
   let called = false;
   const t = start(s, {
-    turn: async (prompt) => {
+    turn: async () => {
       called = true;
       await sleep(100);
-      return answers([rec(prompt.match(/\[owner id=(\S+)/)?.[1] ?? "?", "答案来得太晚")], 0.06);
+      return answers([rec(1, "答案来得太晚")], 0.06);
     },
   });
   const runId = t.read();
@@ -340,7 +340,7 @@ test("a reading crashed mid-call is found lost at the next start, and the next r
   const s = stack();
   say(s, "in", "崩溃前的一句话");
   const crashed = new RunRecorder({ kind: "scan", title: "摩擦账本", model: MODELS.sonnet, events: s.events });
-  const t = start(s, { turn: (prompt) => answers([rec(prompt.match(/\[owner id=(\S+)/)?.[1] ?? "?", "崩溃前的一句话")]) });
+  const t = start(s, { turn: () => answers([rec(1, "崩溃前的一句话")]) });
   assert.equal(readRunFile(crashed.id)?.status, "lost");
   assert.equal(t.state().lostRuns, undefined);
   const id = t.read();
@@ -351,7 +351,7 @@ test("a reading crashed mid-call is found lost at the next start, and the next r
 test("a reading runs beside everything else and takes no lock: a scan that holds the memory lock does not stop it", async () => {
   const s = stack();
   say(s, "in", "锁着的时候也要读");
-  const t = start(s, { turn: (prompt) => answers([rec(prompt.match(/\[owner id=(\S+)/)?.[1] ?? "?", "锁着的时候也要读")]) });
+  const t = start(s, { turn: () => answers([rec(1, "锁着的时候也要读")]) });
   const lock = new MemoryLock(MEMORY_LOCK_FILE);
   assert.ok(lock.tryAcquire("scan"));
   try {
@@ -390,11 +390,11 @@ test("no log line, error or run record of a reading holds text of a message, a q
     // A success that keeps a record, drops one by a bad enum, one by a long text and one by a quote that is nowhere.
     () =>
       answers([
-        rec("plant-m1", P.owner, { what: P.what }),
-        rec("plant-m1", P.owner, { signal: P.bad, what: P.what }),
-        rec("plant-m1", P.owner, { what: `${P.what}${"字".repeat(300)}` }),
-        rec("plant-m1", `${P.quote} nowhere`, { what: P.what }),
-        rec("plant-m1", P.owner, { what: P.what, sameAs: P.bad }),
+        rec(1, P.owner, { what: P.what }),
+        rec(1, P.owner, { signal: P.bad, what: P.what }),
+        rec(1, P.owner, { what: `${P.what}${"字".repeat(300)}` }),
+        rec(7, `${P.quote} nowhere`, { what: P.what }),
+        rec(1, P.owner, { what: P.what, sameAs: P.bad }),
       ]),
     () => ({ subtype: "success", is_error: true, result: `${P.what} ${P.owner}`, total_cost_usd: 0.04 }),
     () => ({ subtype: "error_during_execution", errors: [P.what, P.owner], total_cost_usd: 0.04 }),

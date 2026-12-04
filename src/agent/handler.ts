@@ -2676,7 +2676,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
         const kept = keepRecords(answer.records, inputs, known);
         added = store.commit(kept.drafts, inputs.through).length;
         log.info(
-          `friction kept run=${recorder.id} records=${added} of ${answer.records.length}, invalid=${kept.invalid} ungrounded=${kept.ungrounded} quotes removed=${kept.quotesRemoved} quotes folded=${kept.quotesFolded} references removed=${kept.referencesRemoved}`,
+          `friction kept run=${recorder.id} records=${added} of ${answer.records.length}, invalid=${kept.invalid} ungrounded=${kept.ungrounded} excerpts not found=${kept.excerptsNotFound} numbers removed=${kept.numbersRemoved} quotes folded=${kept.quotesFolded} references removed=${kept.referencesRemoved}`,
         );
       }
     } catch (err) {

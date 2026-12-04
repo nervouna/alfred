@@ -74,11 +74,15 @@ export interface FrictionInputs {
 export const FRICTION_TAGS = ["known-records", "already-read", "new"];
 export const escapeTags = tagEscaper(FRICTION_TAGS);
 
-/** The entry as one line of the prompt; the size of an entry is the size of its line. */
-export function renderEntry(entry: Entry): string {
+/**
+ * The entry as one line of the prompt; the size of an entry is the size of its line. `number` is the place of an owner's
+ * message among the new ones (see numberedOwnerMessages): such a line carries it and not the event's own id, and nothing
+ * else is numbered that way.
+ */
+export function renderEntry(entry: Entry, number?: number): string {
   const bot = entry.botId === undefined ? "" : ` bot=${entry.botId}`;
   const when = localStamp(new Date(entry.at));
-  if (entry.kind === "owner") return `[owner id=${entry.id} at=${when}${bot}] ${escapeTags(entry.text)}`;
+  if (entry.kind === "owner") return `[owner ${number === undefined ? `id=${entry.id}` : `number=${number}`} at=${when}${bot}] ${escapeTags(entry.text)}`;
   if (entry.kind === "alfred") return `[alfred id=${entry.id} at=${when} run=${entry.runId}${bot}] ${escapeTags(entry.text)}`;
   const head = `[fact=${entry.fact} id=${entry.id} at=${when}${bot}`;
   switch (entry.fact) {
@@ -221,9 +225,9 @@ export function collectFriction({ events, readTo, now = () => new Date() }: { ev
   };
 }
 
-/** The owner's messages of the new part, by id: what a quote may name. */
-export function newOwnerMessages(inputs: FrictionInputs): Map<string, OwnerEntry> {
-  return new Map(inputs.entries.filter((entry): entry is OwnerEntry => entry.kind === "owner" && entry.part === "new").map((entry) => [entry.id, entry]));
+/** The owner's messages of the new part, oldest first: what a quote may name, by its place in this list counted from 1. */
+export function numberedOwnerMessages(inputs: FrictionInputs): OwnerEntry[] {
+  return inputs.entries.filter((entry): entry is OwnerEntry => entry.kind === "owner" && entry.part === "new");
 }
 
 /** The facts of the new part, by id: what can start a record without a quote. */
