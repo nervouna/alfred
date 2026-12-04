@@ -32,8 +32,8 @@ export const BROWSE_LIMITS = {
   maxElements: 150,
 } as const;
 
-/** What the call waits for beyond the program's deadline: the browser's start and its removal of its profile. */
-export const BROWSE_MARGIN_MS = 15_000;
+/** What the call waits for beyond the program's deadline: a VM's start, the launcher's wait for the network (up to 6 s on a Mac, runner/mac/settle.ts), the browser's start and its removal of its profile. */
+export const BROWSE_MARGIN_MS = 25_000;
 /** The most the element lines take together: 150 long names would be several times the page's text, and stay in the session. */
 export const ELEMENT_LINES_BYTES = 16 * 1024;
 /** The most of the program's own line that a failure repeats. */
