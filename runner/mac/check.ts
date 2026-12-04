@@ -1,10 +1,11 @@
 // The check that a Mac's container jobs are confined, run on the Mac itself by the
 // owner's install step (and later by the orchestrator), never by the tests:
 //
-//   node runner/mac/check.ts
+//   node runner/mac/check.ts [--image <tag>]
 //
 // It needs the container system service running and the job image built (the install
-// script does both). It drives ContainerExecutor through JobManager against the real
+// script does both). `--image` checks an image built under another tag (default: the
+// runner's JOB_IMAGE). It drives ContainerExecutor through JobManager against the real
 // `container` program, prints one line per case and exits non-zero when any case fails.
 // It uses a device id of its own, so its containers carry a prefix no installed runner
 // owns: it can never remove a job of the running runner, nor the runner one of its.
@@ -24,11 +25,19 @@ const DEVICE_ID = "alfred-mac-check";
 const PREFIX = containerPrefix(DEVICE_ID);
 const CONTAINER = defaultContainerPath();
 
+const imageFlag = process.argv.indexOf("--image");
+const imageTag = process.argv[imageFlag + 1];
+if (process.argv.length !== (imageFlag === -1 ? 2 : 4) || (imageFlag !== -1 && (imageTag === undefined || imageTag.startsWith("--")))) {
+  console.error("usage: node runner/mac/check.ts [--image <tag>]");
+  process.exit(2);
+}
+const IMAGE = imageFlag === -1 ? JOB_IMAGE : (imageTag as string);
+
 const probe = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "alfred-mac-check-")));
 fs.writeFileSync(path.join(probe, "hello.txt"), "from the folder\n");
 const FOLDER = "probe";
 
-const executor = new ContainerExecutor({ deviceId: DEVICE_ID, folders: [{ name: FOLDER, path: probe }], log: (line) => console.error(`  executor: ${line}`) });
+const executor = new ContainerExecutor({ deviceId: DEVICE_ID, folders: [{ name: FOLDER, path: probe }], image: IMAGE, log: (line) => console.error(`  executor: ${line}`) });
 const outputs = new Map<string, { stdout: Buffer[]; stderr: Buffer[] }>();
 const exits = new Map<string, { exit: Exit; at: number }>();
 const waiters = new Map<string, () => void>();
@@ -238,9 +247,9 @@ check("6 jobs run at once and a seventh is refused", async () => {
 check("at start a leftover container with this runner's prefix is removed and one without it is kept", async () => {
   const leftover = `${PREFIX}${"0".repeat(16)}`;
   const foreign = "alfred-mac-check-foreign";
-  for (const name of [leftover, foreign]) cli("run", "--detach", "--name", name, "--progress", "none", "--entrypoint", "/bin/sleep", JOB_IMAGE, "600");
+  for (const name of [leftover, foreign]) cli("run", "--detach", "--name", name, "--progress", "none", "--entrypoint", "/bin/sleep", IMAGE, "600");
   try {
-    await new ContainerExecutor({ deviceId: DEVICE_ID, log: () => {} }).prepare();
+    await new ContainerExecutor({ deviceId: DEVICE_ID, image: IMAGE, log: () => {} }).prepare();
     const left = cli("list", "--all", "--quiet").split("\n").map((line) => line.trim());
     assert.ok(!left.includes(leftover), "the leftover is still there");
     assert.ok(left.includes(foreign), "a container without the prefix was removed");
@@ -282,6 +291,69 @@ check("a job under operate is refused with 126 and never starts", async () => {
   const result = await run(sh(': > "$1"', marker), { profile: "operate" });
   assert.equal(result.code, 126);
   assert.match(result.stderr, /not enforced/);
+});
+
+// --- The browser program ------------------------------------------------------------------------
+
+const LAUNCHER = "/opt/alfred-runner/bin/alfred-browse";
+const PAGE_PORT = 8765;
+const PAGE_REQUEST = JSON.stringify({ url: `http://127.0.0.1:${PAGE_PORT}/`, screenshot: "viewport" });
+
+/** A job that serves one page from /tmp on loopback with the image's python3, then calls the launcher for it. */
+function servedPage(): Promise<Result> {
+  const script = [
+    "mkdir -p /tmp/site",
+    "printf '%s' '<title>alfred check</title><h1>hello from the page</h1>' > /tmp/site/index.html",
+    `(cd /tmp/site && python3 -m http.server ${PAGE_PORT} --bind 127.0.0.1 > /dev/null 2>&1 &)`,
+    `exec ${LAUNCHER} "$1"`,
+  ].join("; ");
+  return run(sh(script, PAGE_REQUEST));
+}
+
+check("the launcher with a request that is not one exits 2 with one line on stderr", async () => {
+  const result = await run([LAUNCHER, "{}"]);
+  assert.equal(result.code, 2, result.stderr);
+  assert.equal(result.stdout, "");
+  assert.equal(result.stderr.trim().split("\n").length, 1, result.stderr);
+  assert.match(result.stderr, /invalid request/);
+});
+
+check("the launcher runs the browser under the job's confinement: a refused address is the result's error", async () => {
+  // Port 9 is not used: the browser refuses it before connecting (ERR_UNSAFE_PORT), so it is no connection that was refused.
+  const result = await run([LAUNCHER, JSON.stringify({ url: "http://127.0.0.1:8999/" })]);
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).error, "the connection was refused", result.stdout);
+});
+
+check("a page the job serves on loopback is read by the launcher, with its text and a picture", async () => {
+  const result = await servedPage();
+  assert.equal(result.code, 0, result.stderr);
+  const body = JSON.parse(result.stdout);
+  assert.equal(body.error, undefined, result.stdout);
+  assert.match(body.text, /hello from the page/);
+  assert.ok(typeof body.screenshot === "string" && body.screenshot.length > 0, "no picture");
+});
+
+check("the launcher waits for the network: the same call takes 1.5 s to 20 s longer than a job that runs true", async () => {
+  const baseline = await run(["true"]);
+  const browse = await servedPage();
+  assert.equal(browse.code, 0, browse.stderr);
+  console.log(`  note: the launcher's call took ${browse.ms} ms; a job that runs true took ${baseline.ms} ms`);
+  assert.ok(browse.ms - baseline.ms >= 1500, `${browse.ms} ms against ${baseline.ms} ms for true`);
+  assert.ok(browse.ms < 20_000, `${browse.ms} ms`);
+});
+
+check("/opt/alfred-runner is not writable by the job, and holds nothing the job's user owns or can write", async () => {
+  const probe = await run(
+    sh(
+      'for d in "$@"; do if touch "$d/alfred-check-probe" 2> /dev/null; then echo "writable $d"; fi; done; find /opt/alfred-runner \\( ! -user 0 -o -perm /022 \\) -print',
+      "/opt/alfred-runner",
+      "/opt/alfred-runner/bin",
+      "/opt/alfred-runner/runner",
+    ),
+  );
+  assert.equal(probe.code, 0, probe.stderr);
+  assert.equal(probe.stdout, "");
 });
 
 check("no container of this check is left behind", async () => {

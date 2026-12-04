@@ -22,18 +22,39 @@ after(() => fs.rmSync(root, { recursive: true, force: true }));
 
 // --- The image and the property list, as text -----------------------------------------------------
 
-test("the image is a pinned Debian slim with the tools and an unprivileged user, and its launcher is where the executor expects it", () => {
+test("the image is a pinned Debian slim with the tools, the browser and an unprivileged user, and its launchers are where the executor and the server expect them", () => {
   const file = fs.readFileSync(path.join(HERE, "Containerfile"), "utf8");
-  const lines = file.split("\n").filter((line) => line.trim() !== "" && !line.trim().startsWith("#"));
-  assert.match(lines[0] as string, /^FROM docker\.io\/library\/debian:\d+\.\d+-slim$/, "pinned by tag, not by a moving name");
-  for (const tool of ["curl", "dnsutils", "iputils-ping", "netcat-openbsd", "jq", "python3", "file", "ripgrep"]) assert.match(file, new RegExp(`\\b${tool}\\b`), tool);
+  const instructions = file.split("\n").filter((line) => line.trim() !== "" && !line.trim().startsWith("#"));
+  assert.match(instructions[0] as string, /^FROM docker\.io\/library\/node:\d+\.\d+\.\d+-bookworm-slim AS node$/, "Node pinned by a full version tag");
+  assert.match(instructions[1] as string, /^FROM docker\.io\/library\/debian:\d+\.\d+-slim$/, "pinned by tag, not by a moving name");
+  assert.equal(instructions.filter((line) => line.startsWith("FROM ")).length, 2, "the Node stage is not the image's base");
+  assert.equal(instructions.filter((line) => line.startsWith("COPY --from=")).length, 1, "nothing but the Node binary is taken from the Node stage");
+  assert.ok(instructions.includes("COPY --from=node /usr/local/bin/node /usr/local/bin/node"));
+  for (const tool of ["ca-certificates", "chromium-headless-shell", "curl", "dnsutils", "iputils-ping", "netcat-openbsd", "jq", "python3", "file", "ripgrep"]) assert.match(file, new RegExp(`\\b${tool}\\b`), tool);
   assert.match(file, /--no-install-recommends/);
+  assert.match(file, /test -x \/usr\/bin\/chromium-headless-shell/, "a wrong path to the browser fails the build");
   assert.match(file, /^USER 10001:10001$/m);
   assert.equal(JOB_USER, "10001:10001");
   assert.match(file, /^WORKDIR \/work$/m);
-  assert.ok(file.includes(`COPY alfred-job ${JOB_LAUNCHER}`));
+  assert.ok(file.includes(`COPY mac/alfred-job ${JOB_LAUNCHER}`));
+  assert.ok(file.includes("COPY . /opt/alfred-runner/runner"), "the runner's sources, the build context being runner/");
+  assert.ok(file.includes("find /opt/alfred-runner/runner -name '*.test.ts' -delete"), "without its tests");
+  assert.ok(file.includes("COPY mac/alfred-browse /opt/alfred-runner/bin/alfred-browse"));
+  assert.ok(file.includes("chown -R root:root /opt/alfred-runner") && file.includes("chmod -R go-w /opt/alfred-runner"));
   assert.ok(!/\bsudo\b|^ADD |^EXPOSE |setuid|chmod [0-7]*[4-7][0-7]{3}/m.test(file));
   assert.ok(fs.statSync(path.join(HERE, "alfred-job")).mode & 0o111, "the launcher is executable");
+  assert.ok(fs.statSync(path.join(HERE, "alfred-browse")).mode & 0o111, "the browser launcher is executable");
+  const server = fs.readFileSync(path.resolve(HERE, "../../src/agent/computer-browse-tool.ts"), "utf8");
+  assert.ok(server.includes('export const BROWSE_LAUNCHER = "/opt/alfred-runner/bin/alfred-browse";'), "the path the server calls");
+});
+
+test("the browser launcher waits for the network, then runs the program with the image's Node and browser", () => {
+  const launcher = fs.readFileSync(path.join(HERE, "alfred-browse"), "utf8");
+  assert.match(launcher, /^ALFRED_BROWSE_BROWSER=\/usr\/bin\/chromium-headless-shell$/m);
+  assert.match(launcher, /^node=\/usr\/local\/bin\/node$/m);
+  assert.ok(launcher.includes('"$node" "$root/mac/settle.ts"'));
+  assert.ok(launcher.includes('exec "$node" "$root/browser/main.ts" "$@"'));
+  assert.equal(launcher.trim().split("\n").filter((line) => !line.startsWith("#") && line.trim() !== "").length, 6, "the launcher is short");
 });
 
 test("the install script builds and removes the image under the executor's tag, and names the containers the executor names", () => {
@@ -121,6 +142,7 @@ function fake(): Fake {
 case "$1 $2" in
   "system status") [ -f "$FAKE_LOGS/service-off" ] && exit 1; exit 0 ;;
   "list --all") cat "$FAKE_LOGS/containers" 2> /dev/null; exit 0 ;;
+  "run --rm") echo "Chromium 999.0 (fake)"; exit 0 ;;
 esac
 exit 0`,
   );
@@ -203,7 +225,7 @@ test("an install into a home with a space writes the config privately, copies th
   assert.equal(written.pairing.device.token, TOKEN);
   assert.equal(written.folders, undefined);
   const program = listing(path.join(f.app, "runner"));
-  for (const file of ["runner.ts", "core.ts", "mac/executor.ts", "mac/host-ops.ts", "mac/check.ts", "mac/agent-plist.ts", "mac/write-config.ts", "linux/executor.ts", "browser/main.ts", "browser/session.ts"]) assert.ok(program.includes(file), file);
+  for (const file of ["runner.ts", "core.ts", "mac/executor.ts", "mac/host-ops.ts", "mac/check.ts", "mac/agent-plist.ts", "mac/write-config.ts", "mac/settle.ts", "linux/executor.ts", "browser/main.ts", "browser/session.ts"]) assert.ok(program.includes(file), file);
   assert.deepEqual(program.filter((file) => file.endsWith(".test.ts")), []);
   assert.ok(program.every((file) => !file.includes(".stage")));
   assert.deepEqual(listing(f.app).filter((entry) => entry.startsWith(".stage") || entry.startsWith("runner.old")), []);
@@ -211,7 +233,9 @@ test("an install into a home with a space writes the config privately, copies th
   const plist = path.join(f.home, "Library", "LaunchAgents", `${AGENT_LABEL}.plist`);
   assert.equal(fs.readFileSync(plist, "utf8"), agentPlist({ node, installDir: f.app, logFile: path.join(f.home, "Library", "Logs", "alfred-runner.log") }));
   const containerLog = fs.readFileSync(path.join(f.logs, "container.log"), "utf8").split("\n").filter(Boolean);
-  assert.ok(containerLog.some((line) => line === `build --tag ${JOB_IMAGE} --file ${path.resolve(HERE, "Containerfile")} ${HERE}`), containerLog.join("\n"));
+  assert.ok(containerLog.some((line) => line === `build --tag ${JOB_IMAGE} --file ${path.resolve(HERE, "Containerfile")} ${path.resolve(HERE, "..")}`), containerLog.join("\n"));
+  assert.ok(containerLog.includes(`run --rm --entrypoint /usr/bin/chromium-headless-shell ${JOB_IMAGE} --version`), containerLog.join("\n"));
+  assert.ok(result.stdout.includes("install-mac.sh: the job image's browser is Chromium 999.0 (fake)"), result.stdout);
   const launchd = fs.readFileSync(path.join(f.logs, "launchctl.log"), "utf8").split("\n").filter(Boolean);
   assert.ok(launchd.includes(`bootstrap gui/501 ${plist}`), launchd.join("\n"));
   assert.ok(launchd.indexOf(`bootout gui/501/${AGENT_LABEL}`) < launchd.indexOf(`bootstrap gui/501 ${plist}`));

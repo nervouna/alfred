@@ -95,7 +95,7 @@ bash deploy/runner/install-mac.sh --node /path/to/node --config-stdin < pairing.
 ```
 
 - `pairing.json` is what `pair --computer --json` printed. It is read from standard input and written to `~/Library/Application Support/Alfred Runner/config.json` (mode 0600, in a directory of mode 0700) with `executor: "container"` and a work root of its own; the script prints nothing of it. A `folders` list already in that config is kept: the owner edits the file to add one, then runs the script again (or restarts the agent).
-- It builds the job image (`runner/mac/Containerfile`) locally under the runner's own tag, copies `runner/` without its tests to `~/Library/Application Support/Alfred Runner/runner`, and installs and starts the LaunchAgent `io.damao.alfred.runner` (`RunAtLoad`, `KeepAlive`, `ProcessType` `Standard`; its log is `~/Library/Logs/alfred-runner.log`).
+- It builds the job image (`runner/mac/Containerfile`, with `runner/` as its build context) locally under the runner's own tag, and prints the browser's version the image reports. Running the script again updates that browser too, because it builds the image again. The image holds the program `alfred-browse` (`/opt/alfred-runner/bin/alfred-browse`, which the server calls; the browser is `chromium-headless-shell` in the image). The script also copies `runner/` without its tests to `~/Library/Application Support/Alfred Runner/runner`, and installs and starts the LaunchAgent `io.damao.alfred.runner` (`RunAtLoad`, `KeepAlive`, `ProcessType` `Standard`; its log is `~/Library/Logs/alfred-runner.log`).
 - Without `--config-stdin` an existing config is kept; with neither, the program and the image are installed and the agent is not started, and the script says so. Running it again updates the program, rebuilds the image and restarts the agent.
 - It checks macOS, not root, the node binary's major version, that `container` is installed and that its system service is running (else it names `container system start`) before it changes anything.
 - `bash deploy/runner/install-mac.sh --uninstall` stops and removes the agent, the program, the image and the runner's containers, and keeps the config and the log; `--uninstall --purge` removes those too. With the service off, the image and containers cannot be removed, and it says so.
@@ -107,5 +107,7 @@ Check that a Mac confines its jobs (the service running and the image built; it 
 ```sh
 node runner/mac/check.ts
 ```
+
+`--image <tag>` checks an image built under another tag, so that a build can be checked without touching the installed runner's image: `container build --tag alfred-job-check:scratch --file runner/mac/Containerfile runner`, then `node runner/mac/check.ts --image alfred-job-check:scratch`.
 
 It prints one line per case and exits non-zero when any fails. It is the owner's install step; CI cannot run the VMs, so the tests of `runner/mac/` use a fake `container` program, and CI only checks the installer's syntax.

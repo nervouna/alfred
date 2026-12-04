@@ -1,17 +1,30 @@
-# The image every `observe` job on a Mac runs in. The install script builds it
-# locally under the tag in executor.ts (JOB_IMAGE); the runner never builds or pulls it.
-# The build context is this directory.
+# The image every `observe` job on a Mac runs in. The install script builds it locally under the tag in executor.ts (JOB_IMAGE);
+# the runner never builds or pulls it. The build context is runner/ (the runner's sources), not this directory.
+FROM docker.io/library/node:24.23.0-bookworm-slim AS node
+
 FROM docker.io/library/debian:13.8-slim
 
-# A small set of tools for looking around a network and a folder.
+# A small set of tools for looking around a network and a folder, and the browser program's headless browser.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl dnsutils file iputils-ping jq netcat-openbsd python3 ripgrep \
+ && apt-get install -y --no-install-recommends ca-certificates chromium-headless-shell curl dnsutils file iputils-ping jq netcat-openbsd python3 ripgrep \
  && rm -rf /var/lib/apt/lists/* \
+ && test -x /usr/bin/chromium-headless-shell \
  && groupadd --gid 10001 alfred \
  && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /work --shell /usr/sbin/nologin alfred
 
-COPY alfred-job /usr/local/bin/alfred-job
+# Node 24 is taken from the official image, and nothing else of it.
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+
+COPY mac/alfred-job /usr/local/bin/alfred-job
 RUN chmod 0755 /usr/local/bin/alfred-job
+
+# The runner's sources without their tests, and the browser program's launcher beside them; root owns all of it.
+COPY . /opt/alfred-runner/runner
+COPY mac/alfred-browse /opt/alfred-runner/bin/alfred-browse
+RUN find /opt/alfred-runner/runner -name '*.test.ts' -delete \
+ && chmod 0755 /opt/alfred-runner/bin/alfred-browse \
+ && chown -R root:root /opt/alfred-runner \
+ && chmod -R go-w /opt/alfred-runner
 
 ENV LANG=C.UTF-8
 USER 10001:10001

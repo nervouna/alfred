@@ -135,7 +135,11 @@ fi
 mkdir -p "$HOME/Library/Logs" "$AGENT_DIR"
 
 # The image first: a build that fails leaves the installed program as it was.
-container build --tag "$IMAGE" --file "$REPO/runner/mac/Containerfile" "$REPO/runner/mac" || die "the job image could not be built"
+container build --tag "$IMAGE" --file "$REPO/runner/mac/Containerfile" "$REPO/runner" || die "the job image could not be built"
+# What the image holds: the browser's version as the image reports it. A failure to ask is not a failed install: it says unknown.
+browser_version="$(container run --rm --entrypoint /usr/bin/chromium-headless-shell "$IMAGE" --version < /dev/null 2> /dev/null)" || browser_version=""
+browser_version="${browser_version%%$'\n'*}"
+echo "install-mac.sh: the job image's browser is ${browser_version:-unknown}"
 
 # The program is replaced as a whole: a stale file of an older version does not stay.
 staged="$(mktemp -d "$APP/.stage.XXXXXX")"

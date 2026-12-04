@@ -1,0 +1,10 @@
+#!/bin/sh
+# The browser launcher of the job image, at /opt/alfred-runner/bin/alfred-browse, the path the server calls. It waits
+# for the job's network to settle (settle.ts), then runs the browser program with the image's Node and the browser
+# the image holds; it is exec'd so that a signal reaches the program. Its arguments are the program's.
+ALFRED_BROWSE_BROWSER=/usr/bin/chromium-headless-shell
+export ALFRED_BROWSE_BROWSER
+node=/usr/local/bin/node
+root=/opt/alfred-runner/runner
+"$node" "$root/mac/settle.ts"
+exec "$node" "$root/browser/main.ts" "$@"
