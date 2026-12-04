@@ -1,8 +1,8 @@
-// The tool with which Alfred's attended chat asks another of the owner's bots, and waits for its answer: bot_ask(botId, brief).
+// The tool with which Alfred's attended chat, or a bot's that names it, asks another of the owner's bots, and waits for its answer: bot_ask(botId, brief).
 // The ask itself (admission, the line, the time limit, stop and shutdown) belongs to the handler; this file holds the tool,
 // the refusals it gives before anything starts, and how an end becomes the tool's result. The asked bot's final message comes
 // back inside a wrapper that marks it as data from another assistant, never an instruction and never the owner's word.
-// Only Alfred's attended main thread is offered the tool (agentOptions); a subagent's call is denied (subagents.ts).
+// Only an attended main thread is offered the tool: Alfred's, or a bot's whose `tools` name it (agentOptions); a subagent's call is denied (subagents.ts).
 
 import { tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
@@ -44,10 +44,10 @@ export type AskEnd =
 export type AskBot = (call: { botId: string; brief: string; signal?: AbortSignal; confirm: (card: Question) => Promise<QuestionOutcome> }) => Promise<AskEnd>;
 
 /** The card the owner confirms before an ask starts: the bot, what will happen, and the whole brief as literal text, last so that nothing can follow it. */
-export function askCard(bot: { id: string; name: string }, callerName: string, brief: string): Question {
+export function askCard(bot: { id: string; name: string }, caller: { id: string; name: string } | undefined, brief: string): Question {
   return confirmation("问助手", [
     `要问 bot「${bot.name}」（${bot.id}）`,
-    `它会用自己的工具和电脑运行一次，答案会交回给提问的 ${callerName}。`,
+    `它会用自己的工具和电脑运行一次，答案会交回给提问的${caller ? ` bot「${caller.name}」（${caller.id}）` : " Alfred"}。`,
     "简报全文：",
     brief,
   ]);
@@ -56,6 +56,7 @@ export function askCard(bot: { id: string; name: string }, callerName: string, b
 /** The fixed texts of the refusals before anything starts. */
 export const ASK_REFUSALS = {
   unknownBot: (botId: string) => `${JSON.stringify(botId.slice(0, 60))} is not one of the owner's assistants, so nothing was asked. Alfred itself cannot be asked. bot_list names the assistants.`,
+  self: "A bot cannot ask itself, so nothing was asked. bot_list names the other assistants.",
   emptyBrief: "The brief is empty, so nothing was asked. Write what you need and where to find it; the assistant sees nothing else.",
   longBrief: `The brief is over ${MAX_ASK_BRIEF_CHARS} characters, so nothing was asked. Shorten it and name file paths instead of pasting text.`,
   unseen: (what: string) => `The brief holds ${what}, which the owner could not see on the card, so nothing was asked. Remove it and ask again.`,

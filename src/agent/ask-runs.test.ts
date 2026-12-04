@@ -34,7 +34,7 @@ const { TaskStore } = await import("../tasks/store.ts");
 const { BotStore } = await import("../bots/store.ts");
 const { RunRecorder } = await import("../runs.ts");
 const { RunSchema } = await import("../api/schema.ts");
-const { MAX_ASK_ANSWER_CHARS, MAX_ASK_BRIEF_CHARS } = await import("./bot-ask-tool.ts");
+const { ASK_REFUSALS, MAX_ASK_ANSWER_CHARS, MAX_ASK_BRIEF_CHARS } = await import("./bot-ask-tool.ts");
 const { escapeMarkdown } = await import("./literal-text.ts");
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -986,4 +986,150 @@ test("q. the 10 minutes start at the tap: a card that waits longer than the limi
   await until("the caller to end", () => t.chatRun("A-q")?.status === "done");
   assert.equal(t.askRun("Q-ask")?.status, "done");
   assert.match(reply?.text ?? "", /late but in time/);
+});
+
+/** The bots that name bot_ask, added to a stack: `ask1` and `ask2`. */
+function withAskers(t: T): void {
+  for (const [id, name] of [
+    ["ask1", "询问助手"],
+    ["ask2", "二号询问助手"],
+  ] as const)
+    t.bots.create({ ...bot(id, name), tools: ["mcp__alfred__bot_ask"] });
+}
+
+test("c. a bot's chat asks another bot: the card is in that bot's chat, names the caller and its id, the record is askedBy the caller, and the answer comes back", async () => {
+  const t = start({ manual: true });
+  withAskers(t);
+  const result = { texts: [] as string[] };
+  asking(t, "C-hello", [{ botId: "tax", brief: "C-brief 税率多少" }], result);
+  t.on("C-brief", async () => "税率是 13%");
+  await t.send("C-hello", { botId: "ask1" });
+  await until("the card", () => t.openCards().length === 1);
+  const [card] = t.openCards();
+  assert.ok(card);
+  assert.equal(card.header, "问助手");
+  assert.ok(card.question.includes("答案会交回给提问的 bot「询问助手」（ask1）。"), card.question);
+  assert.ok(card.question.includes("报税助手"));
+  const asked = t.everything.filter((e) => e.type === "question.asked").map((e) => e.data as { botId?: string });
+  assert.deepEqual(asked.map((q) => q.botId), ["ask1"], "asked in the caller bot's chat, and Alfred's chat has none");
+  assert.equal(t.askRun("C-brief"), undefined, "nothing exists before the tap");
+
+  await t.tap("确认");
+  await until("the caller to end", () => t.chatRun("C-hello")?.status === "done");
+  const run = t.askRun("C-brief");
+  assert.ok(run);
+  assert.equal(run.kind, "ask");
+  assert.equal(run.botId, "tax");
+  assert.equal(run.askedBy, "ask1");
+  assert.equal(run.parentRunId, t.chatRun("C-hello")?.id);
+  assert.equal(run.status, "done");
+  assert.doesNotThrow(() => RunSchema.parse(run));
+  assert.match(result.texts[0] ?? "", /^<bot_answer bot="tax"/);
+  assert.match(result.texts[0] ?? "", /税率是 13%/);
+  assert.match(t.started("C-brief")?.prompts[0] ?? "", /询问助手 \(id ask1\)/, "the asked run's header names the asking bot by name and id");
+});
+
+test("d. a bot's chat that asks its own id is refused with the fixed text, with no card and no record, and the call does not count toward the three", async () => {
+  const t = start();
+  withAskers(t);
+  const replies: ToolReply[] = [];
+  t.on("D-hello", async ({ options }) => {
+    replies.push(await askTool(options, { botId: "ask1", brief: "D-self" }));
+    for (const n of [1, 2, 3]) replies.push(await askTool(options, { botId: "tax", brief: `D-${n} brief` }));
+    return "done";
+  });
+  await t.send("D-hello", { botId: "ask1" });
+  await until("the caller to end", () => t.chatRun("D-hello")?.status === "done");
+  assert.equal(replies[0]?.isError, true);
+  assert.equal(replies[0]?.text, ASK_REFUSALS.self);
+  assert.equal(t.started("D-self"), undefined);
+  assert.equal(t.cards.length, 3, "a card for each real ask and none for the refused one");
+  assert.ok(replies.slice(1).every((r) => !r.isError), "the refusal did not count");
+  assert.equal(t.lastRuns().filter((r) => r.kind === "ask").length, 3, "and left no record");
+  assert.ok(t.lastRuns().filter((r) => r.kind === "ask").every((r) => r.askedBy === "ask1"));
+});
+
+test("e. /stop <id> in a bot's chat stops an asked run of that chat's run alone; the look-alike ids of Alfred's run and of another bot's chat match nothing", async () => {
+  const t = start();
+  withAskers(t);
+  const result = { texts: [] as string[] };
+  const gates = new Map(["E-alf", "E-own", "E-fit"].map((m) => [m, gate()]));
+  for (const [marker, g] of gates) {
+    t.on(marker, async ({ signal }) => {
+      await g.wait(signal);
+      return `answer ${marker}`;
+    });
+  }
+  asking(t, "EA-chat", [{ botId: "tax", brief: "E-alf" }], { texts: [] });
+  asking(t, "EB-chat", [{ botId: "law", brief: "E-own" }], result);
+  t.on("EC-chat", async ({ signal }) => {
+    await gates.get("E-fit")?.wait(signal);
+    return "好的";
+  });
+  await t.send("EA-chat");
+  await until("Alfred's asked run live", () => t.askRun("E-alf")?.status === "running");
+  await t.send("EB-chat", { botId: "ask1" });
+  await until("the bot's asked run in line", () => t.askRun("E-own")?.status === "queued");
+  await t.send("EC-chat", { botId: "fit" });
+  await until("the third chat's run", () => t.chatRun("EC-chat")?.status === "running");
+  const alfId = t.askRun("E-alf")?.id ?? "";
+  const ownId = t.askRun("E-own")?.id ?? "";
+
+  // Alfred's asked run, from the bot's chat: nothing there, and it goes on.
+  await t.send(`/stop ${alfId}`, { botId: "ask1" });
+  assert.match(t.said("ask1").at(-1) ?? "", /没有进行中或排队的运行/);
+  assert.equal(t.askRun("E-alf")?.status, "running");
+  // The bot's own asked run, from a third bot's chat: nothing there.
+  await t.send(`/stop ${ownId}`, { botId: "fit" });
+  assert.match(t.said("fit").at(-1) ?? "", /没有进行中或排队的运行/);
+  assert.equal(t.askRun("E-own")?.status, "queued");
+  // Its own: stopped alone, with the reply Alfred's chat gives, and the caller's turn goes on.
+  await t.send(`/stop ${ownId}`, { botId: "ask1" });
+  assert.equal(t.said("ask1").at(-1), `已停止提问运行 ${ownId}。`);
+  await until("the caller to end", () => t.chatRun("EB-chat")?.status === "done");
+  assert.equal(t.askRun("E-own")?.status, "stopped");
+  assert.match(result.texts[0] ?? "", /^ERROR .*stopped by the owner/);
+  assert.equal(t.started("EB-chat")?.interrupts, 0);
+  assert.equal(t.started("EB-chat")?.options.abortController?.signal.aborted, false);
+  assert.equal(t.askRun("E-alf")?.status, "running", "Alfred's asked run went on");
+  for (const g of gates.values()) g.open();
+  await until("everything to end", () => t.lastRuns().every((r) => r.status !== "running" && r.status !== "queued"));
+  assert.equal(t.askRun("E-alf")?.status, "done");
+});
+
+test("f. a plain /stop in a bot's chat ends its live and queued asked runs, returns the tool calls and interrupts the turn without aborting it", async () => {
+  const t = start();
+  withAskers(t);
+  const result = { texts: [] as string[] };
+  for (const m of ["F-live", "F-line"]) {
+    const g = gate();
+    t.on(m, async ({ signal }) => {
+      await g.wait(signal);
+      return `answer ${m}`;
+    });
+  }
+  asking(
+    t,
+    "F-hello",
+    [
+      { botId: "tax", brief: "F-live" },
+      { botId: "law", brief: "F-line" },
+    ],
+    result,
+    true,
+  );
+  await t.send("F-hello", { botId: "ask1" });
+  await until("one asked run live and one in line", () => t.askRun("F-live")?.status === "running" && t.askRun("F-line")?.status === "queued");
+  await t.send("/status", { botId: "ask1" });
+  assert.match(t.said("ask1").at(-1) ?? "", /提问运行 .*报税助手/);
+  await t.send("/stop", { botId: "ask1" });
+  await until("the caller to end", () => t.chatRun("F-hello")?.status !== "running");
+  assert.equal(t.askRun("F-live")?.status, "stopped");
+  assert.equal(t.askRun("F-line")?.status, "stopped");
+  assert.equal(t.started("F-line"), undefined, "the one in line never started");
+  assert.equal(result.texts.length, 2, "both tool calls returned");
+  const caller = t.started("F-hello");
+  assert.equal(caller?.interrupts, 1);
+  assert.equal(caller?.options.abortController?.signal.aborted, false);
+  assert.ok(t.said("ask1").some((x) => x === `已停止当前运行。已停止提问运行 ${t.askRun("F-live")?.id}、${t.askRun("F-line")?.id}。`));
 });
