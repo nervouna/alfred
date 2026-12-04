@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { after, test } from "node:test";
+import { after, mock, test } from "node:test";
 
+import { log } from "../log.ts";
 import { envSettings, installSettings, systemPrompt } from "./config.ts";
 import {
   MemoryScanScheduler,
@@ -11,7 +12,9 @@ import {
   applyCandidates,
   describeScan,
   failedScanModels,
+  EXTRACTION_SYSTEM_PROMPT,
   extractionPrompt,
+  parseExtraction,
   parseTranscript,
   readTranscript,
   scanTranscripts,
@@ -208,7 +211,7 @@ test("scan extracts once per new entry, merges into memory and skips when nothin
 
   const prompts: string[] = [];
   const candidates: Candidate[] = [
-    { action: "update", file: "occupation.md", name: "职业", description: "用户做量化交易", type: "user", body: "用户做量化交易。" },
+    { action: "update", memory: 1, name: "职业", description: "用户做量化交易", type: "user", body: "用户做量化交易。" },
     { action: "create", file: "no-metaphors.md", name: "少用比喻", description: "报告里少用比喻", type: "correction", body: "写报告时少用比喻。" },
   ];
   const extractFn = async (prompt: string) => {
@@ -218,7 +221,7 @@ test("scan extracts once per new entry, merges into memory and skips when nothin
 
   const report = await scanTranscripts({ workspace: ws, memoryLock, configDir, stateFile, extractFn });
   assert.equal(prompts.length, 1);
-  assert.match(prompts[0] ?? "", /<memory file="occupation\.md"/);
+  assert.match(prompts[0] ?? "", /<memory number="1" file="occupation\.md"/);
   assert.match(prompts[0] ?? "", /user: 我是做量化交易的/);
   assert.ok(!prompts[0]?.includes("evil.example"));
   assert.deepEqual(report.applied.map((a) => `${a.action} ${a.file}`), ["update occupation.md", "create no-metaphors.md"]);
@@ -337,11 +340,10 @@ test("applyCandidates rejects bad names and secrets, and never overwrites on cre
       { ...base, action: "create", file: "MEMORY.md" },
       { ...base, action: "create", file: "api-key.md", body: "key sk-abcdefghijklmnopqrstuvwx" },
       { ...base, action: "create", file: "taken.md" },
-      { ...base, action: "update", file: "missing.md" },
     ],
     "2026-10-10",
   );
-  assert.deepEqual(applied.map((a) => `${a.action} ${a.file}`), ["create taken-1.md", "create missing.md"]);
+  assert.deepEqual(applied.map((a) => `${a.action} ${a.file}`), ["create taken-1.md"]);
   assert.equal(loadMemories(ws).find((m) => m.file === "taken.md")?.name, "taken");
   assert.ok(!fs.existsSync(path.join(ws, "escape.md")));
 });
@@ -373,7 +375,7 @@ test("scheduler starts a pending scan at once, one at a time, under memory-scan.
     scan: () =>
       new Promise((resolve) => {
         scans++;
-        finish = () => resolve({ files: 0, messages: 0, applied: [], conflicts: 0, costUsd: 0, skipped: "test" });
+        finish = () => resolve({ files: 0, messages: 0, applied: [], conflicts: 0, dropped: 0, costUsd: 0, skipped: "test" });
       }),
   });
   scheduler.request("session retired");
@@ -397,7 +399,7 @@ test("the scheduler leaves a request pending while another process holds memory-
   let scans = 0;
   const scheduler = new MemoryScanScheduler({
     lock: new MemoryLock(file),
-    scan: async () => (scans++, { files: 0, messages: 0, applied: [], conflicts: 0, costUsd: 0, skipped: "test" }),
+    scan: async () => (scans++, { files: 0, messages: 0, applied: [], conflicts: 0, dropped: 0, costUsd: 0, skipped: "test" }),
   });
   scheduler.request("timer");
   assert.equal(scans, 0);
@@ -460,7 +462,7 @@ function countingScheduler(name: string) {
   const reasons: string[] = [];
   const scheduler = new MemoryScanScheduler({
     lock: new MemoryLock(path.join(tmp, `${name}.lock`)),
-    scan: async () => ({ files: 0, messages: 0, applied: [], conflicts: 0, costUsd: 0, skipped: "test" }),
+    scan: async () => ({ files: 0, messages: 0, applied: [], conflicts: 0, dropped: 0, costUsd: 0, skipped: "test" }),
   });
   const request = scheduler.request.bind(scheduler);
   scheduler.request = (reason: string) => {
@@ -561,7 +563,7 @@ function scanFixture(extractFn: NonNullable<Parameters<typeof scanTranscripts>[0
   return { ws, transcript, stateFile, memoryPath, offset, opts: { workspace: ws, memoryLock, configDir, stateFile, extractFn } };
 }
 
-const update = (file: string, body = "scanned"): Candidate => ({ action: "update", file, name: "n", description: "d", type: "user", body });
+const update = (memory: unknown, body = "scanned"): Candidate => ({ action: "update", memory, name: "n", description: "d", type: "user", body });
 const create = (file: string, body = "scanned"): Candidate => ({ action: "create", file, name: "n", description: "d", type: "user", body });
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -616,7 +618,7 @@ test("a scan's write wait ends when its signal aborts", async () => {
 test("an update whose file changed after the scan read it is dropped and counted, and the file keeps its new content", async () => {
   const f = scanFixture(async () => {
     writeMemory(f.ws, "job.md", { name: "职业", description: "owner's edit", type: "user", updated: "2026-10-09" });
-    return { candidates: [update("job.md"), create("other.md")], costUsd: 0.002 };
+    return { candidates: [update(1), create("other.md")], costUsd: 0.002 };
   });
   writeMemory(f.ws, "job.md", { name: "职业", description: "程序员", type: "user", updated: "2026-10-01" });
   const report = await scanTranscripts(f.opts);
@@ -631,7 +633,7 @@ test("an update whose file changed after the scan read it is dropped and counted
 test("an update whose file was removed after the scan read it is dropped", async () => {
   const f = scanFixture(async () => {
     fs.rmSync(f.memoryPath("gone.md"));
-    return { candidates: [update("gone.md")], costUsd: 0 };
+    return { candidates: [update(1)], costUsd: 0 };
   });
   writeMemory(f.ws, "gone.md", { name: "x", description: "d", updated: "2026-10-01" });
   const report = await scanTranscripts(f.opts);
@@ -653,11 +655,142 @@ test("a create whose file appeared after the scan read the folder is dropped, an
 });
 
 test("an unchanged file is still updated, and two candidates for one file in a scan do not conflict with each other", async () => {
-  const f = scanFixture(async () => ({ candidates: [update("job.md", "one"), update("job.md", "two")], costUsd: 0 }));
+  const f = scanFixture(async () => ({ candidates: [update(1, "one"), update(1, "two")], costUsd: 0 }));
   writeMemory(f.ws, "job.md", { name: "x", description: "d", updated: "2026-10-01" });
   const report = await scanTranscripts(f.opts);
   assert.equal(report.conflicts, 0);
   assert.equal(loadMemories(f.ws).find((m) => m.file === "job.md")?.body, "two");
+});
+
+// --- an update names its memory by number -------------------------------------------------------------------------
+
+/** Every file of memory/ with its bytes, for comparing a directory before and after. */
+function memoryDirState(ws: string): Record<string, string> {
+  const dir = path.join(ws, "memory");
+  return Object.fromEntries(fs.readdirSync(dir).sort().map((name) => [name, fs.readFileSync(path.join(dir, name), "utf-8")]));
+}
+
+/** Two memories, shown as 1 (a.md, the newer) and 2 (b.md), with the index in place. */
+function twoMemories(f: ReturnType<typeof scanFixture>) {
+  writeMemory(f.ws, "a.md", { name: "甲", description: "first", type: "user", updated: "2026-10-02" });
+  writeMemory(f.ws, "b.md", { name: "乙", description: "second", type: "user", updated: "2026-10-01" });
+  syncMemoryIndex(f.ws);
+}
+
+test("an update naming a number that was not shown writes nothing, is logged once with its count and is in the report", async () => {
+  const bad: unknown[] = [3, 0, -1, 1.5, "1", "2", null, undefined, Number.NaN, true, [1]];
+  const f = scanFixture(async () => ({ candidates: bad.map((memory) => update(memory)), costUsd: 0.001 }));
+  twoMemories(f);
+  const before = memoryDirState(f.ws);
+  const warn = mock.method(log, "warn", () => {});
+  try {
+    const report = await scanTranscripts(f.opts);
+    assert.deepEqual(memoryDirState(f.ws), before, "the directory is byte for byte as it was");
+    assert.deepEqual(report.applied, []);
+    assert.equal(report.dropped, bad.length);
+    assert.equal(report.conflicts, 0);
+    assert.match(describeScan(report), new RegExp(` dropped=${bad.length}$`));
+    assert.doesNotMatch(describeScan({ ...report, dropped: 0 }), /dropped/);
+    assert.deepEqual(warn.mock.calls.map((c) => c.arguments[0]), [`memory-scan: dropped ${bad.length} update(s) naming no memory shown`]);
+    assert.equal(f.offset(), fs.statSync(f.transcript).size, "the batch is done, not retried");
+  } finally {
+    warn.mock.restore();
+  }
+});
+
+test("a scan whose updates all name a shown memory logs no dropped line", async () => {
+  const f = scanFixture(async () => ({ candidates: [update(1)], costUsd: 0 }));
+  twoMemories(f);
+  const warn = mock.method(log, "warn", () => {});
+  try {
+    const report = await scanTranscripts(f.opts);
+    assert.equal(report.dropped, 0);
+    assert.equal(warn.mock.callCount(), 0);
+  } finally {
+    warn.mock.restore();
+  }
+});
+
+test("an update with a good number changes exactly that file and creates none", async () => {
+  const f = scanFixture(async () => ({ candidates: [update(2, "rewritten")], costUsd: 0 }));
+  twoMemories(f);
+  const before = memoryDirState(f.ws);
+  const report = await scanTranscripts(f.opts);
+  assert.deepEqual(report.applied.map((a) => `${a.action} ${a.file}`), ["update b.md"]);
+  assert.equal(report.dropped, 0);
+  const after = memoryDirState(f.ws);
+  assert.deepEqual(Object.keys(after), Object.keys(before), "no file was added");
+  assert.equal(loadMemories(f.ws).find((m) => m.file === "b.md")?.body, "rewritten");
+  // The index is rebuilt after every write; the other memory is untouched.
+  assert.equal(after["a.md"], before["a.md"], "a.md is unchanged");
+  assert.notEqual(after["b.md"], before["b.md"]);
+});
+
+test("an update with a file and no number is read without the file and dropped, and a create with a number is refused by the schema", async () => {
+  const fields = { name: "n", description: "d", type: "user", body: "b" };
+  const parsed = parseExtraction({ memories: [{ action: "update", file: "a.md", ...fields }] });
+  assert.ok(parsed.success, "the update is read, with no file name of its own");
+  const [candidate] = parsed.data.memories;
+  assert.ok(candidate && candidate.action === "update");
+  assert.ok(!("file" in candidate));
+  assert.equal(candidate.memory, undefined);
+  assert.ok(parseExtraction({ memories: [{ action: "update", memory: "2", ...fields }] }).success, "a bad number does not fail the other candidates");
+
+  assert.ok(!parseExtraction({ memories: [{ action: "create", file: "new.md", memory: 1, ...fields }] }).success, "a create carrying a number is refused");
+  assert.ok(!parseExtraction({ memories: [{ action: "create", memory: 1, ...fields }] }).success, "and so is a create with no file");
+
+  // The update that lost its file writes nothing, under either kind.
+  const f = scanFixture(async () => ({ candidates: parsed.data.memories, costUsd: 0 }));
+  twoMemories(f);
+  const before = memoryDirState(f.ws);
+  const warn = mock.method(log, "warn", () => {});
+  try {
+    const report = await scanTranscripts(f.opts);
+    assert.deepEqual(memoryDirState(f.ws), before);
+    assert.equal(report.dropped, 1);
+  } finally {
+    warn.mock.restore();
+  }
+});
+
+test("a later call of a scan is shown a memory an earlier call created, and can update it by number", async () => {
+  const prompts: string[] = [];
+  const f = scanFixture(async (prompt) => (prompts.push(prompt), { candidates: [create("fresh.md", "first")], costUsd: 0 }));
+  twoMemories(f);
+  await scanTranscripts(f.opts);
+  assert.ok(fs.existsSync(f.memoryPath("fresh.md")));
+  assert.ok(!prompts[0]?.includes("fresh.md"), "the first call was not shown it");
+
+  fs.appendFileSync(f.transcript, `${taskLines("补充一点", "好。", "m2").join("\n")}\n`);
+  const second = async (prompt: string) => {
+    prompts.push(prompt);
+    const number = /<memory number="(\d+)" file="fresh\.md"/.exec(prompt)?.[1];
+    assert.ok(number, "the second call is shown it, numbered");
+    return { candidates: [update(Number(number), "second")], costUsd: 0 };
+  };
+  await scanTranscripts({ ...f.opts, extractFn: second });
+  assert.equal(loadMemories(f.ws).find((m) => m.file === "fresh.md")?.body, "second");
+  assert.equal(loadMemories(f.ws).find((m) => m.file === "a.md")?.body, "first");
+  assert.deepEqual(fs.readdirSync(path.join(f.ws, "memory")).sort(), ["MEMORY.md", "a.md", "b.md", "fresh.md"]);
+});
+
+test("a create is written under its file name, and one whose name is taken is stored beside it", async () => {
+  const f = scanFixture(async () => ({ candidates: [create("c.md"), create("a.md", "again")], costUsd: 0 }));
+  twoMemories(f);
+  const report = await scanTranscripts(f.opts);
+  assert.deepEqual(report.applied.map((a) => `${a.action} ${a.file}`), ["create c.md", "create a-1.md"]);
+  assert.equal(loadMemories(f.ws).find((m) => m.file === "a.md")?.description, "first");
+});
+
+test("the prompt numbers the memories 1, 2, … in the order shown and the instructions say to update by number", () => {
+  const ws = workspace();
+  writeMemory(ws, "old.md", { name: "旧", description: "d", updated: "2026-10-01" });
+  writeMemory(ws, "new.md", { name: "新", description: "d", updated: "2026-10-05" });
+  const prompt = extractionPrompt(loadMemories(ws), [{ role: "user", text: "hi", end: 1 }], "2026-10-10");
+  assert.match(prompt, /<memory number="1" file="new\.md"[^>]*>[\s\S]*<memory number="2" file="old\.md"/);
+  const instructions = EXTRACTION_SYSTEM_PROMPT;
+  assert.match(instructions, /"update" with its number/);
+  assert.match(instructions, /number that is not shown there is discarded/);
 });
 
 test("two scans cannot run at once: a second lock on memory-scan.lock fails while one holds it", () => {

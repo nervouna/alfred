@@ -1183,7 +1183,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     lock: new MemoryLock(MEMORY_SCAN_LOCK_FILE),
     scan: async () => {
       // A scan was never held back by the daily cap, so only the month's stops it; what it cost counts toward both.
-      if (capReached(owner, true)) return { files: 0, messages: 0, applied: [], conflicts: 0, costUsd: 0, skipped: "the monthly spend cap is reached" };
+      if (capReached(owner, true)) return { files: 0, messages: 0, applied: [], conflicts: 0, dropped: 0, costUsd: 0, skipped: "the monthly spend cap is reached" };
       const charge = (costUsd: number) => {
         try {
           chargeSpend(owner, costUsd);

@@ -27,7 +27,7 @@ const models = {
   modelCostUsd: { [HAIKU]: 0.0012 },
   modelTokens: { [HAIKU]: { input: 900, output: 80, cacheRead: 0, cacheWrite: 0, webSearches: 0 } },
 };
-const report = { files: 1, messages: 2, applied: [], conflicts: 0, costUsd: 0.0012, models };
+const report = { files: 1, messages: 2, applied: [], conflicts: 0, dropped: 0, costUsd: 0.0012, models };
 
 const scans = () => readRunLog().filter((r) => r.kind === "scan");
 
@@ -64,6 +64,6 @@ test("a scan that failed before the model was called, or that skipped, records n
   assert.equal("modelTokens" in (run ?? {}), false);
   assert.equal("modelCostUsd" in (run ?? {}), false);
 
-  await recordScan(async () => ({ files: 0, messages: 0, applied: [], conflicts: 0, costUsd: 0, skipped: "nothing new" }));
+  await recordScan(async () => ({ files: 0, messages: 0, applied: [], conflicts: 0, dropped: 0, costUsd: 0, skipped: "nothing new" }));
   assert.equal(scans().length, before + 1);
 });
