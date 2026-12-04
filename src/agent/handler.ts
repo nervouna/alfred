@@ -66,6 +66,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { HookCallbackMatcher, Options, Query, SDKPartialAssistantMessage, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
@@ -131,7 +132,7 @@ import {
 import type { ModelKey } from "./config.ts";
 import { BackgroundRuns } from "./background.ts";
 import { botToolOffer } from "./bot-tools.ts";
-import { BOT_ASK_TOOL_NAMES, ASK_REFUSALS, MAX_ASK_BRIEF_CHARS, botAskToolDefinitions } from "./bot-ask-tool.ts";
+import { BOT_ASK_TOOL_NAMES, ASK_REFUSALS, MAX_ASK_BRIEF_CHARS, askCard, botAskToolDefinitions } from "./bot-ask-tool.ts";
 import type { AskBot, AskEnd } from "./bot-ask-tool.ts";
 import type { QueuedBrief } from "./background.ts";
 import { ResponseLedger, addTokens, modelSpend, subagentTranscript, unitPrices } from "./cost.ts";
@@ -155,7 +156,7 @@ import { AgentStateStore, OWNER } from "./state.ts";
 import type { AgentUserState, RevisionDelivery, RunRef, TaskDelivery } from "./state.ts";
 import { SubagentTracker, agentFailureHook, subagentGuard, subagentRulesHook, unattendedAdmission, writeScope } from "./subagents.ts";
 import type { AgentAdmission, LiveSubagent } from "./subagents.ts";
-import { TASK_TOOL_NAMES, taskToolDefinitions } from "./task-tools.ts";
+import { TASK_TOOL_NAMES, readConfirmation, taskToolDefinitions } from "./task-tools.ts";
 import { FRICTION_TOOL_NAMES, frictionToolDefinitions, quotableMessages } from "./friction-tools.ts";
 import type { QuotableMessage } from "./friction-tools.ts";
 import { BOT_PROPOSAL_TOOL_NAMES, botProposalToolDefinitions } from "./bot-proposal-tools.ts";
@@ -264,8 +265,12 @@ interface Run {
   revision?: { documentId: string; model: ModelKey; budgetUsd: number };
   /** Set on an asked run (see askBot), unattended in the same way: the run that asked it, the bot's model and its budget. */
   ask?: { callerRunId: string; model: ModelKey; budgetUsd: number };
-  /** On a chat run: how many asks it has started. A refused call is not counted. */
+  /** On a chat run: how many asks it has shown a card for, or started. A call refused before its card is not counted. */
   asksStarted?: number;
+  /** On a chat run: the end of the line of bot_ask cards, so that one card is open at a time. */
+  askCards?: Promise<void>;
+  /** On a chat run: raised by a stop and by the run's end, so that a call waiting for its card turn knows its turn is over. */
+  askEpoch?: number;
 }
 
 /** Who the payload of a run of a task comes from: the owner's tool through a webhook, or a watcher's hit. */
@@ -830,7 +835,7 @@ export function agentOptions(params: {
   // The friction tools: Alfred's attended main thread only, with the ledger (friction-tools.ts). Never a bot's chat, a task or a revision run.
   const frictionTools = params.friction && params.ask && !unattended && !bot ? frictionToolDefinitions({ store: params.friction.store, ask: params.ask, quotable: params.friction.quotable, signal: params.abortController?.signal }) : undefined;
   // bot_ask: Alfred's attended main thread only, with an owner to ask (bot-ask-tool.ts). Never a bot's chat, never an unattended run, an asked run included.
-  const botAskTools = params.botAsk && params.ask && !unattended && !bot ? botAskToolDefinitions(params.botAsk, params.abortController?.signal) : undefined;
+  const botAskTools = params.botAsk && params.ask && !unattended && !bot ? botAskToolDefinitions(params.botAsk, params.ask, params.abortController?.signal) : undefined;
   // The computer access tools: Alfred's own attended chat only, never a bot's chat (a bot may not propose its own grant).
   const computerTools = params.computerAccess && params.ask && !unattended && !bot ? computerAccessToolDefinitions(params.computerAccess.access, params.computerAccess.hub, params.bots, params.ask, params.abortController?.signal) : undefined;
   // The computer tools come with a grant: a run whose bot (Alfred is the bot "alfred") has one is offered them, with no entry in `tools`. An unattended run is offered them too, under `observe` only (computer-exec-tools.ts).
@@ -1701,6 +1706,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
         releaseSlot();
       }
       // None of the run's asked runs outlives it, whatever ended it (a shutdown ends them itself, as lost).
+      run.askEpoch = (run.askEpoch ?? 0) + 1;
       if (!run.shutdown) await endAsksOf(run);
       // A question still open when the run ends can never be answered: it is cancelled before the run is recorded as ended.
       cancelQuestions(rt);
@@ -2233,27 +2239,73 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
   }
 
   /**
-   * bot_ask: a call of the caller's run. Refuses before anything starts, leaving no record; otherwise records the asked run
-   * (`queued` while another asked run is live), puts it in line and resolves when it ends, however it does. The time limit
-   * starts here, so the wait in line counts. No await lies between the checks, the count and the line, so calls made at
-   * once are counted one by one.
+   * bot_ask: a call of the caller's run. Refuses before anything starts, leaving no record. Otherwise the call counts toward
+   * the run's asks and waits for its turn among the run's cards (one is open at a time, in the order of the calls); the owner
+   * confirms it on a card, and only a tap starts anything. After the tap everything is checked again, and then the asked run
+   * is recorded (`queued` while another asked run is live), put in line, and the call resolves when it ends, however it does.
+   * The time limit starts at the tap, so the owner's wait is not part of it, and the wait in line is. No await lies between the
+   * last check, the record and the line.
    */
-  function askBot(caller: Run, call: { botId: string; brief: string; signal?: AbortSignal }): Promise<AskEnd> {
-    const refuse = (reason: string): Promise<AskEnd> => {
+  async function askBot(caller: Run, call: { botId: string; brief: string; signal?: AbortSignal; confirm: (card: Question) => Promise<QuestionOutcome> }): Promise<AskEnd> {
+    const refuse = (reason: string): AskEnd => {
       log.info(`ask refused caller=${caller.recorder.id} bot=${call.botId.slice(0, 60)}: ${reason}`);
-      return Promise.resolve({ kind: "refused", reason });
+      return { kind: "refused", reason };
     };
     if (closing) return refuse(ASK_REFUSALS.closing);
     if (caller.stopped || call.signal?.aborted) return refuse(ASK_REFUSALS.callerStopped);
-    const bot = call.botId === DEFAULT_BOT_ID ? undefined : bots?.get(call.botId);
-    if (!bot) return refuse(ASK_REFUSALS.unknownBot(call.botId));
+    const asked = call.botId === DEFAULT_BOT_ID ? undefined : bots?.get(call.botId);
+    if (!asked) return refuse(ASK_REFUSALS.unknownBot(call.botId));
     const brief = call.brief.trim();
     if (!brief) return refuse(ASK_REFUSALS.emptyBrief);
     if (Array.from(brief).length > MAX_ASK_BRIEF_CHARS) return refuse(ASK_REFUSALS.longBrief);
     if ((caller.asksStarted ?? 0) >= MAX_ASKS_PER_RUN) return refuse(ASK_REFUSALS.tooMany);
+    const early = capReached(owner);
+    if (early) return refuse(ASK_REFUSALS.cap(capText(owner, early)));
+    // The count is taken before the card, with no await since the checks, so calls made at once are counted one by one.
+    caller.asksStarted = (caller.asksStarted ?? 0) + 1;
+    const epoch = caller.askEpoch ?? 0;
+    /** Why the ask may not go on now, from the checks that can change while a card waits or is open. */
+    const blocked = (): string | undefined => {
+      if (closing) return ASK_REFUSALS.closing;
+      if (caller.stopped || call.signal?.aborted || (caller.askEpoch ?? 0) !== epoch || runtime(chatKey(caller.bot?.id)).run !== caller) return ASK_REFUSALS.callerStopped;
+      return undefined;
+    };
+    // One card at a time for a run: this call's card opens when the card of the call before it has ended.
+    const turn = caller.askCards ?? Promise.resolve();
+    let release: () => void = () => {};
+    caller.askCards = new Promise<void>((resolve) => (release = resolve));
+    const callerName = caller.bot?.name ?? "Alfred";
+    let snapshot: Bot;
+    let card: Question;
+    let outcome: QuestionOutcome;
+    try {
+      await turn;
+      const stale = blocked();
+      if (stale) {
+        // No card was shown, so the call does not count.
+        caller.asksStarted = Math.max(0, (caller.asksStarted ?? 1) - 1);
+        return refuse(stale);
+      }
+      // The bot as the card shows it: if its record changes while the card is open, the run is not the one the owner saw.
+      snapshot = structuredClone(bots?.get(asked.id) ?? asked);
+      card = askCard(snapshot, callerName, brief);
+      outcome = await call.confirm(card);
+    } finally {
+      release();
+    }
+    const reading = readConfirmation(outcome, card, "nothing was asked");
+    if (!reading.confirmed) {
+      log.info(`ask not confirmed caller=${caller.recorder.id} bot=${asked.id}`);
+      return reading.failed ? refuse(reading.message) : { kind: "declined", message: reading.message };
+    }
+    // Everything is checked again: the world may have moved while the owner read the card.
+    const bot = bots?.get(asked.id);
+    const late = blocked();
+    if (late) return refuse(late);
+    if (!bot) return refuse(ASK_REFUSALS.botGone(asked.id));
+    if (!isDeepStrictEqual(bot, snapshot)) return refuse(ASK_REFUSALS.botChanged(asked.id));
     const cap = capReached(owner);
     if (cap) return refuse(ASK_REFUSALS.cap(capText(owner, cap)));
-    caller.asksStarted = (caller.asksStarted ?? 0) + 1;
     const waits = askLive !== undefined || askQueue.length > 0;
     const recorder = new RunRecorder({
       kind: "ask",
@@ -2732,6 +2784,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     // are answered afterwards, and the background subagents go on until they report or are stopped one by one.
     const continuing = [...run.background.running, ...run.background.queued].map((b) => b.recorder.id);
     // A held question is cancelled first: its tool call is denied with the reason, then the turn is interrupted.
+    // A bot_ask waiting for its card's turn learns its turn is over (askEpoch) and opens none.
+    run.askEpoch = (run.askEpoch ?? 0) + 1;
     cancelQuestions(rt);
     // The run's asked runs end first, live and in line, so that their tool calls return and the turn can end; the interrupt follows.
     const asked = await endAsksOf(run);

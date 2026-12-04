@@ -34,7 +34,8 @@ const { TaskStore } = await import("../tasks/store.ts");
 const { BotStore } = await import("../bots/store.ts");
 const { RunRecorder } = await import("../runs.ts");
 const { RunSchema } = await import("../api/schema.ts");
-const { MAX_ASK_ANSWER_CHARS } = await import("./bot-ask-tool.ts");
+const { MAX_ASK_ANSWER_CHARS, MAX_ASK_BRIEF_CHARS } = await import("./bot-ask-tool.ts");
+const { escapeMarkdown } = await import("./literal-text.ts");
 
 const cleanups: (() => Promise<void>)[] = [];
 after(async () => {
@@ -180,8 +181,19 @@ async function callTool(options: Options, name: string, args: Record<string, unk
 
 let stacks = 0;
 
-/** A handler with Alfred's chat and the bots `tax`, `law` and `fit`. `behaviors` script the turns: the first whose marker the prompt contains answers it. */
-function start(opts: { askTimeoutMs?: number; dirName?: string } = {}) {
+/** One card of bot_ask as the owner sees it, and whether it is still open. */
+interface Card {
+  id: string;
+  header: string;
+  question: string;
+  open: boolean;
+}
+
+/**
+ * A handler with Alfred's chat and the bots `tax`, `law` and `fit`. `behaviors` script the turns: the first whose marker the prompt contains answers it.
+ * Every card of bot_ask is tapped 确认 at once, unless `manual` is set: then the test taps, types or cancels each card itself.
+ */
+function start(opts: { askTimeoutMs?: number; dirName?: string; manual?: boolean } = {}) {
   const dir = path.join(tmp, opts.dirName ?? `stack-${stacks++}`);
   const events = new EventLog(path.join(dir, "events.jsonl"));
   const tasks = new TaskStore({ file: path.join(dir, "tasks.json"), events, now: () => new Date("2026-10-27T01:00:00Z") });
@@ -209,7 +221,30 @@ function start(opts: { askTimeoutMs?: number; dirName?: string } = {}) {
   const handler = createAgentHandler({ out: app, events, stateFile, runQuery: agent.runQuery, tasks, bots, ...(opts.askTimeoutMs ? { askTimeoutMs: opts.askTimeoutMs } : {}) });
   cleanups.push(() => handler.shutdown());
   const everything: { type: string; data: unknown }[] = [];
-  events.subscribe((e) => everything.push(e));
+  const cards: Card[] = [];
+  /** The most cards that were open at once. */
+  let mostOpen = 0;
+  events.subscribe((e) => {
+    everything.push(e);
+    if (e.type === "question.asked") {
+      const data = e.data as { id: string; questions: { header: string; question: string }[] };
+      const [q] = data.questions;
+      if (!q) return;
+      cards.push({ id: data.id, header: q.header, question: q.question, open: true });
+      mostOpen = Math.max(mostOpen, cards.filter((c) => c.open).length);
+      if (q.header === "问助手" && !opts.manual) setImmediate(() => void handler.answerQuestion(data.id, { [q.question]: "确认" }));
+    }
+    if (e.type === "question.answered") {
+      const card = cards.find((c) => c.id === (e.data as { id: string }).id);
+      if (card) card.open = false;
+    }
+  });
+  const openCards = () => cards.filter((c) => c.open);
+  /** Taps a label on the card that is open. */
+  const tap = async (label = "确认", card = openCards()[0]) => {
+    assert.ok(card, "a card is open");
+    assert.equal(await handler.answerQuestion(card.id, { [card.question]: label }), true);
+  };
   const messages = (): Message[] => events.readSince(0).flatMap((e) => (e.type === "message.created" ? [e.data] : []));
   const lastRuns = (): Run[] => [...new Map(events.readSince(0).flatMap((e) => (e.type === "run.updated" ? [e.data] : [])).map((r) => [r.id, r])).values()];
   const send = (text: string, more: Partial<Inbound> = {}) => handler.submit({ text, files: [], ...more });
@@ -218,7 +253,7 @@ function start(opts: { askTimeoutMs?: number; dirName?: string } = {}) {
   const started = (marker: string): Query | undefined => agent.queries.find((q) => q.prompts.some((p) => p.includes(marker)));
   const said = (botId?: string): string[] => messages().filter((m) => m.botId === botId && m.direction === "out").map((m) => m.text);
   const state = () => JSON.parse(fs.readFileSync(stateFile, "utf8")) as { owner?: { spendDayUsd?: number; lostRuns?: { id: string; title: string }[] } };
-  return { dir, events, tasks, bots, handler, agent, on, messages, lastRuns, send, chatRun, askRun, started, said, state, everything, stateFile };
+  return { dir, events, tasks, bots, handler, agent, on, messages, lastRuns, send, chatRun, askRun, started, said, state, everything, stateFile, cards, openCards, tap, mostOpen: () => mostOpen };
 }
 type T = ReturnType<typeof start>;
 
@@ -542,7 +577,7 @@ test("h. the fourth ask of a run is refused without a record, and so are an unkn
     refusals.push(await askTool(options, { botId: "nobody", brief: "H unknown" }));
     refusals.push(await askTool(options, { botId: "alfred", brief: "H alfred" }));
     refusals.push(await askTool(options, { botId: "tax", brief: "   " }));
-    refusals.push(await askTool(options, { botId: "tax", brief: "x".repeat(8001) }));
+    refusals.push(await askTool(options, { botId: "tax", brief: "x".repeat(MAX_ASK_BRIEF_CHARS + 1) }));
     for (const n of [1, 2, 3]) refusals.push(await askTool(options, { botId: "law", brief: `H2-${n} brief` }));
     return "done";
   });
@@ -552,7 +587,7 @@ test("h. the fourth ask of a run is refused without a record, and so are an unkn
   assert.match(refusals[0]?.text ?? "", /not one of the owner's assistants/);
   assert.match(refusals[1]?.text ?? "", /"alfred" is not one of the owner's assistants.*Alfred itself cannot be asked/);
   assert.match(refusals[2]?.text ?? "", /brief is empty/);
-  assert.match(refusals[3]?.text ?? "", /over 8000 characters/);
+  assert.match(refusals[3]?.text ?? "", /over 2000 characters/);
   assert.ok(refusals.slice(4).every((r) => !r.isError), "the refused calls were not counted");
   assert.equal(t2.lastRuns().filter((r) => r.kind === "ask").length, 3, "and left no record");
 });
@@ -693,4 +728,241 @@ test("k. an asked run that calls deliver is refused, and no message, file or del
   assert.ok(t.messages().every((m) => m.runId !== askId));
   assert.ok(fs.existsSync(path.join(home, "k2.md")));
   assert.match(result.texts[0] ?? "", /k2\.md/);
+});
+
+/** Whether any query was made for an asked run: its first message carries the header of another assistant's brief. */
+const askedQueries = (t: T) => t.agent.queries.filter((q) => q.prompts.some((p) => /This message comes from another of the owner's assistants/.test(p)));
+
+test("l. the card shows the bot, what will happen and the whole brief literally; a tap on 确认 starts the run and the answer comes back", async () => {
+  const t = start({ manual: true });
+  const brief = "L-ask 请读 **reports/q3.md** 和 [链接](https://example.com/x_y) 并回答 `ok`?\n第二行：_强调_ <b>tag</b> & more";
+  let reply: ToolReply | undefined;
+  t.on("A-l", async ({ options }) => {
+    reply = await askTool(options, { botId: "tax", brief });
+    return "问完了";
+  });
+  t.on("L-ask", async () => "税率是 13%");
+  await t.send("A-l hello");
+  await until("the card", () => t.openCards().length === 1);
+  const [card] = t.openCards();
+  assert.ok(card);
+  assert.equal(card.header, "问助手");
+  assert.ok(card.question.includes("报税助手"), "the bot's name");
+  assert.ok(card.question.includes("（tax）"), "and its id");
+  assert.ok(card.question.includes("自己的工具和电脑运行一次"), "that it runs once with its own tools and computers");
+  assert.ok(card.question.includes("答案会交回给提问的 Alfred"), "and that the answer goes back to the asking assistant");
+  assert.ok(card.question.endsWith(escapeMarkdown(brief)), "the whole brief, with its Markdown characters shown literally, last");
+  assert.ok(card.question.includes("\\*\\*reports/q3\\.md\\*\\*"));
+  // Nothing exists until the tap.
+  assert.equal(t.askRun("L-ask"), undefined);
+  assert.equal(askedQueries(t).length, 0);
+  assert.equal(reply as ToolReply | undefined, undefined);
+
+  await t.tap("确认");
+  await until("the caller to end", () => t.chatRun("A-l")?.status === "done");
+  assert.match(reply?.text ?? "", /^<bot_answer bot="tax"/);
+  assert.match(reply?.text ?? "", /税率是 13%/);
+  assert.equal(t.askRun("L-ask")?.status, "done");
+  assert.equal(t.cards.length, 1);
+});
+
+test("m. a tap on 不要, a typed 确认, another typed text and a cancelled card each start nothing and leave no record", async () => {
+  const t = start({ manual: true });
+  const replies: Record<string, ToolReply> = {};
+  const cancel = new AbortController();
+  for (const name of ["decline", "typed-yes", "typed-other", "cancelled"]) {
+    t.on(`A-m-${name}`, async ({ options }) => {
+      replies[name] = await askTool(options, { botId: "tax", brief: `M-${name} brief` }, name === "cancelled" ? { signal: cancel.signal } : {});
+      return "好的";
+    });
+  }
+
+  await t.send("A-m-decline hello");
+  await until("the first card", () => t.openCards().length === 1);
+  await t.tap("不要");
+  await until("the first caller to end", () => t.chatRun("A-m-decline")?.status === "done");
+  assert.equal(replies.decline?.isError, false);
+  assert.match(replies.decline?.text ?? "", /declined.*nothing was asked/);
+
+  await t.send("A-m-typed-yes hello");
+  await until("the second card", () => t.openCards().length === 1);
+  await t.send("确认");
+  await until("the second caller to end", () => t.chatRun("A-m-typed-yes")?.status === "done");
+  assert.match(replies["typed-yes"]?.text ?? "", /did not tap 确认.*nothing was asked/);
+
+  await t.send("A-m-typed-other hello");
+  await until("the third card", () => t.openCards().length === 1);
+  await t.send("先别问了，我再想想");
+  await until("the third caller to end", () => t.chatRun("A-m-typed-other")?.status === "done");
+  assert.match(replies["typed-other"]?.text ?? "", /did not tap 确认.*nothing was asked.*先别问了/);
+
+  await t.send("A-m-cancelled hello");
+  await until("the fourth card", () => t.openCards().length === 1);
+  cancel.abort();
+  await until("the fourth caller to end", () => t.chatRun("A-m-cancelled")?.status === "done");
+  assert.equal(replies.cancelled?.isError, true);
+  assert.match(replies.cancelled?.text ?? "", /cancelled.*nothing was asked/);
+
+  assert.equal(t.lastRuns().filter((r) => r.kind === "ask").length, 0, "no record");
+  assert.equal(askedQueries(t).length, 0, "no asked run was queried");
+});
+
+test("n. three calls in one turn show three cards one after the other, a fourth is refused without a card, and a declined card counts", async () => {
+  const t = start({ manual: true });
+  let replies: ToolReply[] = [];
+  t.on("A-n", async ({ options }) => {
+    replies = await Promise.all([1, 2, 3, 4].map((n) => askTool(options, { botId: "tax", brief: `N-${n} brief` })));
+    return "好的";
+  });
+  for (const n of [1, 2, 3]) t.on(`N-${n}`, async () => `answer ${n}`);
+  await t.send("A-n hello");
+  await until("the first card", () => t.cards.length === 1);
+  await sleep(50);
+  assert.equal(t.cards.length, 1, "the other cards wait their turn");
+  assert.ok(t.cards[0]?.question.endsWith(escapeMarkdown("N-1 brief")));
+
+  await t.tap("不要");
+  await until("the second card", () => t.cards.length === 2);
+  assert.ok(t.cards[1]?.question.endsWith(escapeMarkdown("N-2 brief")), "in the order of the calls");
+  await sleep(30);
+  assert.equal(t.cards.length, 2);
+  await t.tap("确认");
+  await until("the third card", () => t.cards.length === 3);
+  assert.ok(t.cards[2]?.question.endsWith(escapeMarkdown("N-3 brief")));
+  await t.tap("确认");
+  await until("the caller to end", () => t.chatRun("A-n")?.status === "done");
+
+  assert.equal(t.mostOpen(), 1, "never two open together");
+  assert.equal(t.cards.length, 3, "the fourth call showed no card");
+  assert.equal(replies.length, 4);
+  assert.match(replies[0]?.text ?? "", /declined/);
+  assert.match(replies[1]?.text ?? "", /answer 2/);
+  assert.match(replies[2]?.text ?? "", /answer 3/);
+  assert.equal(replies[3]?.isError, true);
+  assert.match(replies[3]?.text ?? "", /already asked 3 times/);
+  assert.equal(t.lastRuns().filter((r) => r.kind === "ask").length, 2);
+
+  // Three declined cards use up the three: the next call is refused without a card.
+  const t2 = start({ manual: true });
+  const second: ToolReply[] = [];
+  t2.on("A-n2", async ({ options }) => {
+    for (const n of [1, 2, 3]) {
+      const next = askTool(options, { botId: "tax", brief: `N2-${n} brief` });
+      await until("the next card", () => t2.openCards().length === 1);
+      await t2.tap("不要");
+      second.push(await next);
+    }
+    second.push(await askTool(options, { botId: "tax", brief: "N2-4 brief" }));
+    return "好的";
+  });
+  await t2.send("A-n2 hello");
+  await until("the caller to end", () => t2.chatRun("A-n2")?.status === "done");
+  assert.equal(t2.cards.length, 3);
+  assert.equal(second[3]?.isError, true);
+  assert.match(second[3]?.text ?? "", /already asked 3 times/);
+});
+
+test("o. after the tap a cap reached, the bot removed, the bot changed and a shutdown each start nothing", async () => {
+  const replies: Record<string, ToolReply> = {};
+  const arrange = (t: T, name: string) => {
+    t.on(`A-o-${name}`, async ({ options }) => {
+      replies[name] = await askTool(options, { botId: "tax", brief: `O-${name} brief` });
+      return "好的";
+    });
+  };
+
+  // A cap reached while the card is open.
+  const t = start({ manual: true });
+  arrange(t, "cap");
+  t.on("O-dear", async () => ({ result: "dear", total_cost_usd: 6 }));
+  await t.send("A-o-cap hello");
+  await until("the card", () => t.openCards().length === 1);
+  const task = t.tasks.create({ title: "任务O", model: "haiku", budgetUsd: 0.4, brief: "O-dear brief", schedule: once }, "manual");
+  assert.equal(t.handler.runTask(task.id), true);
+  await until("the task run to be charged", () => t.lastRuns().find((r) => r.taskId === task.id)?.status === "done");
+  await t.tap("确认");
+  await until("the caller to end", () => t.chatRun("A-o-cap")?.status === "done");
+  assert.equal(replies.cap?.isError, true);
+  assert.match(replies.cap?.text ?? "", /每日上限.*nothing was asked/);
+
+  // The bot is removed while the card is open (the store has no delete yet, so the test takes it out of the list).
+  const t2 = start({ manual: true });
+  arrange(t2, "gone");
+  await t2.send("A-o-gone hello");
+  await until("the card", () => t2.openCards().length === 1);
+  (t2.bots as unknown as { bots: { id: string }[] }).bots = t2.bots.list().filter((b) => b.id !== "tax");
+  await t2.tap("确认");
+  await until("the caller to end", () => t2.chatRun("A-o-gone")?.status === "done");
+  assert.match(replies.gone?.text ?? "", /no longer exists, so nothing was asked/);
+
+  // The bot is changed while the card is open.
+  const t3 = start({ manual: true });
+  arrange(t3, "changed");
+  await t3.send("A-o-changed hello");
+  await until("the card", () => t3.openCards().length === 1);
+  t3.bots.update("tax", { instructions: "Help, but differently." });
+  await t3.tap("确认");
+  await until("the caller to end", () => t3.chatRun("A-o-changed")?.status === "done");
+  assert.equal(replies.changed?.isError, true);
+  assert.match(replies.changed?.text ?? "", /was changed while the owner's card was open, so nothing was asked/);
+
+  // A shutdown that begins as the card is tapped.
+  const t4 = start({ manual: true });
+  arrange(t4, "shut");
+  await t4.send("A-o-shut hello");
+  await until("the card", () => t4.openCards().length === 1);
+  const tapped = t4.tap("确认");
+  const down = t4.handler.shutdown();
+  await tapped;
+  await down;
+  await until("the tool to return", () => replies.shut !== undefined);
+  assert.match(replies.shut?.text ?? "", /shutting down, so nothing was asked/);
+
+  for (const x of [t, t2, t3, t4]) {
+    assert.equal(x.lastRuns().filter((r) => r.kind === "ask").length, 0, "no record");
+    assert.equal(askedQueries(x).length, 0, "no asked run was queried");
+  }
+});
+
+test("p. a stop of the caller with a card open: the tool returns, no record is made, the turn is interrupted and not aborted", async () => {
+  const t = start({ manual: true });
+  let replies: ToolReply[] = [];
+  t.on("A-p", async ({ options }) => {
+    replies = await Promise.all([1, 2, 3].map((n) => askTool(options, { botId: "tax", brief: `P-${n} brief` })));
+    return "好的";
+  });
+  await t.send("A-p hello");
+  await until("the card", () => t.openCards().length === 1);
+  await t.send("/stop");
+  await until("the tools to return", () => replies.length === 3);
+  await until("the caller to end", () => t.chatRun("A-p")?.status !== "running");
+  assert.equal(t.cards.length, 1, "the calls behind the card opened none");
+  assert.equal(t.openCards().length, 0);
+  assert.ok(replies.every((r) => r.isError && /nothing was asked/.test(r.text)));
+  assert.equal(t.lastRuns().filter((r) => r.kind === "ask").length, 0);
+  assert.equal(askedQueries(t).length, 0);
+  const caller = t.started("A-p");
+  assert.equal(caller?.interrupts, 1);
+  assert.equal(caller?.options.abortController?.signal.aborted, false);
+});
+
+test("q. the 10 minutes start at the tap: a card that waits longer than the limit does not use it up", async () => {
+  const t = start({ manual: true, askTimeoutMs: 200 });
+  let reply: ToolReply | undefined;
+  t.on("A-q", async ({ options }) => {
+    reply = await askTool(options, { botId: "tax", brief: "Q-ask brief" });
+    return "好的";
+  });
+  t.on("Q-ask", async () => {
+    await sleep(60);
+    return "late but in time";
+  });
+  await t.send("A-q hello");
+  await until("the card", () => t.openCards().length === 1);
+  await sleep(450);
+  assert.equal(t.openCards().length, 1, "the card has no time limit of its own");
+  await t.tap("确认");
+  await until("the caller to end", () => t.chatRun("A-q")?.status === "done");
+  assert.equal(t.askRun("Q-ask")?.status, "done");
+  assert.match(reply?.text ?? "", /late but in time/);
 });

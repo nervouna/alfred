@@ -4,7 +4,7 @@
 // A reader that shows the text as plain text (a push notification) takes the backslashes out again.
 
 /** The headers of the cards built by `confirmation` (task-tools.ts): the questions whose text is escaped. AskUserQuestion's own keep their Markdown. */
-export const CONFIRMATION_HEADERS = ["新任务", "改任务", "新 bot", "改 bot", "新监视", "电脑权限", "外部操作", "新摩擦记录"] as const;
+export const CONFIRMATION_HEADERS = ["新任务", "改任务", "新 bot", "改 bot", "新监视", "电脑权限", "外部操作", "新摩擦记录", "问助手"] as const;
 export type ConfirmationHeader = (typeof CONFIRMATION_HEADERS)[number];
 
 /**
