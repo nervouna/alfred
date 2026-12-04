@@ -36,7 +36,7 @@ The call is one model call (Sonnet, no tools, no workspace, no saved session, ca
 
 The reading is a run of kind `scan` titled `摩擦账本`, recorded like the memory scan's, charged to the owner's day and total with the other spend, refused like an idea generation, and run beside any other run: it takes no lock. A shutdown ends it `lost`.
 
-`node src/cli.ts friction` prints counts only (records in all, by signal, by verdict, by week, how many name an earlier one) and works while Alfred runs. `node scripts/handler-smoke.ts friction` reads an invented day with the real model.
+`node src/cli.ts friction` prints counts only (records in all, by signal, by verdict, by week, how many name an earlier one, by source, by day and by week against the runs of Alfred's chat, a record's day being that of the owner's message it quotes) and works while Alfred runs: it only reads the ledger, the run log and the event log. `node scripts/handler-smoke.ts friction` reads an invented day with the real model.
 
 ## The owner's tools
 
