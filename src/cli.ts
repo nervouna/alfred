@@ -24,7 +24,7 @@ import { cancelJobsOnReducedAccess } from "./computers/revoke.ts";
 import { JobHub } from "./computers/hub.ts";
 import { documentCommands } from "./documents/commands.ts";
 import { startDocuments } from "./documents/startup.ts";
-import { sharedEventLog } from "./events.ts";
+import { EventLog, sharedEventLog } from "./events.ts";
 import { humanAge } from "./files.ts";
 import { FrictionStore } from "./friction/store.ts";
 import { startDailyFriction } from "./friction/schedule.ts";
@@ -35,7 +35,7 @@ import { startDailyIdeas } from "./ideas/schedule.ts";
 import { IdeaStore } from "./ideas/store.ts";
 import { describeError, log, logToFile } from "./log.ts";
 import { BROWSERS_PATH, renderPdf } from "./pdf.ts";
-import { LOG_FILE, startHeartbeat } from "./runs.ts";
+import { LOG_FILE, readRunLog, startHeartbeat } from "./runs.ts";
 import { settingsCommands } from "./settings/commands.ts";
 import { SettingsStore } from "./settings/store.ts";
 import { STATE_DIR, WORKSPACE_DIR } from "./store.ts";
@@ -266,7 +266,23 @@ async function cmdPdf(args: string[]): Promise<void> {
 /** Prints counts of the friction ledger and nothing of its text. It only reads the file, so it works while Alfred runs. */
 function cmdFriction(args: string[]): void {
   if (args.length) throw new Error("usage: friction");
-  for (const line of summarize(new FrictionStore().records())) console.log(line);
+  const records = new FrictionStore().records();
+  // Only reads: the run log, and one pass over the event log (a new EventLog, not the shared one) for the times of the messages the records quote.
+  let runs: ReturnType<typeof readRunLog> | undefined;
+  try {
+    runs = readRunLog();
+  } catch {
+    // The lines that need the runs say so.
+  }
+  let messageTimes: Map<string, string> | undefined;
+  try {
+    const quoted = new Set(records.flatMap((record) => record.quotes.map((quote) => quote.messageId)));
+    messageTimes = new Map();
+    for (const event of new EventLog().readSince(0, Number.POSITIVE_INFINITY)) if (event.type === "message.created" && quoted.has(event.data.id)) messageTimes.set(event.data.id, event.at);
+  } catch {
+    messageTimes = undefined;
+  }
+  for (const line of summarize(records, { runs, messageTimes })) console.log(line);
 }
 
 async function cmdMemoryScan(): Promise<void> {
