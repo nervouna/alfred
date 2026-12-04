@@ -213,3 +213,11 @@ test("the prompt names gap with its own example, and a gap record the model retu
   assert.deepEqual(kept.drafts.map((draft) => draft.signal), ["gap"]);
   assert.equal(kept.ungrounded, 1, "a gap with nothing to rest on is dropped like any other");
 });
+
+test("the prompt tells the model to copy a quote with the owner's punctuation as written, since a quote that does not match takes its record with it", () => {
+  const system = frictionSystemPrompt();
+  assert.match(system, /punctuation exactly as the owner typed it/);
+  assert.match(system, /full-width/);
+  assert.match(system, /never turned into/);
+  assert.match(system, /a stretch without punctuation/);
+});
