@@ -321,3 +321,42 @@ test("the friction tools are offered only to Alfred's attended main thread with 
     assert.deepEqual(offered(options), { allowed: [], registered: [] }, what);
   }
 });
+
+test("friction_add takes a signal: a gap's card has 类别：缺口 and 缺的是, and the record is stored with it", async () => {
+  const s = stack([{ taps: ["确认"] }]);
+  ownerMessage(s, "m20", "每次都要重选日期，太绕了。");
+
+  const result = await s.call("friction_add", { what: "日期选择器每次都要重选。", quote: "每次都要重选日期", signal: "gap" });
+
+  assert.equal(result.isError, undefined);
+  const [card] = s.asked[0] ?? [];
+  assert.ok(card?.question.includes(escapeMarkdown("类别：缺口")));
+  assert.ok(card?.question.includes(escapeMarkdown("缺的是：日期选择器每次都要重选。")));
+  assert.equal(card?.question.includes("做错了"), false);
+  assert.equal(s.store.records()[0]?.signal, "gap");
+});
+
+test("friction_add without a signal shows 类别：其他 and 做错了, and stores other", async () => {
+  const s = stack([{ taps: ["确认"] }]);
+  ownerMessage(s, "m21", "别再重复问了。");
+
+  await s.call("friction_add", { what: "同一个问题又问了一遍。", quote: "别再重复问了。" });
+
+  const [card] = s.asked[0] ?? [];
+  assert.ok(card?.question.includes(escapeMarkdown("类别：其他")));
+  assert.ok(card?.question.includes(escapeMarkdown("做错了：同一个问题又问了一遍。")));
+  assert.equal(card?.question.includes("缺的是"), false);
+  assert.equal(s.store.records()[0]?.signal, "other");
+});
+
+test("friction_add with a signal outside the list adds nothing and asks nothing", async () => {
+  const s = stack();
+  ownerMessage(s, "m22", "别再重复问了。");
+
+  const result = await s.call("friction_add", { what: "同一个问题又问了一遍。", quote: "别再重复问了。", signal: "annoyed" });
+
+  assert.equal(result.isError, true);
+  assert.equal(s.asked.length, 0, "no card");
+  assert.equal(s.store.records().length, 0);
+  assert.equal(textOf(result).includes("别再重复"), false);
+});

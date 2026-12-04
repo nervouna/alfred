@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
+import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { after, afterEach, mock, test } from "node:test";
 
@@ -174,4 +175,101 @@ test("an unreadable file is an error that names the file and the place, not what
     (err: Error) => /not a friction ledger: records\.0\./.test(err.message) && !err.message.includes("SECRET-PLANT"),
   );
   assert.equal(fs.readFileSync(wrong, "utf8").includes("SECRET-PLANT"), true, "and the file is left as it was");
+});
+
+const { SIGNALS, SIGNAL_NAMES, checkOwnedDraft } = await import("./store.ts");
+
+const ownedDraft = { what: "日期选择器每次都要重选。", quotes: [{ messageId: "m1", text: "每次都要重选日期" }] };
+
+test("addOwned stores the signal of the draft, and other when it has none", () => {
+  const store = new FrictionStore({ file: fileOf() });
+  assert.equal(store.addOwned({ ...ownedDraft, signal: "gap" }).signal, "gap");
+  assert.equal(store.addOwned(ownedDraft).signal, "other");
+});
+
+test("checkOwnedDraft refuses a signal outside the list, with where and never the text", () => {
+  assert.doesNotThrow(() => checkOwnedDraft({ ...ownedDraft, signal: "gap" }));
+  assert.throws(
+    () => checkOwnedDraft({ ...ownedDraft, signal: "annoyed" as never }),
+    (err: Error) => /signal/.test(err.message) && !err.message.includes("日期") && !err.message.includes("annoyed"),
+  );
+  const file = fileOf();
+  assert.throws(() => new FrictionStore({ file }).addOwned({ ...ownedDraft, signal: "annoyed" as never }));
+  assert.equal(fs.existsSync(file), false);
+});
+
+test("gap comes just before other, and every signal has a Chinese name", () => {
+  assert.deepEqual(SIGNALS.slice(-2), ["gap", "other"]);
+  assert.equal(SIGNAL_NAMES.gap, "缺口");
+  assert.equal(SIGNAL_NAMES.other, "其他");
+  for (const signal of SIGNALS) assert.match(SIGNAL_NAMES[signal], /^\p{Script=Han}+$/u, signal);
+});
+
+/** A ledger file written by hand: owner additions before and after the instant, a reading's other, an owner addition with another signal. */
+function earlyLedger() {
+  const base = { what: "一条。", quotes: [{ messageId: "m1", text: "原话" }], facts: [] as string[] };
+  const records = [
+    { ...base, id: "aaaaab", foundAt: "2026-12-02T01:00:00.000Z", source: "owner", signal: "other", wanted: "应该这样。", verdict: { value: "right", at: "2026-12-02T01:00:00.000Z" } },
+    { ...base, id: "aaaaac", foundAt: "2026-12-04T11:59:59.999Z", source: "owner", signal: "other", verdict: { value: "wrong", at: "2026-12-05T01:00:00.000Z" }, sameAs: "aaaaab", botId: "scout" },
+    { ...base, id: "aaaaad", foundAt: "2026-12-04T12:00:00.000Z", source: "owner", signal: "other", verdict: { value: "right", at: "2026-12-04T12:00:00.000Z" } },
+    { ...base, id: "aaaaae", foundAt: "2026-12-01T01:00:00.000Z", source: "reading", signal: "other" },
+    { ...base, id: "aaaaaf", foundAt: "2026-12-01T01:00:00.000Z", source: "owner", signal: "corrected", verdict: { value: "right", at: "2026-12-01T01:00:00.000Z" } },
+  ];
+  const file = fileOf();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ readTo: 9, records }, null, 2), { mode: 0o600 });
+  return { file, records };
+}
+
+test("the one-off step makes early owner additions gaps and changes nothing else, and a second call writes nothing", () => {
+  const { file, records } = earlyLedger();
+  const said = mock.method(console, "log", () => {});
+  const store = new FrictionStore({ file });
+
+  assert.equal(store.relabelEarlyAdditions(), 2);
+
+  const [first, second, atInstant, reading, other] = records;
+  const expected = [{ ...first, signal: "gap" }, { ...second, signal: "gap" }, atInstant, reading, other];
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { readTo: 9, records: expected });
+  assert.deepEqual(new FrictionStore({ file }).records(), expected);
+  const lines = said.mock.calls.map((call) => String(call.arguments[0])).filter((line) => line.includes("friction:"));
+  assert.equal(lines.length, 1);
+  assert.ok(lines[0]?.endsWith(" friction: re-labelled 2 early additions as gap"), lines[0]);
+
+  const bytes = fs.readFileSync(file);
+  said.mock.resetCalls();
+  fs.utimesSync(file, new Date(0), new Date(0));
+  assert.equal(store.relabelEarlyAdditions(), 0);
+  assert.deepEqual(fs.readFileSync(file), bytes);
+  assert.equal(fs.statSync(file).mtimeMs, 0, "not rewritten");
+  assert.equal(said.mock.callCount(), 0, "and it logs nothing");
+});
+
+test("with nothing to re-label the step writes nothing and logs nothing, even without a file", () => {
+  const said = mock.method(console, "log", () => {});
+  const file = fileOf();
+  const store = new FrictionStore({ file });
+  assert.equal(store.relabelEarlyAdditions(), 0);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(said.mock.callCount(), 0);
+});
+
+test("constructing the store and running the friction command leave a ledger with early additions byte for byte as it was", () => {
+  const { file } = earlyLedger();
+  const before = fs.readFileSync(file);
+  new FrictionStore({ file });
+  assert.deepEqual(fs.readFileSync(file), before);
+  const env: Record<string, string | undefined> = { ...process.env, ALFRED_STATE_DIR: path.dirname(file), ALFRED_WORKSPACE: path.join(tmp, "workspace") };
+  delete env.CLAUDE_CODE_ENTRYPOINT;
+  const result = spawnSync(process.execPath, [path.join(import.meta.dirname, "..", "cli.ts"), "friction"], { env, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /complained 0, gap 0, other 4/);
+  assert.deepEqual(fs.readFileSync(file), before);
+});
+
+test("a ledger without any gap summarizes as before, with gap just before other in the signal line", async () => {
+  const { summarize } = await import("./summary.ts");
+  const { file } = earlyLedger();
+  const line = summarize(new FrictionStore({ file }).records())[1];
+  assert.equal(line, "by signal: corrected 1, repeated 0, stopped 0, failed 0, declined 0, cancelled 0, rejected 0, cannot 0, checked 0, broken-off 0, complained 0, gap 0, other 4");
 });

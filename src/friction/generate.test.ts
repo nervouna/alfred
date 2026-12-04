@@ -205,3 +205,11 @@ test("a failure is described without its message unless it is Alfred's own", () 
   assert.equal(describeFailure(Object.assign(new Error("PLANTED-TEXT /somewhere"), { code: "ENOSPC" })), "Error ENOSPC");
   assert.equal(describeFailure("PLANTED-TEXT"), "error");
 });
+
+test("the prompt names gap with its own example, and a gap record the model returns is kept under the same checks", () => {
+  assert.match(frictionSystemPrompt(), /^- gap: /m);
+  assert.match(frictionSystemPrompt(), /signal: one of [^\n]*gap, other/);
+  const kept = keepRecords([rec({ signal: "gap", quotes: [{ messageId: "new1", text: "不对" }] }), rec({ signal: "gap", quotes: [{ messageId: "alf1", text: "我按周四订" }] })], day(), known);
+  assert.deepEqual(kept.drafts.map((draft) => draft.signal), ["gap"]);
+  assert.equal(kept.ungrounded, 1, "a gap with nothing to rest on is dropped like any other");
+});

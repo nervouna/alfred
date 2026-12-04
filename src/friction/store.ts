@@ -22,9 +22,29 @@ export const MAX_QUOTE_CHARS = 300;
 export const MAX_FACTS = 3;
 
 /** What went wrong, as a signal: the first example of each is in the prompt (src/friction/generate.ts). */
-export const SIGNALS = ["corrected", "repeated", "stopped", "failed", "declined", "cancelled", "rejected", "cannot", "checked", "broken-off", "complained", "other"] as const;
+export const SIGNALS = ["corrected", "repeated", "stopped", "failed", "declined", "cancelled", "rejected", "cannot", "checked", "broken-off", "complained", "gap", "other"] as const;
 export const SignalSchema = z.enum(SIGNALS);
 export type Signal = z.infer<typeof SignalSchema>;
+
+/** Each signal's short Chinese name, as the owner reads it on a card. */
+export const SIGNAL_NAMES: Record<Signal, string> = {
+  corrected: "纠正",
+  repeated: "重复",
+  stopped: "中止",
+  failed: "失败",
+  declined: "拒绝",
+  cancelled: "取消",
+  rejected: "否决",
+  cannot: "做不到",
+  checked: "核对",
+  "broken-off": "半句话",
+  complained: "抱怨",
+  gap: "缺口",
+  other: "其他",
+};
+
+/** Owner additions stored before this instant could not carry a signal of the owner's choosing. */
+const EARLY_ADDITIONS_BEFORE = "2026-12-04T12:00:00.000Z";
 
 const chars = (text: string): number => Array.from(text).length;
 const IdSchema = z.string().regex(/^[2-9a-hjkmnp-z]{6}$/, "must be a six-character id");
@@ -91,8 +111,8 @@ function where(error: z.ZodError): string {
   return `${issue?.path.map(String).join(".") ?? ""} ${issue?.code ?? "invalid"}`.trim();
 }
 
-/** A case the owner named, before the store gives it its id, time, source, signal and verdict. */
-export type OwnedDraft = Pick<FrictionRecord, "what" | "wanted" | "quotes">;
+/** A case the owner named, before the store gives it its id, time, source and verdict. A signal left out is `other`. */
+export type OwnedDraft = Pick<FrictionRecord, "what" | "wanted" | "quotes"> & { signal?: Signal };
 
 /**
  * Whether a case the owner named would be stored: the draft is checked against the schema as `addOwned` will store it,
@@ -101,10 +121,10 @@ export type OwnedDraft = Pick<FrictionRecord, "what" | "wanted" | "quotes">;
 export function checkOwnedDraft(draft: OwnedDraft): void {
   const checked = FrictionRecordSchema.safeParse({
     ...draft,
+    signal: draft.signal ?? "other",
     id: "aaaaaa",
     foundAt: "2026-01-01T00:00:00.000Z",
     source: "owner",
-    signal: "other",
     facts: [],
     verdict: { value: "right", at: "2026-01-01T00:00:00.000Z" },
   });
@@ -174,7 +194,7 @@ export class FrictionStore {
   }
 
   /**
-   * Adds a case the owner named, from the owner's own words: source `owner`, signal `other`, counted as right, with no
+   * Adds a case the owner named, from the owner's own words: source `owner`, the draft's signal (`other` when it has none), counted as right, with no
    * facts. It moves nothing, `readTo` included. Throws, with where the draft is wrong and never its text, when it does
    * not fit the schema; nothing is written then.
    */
@@ -182,9 +202,28 @@ export class FrictionStore {
     checkOwnedDraft(draft);
     const stamp = this.now().toISOString();
     const id = newRunId((candidate) => this.all.some((record) => record.id === candidate));
-    const checked = FrictionRecordSchema.parse({ ...draft, id, foundAt: stamp, source: "owner", signal: "other", facts: [], verdict: { value: "right", at: stamp } });
+    const checked = FrictionRecordSchema.parse({ ...draft, id, foundAt: stamp, source: "owner", signal: draft.signal ?? "other", facts: [], verdict: { value: "right", at: stamp } });
     this.save([...this.all, checked], this.through);
     return checked;
+  }
+
+  /**
+   * One-off, called once by Alfred's `start` after constructing the store (never by the constructor, so `friction` writes
+   * nothing): every owner addition stored as `other` before 2026-12-04T12:00:00Z becomes `gap`. The instant is fixed
+   * because additions before it could not carry a signal, and the owner has read them as gaps; later ones carry the
+   * signal the owner confirmed. Writes nothing when no record matches, so a second start changes nothing. Returns how many
+   * records it re-labelled.
+   */
+  relabelEarlyAdditions(): number {
+    const early = (record: FrictionRecord) => record.source === "owner" && record.signal === "other" && Date.parse(record.foundAt) < Date.parse(EARLY_ADDITIONS_BEFORE);
+    const count = this.all.filter(early).length;
+    if (count === 0) return 0;
+    this.save(
+      this.all.map((record) => (early(record) ? { ...record, signal: "gap" as const } : record)),
+      this.through,
+    );
+    log.info(`friction: re-labelled ${count} early additions as gap`);
+    return count;
   }
 
   /** Moves `readTo` with no record: a reading that found nothing to read, or nothing that counts. */

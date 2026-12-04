@@ -38,7 +38,7 @@ test("the summary counts records by signal, verdict (unmarked too), week, and th
   ] as const;
   const lines = summarize([...records]);
   assert.equal(lines[0], "records: 4");
-  assert.match(lines[1] ?? "", /corrected 2, repeated 0, stopped 0, failed 1, declined 0, cancelled 0, rejected 0, cannot 0, checked 0, broken-off 0, complained 0, other 1/);
+  assert.match(lines[1] ?? "", /corrected 2, repeated 0, stopped 0, failed 1, declined 0, cancelled 0, rejected 0, cannot 0, checked 0, broken-off 0, complained 0, gap 0, other 1/);
   assert.equal(lines[2], "by verdict: right 1, wrong 1, unmarked 2");
   assert.equal(lines[3], "by week (from Monday): 2026-11-23 1, 2026-11-30 3");
   assert.equal(lines[4], "naming an earlier one: 2");
