@@ -15,6 +15,7 @@ import { log } from "../log.ts";
 import { STATE_DIR } from "../store.ts";
 import { type FrictionDraft, MAX_FACTS, MAX_QUOTES, MAX_QUOTE_CHARS, MAX_WANTED_CHARS, MAX_WHAT_CHARS, SIGNALS, SignalSchema, WhatSchema } from "./store.ts";
 import type { FrictionRecord } from "./store.ts";
+import { findQuote } from "./quote.ts";
 import { type FrictionInputs, escapeTags, givenFacts, newFacts, newOwnerMessages, renderEntry } from "./read.ts";
 
 /** A reading records at most this many cases. */
@@ -93,7 +94,7 @@ const FRICTION_JSON_SCHEMA = {
               type: "object",
               properties: {
                 messageId: { type: "string", description: "the id of a new owner message" },
-                text: { type: "string", description: `the owner's words, copied exactly, at most ${MAX_QUOTE_CHARS} characters` },
+                text: { type: "string", description: `the owner's words, copied letter for letter with their punctuation, at most ${MAX_QUOTE_CHARS} characters` },
               },
               required: ["messageId", "text"],
               additionalProperties: false,
@@ -231,13 +232,15 @@ export interface Kept {
   ungrounded: number;
   /** Quotes not found in the new owner message they name. */
   quotesRemoved: number;
+  /** Quotes found only by folding the marks of the model's copy and of the message to one form. */
+  quotesFolded: number;
   /** A sameAs that names no known record, and facts that were not given. */
   referencesRemoved: number;
 }
 
 /**
  * What Alfred's code keeps of the answer. A record that does not fit the schema is dropped, the others are kept. A quote
- * stays only when it, whitespace collapsed, is in the new owner message it names, as the model was shown it; a fact
+ * stays only when it, whitespace collapsed, is in the new owner message it names, as the model was shown it, or is once the marks of both are folded to one form (what is kept is the owner's own stretch); a fact
  * stays only when it was given; a sameAs stays only when it names a known record. A record stays only with at least one
  * quote left or one fact among the new facts. The bot is the one of the message or the fact it rests on.
  */
@@ -246,7 +249,7 @@ export function keepRecords(records: unknown[], inputs: FrictionInputs, known: P
   const fresh = newFacts(inputs);
   const given = givenFacts(inputs);
   const knownIds = new Set(known.map((record) => record.id));
-  const kept: Kept = { drafts: [], invalid: 0, ungrounded: 0, quotesRemoved: 0, referencesRemoved: 0 };
+  const kept: Kept = { drafts: [], invalid: 0, ungrounded: 0, quotesRemoved: 0, quotesFolded: 0, referencesRemoved: 0 };
   for (const [index, value] of records.slice(0, MAX_RECORDS).entries()) {
     const parsed = AnswerRecordSchema.safeParse(value);
     if (!parsed.success) {
@@ -256,13 +259,14 @@ export function keepRecords(records: unknown[], inputs: FrictionInputs, known: P
     }
     const { quotes, facts, sameAs, wanted, ...rest } = parsed.data;
     const found = quotes.flatMap((quote) => {
-      const text = collapse(quote.text);
       const message = owner.get(quote.messageId);
-      // The model saw the text with its tag-like openings defused: what it copied from there is found too.
-      if (text !== "" && message && (message.text.includes(text) || escapeTags(message.text).includes(text))) return [{ quote: { messageId: quote.messageId, text }, botId: message.botId }];
+      // The model saw the text with its tag-like openings defused: what it copied from there is found too. What is kept is the stretch of the owner's message.
+      const hit = message ? findQuote(message.text, quote.text, escapeTags) : undefined;
+      if (message && hit) return [{ quote: { messageId: quote.messageId, text: hit.text }, botId: message.botId, folded: hit.folded }];
       return [];
     });
     kept.quotesRemoved += quotes.length - found.length;
+    kept.quotesFolded += found.filter((entry) => entry.folded).length;
     const given_ = facts.filter((id) => given.has(id));
     const grounding = given_.filter((id) => fresh.has(id));
     if (found.length === 0 && grounding.length === 0) {
