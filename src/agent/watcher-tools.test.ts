@@ -31,7 +31,8 @@ interface Result {
 type Answer = { tap: string } | { write: string } | "cancel";
 
 const URL_ = "https://prices.example.com/p.json";
-const DOC = { data: { price: 42, name: "Widget", tags: ["a", "b"] } };
+// The price is 10 because a random id holds neither a 0 nor a 1, so a text with an id in it contains "10" only if it shows the price.
+const DOC = { data: { price: 10, name: "Widget", tags: ["a", "b"] } };
 
 let stacks = 0;
 
@@ -95,7 +96,7 @@ test("a tap on 确认 creates exactly one watcher with the given rule and no bot
   assert.equal(result.isError, undefined);
   assert.match(textOf(result), /Created watcher/);
   assert.match(textOf(result), /names a value of 2 characters/);
-  assert.ok(!textOf(result).includes("42"), "the fetched value never reaches the agent");
+  assert.ok(!textOf(result).includes("10"), "the fetched value never reaches the agent");
   assert.deepEqual(s.fetched, [URL_]);
   const watchers = s.store.list();
   assert.equal(watchers.length, 1);
@@ -288,9 +289,9 @@ test("equals and contains that already hold are reported after the tap; one that
     const s = setup({}, { tap: "确认" });
     return /condition already holds/.test(textOf(await s.call("watcher_propose", { ...proposal, condition })));
   };
-  assert.equal(await told({ kind: "equals", value: "42" }), true);
-  assert.equal(await told({ kind: "contains", value: "4" }), true);
-  assert.equal(await told({ kind: "equals", value: "43" }), false);
+  assert.equal(await told({ kind: "equals", value: "10" }), true);
+  assert.equal(await told({ kind: "contains", value: "1" }), true);
+  assert.equal(await told({ kind: "equals", value: "11" }), false);
   assert.equal(await told({ kind: "contains", value: "9" }), false);
   assert.equal(await told({ kind: "changes" }), false);
 });
