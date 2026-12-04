@@ -374,6 +374,8 @@ export class RunRecorder {
     startedAt?: string;
     queued?: boolean;
     parentRunId?: string;
+    /** For an ask run: the bot whose run asked this one. */
+    askedBy?: string;
     role?: string;
     /** Where the run.updated events go; the shared event log by default. */
     events?: EventLog;
@@ -394,6 +396,7 @@ export class RunRecorder {
       status: init.queued ? "queued" : "running",
       model: init.model,
       ...(init.parentRunId ? { parentRunId: init.parentRunId } : {}),
+      ...(init.askedBy ? { askedBy: init.askedBy } : {}),
       ...(init.role ? { role: init.role } : {}),
       startedAt: init.startedAt ?? now,
       updatedAt: now,
@@ -435,6 +438,8 @@ export class RunRecorder {
    * `deliveryEnded`. Quiet and delivery exclude each other, whichever comes first.
    */
   beginDelivery(): string | undefined {
+    // An asked run says nothing to the owner: its answer goes back to the bot that asked, so nothing is committed or registered here either.
+    if (this.file.kind === "ask") return "This run was asked by another assistant and says nothing to the owner, so it delivers no files. Write the file under your home and name its path in your final answer.";
     if (this.quiet !== undefined) return "This run chose to end quietly (end_quietly), so it delivers nothing. Do not deliver files; end with a short summary.";
     this.delivering++;
     return undefined;
