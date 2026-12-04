@@ -123,6 +123,8 @@ async function cmdRun(args: string[]): Promise<void> {
   const ideas = new IdeaStore();
   // The only friction ledger: it is the only writer of friction.json, and the daily reading uses it.
   const friction = new FrictionStore();
+  // One-off: the owner's additions from before a signal could be given count as gaps. Never done by the `friction` command.
+  friction.relabelEarlyAdditions();
   // The only bot store: it is the only writer of bots.json, and the handler and the API both read it.
   const bots = new BotStore();
   // The only watcher store: it is the only writer of watchers.json, and the watcher commands and the poller use it.
