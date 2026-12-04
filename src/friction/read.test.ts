@@ -14,7 +14,7 @@ process.env.ALFRED_STATE_DIR = path.join(tmp, "state");
 process.env.ALFRED_WORKSPACE = path.join(tmp, "workspace");
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
-const { collectFriction, givenFacts, hasNews, newFacts, newOwnerMessages, renderEntry, MAX_READ_CHARS } = await import("./read.ts");
+const { collectFriction, givenFacts, hasNews, newFacts, numberedOwnerMessages, renderEntry, MAX_READ_CHARS } = await import("./read.ts");
 const { DECLINE } = await import("../agent/task-tools.ts");
 
 const textOf = (entry: object): string => ("text" in entry ? String(entry.text) : "");
@@ -132,7 +132,7 @@ test("the facts: a run that ended failed, stopped or lost, a cancelled question,
       ["rejected-idea", "ab2cd3", "new"],
     ],
   );
-  const lines = inputs.entries.map(renderEntry);
+  const lines = inputs.entries.map((entry) => renderEntry(entry));
   assert.ok(lines.some((line) => line.startsWith("[fact=declined-card id=q-card-1") && line.includes("每天 8 点查价格")), "the card's text");
   assert.ok(lines.some((line) => line.includes("[fact=rejected-idea id=ab2cd3") && line.includes("reason=not-interested") && line.includes("我不关心这个")), "the reason and the note");
   assert.ok(lines.some((line) => line.includes("[fact=run id=t3w5xy") && line.includes("bot=scout") && line.includes("status=lost")));
@@ -146,7 +146,7 @@ test("nothing else of the log is read: no tool step, no tool result, no file, no
     said(hoursAgo(2), "in", "看看就好"),
     said(hoursAgo(2), "out", "见 report.md", { files: [{ path: "reports/x.md" }] }),
   );
-  const text = collectFriction({ events, now: () => NOW }).entries.map(renderEntry).join("\n");
+  const text = collectFriction({ events, now: () => NOW }).entries.map((entry) => renderEntry(entry)).join("\n");
   assert.ok(!text.includes("TASK-PLANT"));
   assert.ok(!text.includes("reports/x.md"));
   assert.ok(text.includes("看看就好"));
@@ -202,7 +202,7 @@ test("news: an owner's message or a fact in the new part; Alfred's words and the
   assert.equal(hasNews(onlyAlfred), false);
   const contextOnly = collectFriction({ events: log(said(hoursAgo(10), "in", "旧话"), said(hoursAgo(2), "out", "回答")), readTo: 1, now: () => NOW });
   assert.equal(hasNews(contextOnly), false);
-  assert.equal(newOwnerMessages(contextOnly).size, 0);
+  assert.equal(numberedOwnerMessages(contextOnly).length, 0);
   const withFact = collectFriction({ events: log(run(hoursAgo(2), "failed")), now: () => NOW });
   assert.equal(hasNews(withFact), true);
   const none = collectFriction({ events: log(), now: () => NOW });

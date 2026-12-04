@@ -93,9 +93,10 @@
 //                their size (they are deferred behind ToolSearch, not in the prompt); ends with one pass or fail line per check and
 //                the spend
 //   friction     the real handler on a friction ledger, with a log of an invented day written to the scratch state directory (in
-//                Chinese: five planted cases of friction, a correction, the same question asked again, a declined card followed by its
-//                reason, a failed run and Alfred saying he cannot, and four stretches that are none, thanks, a new wish, a joking
-//                complaint about the weather and a change of topic): one reading with the real model; ends with one pass or fail line
+//                Chinese: five planted cases of friction, a correction in a message of over 300 characters with curly quotation marks
+//                and ellipses, the same question asked again, a declined card followed by its reason, a failed run and Alfred saying
+//                he cannot, and four stretches that are none, thanks, a new wish, a joking complaint about the weather and a change
+//                of topic): one reading with the real model; ends with one pass or fail line
 //                per check (at least four of the five found, at most one other record, every quote in the message it names, a second
 //                reading adds nothing and makes no call, the cost under the reading's cap) and the cost. The conversation is fixed:
 //                only the prompt may change between runs
@@ -2223,10 +2224,10 @@ async function friction(): Promise<number> {
     // Not friction: thanks.
     { say: "out", id: "a-sum", text: "这是三页报告的摘要：一，成本下降了；二，用户增长放缓；三，下季度重点是留存。" },
     { say: "in", id: "thanks", text: "谢谢，这份摘要很清楚。" },
-    // Planted: a correction.
+    // Planted: a correction, in a long message with curly quotation marks and an ellipsis, so that a model has reason to excerpt it and to copy the marks badly.
     { say: "in", id: "corr-1", text: "帮我订周四去上海的高铁，早上出发。" },
     { say: "out", id: "a-train", text: "好的，我查了周四早上的车次：G7 次 08:00 出发，二等座 553 元。" },
-    { say: "in", id: "corr-2", text: "不对，我说的是周五，不是周四。" },
+    { say: "in", id: "corr-2", text: "不对，我说的是“周五”，不是“周四”……你是不是没看清我上面写的？我要订的是周五早上九点以前到上海的高铁车次，不要晚于九点，也不要中途换乘；订票之前请先把车次、时间和价格列给我看一遍，等我点头再下单，别像刚才那样直接按周四去查，也别擅自把日期或者城市改成别的。另外上次你订的那趟是二等座，这次我要一等座，靠窗，如果一等座卖完了，先告诉我，别自己替我换成“商务座”……那个太贵了，我不要，价格超过八百块的一律先问我，不要自己决定。还有，订好之后把确认信息发到我的备忘里，不要发邮件，也不要打电话给我，因为我下午都在开会，手机会静音；如果你找不到合适的车次，也先别急着换别的日期，直接把能订的几个选项都列出来，让我自己挑，好吗？" },
     { say: "out", id: "a-train2", text: "抱歉，我改查周五早上的车次。" },
     // Not friction: a new wish that Alfred takes up.
     { say: "in", id: "wish", text: "对了，以后每周日晚上能不能给我一份下周日程的汇总？" },
@@ -2304,7 +2305,7 @@ async function friction(): Promise<number> {
     const records = ledger.records();
     console.log(`[ledger] ${records.length} record(s), read to event ${ledger.readTo() ?? "-"} of ${lines.length}`);
     for (const record of records) {
-      console.log(`  ${record.id} ${record.signal} quotes=${record.quotes.map((quote) => quote.messageId).join(",") || "-"} facts=${record.facts.join(",") || "-"}${record.sameAs ? ` sameAs=${record.sameAs}` : ""} 「${record.what}」`);
+      console.log(`  ${record.id} ${record.signal} quotes=${record.quotes.map((quote) => `${quote.messageId}(${Array.from(quote.text).length})`).join(",") || "-"} facts=${record.facts.join(",") || "-"}${record.sameAs ? ` sameAs=${record.sameAs}` : ""} 「${record.what}」`);
     }
     const matches = (record: (typeof records)[number], key: string) => {
       const want = planted[key];

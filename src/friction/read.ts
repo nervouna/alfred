@@ -43,6 +43,8 @@ export interface OwnerEntry extends Base {
   kind: "owner";
   id: string;
   text: string;
+  /** The message was longer than MAX_OWNER_CHARS: `text` ends in the `…` that Alfred's code added, which the owner did not write. */
+  cut?: true;
 }
 export interface AlfredEntry extends Base {
   kind: "alfred";
@@ -74,11 +76,15 @@ export interface FrictionInputs {
 export const FRICTION_TAGS = ["known-records", "already-read", "new"];
 export const escapeTags = tagEscaper(FRICTION_TAGS);
 
-/** The entry as one line of the prompt; the size of an entry is the size of its line. */
-export function renderEntry(entry: Entry): string {
+/**
+ * The entry as one line of the prompt; the size of an entry is the size of its line. `number` is the place of an owner's
+ * message among the new ones (see numberedOwnerMessages): such a line carries it and not the event's own id, and nothing
+ * else is numbered that way.
+ */
+export function renderEntry(entry: Entry, number?: number): string {
   const bot = entry.botId === undefined ? "" : ` bot=${entry.botId}`;
   const when = localStamp(new Date(entry.at));
-  if (entry.kind === "owner") return `[owner id=${entry.id} at=${when}${bot}] ${escapeTags(entry.text)}`;
+  if (entry.kind === "owner") return `[owner ${number === undefined ? `id=${entry.id}` : `number=${number}`} at=${when}${bot}] ${escapeTags(entry.text)}`;
   if (entry.kind === "alfred") return `[alfred id=${entry.id} at=${when} run=${entry.runId}${bot}] ${escapeTags(entry.text)}`;
   const head = `[fact=${entry.fact} id=${entry.id} at=${when}${bot}`;
   switch (entry.fact) {
@@ -116,7 +122,8 @@ function collect(events: Event[], inWindow: (event: Event) => Part | undefined):
         const base = { part, pos: event.id, at: event.at, ...(message.botId === undefined ? {} : { botId: message.botId }) };
         if (message.direction === "in") {
           const text = oneLine(message.text, MAX_OWNER_CHARS);
-          if (text !== "") entries.push({ ...base, kind: "owner", id: message.id, text });
+          const cut = Array.from(message.text.replace(/\s+/g, " ").trim()).length > MAX_OWNER_CHARS;
+          if (text !== "") entries.push({ ...base, kind: "owner", id: message.id, text, ...(cut ? { cut: true as const } : {}) });
         } else if (message.runId) {
           // An outbound message without a run id is not a run's words: a notice, or a watcher's hit carrying fetched text.
           const text = oneLine(message.text, MAX_ALFRED_CHARS);
@@ -221,9 +228,9 @@ export function collectFriction({ events, readTo, now = () => new Date() }: { ev
   };
 }
 
-/** The owner's messages of the new part, by id: what a quote may name. */
-export function newOwnerMessages(inputs: FrictionInputs): Map<string, OwnerEntry> {
-  return new Map(inputs.entries.filter((entry): entry is OwnerEntry => entry.kind === "owner" && entry.part === "new").map((entry) => [entry.id, entry]));
+/** The owner's messages of the new part, oldest first: what a quote may name, by its place in this list counted from 1. */
+export function numberedOwnerMessages(inputs: FrictionInputs): OwnerEntry[] {
+  return inputs.entries.filter((entry): entry is OwnerEntry => entry.kind === "owner" && entry.part === "new");
 }
 
 /** The facts of the new part, by id: what can start a record without a quote. */
