@@ -12,7 +12,7 @@ import type { Question } from "../api/schema.ts";
 import type { EventLog } from "../events.ts";
 import { localDate } from "../files.ts";
 import { collapse, findQuote } from "../friction/quote.ts";
-import { SIGNALS, SIGNAL_NAMES, SignalSchema, checkOwnedDraft } from "../friction/store.ts";
+import { SIGNAL_NAMES, SignalSchema, checkOwnedDraft } from "../friction/store.ts";
 import type { FrictionRecord, FrictionStore, OwnedDraft } from "../friction/store.ts";
 import { describeError, log } from "../log.ts";
 import { escapeMarkdown } from "./literal-text.ts";
@@ -128,16 +128,14 @@ export function frictionToolDefinitions({
 
   const add = tool(
     "friction_add",
-    "Record a case the owner names, where something went wrong for them: what went wrong, what would have been right (wanted, optional), and quote, the owner's words exactly as they wrote them in one of their messages in this chat of the last 24 hours. The owner is asked in the app to confirm it, and it is recorded only if they tap 确认; the card shows what you gave. signal (optional) is one of the list; pick gap when the owner names something Alfred or the app cannot do yet or has built wrong (a missing ability, a design that gets in the way, a defect of the product), as against something Alfred did wrong in a turn; left out it is recorded as other. Use it when the owner says that something went wrong and should be noted. The case counts as right once recorded. It changes no memory, rule or task, and nothing acts on it.",
+    "Record a case the owner names, where something went wrong for them: what went wrong, what would have been right (wanted, optional), the owner's words exactly as they wrote them in one of their messages in this chat of the last 24 hours (quote), and signal, which is required. Choose the signal this way: gap when the owner names something Alfred or the app cannot do yet or has built wrong (a missing ability, a design that gets in the way, a defect of the product); one of the other signals for what went wrong in a turn of Alfred's; other only for what fits none of them. The owner is asked in the app to confirm it, and it is recorded only if they tap 确认; the card shows what you gave. The case counts as right once recorded. It changes no memory, rule or task, and nothing acts on it.",
     {
       what: z.string().describe("One sentence, in Chinese, on what went wrong"),
       wanted: z.string().optional().describe("One sentence on what would have been right"),
       quote: z.string().describe("The owner's words, exactly as written in one of their messages in this chat of the last 24 hours"),
-      signal: z.string().optional().describe(`One of ${SIGNALS.join(", ")}; gap for something missing or built wrong in Alfred or the app; left out is other`),
+      signal: SignalSchema.describe("The signal, chosen as the description says"),
     },
     async ({ what, wanted, quote, signal: chosen }, extra) => {
-      const picked = chosen === undefined ? undefined : SignalSchema.safeParse(chosen);
-      if (picked && !picked.success) return fail(`No record was added: the signal is not one of ${SIGNALS.join(", ")}.`);
       if (collapse(quote) === "") return fail("No record was added: the quote is blank.");
       let found: { id: string } | undefined;
       let text = "";
@@ -153,10 +151,10 @@ export function frictionToolDefinitions({
         return fail("No record was added: the quote is not in one of the owner's messages in this chat of the last 24 hours. Quote the owner's words as they wrote them.");
       }
       const draft: OwnedDraft = {
+        signal: chosen,
         what,
         ...(wanted === undefined ? {} : { wanted }),
         quotes: [{ messageId: found.id, text }],
-        ...(picked?.success ? { signal: picked.data } : {}),
       };
       try {
         checkOwnedDraft(draft);
@@ -165,8 +163,8 @@ export function frictionToolDefinitions({
       }
       const lines = [
         "记下这条摩擦？",
-        `类别：${SIGNAL_NAMES[draft.signal ?? "other"]}`,
-        `${draft.signal === "gap" ? "缺的是" : "做错了"}：${what}`,
+        `类别：${SIGNAL_NAMES[chosen]}`,
+        `${chosen === "gap" ? "缺的是" : "做错了"}：${what}`,
         ...(wanted === undefined ? [] : [`应该是：${wanted}`]),
         `你的原话：「${text}」`,
       ];
