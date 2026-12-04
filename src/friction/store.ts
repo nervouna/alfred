@@ -111,8 +111,8 @@ function where(error: z.ZodError): string {
   return `${issue?.path.map(String).join(".") ?? ""} ${issue?.code ?? "invalid"}`.trim();
 }
 
-/** A case the owner named, before the store gives it its id, time, source and verdict. A signal left out is `other`. */
-export type OwnedDraft = Pick<FrictionRecord, "what" | "wanted" | "quotes"> & { signal?: Signal };
+/** A case the owner named, before the store gives it its id, time, source and verdict. The signal is required: nothing fills in one that was not given. */
+export type OwnedDraft = Pick<FrictionRecord, "what" | "wanted" | "quotes" | "signal">;
 
 /**
  * Whether a case the owner named would be stored: the draft is checked against the schema as `addOwned` will store it,
@@ -121,7 +121,6 @@ export type OwnedDraft = Pick<FrictionRecord, "what" | "wanted" | "quotes"> & { 
 export function checkOwnedDraft(draft: OwnedDraft): void {
   const checked = FrictionRecordSchema.safeParse({
     ...draft,
-    signal: draft.signal ?? "other",
     id: "aaaaaa",
     foundAt: "2026-01-01T00:00:00.000Z",
     source: "owner",
@@ -194,7 +193,7 @@ export class FrictionStore {
   }
 
   /**
-   * Adds a case the owner named, from the owner's own words: source `owner`, the draft's signal (`other` when it has none), counted as right, with no
+   * Adds a case the owner named, from the owner's own words: source `owner`, the draft's signal, counted as right, with no
    * facts. It moves nothing, `readTo` included. Throws, with where the draft is wrong and never its text, when it does
    * not fit the schema; nothing is written then.
    */
@@ -202,7 +201,7 @@ export class FrictionStore {
     checkOwnedDraft(draft);
     const stamp = this.now().toISOString();
     const id = newRunId((candidate) => this.all.some((record) => record.id === candidate));
-    const checked = FrictionRecordSchema.parse({ ...draft, id, foundAt: stamp, source: "owner", signal: draft.signal ?? "other", facts: [], verdict: { value: "right", at: stamp } });
+    const checked = FrictionRecordSchema.parse({ ...draft, id, foundAt: stamp, source: "owner", facts: [], verdict: { value: "right", at: stamp } });
     this.save([...this.all, checked], this.through);
     return checked;
   }

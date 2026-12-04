@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 
+import { createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 
 import type { Bot, Event, Question } from "../api/schema.ts";
@@ -23,7 +24,7 @@ process.env.ALFRED_WORKBENCH_URL = "";
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 const { FRICTION_TOOL_NAMES, frictionToolDefinitions, quotableMessages } = await import("./friction-tools.ts");
-const { FrictionStore } = await import("../friction/store.ts");
+const { FrictionStore, SIGNALS } = await import("../friction/store.ts");
 const { checkSubagentTool } = await import("./subagents.ts");
 const { agentOptions, prepareWorkspace } = await import("./handler.ts");
 const { ensureBotHome } = await import("../bots/home.ts");
@@ -180,7 +181,7 @@ test("friction_add shows a card written from the draft, and 确认 stores the ca
   ownerMessage(s, "m7", "不是周四，\n是周五。");
   const before = s.store.readTo();
 
-  const result = await s.call("friction_add", { what: "把周五订成了周四。", wanted: "订周五。", quote: "不是周四， 是周五。" });
+  const result = await s.call("friction_add", { what: "把周五订成了周四。", wanted: "订周五。", quote: "不是周四， 是周五。", signal: "other" });
 
   assert.equal(result.isError, undefined);
   assert.equal(s.asked.length, 1);
@@ -202,7 +203,7 @@ test("the card without a wanted line has no 应该是 line", async () => {
   const s = stack([{ taps: ["确认"] }]);
   ownerMessage(s, "m8", "别再重复问了。");
 
-  await s.call("friction_add", { what: "同一个问题又问了一遍。", quote: "别再重复问了。" });
+  await s.call("friction_add", { what: "同一个问题又问了一遍。", quote: "别再重复问了。", signal: "other" });
 
   const [card] = s.asked[0] ?? [];
   assert.ok(card?.question.includes(escapeMarkdown("做错了：同一个问题又问了一遍。")));
@@ -216,7 +217,7 @@ test("不要, a typed 确认 and a stop each store nothing", async () => {
     const s = stack([answer]);
     ownerMessage(s, "m9", "这件事做错了。");
 
-    const result = await s.call("friction_add", { what: "做错了一件事。", quote: "这件事做错了。" });
+    const result = await s.call("friction_add", { what: "做错了一件事。", quote: "这件事做错了。", signal: "other" });
 
     assert.equal(result.isError, answer === "cancel" ? true : undefined, JSON.stringify(answer));
     assert.equal(s.store.records().length, 0, JSON.stringify(answer));
@@ -228,14 +229,14 @@ test("friction_add finds a quote whose marks differ in width, and the card and t
   const s = stack([{ taps: ["确认"] }]);
   ownerMessage(s, "m8", "不对，我说的是周五：不是周四？");
 
-  const result = await s.call("friction_add", { what: "把周五订成了周四。", quote: "不对,我说的是周五:不是周四?" });
+  const result = await s.call("friction_add", { what: "把周五订成了周四。", quote: "不对,我说的是周五:不是周四?", signal: "other" });
 
   assert.equal(result.isError, undefined);
   const [card] = s.asked[0] ?? [];
   assert.ok(card?.question.includes(escapeMarkdown("你的原话：「不对，我说的是周五：不是周四？」")));
   assert.ok(!card?.question.includes("周五:不是"));
   assert.deepEqual(s.store.records()[0]?.quotes, [{ messageId: "m8", text: "不对，我说的是周五：不是周四？" }]);
-  const wrong = await s.call("friction_add", { what: "x", quote: "不对,我说的是周六" });
+  const wrong = await s.call("friction_add", { what: "x", quote: "不对,我说的是周六", signal: "other" });
   assert.equal(wrong.isError, true, "a different word is still not found");
 });
 
@@ -243,12 +244,12 @@ test("friction_add refuses a quote that is not in one of the owner's messages be
   const s = stack();
   ownerMessage(s, "m10", "今天天气不错。");
 
-  const result = await s.call("friction_add", { what: "一件事。", quote: "一句没说过的话" });
+  const result = await s.call("friction_add", { what: "一件事。", quote: "一句没说过的话", signal: "other" });
 
   assert.equal(result.isError, true);
   assert.equal(s.asked.length, 0, "no card");
   assert.equal(s.store.records().length, 0);
-  assert.equal((await s.call("friction_add", { what: "一件事。", quote: "   " })).isError, true, "a blank quote is refused");
+  assert.equal((await s.call("friction_add", { what: "一件事。", quote: "   ", signal: "other" })).isError, true, "a blank quote is refused");
   assert.equal(s.asked.length, 0, "no card for a blank quote either");
 });
 
@@ -257,7 +258,7 @@ test("friction_add refuses a draft that does not fit before any card, with where
   const long = "很长".repeat(150);
   ownerMessage(s, "m11", long);
 
-  const result = await s.call("friction_add", { what: "很长".repeat(120), quote: long.slice(0, 100) });
+  const result = await s.call("friction_add", { what: "很长".repeat(120), quote: long.slice(0, 100), signal: "other" });
 
   assert.equal(result.isError, true);
   assert.equal(s.asked.length, 0, "no card");
@@ -270,9 +271,9 @@ test("no result of either tool holds the text of a record already in the ledger"
   s.record("这是账本里已有的秘密记录原文");
   ownerMessage(s, "m12", "另一件事");
 
-  const added = await s.call("friction_add", { what: "新的一件事。", quote: "另一件事" });
+  const added = await s.call("friction_add", { what: "新的一件事。", quote: "另一件事", signal: "other" });
   const reviewed = await s.call("friction_review", {});
-  const refused = await s.call("friction_add", { what: "x", quote: "不存在的话" });
+  const refused = await s.call("friction_add", { what: "x", quote: "不存在的话", signal: "other" });
 
   for (const result of [added, reviewed, refused]) {
     assert.equal(textOf(result).includes("这是账本里已有的秘密记录原文"), false);
@@ -351,11 +352,11 @@ test("friction_add takes a signal: a gap's card has 类别：缺口 and 缺的�
   assert.equal(s.store.records()[0]?.signal, "gap");
 });
 
-test("friction_add without a signal shows 类别：其他 and 做错了, and stores other", async () => {
+test("friction_add with an explicit other shows 类别：其他 and 做错了, and stores other", async () => {
   const s = stack([{ taps: ["确认"] }]);
   ownerMessage(s, "m21", "别再重复问了。");
 
-  await s.call("friction_add", { what: "同一个问题又问了一遍。", quote: "别再重复问了。" });
+  await s.call("friction_add", { what: "同一个问题又问了一遍。", quote: "别再重复问了。", signal: "other" });
 
   const [card] = s.asked[0] ?? [];
   assert.ok(card?.question.includes(escapeMarkdown("类别：其他")));
@@ -364,14 +365,71 @@ test("friction_add without a signal shows 类别：其他 and 做错了, and sto
   assert.equal(s.store.records()[0]?.signal, "other");
 });
 
-test("friction_add with a signal outside the list adds nothing and asks nothing", async () => {
+/** Calls a tool through an MCP server built the way the agent's is, so the SDK's own input validation answers before the handler. */
+async function throughServer(tools: ReturnType<typeof stack>["tools"], name: string, args: Record<string, unknown>) {
+  const { instance } = createSdkMcpServer({ name: "alfred", tools });
+  let answer: (message: { result?: Result; error?: { message: string } }) => void = () => {};
+  const replied = new Promise<{ result?: Result; error?: { message: string } }>((resolve) => (answer = resolve));
+  const transport: { onmessage?: (message: unknown) => void; start(): Promise<void>; close(): Promise<void>; send(message: { id?: number }): Promise<void> } = {
+    start: async () => {},
+    close: async () => {},
+    send: async (message) => {
+      if (message.id === 1) answer(message as never);
+    },
+  };
+  await instance.connect(transport as never);
+  transport.onmessage?.({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+  const reply = await replied;
+  await instance.close();
+  /** What the agent reads: the text of the result, or of the error the server answered with. */
+  return { text: reply.result ? textOf(reply.result) : (reply.error?.message ?? ""), isError: reply.result ? reply.result.isError === true : true };
+}
+
+const draftOf = { what: "同一个问题又问了一遍。", quote: "别再重复问了。" };
+
+test("friction_add without a signal, through the tool's own validation, adds nothing and asks nothing, and the answer names the parameter and the values", async () => {
   const s = stack();
   ownerMessage(s, "m22", "别再重复问了。");
 
-  const result = await s.call("friction_add", { what: "同一个问题又问了一遍。", quote: "别再重复问了。", signal: "annoyed" });
+  const answer = await throughServer(s.tools, "friction_add", draftOf);
 
-  assert.equal(result.isError, true);
+  assert.equal(answer.isError, true);
+  assert.match(answer.text, /signal/);
+  for (const value of SIGNALS) assert.ok(answer.text.includes(value), `the answer lists ${value}`);
+  assert.equal(answer.text.includes("别再重复"), false);
   assert.equal(s.asked.length, 0, "no card");
   assert.equal(s.store.records().length, 0);
-  assert.equal(textOf(result).includes("别再重复"), false);
+});
+
+test("friction_add with a signal that is empty, blank or outside the list adds nothing and asks nothing", async () => {
+  for (const signal of ["", "   ", "annoyed", "Gap"]) {
+    const s = stack();
+    ownerMessage(s, "m23", "别再重复问了。");
+
+    const answer = await throughServer(s.tools, "friction_add", { ...draftOf, signal });
+
+    assert.equal(answer.isError, true, JSON.stringify(signal));
+    assert.match(answer.text, /signal/);
+    assert.equal(s.asked.length, 0, "no card");
+    assert.equal(s.store.records().length, 0);
+  }
+});
+
+test("friction_add through the tool's own validation accepts an explicit other and stores it", async () => {
+  const s = stack([{ taps: ["确认"] }]);
+  ownerMessage(s, "m24", "别再重复问了。");
+
+  const answer = await throughServer(s.tools, "friction_add", { ...draftOf, signal: "other" });
+
+  assert.equal(answer.isError, false);
+  assert.ok(s.asked[0]?.[0]?.question.includes(escapeMarkdown("类别：其他")));
+  assert.equal(s.store.records()[0]?.signal, "other");
+});
+
+test("friction_add's schema lists signal as required, with the allowed values", () => {
+  const def = stack().tools.find((t) => t.name === "friction_add");
+  assert.ok(def);
+  const schema = z.toJSONSchema(z.object(def.inputSchema)) as unknown as { required?: string[]; properties: { signal: { enum?: string[] } } };
+  assert.ok(schema.required?.includes("signal"));
+  assert.deepEqual(schema.properties.signal.enum, [...SIGNALS]);
 });

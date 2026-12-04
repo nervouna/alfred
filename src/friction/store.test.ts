@@ -133,11 +133,11 @@ test("a case the owner names is stored as the owner's, counted as right, and mov
   const store = new FrictionStore({ file, now: () => new Date("2026-12-03T02:00:00.000Z") });
   store.commit([draft({ what: "读出的一条。" })], 42);
 
-  const record = store.addOwned({ what: "我说的是周五，你订成了周四。", wanted: "订周五。", quotes: [{ messageId: "m9", text: "不是周四，是周五" }] });
+  const record = store.addOwned({ what: "我说的是周五，你订成了周四。", wanted: "订周五。", quotes: [{ messageId: "m9", text: "不是周四，是周五" }], signal: "corrected" });
 
   assert.match(record.id, /^[2-9a-hjkmnp-z]{6}$/);
   assert.equal(record.source, "owner");
-  assert.equal(record.signal, "other");
+  assert.equal(record.signal, "corrected");
   assert.deepEqual(record.verdict, { value: "right", at: "2026-12-03T02:00:00.000Z" });
   assert.deepEqual(record.facts, []);
   assert.equal(store.readTo(), 42, "readTo does not move");
@@ -151,10 +151,10 @@ test("a case the owner names that does not fit the schema is refused, with where
   const file = fileOf();
   const store = new FrictionStore({ file });
   assert.throws(
-    () => store.addOwned({ what: "很长".repeat(120), quotes: [{ messageId: "m1", text: "原话" }] }),
+    () => store.addOwned({ what: "很长".repeat(120), quotes: [{ messageId: "m1", text: "原话" }], signal: "other" }),
     (err: Error) => /what/.test(err.message) && !err.message.includes("很长"),
   );
-  assert.throws(() => store.addOwned({ what: "  ", quotes: [{ messageId: "m1", text: "原话" }] }));
+  assert.throws(() => store.addOwned({ what: "  ", quotes: [{ messageId: "m1", text: "原话" }], signal: "other" }));
   assert.equal(fs.existsSync(file), false);
 });
 
@@ -181,10 +181,17 @@ const { SIGNALS, SIGNAL_NAMES, checkOwnedDraft } = await import("./store.ts");
 
 const ownedDraft = { what: "日期选择器每次都要重选。", quotes: [{ messageId: "m1", text: "每次都要重选日期" }] };
 
-test("addOwned stores the signal of the draft, and other when it has none", () => {
+test("addOwned stores the signal of the draft, other included, and refuses a draft without one", () => {
   const store = new FrictionStore({ file: fileOf() });
   assert.equal(store.addOwned({ ...ownedDraft, signal: "gap" }).signal, "gap");
-  assert.equal(store.addOwned(ownedDraft).signal, "other");
+  assert.equal(store.addOwned({ ...ownedDraft, signal: "other" }).signal, "other");
+  const file = fileOf();
+  assert.throws(
+    () => new FrictionStore({ file }).addOwned(ownedDraft as never),
+    (err: Error) => /signal/.test(err.message) && !err.message.includes("日期"),
+  );
+  assert.equal(fs.existsSync(file), false);
+  assert.throws(() => checkOwnedDraft(ownedDraft as never), /signal/);
 });
 
 test("checkOwnedDraft refuses a signal outside the list, with where and never the text", () => {
