@@ -733,6 +733,27 @@ test("k. an asked run that calls deliver is refused, and no message, file or del
 /** Whether any query was made for an asked run: its first message carries the header of another assistant's brief. */
 const askedQueries = (t: T) => t.agent.queries.filter((q) => q.prompts.some((p) => /This message comes from another of the owner's assistants/.test(p)));
 
+test("r. a brief with a character the owner could not see on the card is refused without a card or a record, and one with line breaks and emoji is asked", async () => {
+  const cp = (code: number) => String.fromCodePoint(code);
+  const replies: ToolReply[] = [];
+  const t = start();
+  t.on("A-r", async ({ options }) => {
+    for (const hidden of [cp(0x202e), cp(0x200b), cp(0x2028), cp(0xe0041), cp(0x200d), cp(7)]) replies.push(await askTool(options, { botId: "tax", brief: `R read reports/a${hidden}b.md` }));
+    replies.push(await askTool(options, { botId: "tax", brief: `R plain brief\n\tsecond line ${cp(0x1f468)}${cp(0x200d)}${cp(0x1f469)}` }));
+    return "done";
+  });
+  await t.send("A-r hello");
+  await until("the caller to end", () => t.chatRun("A-r")?.status === "done");
+  assert.equal(replies.length, 7);
+  for (const r of replies.slice(0, 6)) {
+    assert.ok(r.isError);
+    assert.match(r.text, /could not see on the card, so nothing was asked/);
+  }
+  assert.ok(!replies[6]?.isError, replies[6]?.text);
+  // Six refusals left no record and took none of the run's three asks; the seventh ran.
+  assert.equal(t.lastRuns().filter((r) => r.kind === "ask").length, 1);
+});
+
 test("l. the card shows the bot, what will happen and the whole brief literally; a tap on 确认 starts the run and the answer comes back", async () => {
   const t = start({ manual: true });
   const brief = "L-ask 请读 **reports/q3.md** 和 [链接](https://example.com/x_y) 并回答 `ok`?\n第二行：_强调_ <b>tag</b> & more";

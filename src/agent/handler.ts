@@ -134,6 +134,7 @@ import { BackgroundRuns } from "./background.ts";
 import { botToolOffer } from "./bot-tools.ts";
 import { BOT_ASK_TOOL_NAMES, ASK_REFUSALS, MAX_ASK_BRIEF_CHARS, askCard, botAskToolDefinitions } from "./bot-ask-tool.ts";
 import type { AskBot, AskEnd } from "./bot-ask-tool.ts";
+import { unsafeCharacter } from "./external-confirm.ts";
 import type { QueuedBrief } from "./background.ts";
 import { ResponseLedger, addTokens, modelSpend, subagentTranscript, unitPrices } from "./cost.ts";
 import type { ModelSpend } from "./cost.ts";
@@ -2258,6 +2259,9 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     const brief = call.brief.trim();
     if (!brief) return refuse(ASK_REFUSALS.emptyBrief);
     if (Array.from(brief).length > MAX_ASK_BRIEF_CHARS) return refuse(ASK_REFUSALS.longBrief);
+    // The card must show what runs: a brief with characters the owner cannot see, or that reorder what is shown, is refused as an external call's values are.
+    const unseen = unsafeCharacter(brief);
+    if (unseen) return refuse(ASK_REFUSALS.unseen(unseen));
     if ((caller.asksStarted ?? 0) >= MAX_ASKS_PER_RUN) return refuse(ASK_REFUSALS.tooMany);
     const early = capReached(owner);
     if (early) return refuse(ASK_REFUSALS.cap(capText(owner, early)));

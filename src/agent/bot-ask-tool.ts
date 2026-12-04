@@ -58,6 +58,7 @@ export const ASK_REFUSALS = {
   unknownBot: (botId: string) => `${JSON.stringify(botId.slice(0, 60))} is not one of the owner's assistants, so nothing was asked. Alfred itself cannot be asked. bot_list names the assistants.`,
   emptyBrief: "The brief is empty, so nothing was asked. Write what you need and where to find it; the assistant sees nothing else.",
   longBrief: `The brief is over ${MAX_ASK_BRIEF_CHARS} characters, so nothing was asked. Shorten it and name file paths instead of pasting text.`,
+  unseen: (what: string) => `The brief holds ${what}, which the owner could not see on the card, so nothing was asked. Remove it and ask again.`,
   tooMany: `This run has already asked ${MAX_ASKS_PER_RUN} times, the most one run may, so nothing was asked. Go on with what you have, or tell the owner what is still missing.`,
   cap: (text: string) => `${text}, so nothing was asked.`,
   closing: "Alfred is shutting down, so nothing was asked.",
