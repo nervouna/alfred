@@ -33,8 +33,8 @@ const INVISIBLE = classOf([0xad, 0x34f, 0x180e, [0x200b, 0x200c], [0x2060, 0x206
 const JOINER = point(0x200d);
 const STRAY_JOINER = new RegExp(`(?<![${BACKSLASH}p{Extended_Pictographic}${members([0xfe0f, [0x1f3fb, 0x1f3ff]])}])${JOINER}|${JOINER}(?!${BACKSLASH}p{Extended_Pictographic})`, "u");
 
-/** What is wrong with a text the card would show, or undefined. */
-function unsafeCharacter(text: string): string | undefined {
+/** What is wrong with a text a card would show, or undefined: a character the owner could not see, or one that changes what the screen shows. Also the check of a bot_ask brief (handler.ts). */
+export function unsafeCharacter(text: string): string | undefined {
   if (!text.isWellFormed()) return "a character that is not valid text";
   if (CONTROL.test(text)) return "a control character";
   if (BIDI.test(text)) return "a text-direction control character";

@@ -219,3 +219,17 @@ test("subagentGuard asks the task to admit each Agent call, nested ones included
     { toolUseId: "toolu_1", role: "general-purpose", model: "opus", description: "c", prompt: "r", background: true },
   ]);
 });
+
+test("c. subagentGuard denies bot_ask to every subagent, foreground or background, with a reason, and lets the main thread call it", async () => {
+  const { BOT_ASK_TOOL_NAMES } = await import("./bot-ask-tool.ts");
+  for (const name of BOT_ASK_TOOL_NAMES) assert.match(checkSubagentTool(name) ?? "", /Subagents may not ask other assistants/, name);
+  for (const type of ["researcher", "general-purpose", "alfred:scout"]) {
+    // A background subagent's call carries an agent id as a foreground one's does; either is a subagent's.
+    for (const id of ["agent-fg", "agent-bg"]) {
+      const out = await decide(preToolUse("mcp__alfred__bot_ask", { botId: "tax", brief: "x" }, { id, type }));
+      assert.equal(out && "permissionDecision" in out ? out.permissionDecision : undefined, "deny", `${type} ${id}`);
+      assert.match(out && "permissionDecisionReason" in out ? (out.permissionDecisionReason ?? "") : "", /Subagents may not ask other assistants/, `${type} ${id}`);
+    }
+  }
+  assert.equal(await decide(preToolUse("mcp__alfred__bot_ask", { botId: "tax", brief: "x" })), undefined, "the main thread calls it");
+});

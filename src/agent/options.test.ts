@@ -372,3 +372,92 @@ test("the computer access tools are offered to Alfred's attended chat that has g
     assert.doesNotMatch(String(options.systemPrompt), /^# Computer access$/m, what);
   }
 });
+
+/** The reason the first PreToolUse hook of these options denies a call for, or undefined when none does. */
+async function denial(options: ReturnType<typeof agentOptions>, tool: string, input: Record<string, unknown>): Promise<string | undefined> {
+  for (const matcher of options.hooks?.PreToolUse ?? []) {
+    for (const hook of matcher.hooks) {
+      const out = await hook({ hook_event_name: "PreToolUse", session_id: "s", transcript_path: "t", cwd: "/", tool_name: tool, tool_input: input, tool_use_id: "toolu_1" } as never, "toolu_1", { signal: new AbortController().signal });
+      const decision = "hookSpecificOutput" in out ? out.hookSpecificOutput : undefined;
+      if (decision && "permissionDecision" in decision && decision.permissionDecision === "deny") return decision.permissionDecisionReason ?? "denied";
+    }
+  }
+  return undefined;
+}
+
+const ASKED_BOT = {
+  id: "tax",
+  name: "报税助手",
+  description: "Helps the owner with tax filing",
+  instructions: "Answer only about tax.",
+  model: "opus" as const,
+  runBudgetUsd: 3.5,
+  tools: [] as string[],
+  createdAt: "2026-11-28T08:00:00.000Z",
+  updatedAt: "2026-11-28T08:00:00.000Z",
+};
+
+test("b. an asked run is the bot's unattended run: its prompt, its model and budget, a write scope of its home, and no ask, task, bot_ask or end_quietly", async () => {
+  const { MODELS } = await import("./config.ts");
+  const { BOT_ASK_TOOL_NAMES } = await import("./bot-ask-tool.ts");
+  const { TASK_TOOL_NAMES } = await import("./task-tools.ts");
+  const { RunRecorder } = await import("../runs.ts");
+  const { EventLog } = await import("../events.ts");
+  const { ensureBotHome } = await import("../bots/home.ts");
+  prepareWorkspace();
+  ensureBotHome(path.join(tmp, "workspace"), ASKED_BOT.id);
+  const tasks = await taskStore();
+  const events = new EventLog(path.join(tmp, "events-asked.jsonl"));
+  const recorder = new RunRecorder({ kind: "ask", title: "t", botId: ASKED_BOT.id, parentRunId: "caller", askedBy: "alfred", events });
+  const botAsk = async () => ({ kind: "refused" as const, reason: "x" });
+  const asked = agentOptions({ out: appOutbound(), model: ASKED_BOT.model, bot: ASKED_BOT, asked: { budgetUsd: ASKED_BOT.runBudgetUsd }, run: recorder, tasks, botAsk });
+  assert.equal(asked.model, MODELS.opus);
+  assert.equal(asked.maxBudgetUsd, 3.5);
+  assert.equal(asked.persistSession, false);
+  assert.equal(asked.resume, undefined);
+  assert.equal(asked.canUseTool, undefined);
+  assert.ok(Array.isArray(asked.tools) && !asked.tools.includes("AskUserQuestion"));
+  const prompt = String(asked.systemPrompt);
+  assert.match(prompt, /You are 报税助手/);
+  assert.match(prompt, /Answer only about tax\./);
+  assert.match(prompt, /You may write only your home and \.trash\/ in this run/);
+  assert.doesNotMatch(prompt, /^# Asking another assistant$/m);
+
+  assert.deepEqual(alfredTools(asked), ["deliver", "move_file", "render_pdf"]);
+  for (const name of [...BOT_ASK_TOOL_NAMES, ...TASK_TOOL_NAMES, "mcp__alfred__end_quietly"]) assert.ok(!asked.allowedTools?.includes(name), name);
+
+  // Its writes are its home's and .trash/'s; memory, skills and every ALFRED.md are read-only, and it has no background subagents.
+  assert.equal(await denial(asked, "Write", { file_path: "bots/tax/notes/a.md", content: "x" }), undefined);
+  assert.match((await denial(asked, "Write", { file_path: "memory/a.md", content: "x" })) ?? "", /./);
+  assert.match((await denial(asked, "Write", { file_path: "reports/a.md", content: "x" })) ?? "", /./);
+  assert.match((await denial(asked, "Write", { file_path: "bots/tax/ALFRED.md", content: "x" })) ?? "", /./);
+  assert.match((await denial(asked, "Agent", { description: "d", prompt: "p", subagent_type: "researcher", run_in_background: true })) ?? "", /unattended/);
+});
+
+test("c. bot_ask is offered to Alfred's attended chat, and to no bot's chat, task run, revision run, asked run or run that cannot ask", async () => {
+  const { BOT_ASK_TOOL_NAMES } = await import("./bot-ask-tool.ts");
+  prepareWorkspace();
+  const ask = async () => ({ cancelled: true as const });
+  const botAsk = async () => ({ kind: "refused" as const, reason: "x" });
+  const offered = (options: ReturnType<typeof agentOptions>) => alfredTools(options).includes("bot_ask");
+
+  const chat = agentOptions({ out: appOutbound(), model: "sonnet", ask, botAsk });
+  assert.ok(offered(chat));
+  for (const name of BOT_ASK_TOOL_NAMES) assert.ok(chat.allowedTools?.includes(name), name);
+  assert.match(String(chat.systemPrompt), /^# Asking another assistant$/m);
+  assert.match(String(chat.systemPrompt), /At most 3 asks/);
+
+  const others = {
+    "a bot's chat": agentOptions({ out: appOutbound(), model: "sonnet", ask, botAsk, bot: ASKED_BOT }),
+    "a run of a task": agentOptions({ out: appOutbound(), model: "sonnet", ask, botAsk, task: { budgetUsd: 1 } }),
+    "a revision run": agentOptions({ out: appOutbound(), model: "sonnet", ask, botAsk, revision: { budgetUsd: 1 } }),
+    "an asked run": agentOptions({ out: appOutbound(), model: "sonnet", ask, botAsk, asked: { budgetUsd: 1 }, bot: ASKED_BOT }),
+    "a run that cannot ask the owner": agentOptions({ out: appOutbound(), model: "sonnet", botAsk }),
+    "a run with no ask handler": agentOptions({ out: appOutbound(), model: "sonnet", ask }),
+  };
+  for (const [what, options] of Object.entries(others)) {
+    assert.ok(!offered(options), what);
+    assert.ok(!options.allowedTools?.some((name) => name.includes("bot_ask")), what);
+    assert.doesNotMatch(String(options.systemPrompt), /^# Asking another assistant$/m, what);
+  }
+});
