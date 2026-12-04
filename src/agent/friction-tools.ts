@@ -11,6 +11,7 @@ import { z } from "zod";
 import type { Question } from "../api/schema.ts";
 import type { EventLog } from "../events.ts";
 import { localDate } from "../files.ts";
+import { collapse, findQuote } from "../friction/quote.ts";
 import { SIGNALS, SIGNAL_NAMES, SignalSchema, checkOwnedDraft } from "../friction/store.ts";
 import type { FrictionRecord, FrictionStore, OwnedDraft } from "../friction/store.ts";
 import { describeError, log } from "../log.ts";
@@ -47,9 +48,6 @@ export function quotableMessages(events: Pick<EventLog, "readSince">, now: Date 
     return [{ id: message.id, text: message.text, at: event.at }];
   });
 }
-
-/** Whitespace collapsed to single spaces, at both ends trimmed: how a quote is compared with the owner's message. */
-const collapse = (text: string): string => text.replace(/\s+/g, " ").trim();
 
 /** The question for one record: written from the record, so that each question has its own text (answers are keyed by it). */
 function reviewQuestion(record: FrictionRecord): Question {
@@ -140,9 +138,17 @@ export function frictionToolDefinitions({
     async ({ what, wanted, quote, signal: chosen }, extra) => {
       const picked = chosen === undefined ? undefined : SignalSchema.safeParse(chosen);
       if (picked && !picked.success) return fail(`No record was added: the signal is not one of ${SIGNALS.join(", ")}.`);
-      const text = collapse(quote);
-      if (text === "") return fail("No record was added: the quote is blank.");
-      const found = [...quotable()].reverse().find((message) => collapse(message.text).includes(text));
+      if (collapse(quote) === "") return fail("No record was added: the quote is blank.");
+      let found: { id: string } | undefined;
+      let text = "";
+      for (const message of [...quotable()].reverse()) {
+        const hit = findQuote(collapse(message.text), quote);
+        if (hit) {
+          found = message;
+          text = hit.text;
+          break;
+        }
+      }
       if (!found) {
         return fail("No record was added: the quote is not in one of the owner's messages in this chat of the last 24 hours. Quote the owner's words as they wrote them.");
       }

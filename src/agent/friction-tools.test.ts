@@ -224,6 +224,21 @@ test("不要, a typed 确认 and a stop each store nothing", async () => {
   }
 });
 
+test("friction_add finds a quote whose marks differ in width, and the card and the record carry the owner's own text", async () => {
+  const s = stack([{ taps: ["确认"] }]);
+  ownerMessage(s, "m8", "不对，我说的是周五：不是周四？");
+
+  const result = await s.call("friction_add", { what: "把周五订成了周四。", quote: "不对,我说的是周五:不是周四?" });
+
+  assert.equal(result.isError, undefined);
+  const [card] = s.asked[0] ?? [];
+  assert.ok(card?.question.includes(escapeMarkdown("你的原话：「不对，我说的是周五：不是周四？」")));
+  assert.ok(!card?.question.includes("周五:不是"));
+  assert.deepEqual(s.store.records()[0]?.quotes, [{ messageId: "m8", text: "不对，我说的是周五：不是周四？" }]);
+  const wrong = await s.call("friction_add", { what: "x", quote: "不对,我说的是周六" });
+  assert.equal(wrong.isError, true, "a different word is still not found");
+});
+
 test("friction_add refuses a quote that is not in one of the owner's messages before any card, and records nothing", async () => {
   const s = stack();
   ownerMessage(s, "m10", "今天天气不错。");

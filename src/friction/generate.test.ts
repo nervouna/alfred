@@ -214,10 +214,19 @@ test("the prompt names gap with its own example, and a gap record the model retu
   assert.equal(kept.ungrounded, 1, "a gap with nothing to rest on is dropped like any other");
 });
 
-test("the prompt tells the model to copy a quote with the owner's punctuation as written, since a quote that does not match takes its record with it", () => {
-  const system = frictionSystemPrompt();
-  assert.match(system, /punctuation exactly as the owner typed it/);
-  assert.match(system, /full-width/);
-  assert.match(system, /never turned into/);
-  assert.match(system, /a stretch without punctuation/);
+test("a quote with half-width marks for the owner's full-width ones, and the other way round, is kept and stored with the owner's marks, and counted as folded", () => {
+  const kept = keepRecords([rec({ quotes: [{ messageId: "new1", text: "不对,我说的是周五,不是周四" }] }), rec({ quotes: [{ messageId: "new2", text: "我再问一遍: 三家的 价格各是多少?" }] }), rec()], day(), known);
+  assert.equal(kept.drafts.length, 3);
+  assert.deepEqual(kept.drafts[0]?.quotes, [{ messageId: "new1", text: "不对，我说的是周五，不是周四" }]);
+  assert.deepEqual(kept.drafts[1]?.quotes, [{ messageId: "new2", text: "我再问一遍： 三家的 价格各是多少？" }]);
+  assert.equal(kept.quotesFolded, 2, "the exact quote is not counted");
+  assert.equal(kept.quotesRemoved, 0);
+});
+
+test("a quote that differs in a word, one only in Alfred's message and one only in the context are still removed, folded or not", () => {
+  const kept = keepRecords([rec({ quotes: [{ messageId: "new1", text: "不对,我说的是周六" }] }), rec({ quotes: [{ messageId: "alf1", text: "好的,我按周四订" }] }), rec({ quotes: [{ messageId: "old1", text: "别再提醒我了" }] })], day(), known);
+  assert.deepEqual(kept.drafts, []);
+  assert.equal(kept.quotesRemoved, 3);
+  assert.equal(kept.quotesFolded, 0);
+  assert.equal(kept.ungrounded, 3);
 });
