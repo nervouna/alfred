@@ -149,7 +149,7 @@ test("a subagent's call of spend_query is denied in a bot's run that has the too
 });
 
 test("the prompt that makes bots and the refusal of a proposal both list spend_query", () => {
-  assert.match(systemPrompt(new Date("2026-12-01T01:00:00Z"), { botProposals: "propose" }), /mcp__alfred__bot_propose, mcp__alfred__watcher_propose, mcp__alfred__spend_query and the configured/);
+  assert.match(systemPrompt(new Date("2026-12-01T01:00:00Z"), { botProposals: "propose" }), /mcp__alfred__bot_propose, mcp__alfred__bot_ask \(asks another bot; every ask needs the owner's tap\), mcp__alfred__watcher_propose, mcp__alfred__spend_query and the configured/);
 });
 
 test("the bot section says the agent chooses the tools and speaks of them by what they do", () => {
@@ -358,4 +358,47 @@ test("from Alfred's chat a task made for a bot is stored with the bot's id, and 
   assert.equal(tasks.list().length, 2);
   assert.equal(byTitle("税务提醒")?.botId, "tax");
   assert.equal(byTitle("早报")?.botId, undefined);
+});
+
+test("b. a bot that names bot_ask has it and bot_list, not bot_propose, in its attended chat and the asking section; no unattended run has it; a bot that does not name it has none", async () => {
+  const { BotStore } = await import("../bots/store.ts");
+  const { EventLog } = await import("../events.ts");
+  prepareWorkspace();
+  const dir = fs.mkdtempSync(path.join(tmp, "ask-"));
+  const bots = new BotStore({ file: path.join(dir, "bots.json"), events: new EventLog(path.join(dir, "events.jsonl")) });
+  const botAsk = async () => ({ kind: "refused" as const, reason: "x" });
+  const ASK = "mcp__alfred__bot_ask";
+  const LIST = "mcp__alfred__bot_list";
+  const PROPOSE = "mcp__alfred__bot_propose";
+  const run = (tools: string[], more: Partial<Parameters<typeof agentOptions>[0]> = {}) => botOptions(tools, { bots, botAsk, ...more });
+
+  const chat = run([ASK]);
+  assert.deepEqual(alfredToolNames(chat).filter((n) => n.startsWith("bot_")).sort(), ["bot_ask", "bot_list"]);
+  assert.ok(chat.allowedTools?.includes(ASK) && chat.allowedTools.includes(LIST) && !chat.allowedTools.includes(PROPOSE));
+  assert.match(String(chat.systemPrompt), /^# Asking another assistant$/m);
+  assert.match(String(chat.systemPrompt), /list them but not propose/);
+
+  const others = {
+    "its task run": run([ASK], { ask: undefined, task: { budgetUsd: 1 } }),
+    "its revision run": run([ASK], { ask: undefined, revision: { budgetUsd: 1 } }),
+    "its asked run": run([ASK], { ask: undefined, asked: { budgetUsd: 1 } }),
+    "a bot that names nothing": run([]),
+    "a bot that names only bot_list": run([LIST]),
+  };
+  for (const [what, options] of Object.entries(others)) {
+    assert.ok(!options.allowedTools?.includes(ASK), what);
+    assert.ok(!alfredToolNames(options).includes("bot_ask"), what);
+    assert.doesNotMatch(String(options.systemPrompt), /^# Asking another assistant$/m, what);
+  }
+  for (const what of ["its task run", "its revision run", "its asked run", "a bot that names nothing"] as const) {
+    assert.ok(!alfredToolNames(others[what]).includes("bot_list"), what);
+    assert.doesNotMatch(String(others[what].systemPrompt), /^# Bots$/m, what);
+  }
+
+  const { checkSubagentTool, subagentGuard } = await import("./subagents.ts");
+  assert.match(checkSubagentTool(ASK) ?? "", /Subagents may not ask other assistants/);
+  const guard = subagentGuard(workspace);
+  const input = { hook_event_name: "PreToolUse", tool_name: ASK, tool_input: { botId: "x", brief: "y" }, tool_use_id: "t", session_id: "s", transcript_path: "", cwd: "", agent_id: "a1", agent_type: "researcher" };
+  const out = await guard.hooks[0]?.(input as never, "t", { signal: new AbortController().signal });
+  assert.equal((out as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision, "deny");
 });

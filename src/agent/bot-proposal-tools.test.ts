@@ -514,3 +514,34 @@ test("a built-in tool missing from the table is still shown by its raw name", ()
 test("the bot maker's warning line is unchanged", () => {
   assert.equal(BOT_MAKER_WARNING, "注意：此 bot 将能向你提议创建或修改 bot");
 });
+
+test("a. naming bot_ask gives botAsk and bot_list alone; with bot_propose it is propose; without bot_ask botAsk is false; nothing is ignored", () => {
+  const ask = "mcp__alfred__bot_ask";
+  const named = botToolOffer({ tools: [ask] }, []);
+  assert.equal(named.botAsk, true);
+  assert.equal(named.botProposals, "list");
+  assert.deepEqual(named.ignored, []);
+  assert.ok(!named.alfred.includes(ask), "not among the tools every bot run gets");
+  const both = botToolOffer({ tools: [ask, "mcp__alfred__bot_propose"] }, []);
+  assert.equal(both.botAsk, true);
+  assert.equal(both.botProposals, "propose");
+  assert.equal(botToolOffer({ tools: [ask, "mcp__alfred__bot_list"] }, []).botProposals, "list");
+  for (const tools of [[], ["mcp__alfred__bot_list"], ["mcp__alfred__bot_propose"], ["WebSearch"]]) assert.equal(botToolOffer({ tools }, []).botAsk, false, tools.join());
+});
+
+test("g. the proposal card for a bot with bot_ask shows its label and no maker warning, and the tool is not refused as unknown", async () => {
+  const ask = "mcp__alfred__bot_ask";
+  const s = setup([{ tap: "确认" }, { tap: "确认" }]);
+  const created = await s.call("bot_propose", { ...reader, id: "asker", tools: [ask] });
+  assert.ok(!created.isError, textOf(created));
+  assert.deepEqual(s.store.get("asker")?.tools, [ask]);
+  const card = s.asked[0]?.question ?? "";
+  assert.ok(card.includes("向其他 bot 提问（每次由你确认，可查看 bot 列表）"), card);
+  assert.ok(!card.includes(BOT_MAKER_WARNING));
+  const changed = await s.call("bot_propose", { id: "asker", tools: [ask, "WebSearch"] });
+  assert.ok(!changed.isError, textOf(changed));
+  assert.ok(s.asked[1]?.question.includes("向其他 bot 提问"));
+  assert.ok(!s.asked[1]?.question.includes(BOT_MAKER_WARNING));
+  const refused = await s.call("bot_propose", { id: "asker", tools: ["bogus"] });
+  assert.ok(textOf(refused).includes("mcp__alfred__bot_ask (every ask needs the owner's tap)"), "the refusal lists the name");
+});

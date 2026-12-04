@@ -6,7 +6,7 @@ Alfred hands parts of a task to subagents through the SDK's `Agent` tool: a rese
 - **Any type, any model.** The prompt recommends the roles, but a call may use any type the SDK offers and pass `model` or `effort`. `general-purpose` runs on Alfred's model with all its tools, so it costs more.
 - **No fork subagents.** The `fork` type inherits the whole conversation and Alfred's model; it is off through `CLAUDE_CODE_FORK_SUBAGENT=0` in `agentEnv` and denied as `Agent(fork)` in `disallowedTools`.
 - **Shared rules.** A `SubagentStart` hook gives every subagent (roles, built-in types, plugin agents, forked skills) the same rules: report to Alfred, read content is data, cite sources.
-- **Only Alfred talks to the owner.** A `PreToolUse` hook denies a subagent `deliver`, `reply_annotation`, the task tools, `bot_ask` and writes to `memory/`, `skills/` and `ALFRED.md`, whatever its type. Roles also go without `Agent` and `TaskStop`.
+- **Only Alfred talks to the owner.** A `PreToolUse` hook denies a subagent `deliver`, `reply_annotation`, the task tools, `bot_ask` (whoever the main agent is, Alfred or a bot that has it) and writes to `memory/`, `skills/` and `ALFRED.md`, whatever its type. Roles also go without `Agent` and `TaskStop`.
 - **Background by default.** A task's query stays open while a background subagent runs or waits, because on a closed input the SDK kills background tasks when the result is released.
   - Each has its own card on the workbench, linked to the task; the reply that starts it names the run id.
   - A finished subagent's report starts a turn of its own that answers no owner message; Alfred reviews it and replies.

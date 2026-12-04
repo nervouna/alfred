@@ -42,9 +42,9 @@
 // annotations it answered are resolved, the others go back to the owner (DocumentStore.finishRevision), and one message
 // with the run's id says what happened. Stopping it, queued or running, ends it stopped.
 //
-// Alfred's attended chat can ask another of the owner's bots with bot_ask (bot-ask-tool.ts, askBot): an unattended run of
+// Alfred's attended chat, and a bot's that names the tool, can ask another of the owner's bots with bot_ask (bot-ask-tool.ts, askBot): an unattended run of
 // that bot through the same runUnattended, one at a time on the host, the others in line, with no slot and no `sideRun`,
-// whose final message is the tool's result. Stopping the caller, a shutdown and the caller's end end its asked runs.
+// whose final message is the tool's result. A bot's chat cannot ask itself. Stopping the caller, a shutdown and the caller's end end its asked runs.
 //
 // Generating ideas (generateIdeas, see ideas/generate.ts) is a run of its own kind: one model call with no tools, no
 // session and no workspace access, so it needs neither the side runs' lane nor the memory lock and runs beside the
@@ -788,8 +788,8 @@ export function agentOptions(params: {
    */
   asked?: { budgetUsd: number };
   /**
-   * Starts an ask for the run: with `ask`, to confirm, Alfred's attended main thread is offered bot_ask (bot-ask-tool.ts). Never a
-   * bot's chat, never an unattended run (so an asked run cannot ask), never a run that could not ask the owner.
+   * Starts an ask for the run: with `ask`, to confirm, Alfred's attended main thread is offered bot_ask (bot-ask-tool.ts), and a
+   * bot's when its `tools` name it. Never an unattended run (so an asked run cannot ask), never a run that could not ask the owner.
    */
   botAsk?: AskBot;
   /** The history of the workspace and the document store: with them the deliver and move_file tools work on documents. */
@@ -835,8 +835,8 @@ export function agentOptions(params: {
   const watcherTools = params.watchers && params.ask && !unattended && (offered ? offered.watchers : true) ? watcherToolDefinitions(params.watchers, params.ask, bot?.id, params.abortController?.signal, fetchJson, params.tasks) : undefined;
   // The friction tools: Alfred's attended main thread only, with the ledger (friction-tools.ts). Never a bot's chat, a task or a revision run.
   const frictionTools = params.friction && params.ask && !unattended && !bot ? frictionToolDefinitions({ store: params.friction.store, ask: params.ask, quotable: params.friction.quotable, signal: params.abortController?.signal }) : undefined;
-  // bot_ask: Alfred's attended main thread only, with an owner to ask (bot-ask-tool.ts). Never a bot's chat, never an unattended run, an asked run included.
-  const botAskTools = params.botAsk && params.ask && !unattended && !bot ? botAskToolDefinitions(params.botAsk, params.ask, params.abortController?.signal) : undefined;
+  // bot_ask: Alfred's attended main thread, and a bot's when it names the tool, with an owner to ask (bot-ask-tool.ts). Never an unattended run, an asked run included.
+  const botAskTools = params.botAsk && params.ask && !unattended && (offered ? offered.botAsk : true) ? botAskToolDefinitions(params.botAsk, params.ask, params.abortController?.signal) : undefined;
   // The computer access tools: Alfred's own attended chat only, never a bot's chat (a bot may not propose its own grant).
   const computerTools = params.computerAccess && params.ask && !unattended && !bot ? computerAccessToolDefinitions(params.computerAccess.access, params.computerAccess.hub, params.bots, params.ask, params.abortController?.signal) : undefined;
   // The computer tools come with a grant: a run whose bot (Alfred is the bot "alfred") has one is offered them, with no entry in `tools`. An unattended run is offered them too, under `observe` only (computer-exec-tools.ts).
@@ -2231,9 +2231,12 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     return items.map((item) => item.recorder.id);
   }
 
-  /** run.stop and /stop with an asked run's id: ends that run alone, live or in line. False when there is no such run. */
-  async function stopAskedRun(runId: string): Promise<boolean> {
-    const item = [...(askLive ? [askLive] : []), ...askQueue].find((a) => a.recorder.id === runId);
+  /**
+   * run.stop and /stop with an asked run's id: ends that run alone, live or in line. False when there is no such run. With
+   * `of` (a bot's chat) only an asked run of that caller matches, so one of Alfred's or of another bot's is not found.
+   */
+  async function stopAskedRun(runId: string, of?: Run): Promise<boolean> {
+    const item = [...(askLive ? [askLive] : []), ...askQueue].find((a) => a.recorder.id === runId && (!of || a.caller === of));
     if (!item) return false;
     await endAsk(item, "owner");
     return true;
@@ -2255,6 +2258,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     if (closing) return refuse(ASK_REFUSALS.closing);
     if (caller.stopped || call.signal?.aborted) return refuse(ASK_REFUSALS.callerStopped);
     const asked = call.botId === DEFAULT_BOT_ID ? undefined : bots?.get(call.botId);
+    if (asked && asked.id === caller.bot?.id) return refuse(ASK_REFUSALS.self);
     if (!asked) return refuse(ASK_REFUSALS.unknownBot(call.botId));
     const brief = call.brief.trim();
     if (!brief) return refuse(ASK_REFUSALS.emptyBrief);
@@ -2278,7 +2282,6 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     const turn = caller.askCards ?? Promise.resolve();
     let release: () => void = () => {};
     caller.askCards = new Promise<void>((resolve) => (release = resolve));
-    const callerName = caller.bot?.name ?? "Alfred";
     let snapshot: Bot;
     let card: Question;
     let outcome: QuestionOutcome;
@@ -2292,7 +2295,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       }
       // The bot as the card shows it: if its record changes while the card is open, the run is not the one the owner saw.
       snapshot = structuredClone(bots?.get(asked.id) ?? asked);
-      card = askCard(snapshot, callerName, brief);
+      card = askCard(snapshot, caller.bot, brief);
       outcome = await call.confirm(card);
     } finally {
       release();
@@ -2880,8 +2883,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
         const target = arg.trim().toLowerCase();
         const side = target && !bot ? await stopSideRun(target) : undefined;
         if (side) return out.text(side === "revision" ? `已停止修订运行 ${target}。` : `已停止定时任务运行 ${target}。`);
-        // An asked run's id from Alfred's chat; a bot's chat matches none, as it matches no side run.
-        if (target && !bot && (await stopAskedRun(target))) return out.text(`已停止提问运行 ${target}。`);
+        // An asked run's id: Alfred's chat stops any; a bot's chat only one its own live run asked (it matches no side run).
+        if (target && (bot ? rt.run && (await stopAskedRun(target, rt.run)) : await stopAskedRun(target))) return out.text(`已停止提问运行 ${target}。`);
         if (!rt.run) return out.text("当前没有进行中的运行。");
         if (await stopRun(target || rt.run.recorder.id, rt)) return;
         return out.text(`没有进行中或排队的运行 ${target}。发 /status 查看。`);
@@ -2942,7 +2945,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
           const what = sideRun.revision ? `修订运行 ${recorder.id}：${recorder.record.title}` : `定时任务运行 ${recorder.id}「${recorder.record.title}」`;
           lines.push(`${what}，进行中 ${humanAge(now - sideRun.startedAt)}，${runSummary(sideRun, now)}`);
         }
-        // Alfred's chat lists the runs its own run asked, live or in line.
+        // Each chat lists the runs its own run asked, live or in line.
         for (const asked of rt.run ? askedOf(rt.run) : []) {
           const what = `提问运行 ${asked.recorder.id}：${asked.botName}「${asked.recorder.record.title}」`;
           lines.push(asked.run ? `${what}，进行中 ${humanAge(now - asked.run.startedAt)}，${runSummary(asked.run, now)}` : `${what}，排队中，已等待 ${humanAge(now - asked.startedAt)}`);
