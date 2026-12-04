@@ -175,7 +175,7 @@ interface SetupOptions {
   /** Run without a settings store. */
   noStore?: boolean;
   /** Stands in for the memory scan. */
-  scan?: () => Promise<{ files: number; messages: number; applied: []; conflicts: number; costUsd: number; skipped?: string }>;
+  scan?: () => Promise<{ files: number; messages: number; applied: []; conflicts: number; dropped: number; costUsd: number; skipped?: string }>;
 }
 
 /** A handler on a fake channel and agent, over a settings store of its own and the command that changes it. */
@@ -415,7 +415,7 @@ test("a scan starts while a run is busy: it is not held back until the owner is 
     env: { ALFRED_MEMORY_SCAN_MINUTES: "0" },
     scan: async () => {
       scans++;
-      return { files: 0, messages: 0, applied: [], conflicts: 0, costUsd: 0, skipped: "test" };
+      return { files: 0, messages: 0, applied: [], conflicts: 0, dropped: 0, costUsd: 0, skipped: "test" };
     },
   });
   await s.send("查一下");
@@ -569,7 +569,7 @@ test("a run's cost, a scan's cost and /status count the same: the state file, th
     // The handler asks for a scan as it starts.
     scan: async () => {
       scans++;
-      return { files: 1, messages: 1, applied: [], conflicts: 0, costUsd: 0.25 };
+      return { files: 1, messages: 1, applied: [], conflicts: 0, dropped: 0, costUsd: 0.25 };
     },
   });
   await s.runOnce("with a subagent");
@@ -607,7 +607,7 @@ test("a memory scan is held back by the monthly cap, and not by the daily one", 
   let scans = 0;
   const scan = async () => {
     scans++;
-    return { files: 1, messages: 1, applied: [] as [], conflicts: 0, costUsd: 1 };
+    return { files: 1, messages: 1, applied: [] as [], conflicts: 0, dropped: 0, costUsd: 1 };
   };
   setup({ env: { ALFRED_DAILY_BUDGET_USD: "5", ALFRED_MONTHLY_BUDGET_USD: "50" }, owner: { ...ownerSpent(10), spendDay: localDate(), spendDayUsd: 6 }, scan });
   await until("a scan over the daily cap", () => scans === 1);
