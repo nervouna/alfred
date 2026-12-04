@@ -91,6 +91,68 @@ describe("prefix-size refuses to start", () => {
   });
 });
 
+describe("prefix-size refuses a path that resolves into the default location", () => {
+  /** A temporary HOME whose default state directory and workspace exist, each with a marker file that must stay the only thing in it. */
+  function home() {
+    const dir = fs.realpathSync(scratch("lnk"));
+    const state = path.join(dir, ".local", "state", "alfred");
+    const workspace = path.join(dir, "Alfred");
+    fs.mkdirSync(state, { recursive: true });
+    fs.mkdirSync(workspace, { recursive: true });
+    return { dir, state, workspace };
+  }
+  const entries = (dir: string) => fs.readdirSync(dir);
+
+  it("when the state directory is a symlink to the default one", async () => {
+    const h = home();
+    const link = path.join(scratch("l1"), "state");
+    fs.symlinkSync(h.state, link);
+    const outcome = await script({ HOME: h.dir, ALFRED_STATE_DIR: link, ALFRED_WORKSPACE: path.join(scratch("w1"), "ws") }, "--seed");
+    assert.notEqual(outcome.code, 0);
+    assert.equal(outcome.stdout, "");
+    assert.deepEqual(entries(h.state), []);
+  });
+
+  it("when the state directory lies under a symlinked ancestor that points into the default one", async () => {
+    const h = home();
+    const link = path.join(scratch("l2"), "up");
+    fs.symlinkSync(path.dirname(h.state), link);
+    const outcome = await script({ HOME: h.dir, ALFRED_STATE_DIR: path.join(link, "alfred", "sub"), ALFRED_WORKSPACE: path.join(scratch("w2"), "ws") }, "--seed");
+    assert.notEqual(outcome.code, 0);
+    assert.equal(outcome.stdout, "");
+    assert.deepEqual(entries(h.state), []);
+  });
+
+  it("when the workspace is a symlink to the default one", async () => {
+    const h = home();
+    const link = path.join(scratch("l3"), "ws");
+    fs.symlinkSync(h.workspace, link);
+    const outcome = await script({ HOME: h.dir, ALFRED_STATE_DIR: path.join(scratch("s3"), "state"), ALFRED_WORKSPACE: link }, "--seed");
+    assert.notEqual(outcome.code, 0);
+    assert.equal(outcome.stdout, "");
+    assert.deepEqual(entries(h.workspace), []);
+  });
+
+  it("when the workspace lies under a symlinked ancestor that points into the default one", async () => {
+    const h = home();
+    const link = path.join(scratch("l4"), "up");
+    fs.symlinkSync(h.workspace, link);
+    const outcome = await script({ HOME: h.dir, ALFRED_STATE_DIR: path.join(scratch("s4"), "state"), ALFRED_WORKSPACE: path.join(link, "deeper", "ws") }, "--seed");
+    assert.notEqual(outcome.code, 0);
+    assert.equal(outcome.stdout, "");
+    assert.deepEqual(entries(h.workspace), []);
+  });
+
+  it("still accepts scratch directories reached through a symlink that resolves outside the defaults", async () => {
+    const real = fs.realpathSync(scratch("ok"));
+    const link = path.join(scratch("ok-link"), "via");
+    fs.symlinkSync(real, link);
+    const outcome = await script({ HOME: home().dir, ALFRED_STATE_DIR: path.join(link, "state"), ALFRED_WORKSPACE: path.join(link, "ws") }, "--json");
+    assert.equal(outcome.code, 0, outcome.stderr);
+    assert.equal(JSON.parse(outcome.stdout).runs.length, 3);
+  });
+});
+
 describe("prefix-size output", () => {
   let plain: Report;
   let seeded: Report;

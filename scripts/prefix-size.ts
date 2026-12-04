@@ -36,6 +36,21 @@ function inside(parent: string, child: string): boolean {
   const rel = path.relative(parent, child);
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
+/** The real path of `p`: symlinks resolved in its deepest existing ancestor, the part that does not exist yet appended as written. */
+function canonical(p: string): string {
+  let existing = path.resolve(p);
+  const rest: string[] = [];
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync(existing), ...rest);
+    } catch {
+      const parent = path.dirname(existing);
+      if (parent === existing) return path.resolve(p);
+      rest.unshift(path.basename(existing));
+      existing = parent;
+    }
+  }
+}
 function refuseUnlessScratch(): void {
   const state = process.env.ALFRED_STATE_DIR;
   const workspace = process.env.ALFRED_WORKSPACE;
@@ -48,9 +63,10 @@ function refuseUnlessScratch(): void {
     ["ALFRED_WORKSPACE", workspace, path.join(os.homedir(), "Alfred")],
   ] as const;
   for (const [name, value, fallback] of defaults) {
-    const given = path.resolve(value);
+    const given = canonical(value);
     // Equal to the default, or holding it or inside it, is the deployed location or part of it.
-    if (inside(fallback, given) || inside(given, fallback)) {
+    const home = canonical(fallback);
+    if (inside(home, given) || inside(given, home)) {
       console.error(`${name} is ${value}, which is or overlaps the default location. Use a scratch directory.`);
       process.exit(2);
     }
