@@ -124,6 +124,7 @@ export function frictionToolDefinitions({
       ];
       return ok(parts.join(" "));
     },
+    { searchHint: "friction ledger review mark records right or wrong" },
   );
 
   const add = tool(
@@ -178,6 +179,7 @@ export function frictionToolDefinitions({
         return fail(`No record was added: ${describeError(err)}`);
       }
     },
+    { searchHint: "friction ledger record something that went wrong or is missing the owner complained about" },
   );
 
   return [review, add];

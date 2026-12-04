@@ -317,6 +317,7 @@ function spendQueryTool() {
         return fail(`Spend records could not be read: ${describeError(err)}`);
       }
     },
+    { searchHint: "spend cost how much money was spent by day month model bot task" },
   );
 }
 
@@ -355,6 +356,9 @@ function replyAnnotationTool({ store }: Documents, run: RunRecorder, signal?: Ab
  * that wait for the owner's answer to a question (the task tools): the server waits for them as long as a question
  * does, not for the SDK's default of about a day. `revision` is set for a revision run, and `chat` for a chat run, which also gets
  * spend_query, and `quiet` for a task run, which also gets end_quietly (see alfredToolDefinitions).
+ * `deferred` are the tools (by their full names) that the run loads through ToolSearch instead of putting them in the prompt:
+ * the server is then not always loaded, and every tool that is not named stays loaded by its own flag. A tool the run was not
+ * offered is not registered in it, so deferring never makes one findable.
  */
 export function createAlfredTools(
   out: Outbound,
@@ -366,12 +370,15 @@ export function createAlfredTools(
   chat = false,
   media: MediaToolOptions = {},
   quiet = false,
+  deferred?: ReadonlySet<string>,
 ) {
+  const tools = [...alfredToolDefinitions(out, signal, run, documents, revision, chat, media, quiet), ...asking];
   return createSdkMcpServer({
     name: "alfred",
     version: "0.1.0",
-    tools: [...alfredToolDefinitions(out, signal, run, documents, revision, chat, media, quiet), ...asking],
-    alwaysLoad: true,
+    // The server's flag is OR'd with each tool's, so a run that defers turns it off and loads the other tools one by one.
+    tools: deferred ? tools.map((def) => (deferred.has(`mcp__alfred__${def.name}`) ? def : { ...def, _meta: { ...def._meta, "anthropic/alwaysLoad": true } })) : tools,
+    alwaysLoad: !deferred,
     ...(asking.length ? { timeout: QUESTION_HOOK_TIMEOUT_SECONDS * 1000 } : {}),
   });
 }
