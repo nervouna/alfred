@@ -275,9 +275,11 @@ export function keepRecords(records: unknown[], inputs: FrictionInputs, known: P
         continue;
       }
       // The model saw the text with its tag-like openings defused: what it pointed at there is found too. What is kept is the stretch of the owner's message.
+      // What is searched and stored is what the owner wrote: not the `…` Alfred's code put where it cut a long message.
+      const written = message.cut ? message.text.slice(0, -1) : message.text;
       const pointed = typeof excerpt === "string" && collapse(excerpt) !== "";
-      const hit = pointed ? findQuote(message.text, excerpt, escapeTags) : undefined;
-      const text = hit ? Array.from(hit.text).slice(0, MAX_QUOTE_CHARS).join("") : head(message.text);
+      const hit = pointed ? findQuote(written, excerpt, escapeTags) : undefined;
+      const text = hit ? Array.from(hit.text).slice(0, MAX_QUOTE_CHARS).join("") : head(written);
       // Two entries that end in the same words of the same message are one quote, counted once.
       if (found.some((entry) => entry.quote.messageId === message.id && entry.quote.text === text)) continue;
       if (hit?.folded) kept.quotesFolded++;

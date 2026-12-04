@@ -43,6 +43,8 @@ export interface OwnerEntry extends Base {
   kind: "owner";
   id: string;
   text: string;
+  /** The message was longer than MAX_OWNER_CHARS: `text` ends in the `…` that Alfred's code added, which the owner did not write. */
+  cut?: true;
 }
 export interface AlfredEntry extends Base {
   kind: "alfred";
@@ -120,7 +122,8 @@ function collect(events: Event[], inWindow: (event: Event) => Part | undefined):
         const base = { part, pos: event.id, at: event.at, ...(message.botId === undefined ? {} : { botId: message.botId }) };
         if (message.direction === "in") {
           const text = oneLine(message.text, MAX_OWNER_CHARS);
-          if (text !== "") entries.push({ ...base, kind: "owner", id: message.id, text });
+          const cut = Array.from(message.text.replace(/\s+/g, " ").trim()).length > MAX_OWNER_CHARS;
+          if (text !== "") entries.push({ ...base, kind: "owner", id: message.id, text, ...(cut ? { cut: true as const } : {}) });
         } else if (message.runId) {
           // An outbound message without a run id is not a run's words: a notice, or a watcher's hit carrying fetched text.
           const text = oneLine(message.text, MAX_ALFRED_CHARS);

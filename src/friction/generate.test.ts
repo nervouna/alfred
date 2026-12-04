@@ -115,7 +115,7 @@ test("a number out of range, not an integer, or that of nothing in the new part 
     assert.equal(kept.numbersRemoved, 1, String(number));
     assert.equal(kept.ungrounded, 1);
   }
-  // 3 is Alfred's line and 4 and 5 are other events of the day: none is a number of a new owner message.
+  // The day has two new owner messages: 7 and 0 are no number of one.
   const mixed = keepRecords([rec({ quotes: [{ message: 7 }, { message: 2 }, { message: 0, excerpt: "x" }] })], day(), known);
   assert.deepEqual(mixed.drafts[0]?.quotes, [{ messageId: "new2", text: "我再问一遍： 三家的 价格各是多少？" }]);
   assert.equal(mixed.numbersRemoved, 2);
@@ -202,6 +202,22 @@ test("whatever the model returns, every stored quote is a stretch of the owner's
   const named = keepRecords([rec({ quotes: [{ message: 1, excerpt: "我会照办" }] }), rec({ quotes: [{ message: 1, excerpt: "下午三点才方便" }] })], inputs, known);
   for (const draft of named.drafts) assert.deepEqual(draft.quotes, [{ messageId: "long1", text: Array.from(LONG).slice(0, 300).join("") }]);
   assert.equal(named.excerptsNotFound, 2);
+});
+
+test("the mark Alfred's code puts where it cuts a message over 2000 characters is not the owner's: no excerpt or head stores it", () => {
+  const written = `${"开头一句。".repeat(10)}${"甲乙丙丁戊己庚辛壬癸".repeat(200)}收尾的话`;
+  const events: Event[] = [message(1, hoursAgo(2), "in", "big1", written)];
+  const inputs = collectFriction({ events: { readSince: () => events }, now: () => NOW });
+  assert.ok(frictionPrompt(inputs, []).includes("…"), "the prompt shows the cut");
+  const tail = Array.from(written).slice(1980, 2000).join("");
+  const kept = keepRecords([rec({ quotes: [{ message: 1, excerpt: `${tail}…` }] }), rec({ quotes: [{ message: 1, excerpt: `${tail}...` }] }), rec({ quotes: [{ message: 1, excerpt: tail }] })], inputs, []);
+  assert.equal(kept.drafts.length, 3);
+  for (const draft of kept.drafts) assert.ok(!draft.quotes.some((quote) => quote.text.includes("…")), "never the cut mark");
+  assert.deepEqual(kept.drafts[2]?.quotes, [{ messageId: "big1", text: tail }]);
+  assert.equal(kept.excerptsNotFound, 2);
+  // A message of 2000 characters or fewer that ends in … is the owner's own mark.
+  const own = collectFriction({ events: { readSince: () => [message(1, hoursAgo(2), "in", "own1", "我想想……还是算了…")] }, now: () => NOW });
+  assert.deepEqual(keepRecords([rec({ quotes: [{ message: 1, excerpt: "还是算了…" }] })], own, []).drafts[0]?.quotes, [{ messageId: "own1", text: "还是算了…" }]);
 });
 
 test("the prompt numbers the new owner messages in the order shown and shows no event id for them; nothing else is numbered", () => {
