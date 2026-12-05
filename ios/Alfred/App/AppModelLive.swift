@@ -10,6 +10,7 @@ extension AppModel {
             push: LivePushSystem(),
             pushEnvironment: PushToken.environment(),
             draftFile: .standard,
+            fileCache: FileCache.standard(),
             seenIdeas: SeenIdeas(defaults: .standard),
             seenChats: SeenChats(defaults: .standard)
         )

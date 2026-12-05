@@ -155,6 +155,8 @@ public final class AppModel {
     public var chatPath: [ChatRoute] = []
     /// The comments on documents that the owner wrote and has not submitted. They are kept on the phone.
     public let annotationDrafts: DraftStore
+    /// The workspace files kept on disk, `nil` for a model made without one. Unpairing removes them.
+    public let fileCache: FileCache?
     /// Whether the event stream is connected right now.
     public private(set) var isConnected = false
     /// The access error that stopped the stream, until the owner pairs again or retries.
@@ -246,6 +248,7 @@ public final class AppModel {
         pushEnvironment: PushEnvironment? = nil,
         pushApp: PushApp? = nil,
         draftFile: DraftFile? = nil,
+        fileCache: FileCache? = nil,
         seenIdeas: SeenIdeas = SeenIdeas(),
         seenChats: SeenChats = SeenChats(),
         settingsCoalescing: Duration = .milliseconds(500),
@@ -255,6 +258,7 @@ public final class AppModel {
     ) {
         self.store = store
         annotationDrafts = DraftStore(file: draftFile)
+        self.fileCache = fileCache
         self.seenIdeas = seenIdeas
         self.seenChats = seenChats
         self.settingsCoalescing = settingsCoalescing
@@ -357,6 +361,7 @@ public final class AppModel {
         composerText = ""
         taskOpenRequest = nil
         annotationDrafts.clear()
+        fileCache?.clear()
         failedClientIds = []
         AttachmentStaging.discard(draftAttachments + outgoingAttachments.values.flatMap { $0 })
         draftAttachments = []
