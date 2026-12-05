@@ -12,6 +12,7 @@ import { z } from "zod";
 
 import type { Bot, Event, Question } from "../api/schema.ts";
 import { appOutbound } from "../channels.ts";
+import type { Link } from "../friction/links.ts";
 
 // store.ts reads these at import time, so set them before loading the modules under test.
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "alfred-friction-tools-")));
@@ -29,6 +30,7 @@ const { checkSubagentTool } = await import("./subagents.ts");
 const { agentOptions, prepareWorkspace } = await import("./handler.ts");
 const { ensureBotHome } = await import("../bots/home.ts");
 const { escapeMarkdown } = await import("./literal-text.ts");
+const { readFrictionLinks } = await import("../friction/links.ts");
 
 interface Result {
   content: { type: string; text: string }[];
@@ -45,7 +47,7 @@ let clock = T0;
 let stacks = 0;
 
 /** A ledger in a directory of its own, the owner's messages the tools can quote, and the tools with an owner who answers in `answers`, in order. */
-function stack(answers: Answer[] = []) {
+function stack(answers: Answer[] = [], extra: { tell?: (text: string) => Promise<void>; links?: () => Map<string, Link> } = {}) {
   clock = T0;
   const dir = path.join(tmp, `stack-${stacks++}`);
   const store = new FrictionStore({ file: path.join(dir, "friction.json"), now: () => clock });
@@ -64,6 +66,7 @@ function stack(answers: Answer[] = []) {
       return { answers: Object.fromEntries(pairs), via: "tap" as const };
     },
     quotable: () => messages,
+    ...extra,
   });
   const call = async (name: string, input: Record<string, unknown>, extra: unknown = {}) => {
     const def = tools.find((t) => t.name === name);
@@ -432,4 +435,87 @@ test("friction_add's schema lists signal as required, with the allowed values", 
   const schema = z.toJSONSchema(z.object(def.inputSchema)) as unknown as { required?: string[]; properties: { signal: { enum?: string[] } } };
   assert.ok(schema.required?.includes("signal"));
   assert.deepEqual(schema.properties.signal.enum, [...SIGNALS]);
+});
+
+/** Gaps the owner marked right, oldest first. */
+function gaps(s: ReturnType<typeof stack>, count: number) {
+  return Array.from({ length: count }, (_, n) => s.store.addOwned({ signal: "gap", what: `第 ${n} 个缺口。`, quotes: [{ messageId: "m-g", text: "原话" }] }));
+}
+
+test("friction_review tells the owner the gaps in work once in a run, before the questions, cut at 10, and the result holds the counts only", async () => {
+  const told: string[] = [];
+  const order: string[] = [];
+  const map = new Map<string, Link>();
+  const s = stack([{ taps: ["先跳过"] }, { taps: [] }], {
+    tell: async (text) => {
+      told.push(text);
+      order.push(`tell ${s.asked.length}`);
+    },
+    links: () => map,
+  });
+  const [first, second, third, ...rest] = gaps(s, 14);
+  s.record("没标记的摩擦。");
+  map.set(first?.id ?? "", { state: "filed", issues: [4711, 4712] });
+  map.set(second?.id ?? "", { state: "live", issues: [4711] });
+  map.set(third?.id ?? "", { state: "asked", issues: [] });
+  for (const gap of rest) map.set(gap.id, { state: "filed", issues: [9001] });
+
+  const result = await s.call("friction_review", {});
+  await s.call("friction_review", {});
+
+  assert.deepEqual(order, ["tell 0"], "once in the run, before any question");
+  const lines = (told[0] ?? "").split("\n");
+  assert.equal(lines.length, 11);
+  assert.equal(lines[0], escapeMarkdown("第 13 个缺口。") + "：在做");
+  assert.equal(lines[10], "还有 4 条。");
+  assert.ok(!/\d{4}/.test(told[0] ?? ""), "no issue number");
+  assert.match(textOf(result), /none 0, asked 1 \(等你决定\), filed 12 \(在做\), live 1 \(已上线\)/);
+  assert.ok(!textOf(result).includes("缺口") && !/\d{4}/.test(textOf(result)), "no record text, no issue number");
+});
+
+test("friction_review's message names each state in the owner's words, newest first, and there is none with no linked gap", async () => {
+  const told: string[] = [];
+  const map = new Map<string, Link>();
+  const s = stack([{ taps: ["先跳过"] }], { tell: async (text) => void told.push(text), links: () => map });
+  const [a, b, c] = gaps(s, 3);
+  s.record("没标记的摩擦。");
+
+  await s.call("friction_review", {});
+  assert.equal(told.length, 0, "no linked gap, no message");
+
+  map.set(a?.id ?? "", { state: "asked", issues: [] });
+  map.set(b?.id ?? "", { state: "filed", issues: [31] });
+  map.set(c?.id ?? "", { state: "live", issues: [31] });
+  // A new run on the same ledger: each call of frictionToolDefinitions is one run.
+  const again = frictionToolDefinitions({ store: s.store, ask: async () => ({ answers: {}, via: "tap" as const }), quotable: () => [], tell: async (text) => void told.push(text), links: () => map });
+  const review = again.find((t) => t.name === "friction_review");
+  await review?.handler({} as never, {});
+  assert.deepEqual(told, [`${escapeMarkdown("第 2 个缺口。")}：已上线\n${escapeMarkdown("第 1 个缺口。")}：在做\n${escapeMarkdown("第 0 个缺口。")}：等你决定`]);
+});
+
+test("friction_review with an unreadable links file still asks, sends no list and does not fail", async () => {
+  const told: string[] = [];
+  const file = path.join(tmp, "bad-links.json");
+  const bad = '{"links": "PLANTED-坏文件-1"';
+  fs.writeFileSync(file, bad);
+  const s = stack([{ taps: ["先跳过"] }], { tell: async (text) => void told.push(text), links: () => readFrictionLinks(file) });
+  gaps(s, 1);
+  s.record("没标记的摩擦。");
+
+  const result = await s.call("friction_review", {});
+
+  assert.equal(result.isError, undefined);
+  assert.equal(s.asked.length, 1);
+  assert.deepEqual(told, []);
+  assert.match(textOf(result), /none 1, asked 0/);
+  assert.equal(fs.readFileSync(file, "utf8"), bad);
+});
+
+test("friction_review's result counts a gap the owner just marked right as none", async () => {
+  const s = stack([{ taps: ["对"] }], { links: () => new Map() });
+  s.store.commit([{ signal: "gap", what: "待标记的缺口。", quotes: [{ messageId: "m-g", text: "原话" }], facts: [] }], 1);
+
+  const result = await s.call("friction_review", {});
+
+  assert.match(textOf(result), /none 1, asked 0/);
 });
