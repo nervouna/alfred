@@ -1294,7 +1294,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       subagentRun: (agentId) => run.background.recorderOf(agentId),
       subagentRunId: (toolUseId) => run.background.runIdFor(toolUseId),
       ask: unattended ? undefined : (questions, signal) => askOwner(userId, run, questions, signal),
-      friction: unattended || !friction ? undefined : { store: friction, quotable: () => quotableMessages(events), tell: (text) => run.out.text(text) },
+      // The gap list is Alfred's code's message, no run's words: sent without the run's id, so the readers skip it (docs/friction.md).
+      friction: unattended || !friction ? undefined : { store: friction, quotable: () => quotableMessages(events), tell: (text) => outbound().text(text) },
       tasks,
       bots,
       watchers,
