@@ -33,10 +33,11 @@ export type Link = z.infer<typeof LinkSchema>;
 
 const LinksFileSchema = z.object({ links: z.record(IdSchema, LinkSchema) });
 
-/** Where a problem is, as a path and the check's code: never the value. */
+/** Where a problem is, as a path and the check's code: never the value, and never a key of the file that is not a record id. */
 function where(error: z.ZodError): string {
   const [issue] = error.issues;
-  return `${issue?.path.map(String).join(".") ?? ""} ${issue?.code ?? "invalid"}`.trim();
+  const segments = (issue?.path ?? []).map((segment, i) => (i === 1 && !IdSchema.safeParse(segment).success ? "<key>" : String(segment)));
+  return `${segments.join(".")} ${issue?.code ?? "invalid"}`.trim();
 }
 
 /** The links in the file. A missing file holds none; a file that is not JSON or does not fit throws, saying where and never what. */

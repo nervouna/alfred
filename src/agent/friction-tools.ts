@@ -101,20 +101,22 @@ export function frictionToolDefinitions({
         const message = ownerGapMessage(store.records(), gaps, escapeMarkdown);
         if (message !== undefined && tell) await tell(message).catch((err) => log.warn(`friction gaps message failed: ${describeError(err)}`));
       }
-      const counts = countStates(store.records(), gaps);
-      const gapCounts = ` Gaps marked right, by state: none ${counts.none}, asked ${counts.asked} (${OWNER_LABELS.asked}), filed ${counts.filed} (${OWNER_LABELS.filed}), live ${counts.live} (${OWNER_LABELS.live}).`;
+      const gapCounts = () => {
+        const counts = countStates(store.records(), gaps);
+        return ` Gaps marked right, by state: none ${counts.none}, asked ${counts.asked} (${OWNER_LABELS.asked}), filed ${counts.filed} (${OWNER_LABELS.filed}), live ${counts.live} (${OWNER_LABELS.live}).`;
+      };
       const candidates = store
         .records()
         .reverse()
         .filter((record) => record.verdict === undefined && !skipped.has(record.id))
         .slice(0, REVIEW_AT_ONCE);
-      if (candidates.length === 0) return ok(`No unmarked friction record is left to review.${gapCounts}`);
+      if (candidates.length === 0) return ok(`No unmarked friction record is left to review.${gapCounts()}`);
       const questions = candidates.map(reviewQuestion);
       const outcome = await ask(questions, anySignal(signal, callSignal(extra)) ?? new AbortController().signal);
       if ("cancelled" in outcome) return fail("The question was cancelled (the run was stopped or ended), so no record was marked.");
       if (outcome.via !== "tap") {
         const wrote = outcome.answers[questions[0]?.question ?? ""] ?? "";
-        return ok(`No record was marked: the owner did not tap an answer but wrote this instead: ${JSON.stringify(wrote)}. ${unmarkedCount()} unmarked record(s) are left.${gapCounts}`);
+        return ok(`No record was marked: the owner did not tap an answer but wrote this instead: ${JSON.stringify(wrote)}. ${unmarkedCount()} unmarked record(s) are left.${gapCounts()}`);
       }
       const marked: string[] = [];
       const passed: string[] = [];
@@ -137,7 +139,7 @@ export function frictionToolDefinitions({
         `Marked ${marked.length}${marked.length ? `: ${marked.join(", ")}` : ""}.`,
         `Skipped ${passed.length}.`,
         ...(unanswered.length ? [`No answer for ${unanswered.length}.`] : []),
-        `${unmarkedCount()} unmarked record(s) left.${gapCounts}`,
+        `${unmarkedCount()} unmarked record(s) left.${gapCounts()}`,
       ];
       return ok(parts.join(" "));
     },

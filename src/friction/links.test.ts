@@ -230,3 +230,32 @@ test("a command run against a state directory leaves friction.json byte for byte
   assert.ok(!`${still.stdout}${still.stderr}`.includes(PLANT));
   fs.rmSync(links);
 });
+
+test("a links file with a planted key gives an error and a log line that hold none of it", () => {
+  const l = ledger();
+  const logged: string[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => void logged.push(args.join(" "));
+  try {
+    const bads = [
+      JSON.stringify({ links: { [PLANT]: { state: "filed", issues: [1] } } }),
+      JSON.stringify({ links: { [l.one.id]: { state: "filed", issues: [1], [PLANT]: { [PLANT]: 1 } } }, [PLANT]: 1 }),
+      JSON.stringify({ links: { [l.one.id]: { state: PLANT, issues: [1] } } }),
+    ];
+    const failures: string[] = [];
+    for (const bad of bads) {
+      fs.writeFileSync(l.linksFile, bad);
+      try {
+        l.links();
+      } catch (err) {
+        failures.push((err as Error).message);
+      }
+      readFrictionLinks(l.linksFile);
+    }
+    assert.ok(failures.length >= 1, "the planted key in links must be an error");
+    assert.ok(!failures.join("\n").includes(PLANT), failures.join("\n"));
+    assert.ok(!logged.join("\n").includes(PLANT), logged.join("\n"));
+  } finally {
+    console.error = original;
+  }
+});

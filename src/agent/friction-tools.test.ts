@@ -510,3 +510,12 @@ test("friction_review with an unreadable links file still asks, sends no list an
   assert.match(textOf(result), /none 1, asked 0/);
   assert.equal(fs.readFileSync(file, "utf8"), bad);
 });
+
+test("friction_review's result counts a gap the owner just marked right as none", async () => {
+  const s = stack([{ taps: ["对"] }], { links: () => new Map() });
+  s.store.commit([{ signal: "gap", what: "待标记的缺口。", quotes: [{ messageId: "m-g", text: "原话" }], facts: [] }], 1);
+
+  const result = await s.call("friction_review", {});
+
+  assert.match(textOf(result), /none 1, asked 0/);
+});
