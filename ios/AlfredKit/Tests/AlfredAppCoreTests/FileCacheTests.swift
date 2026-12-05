@@ -102,6 +102,25 @@ final class FileCacheTests: XCTestCase {
         XCTAssertLessThanOrEqual(cache.totalSize, 100)
     }
 
+    func testAHeldFileIsNotEvictedAndIsEvictableOnceReleased() throws {
+        let cache = makeCache(maxBytes: 100)
+        cache.store(try download("a.md", bytes: 40), path: "a.md", version: v1)
+        cache.hold(path: "a.md", version: v1)
+        cache.store(try download("b.md", bytes: 40), path: "b.md", version: v1)
+
+        cache.store(try download("c.md", bytes: 40), path: "c.md", version: v1)
+
+        XCTAssertNotNil(cache.file(path: "a.md", version: v1), "a file a screen holds is not evicted, though it is the oldest")
+        XCTAssertNil(cache.file(path: "b.md", version: v1), "the oldest file nobody holds goes instead")
+        XCTAssertNotNil(cache.file(path: "c.md", version: v1))
+
+        cache.release(path: "a.md", version: v1)
+        cache.store(try download("d.md", bytes: 40), path: "d.md", version: v1)
+
+        XCTAssertNil(cache.file(path: "a.md", version: v1), "released, it is the oldest again")
+        XCTAssertNotNil(cache.file(path: "d.md", version: v1))
+    }
+
     func testAFileOverTheBoundAloneIsNotKept() throws {
         let cache = makeCache(maxBytes: 100)
         let downloaded = try download("big.pdf", bytes: 101)
