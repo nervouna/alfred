@@ -16,21 +16,10 @@ Claude owns and maintains this codebase. The owner set the requirements (#239 an
 
 ## Build and test
 
-- To run some test files, pass quoted globs (`node --test "src/agent/*.test.ts"`): `node --test` does not take a directory. Modules that read `STATE_DIR` at import are imported after the test sets `ALFRED_STATE_DIR` (see `src/runs.test.ts`).
-- A worktree may lack `node_modules`: look first (`ls -d node_modules`), since an app-made one can hold a real one and `ln -s` would link inside it. Otherwise symlink the main checkout's, and delete the link before committing (`.gitignore` ignores only the directory).
-- Tests with timers or a fake `runQuery` can pass alone and fail on a busy machine: before calling them stable, rerun them with `yes > /dev/null` on every core (`for i in $(seq $(sysctl -n hw.ncpu)); do yes > /dev/null & done`, killed afterwards). Not during a UI test: with every core loaded one sent two messages in 500 s; use a few `nice -n 10 yes`, or none.
 - Never run Alfred (`npm start`, `app-dev`, `smoke`, `handler-smoke`) on the deployed instance's state or workspace: point `ALFRED_STATE_DIR` and `ALFRED_WORKSPACE` at scratch dirs.
-- To drive a local stack without the app: `curl --unix-socket <state dir>/api/alfred.sock -H 'Content-Type: application/json' -d '<command>' http://alfred/commands`.
-
-## Invariants
-
-- Every cold launch of the app replays the event log from event 0: change what an event kind means only if the events already logged still replay to the right state.
-- A chat run is kind `task` with no `taskId`; owner-facing texts call it 运行 and keep 任务 for scheduled tasks.
-- A setting's value is read through its accessor at each use: a value cached at startup ignores the owner's override.
 
 ## Rules
 
-- No new dependencies unless the issue says so; prefer `node:` built-ins and what `package.json` has. Reuse what the Agent SDK provides before writing Alfred code.
 - Hard boundaries: the workspace (`src/agent/guard.ts`); code the agent writes runs only on a registered computer, only through Alfred's computer tools, under the profile the owner unlocked (on the Mac, inside a container, or on the host only in a task the owner started, each step approved on the phone), and Alfred's own process and container never execute it or load it as configuration; instructions and memory change only on explicit request; only a bot's main agent talks to the owner; one agent uses what another bot holds (its instructions, computers, external tools) only in a run the owner confirmed on a card that shows the whole text that will run; spend caps.
 - The repo is public: never describe an exploit, a sandbox escape, or host details in commits, PRs or issues.
 - Deployment (the `deploy` skill) is the orchestrator's, not an implementer's. PRs merge with `gh pr merge --squash` once `check`, `runner`, `alfredkit`, `app` and `title` pass: no check is required, so auto-merge cannot be set while they run; afterwards remove that PR's worktree and local branch, and only those of PRs you dispatched.
