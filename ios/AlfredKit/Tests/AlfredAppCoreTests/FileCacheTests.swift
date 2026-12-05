@@ -231,6 +231,30 @@ final class FileCacheTests: XCTestCase {
         XCTAssertNotNil(cache.store(try download("b.md", bytes: 10), path: "b.md", version: v1))
     }
 
+    func testADownloadThatFinishesAfterAClearIsNotKept() async throws {
+        let folder = makeFolder()
+        let cache = makeCache(in: folder)
+        let (client, server) = try makeClient { _ in StubReply(chunks: [Data("old pairing".utf8)], delay: 0.3) }
+
+        let pending = Task { @MainActor in try await cache.file(path: "a.md", version: v1, using: client) }
+        for _ in 0..<100 where server.requests(to: "/api/files/a.md").isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(server.requests(to: "/api/files/a.md").count, 1, "the download is on its way")
+        cache.clear()
+
+        do {
+            _ = try await pending.value
+            XCTFail("a download of a pairing that is gone is not handed on")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+        XCTAssertNil(cache.file(path: "a.md", version: v1))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path), "nothing of the old pairing is on disk")
+        // The cache keeps working for the next pairing.
+        XCTAssertNotNil(cache.store(try download("b.md", bytes: 10), path: "b.md", version: v1))
+    }
+
     func testUnpairingTheModelClearsTheCache() async throws {
         let cache = makeCache()
         cache.store(try download("a.md", bytes: 10), path: "a.md", version: v1)

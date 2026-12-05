@@ -47,6 +47,8 @@ public final class FileCache {
     public let maxBytes: Int64
     private let now: () -> Date
     private var index: Index
+    /// Counts the clears: a download that began before one belongs to a pairing that is gone.
+    private var generation = 0
 
     public init(directory: URL, maxBytes: Int64 = FileCache.maxBytes, now: @escaping () -> Date = Date.init) {
         self.directory = directory
@@ -113,11 +115,18 @@ public final class FileCache {
 
     /// The file at a path and version, from the cache when it is there and downloaded into it when it is not. A file
     /// without a version is the live one: it is downloaded every time, to a temporary file, and never kept here. A
-    /// download too big for the bound stays a temporary file too.
+    /// download too big for the bound stays a temporary file too. A download that finishes after `clear()` is removed and
+    /// throws `CancellationError`.
     public func file(path: String, version: String?, using client: AlfredClient) async throws -> URL {
         guard let version else { return try await client.file(path: path, version: nil) }
         if let cached = file(path: path, version: version) { return cached }
+        let began = generation
         let downloaded = try await client.file(path: path, version: version)
+        guard generation == began else {
+            // The pairing was cleared while the file was on its way: nothing of it is kept or handed on.
+            try? FileManager.default.removeItem(at: downloaded.deletingLastPathComponent())
+            throw CancellationError()
+        }
         if let cached = file(path: path, version: version) {
             // The same version arrived twice at once; keep the first.
             try? FileManager.default.removeItem(at: downloaded.deletingLastPathComponent())
@@ -162,6 +171,7 @@ public final class FileCache {
 
     /// Removes every file and what was known: the pairing is gone.
     public func clear() {
+        generation += 1
         index = Index()
         try? FileManager.default.removeItem(at: directory)
     }

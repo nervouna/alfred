@@ -196,6 +196,32 @@ final class FileDownloadTests: XCTestCase {
         XCTAssertTrue(folders.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
     }
 
+    func testTheStaleFileOnScreenKeepsItsViewWhileTheNewVersionArrives() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "download-cache-" + UUID().uuidString, directoryHint: .isDirectory)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let cache = FileCache(directory: folder)
+        let (client, _) = try makeClient(replies: [file("one"), StubReply(headers: ["Content-Type": "text/plain"], chunks: [Data("two".utf8)], delay: 0.3)])
+        let download = FileDownload()
+        await download.load(path: "a.md", version: "v1", using: client, cache: cache)
+        cache.recordCurrent(documentId: "aaaaaa", path: "a.md", version: "v1")
+        let shown = try XCTUnwrap(download.loadedURL)
+        let generation = download.generation
+
+        let loading = Task { @MainActor in await download.load(path: "a.md", version: "v2", using: client, cache: cache) }
+        for _ in 0..<100 where !download.isStale {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        XCTAssertTrue(download.isStale)
+        XCTAssertEqual(download.shownVersion, "v1")
+        XCTAssertEqual(download.loadedURL, shown)
+        XCTAssertEqual(download.generation, generation, "the file on screen is the same one: the view keeps its place")
+        await loading.value
+        XCTAssertFalse(download.isStale)
+        XCTAssertEqual(download.shownVersion, "v2")
+        XCTAssertEqual(download.generation, generation, "the new version replaces the stale one in the same view")
+    }
+
     func testAFailedVersionKeepsItsReasonAndARetryCanSucceed() async throws {
         let (client, _) = try makeClient(replies: [
             StubReply(status: 404, chunks: [Data(#"{"error":"There is no such file."}"#.utf8)]),

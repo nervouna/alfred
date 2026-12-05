@@ -29,6 +29,13 @@ enum DocumentPresentation {
 
     // MARK: Versions
 
+    /// Whether the owner sees the document's current version, so that comments on it are about what they read: no older
+    /// version is picked, and the file on screen is the current one, not an earlier cached one that shows while the
+    /// current one is on its way or failed.
+    static func showsCurrent(selected: String?, current: String, shown: String?, isStale: Bool) -> Bool {
+        (selected == nil || selected == current) && shown == current && !isStale
+    }
+
     /// The number of a version: the first one is 1. `versions` is the document's list, newest first. `nil` when the list
     /// does not hold the version.
     static func number(of version: String, in versions: [DocumentVersion]) -> Int? {

@@ -61,7 +61,8 @@ final class FileDownload {
         if let version, let held = cache?.file(path: path, version: version) {
             show(held, version: version, stale: false, replacingStale: false)
         } else if let stale = cache?.staleFile(path: path, notVersion: version) {
-            show(stale.url, version: stale.version, stale: true, replacingStale: false)
+            // The file already on screen stays the same view: it keeps its scroll position until the refresh arrives.
+            show(stale.url, version: stale.version, stale: true, replacingStale: loadedURL == stale.url)
         } else {
             state = .loading
             shownVersion = nil
