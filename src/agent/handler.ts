@@ -528,13 +528,6 @@ function idleStatus(user: AgentUserState, now: number): string {
   return `${idle}，再过 ${humanAge(due - now)} 下一条消息会开新会话`;
 }
 
-/** Line added to a reply of a run that wrote files, so the user can find it on the workbench. */
-export function runFooter(run: RunRecorder): string {
-  if (!run.wroteFiles) return "";
-  const url = runCardUrl(run.id);
-  return url ? `\n\n工作台：${url}` : `\n\n（运行 ${run.id}）`;
-}
-
 function cardLink(r: RunRecorder): string {
   const url = runCardUrl(r.id);
   return url ? ` ${url}` : "";
@@ -1618,7 +1611,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       replies++;
       const { dispatched, reported: reports } = background.takeForReply();
       // A reply after subagents ended is about them, whatever started its turn.
-      const footer = (notification ? "" : runFooter(recorder)) + backgroundFooter(dispatched, reports);
+      const footer = backgroundFooter(dispatched, reports);
       // A failed send must not end the query while later turns are still coming.
       if (result.subtype === "success" && !result.is_error) {
         // A result with no text says that no answer came, unless the run did something: then it is 完成。 as before.
@@ -1973,7 +1966,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       lostReason: "Alfred 重启，任务中断",
       // A run that called end_quietly says nothing when it ends done; a failure (below) is never quiet.
       onReply: async (reply) => {
-        if (recorder.quietNote === undefined) await sendReply(run, reply, runFooter(recorder));
+        if (recorder.quietNote === undefined) await sendReply(run, reply, "");
       },
       onFailure: (failure) =>
         run.out.text(`任务「${task.title}」运行失败：${failure}`).catch((err) => log.error(`failure message failed run=${recorder.id}: ${describeError(err)}`)),
