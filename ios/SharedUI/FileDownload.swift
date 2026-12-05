@@ -102,8 +102,9 @@ final class FileDownload {
     /// A live file or a file without a cache holds nothing.
     private func hold(path: String, version: String?, in cache: FileCache?) {
         let next = cache.flatMap { cache in version.map { Held(cache: cache, path: path, version: $0) } }
-        if let held { held.cache.release(path: held.path, version: held.version) }
+        // The new hold comes first: a release can trim the cache, and the file about to be shown must not be trimmed.
         if let next { next.cache.hold(path: next.path, version: next.version) }
+        if let held { held.cache.release(path: held.path, version: held.version) }
         held = next
     }
 

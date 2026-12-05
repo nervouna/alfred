@@ -274,6 +274,29 @@ final class FileDownloadTests: XCTestCase {
         XCTAssertEqual(download.loadedURL, shown)
     }
 
+    func testANewVersionOverTheBoundStaysOnDiskWhenTheOldOneIsReleased() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "download-swap-" + UUID().uuidString, directoryHint: .isDirectory)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let cache = FileCache(directory: folder, maxBytes: 100)
+        let (client, _) = try makeClient(replies: [
+            file(String(repeating: "b", count: 60)), file(String(repeating: "1", count: 30)), file(String(repeating: "2", count: 50)),
+        ])
+        // Another screen holds a file that keeps the cache near its bound.
+        let other = FileDownload()
+        await other.ensureLoaded(path: "b.md", version: "v1", using: client, cache: cache)
+        let download = FileDownload()
+        await download.ensureLoaded(path: "a.md", version: "v1", using: client, cache: cache)
+
+        // The new version takes the cache over its bound while the old one is still held.
+        await download.load(path: "a.md", version: "v2", using: client, cache: cache)
+
+        let shown = try XCTUnwrap(download.loadedURL)
+        XCTAssertEqual(download.shownVersion, "v2")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: shown.path), "releasing the old version does not evict the new one on screen")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(other.loadedURL).path))
+        XCTAssertLessThanOrEqual(cache.totalSize, 110, "the released old version goes")
+    }
+
     func testAFailedVersionKeepsItsReasonAndARetryCanSucceed() async throws {
         let (client, _) = try makeClient(replies: [
             StubReply(status: 404, chunks: [Data(#"{"error":"There is no such file."}"#.utf8)]),
