@@ -5,7 +5,10 @@ import XCTest
 /// returns to the chat. A short message does not react to a tap. It runs no model. The pairing comes from the environment
 /// variable `ALFRED_PAIRING` (pass `TEST_RUNNER_ALFRED_PAIRING` to xcodebuild); without it the test skips itself.
 ///
-/// The long message is 24 paragraphs `第 n 段` and a last one, `最后一行`.
+/// The long message is 24 paragraphs `第 n 段` and a last one, `最后一行`. After it the seed has a reply of three parts of one
+/// run (the first 12 to 14 lines, ending in `第一条的末行`) and an answer with no run of 11 to 13 lines (ending in
+/// `没有运行的末行`): taller than ten lines, and still whole, because a bubble is cut only past ten lines plus a margin
+/// (five for the answer, twenty for a part).
 final class CollapsedMessageUITests: XCTestCase {
     private let patience: TimeInterval = 30
     private let lastLine = "最后一行"
@@ -48,6 +51,33 @@ final class CollapsedMessageUITests: XCTestCase {
         XCTAssertTrue(close.waitForNonExistence(timeout: patience), "the reader stayed open\n\(app.debugDescription)")
         XCTAssertTrue(long.waitForExistence(timeout: patience), "the chat did not return\n\(app.debugDescription)")
         assertLastLineIsCut(of: long, in: app)
+    }
+
+    @MainActor
+    func testABubbleIsNotCutForAFewHiddenLines() throws {
+        let app = try launchPaired()
+        let tenLines = UIFont.preferredFont(forTextStyle: .body).lineHeight * 10
+        let lineHeight = tenLines / 10
+        let cases = [
+            (id: "message.out.seed-long-5", last: "第一条的末行"),
+            (id: "message.out.seed-long-9", last: "没有运行的末行"),
+        ]
+        for (id, last) in cases {
+            let bubble = element(id, in: app)
+            XCTAssertTrue(bubble.waitForExistence(timeout: patience), "\(id) is not in the chat\n\(app.debugDescription)")
+            // The whole text is in the bubble: taller than ten lines, with its last line inside it.
+            XCTAssertGreaterThan(bubble.frame.height, tenLines + 16, "\(id) is not taller than ten lines: \(bubble.frame)")
+            XCTAssertTrue(bubble.label.contains(last), "\(id) lost its text: \(bubble.label)")
+            let text = app.staticTexts[last]
+            XCTAssertTrue(
+                !text.exists || (text.frame.minY >= bubble.frame.minY && text.frame.maxY <= bubble.frame.maxY + 1),
+                "the last line of \(id) is outside the bubble: \(text.frame), \(bubble.frame)\n\(app.debugDescription)"
+            )
+            print("bubble \(id): height \(bubble.frame.height) pt, \(bubble.frame.height / lineHeight) body lines")
+            // It does not open the reader.
+            bubble.tap()
+            XCTAssertFalse(close(in: app).waitForExistence(timeout: 2), "\(id) opened the reader\n\(app.debugDescription)")
+        }
     }
 
     /// The cut-off text stays in the accessibility tree, but below the bubble's bottom edge, where it is not drawn.

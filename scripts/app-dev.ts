@@ -25,9 +25,11 @@
 //                     owner and Alfred and numbered #1 to #100: every fifth reply of Alfred's (#10, #20, ...) is long (30
 //                     paragraphs, "#n 第 1 段" to "#n 第 30 段"), which the chat collapses; the others are one line. A log
 //                     that already has a message is left alone.
-//   --seed-long-message  before Alfred starts, append three messages to the event log for the app's chat: the owner's, a short
+//   --seed-long-message  before Alfred starts, append nine messages to the event log for the app's chat: the owner's, a short
 //                     reply of Alfred's, and a long one (a paragraph "第 1 段" to "第 24 段", then "最后一行"), which the chat
-//                     collapses. A log that already has a message is left alone.
+//                     collapses; then the owner's message and a reply of three parts (one run: a paragraph, a sentence and a
+//                     numbered list of 12 to 14 lines, then two one-line parts), and the owner's message and a reply of 11 to 13
+//                     lines with no run, which the chat shows whole. A log that already has a message is left alone.
 //   --seed-bot        before Alfred starts, create the bot helper (助手, haiku, run budget $0.5, no extra tools, told to answer
 //                     briefly) through the bot store, for the app's bots. A bot with that id is left alone.
 //   --seed-watcher    create one of Alfred's watchers (示例价格, a `changes` watcher on /price of an example URL, every 5 minutes)
@@ -584,7 +586,38 @@ function seedLongChat(): void {
   log.info(`app-dev: appended ${SEED_LONG_CHAT_MESSAGES} messages to the event log`);
 }
 
-/** Appends the owner's message, a short reply and a long reply of Alfred's, for the chat's collapsed bubble. */
+// A run id in the contract's format (six characters of 2-9, a-h, j, k, m, n, p-z).
+const SEED_LONG_RUN = "seedkp";
+const SEED_PART_ONE = [
+  "我查了一下这件事，先说结论：可以做，但要先确认两个前提，不然后面会白忙一场，所以我把能做和不能做的地方先分开写在下面，你看完再决定要不要继续。",
+  "先说清楚第一件事，下面是我打算走的步骤。",
+  [
+    "1. 第一步，确认账号和权限都已经准备好，缺什么先告诉我。",
+    "2. 第二步，把需要的资料整理成一份清单，放在同一个地方。",
+    "3. 第三步，按清单逐项核对，缺的先补上，补不上的先标出来。",
+    "4. 第四步，试运行一次，看看结果对不对，不对就回到第二步。",
+    "5. 第五步，没有问题就正式开始，过程中有变化随时告诉你。",
+    "6. 最后一步，把结果写成一份简短的记录，第一条的末行。",
+  ].join("\n"),
+].join("\n\n");
+const SEED_NO_RUN = [
+  "这是一个没有运行记录的答案，它比十行长，但还不到十五行。",
+  "1. 第一项，先看现状。",
+  "2. 第二项，再看差距。",
+  "3. 第三项，然后定方案。",
+  "4. 第四项，逐步去执行。",
+  "5. 第五项，每一步都复查。",
+  "6. 第六项，出了问题就回退。",
+  "7. 第七项，把经验记下来。",
+  "8. 第八项，下次直接用上。",
+  "9. 第九项，没有运行的末行。",
+].join("\n");
+
+/**
+ * Appends the owner's message, a short reply and a long reply of Alfred's, for the chat's collapsed bubble, then a reply of
+ * three parts (one run: the first a paragraph, a sentence and a numbered list, 12 to 14 lines, the other two one line) and
+ * an answer of 11 to 13 lines with no run, which the chat shows whole.
+ */
 function seedLongMessage(): void {
   const events = sharedEventLog();
   if (hasMessages(events)) {
@@ -593,10 +626,16 @@ function seedLongMessage(): void {
   }
   const now = Date.now();
   const paragraphs = Array.from({ length: 24 }, (_, i) => `第 ${i + 1} 段`);
-  const messages: { id: string; direction: "in" | "out"; text: string }[] = [
+  const messages: { id: string; direction: "in" | "out"; text: string; runId?: string }[] = [
     { id: "seed-long-1", direction: "in", text: "给我一份长回复" },
     { id: "seed-long-2", direction: "out", text: "短回复" },
     { id: "seed-long-3", direction: "out", text: [...paragraphs, "最后一行"].join("\n\n") },
+    { id: "seed-long-4", direction: "in", text: "再来一段回复" },
+    { id: "seed-long-5", direction: "out", runId: SEED_LONG_RUN, text: SEED_PART_ONE },
+    { id: "seed-long-6", direction: "out", runId: SEED_LONG_RUN, text: "第二条" },
+    { id: "seed-long-7", direction: "out", runId: SEED_LONG_RUN, text: "第三条" },
+    { id: "seed-long-8", direction: "in", text: "再来一个答案" },
+    { id: "seed-long-9", direction: "out", text: SEED_NO_RUN },
   ];
   messages.forEach((message, i) => {
     const at = new Date(now - (messages.length - i) * 60_000).toISOString();
