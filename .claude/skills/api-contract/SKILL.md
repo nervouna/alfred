@@ -13,7 +13,6 @@ Decide these before writing anything:
 
 - **The event log is replayed from event 0** on every cold launch of the app, and the server never rewrites it. An event type or field keeps its meaning for good: add a new type or an optional field instead of changing an old one, and keep decoding what the log already holds.
 - **Events and the objects they carry ignore unknown keys and types**, so a newer server can add them; clients skip an unknown event (`future/` fixtures). **Commands are strict**: the server rejects unknown types and keys. A new command or command key therefore needs the server deployed before an app that sends it, which `phone-install` checks.
-- A `Pairing` with an unknown `version` is refused.
 
 ## How the work splits
 
@@ -33,21 +32,20 @@ Past examples: settings #194, ideas #150, documents #127.
 
 ### 2. Fixtures (`fixtures/api/`)
 
-- **Valid** ones: `commands/` (at least one per command shape), `events/`, `live/`, `responses/`, `requests/`, `pairing/`. Each must parse and re-serialise to its exact text: pretty-printed with a 2-space indent and a trailing newline, only the schema's fields, in the schema's key order. Write the object, parse it with the schema, and save `JSON.stringify(parsed, null, 2) + "\n"`.
-- A response file is named after its schema in kebab-case (`settings-detail.json`), with `-<case>` for variants (`idea-list-empty.json`).
-- **Invalid** ones: `invalid-commands/` for commands `parseCommand` must reject, and `invalid/<schema>-<case>.json` for bodies the named schema must reject. Add one per rule a decoder could get wrong (a missing key, a value past its limit, a forbidden combination).
+- One valid fixture per shape, not only per type: a variant is `<name>-<case>.json` (`message-send-files-only.json`, `idea-list-empty.json`).
+- One invalid fixture per rule a decoder could get wrong (a missing key, a value past its limit, a forbidden combination): `invalid-commands/` for commands, `invalid/<schema>-<case>.json` for other bodies.
 - Make the fixtures of an area tell one story: a command targets the object in the matching response, and the result is what that command would produce (`commands/rules-save.json` saves against `responses/rules.json`'s version). Say so in the README section.
 
 ### 3. Server tests
 
-- `src/api/schema.test.ts`: add each new response schema to `SCHEMAS_BY_NAME` (the fixture and invalid tests find schemas by file name through it). Add tests for rules a fixture cannot show, and a story test when the fixtures tell one.
+- `src/api/schema.test.ts`: tests for rules a fixture cannot show, and a story test when the fixtures tell one.
 - `src/api/server.ts`: until the service exists, a new command is answered 503 `{"error": "<area> are not available"}` and never reaches the handler. `src/api/server.test.ts` posts each of its command fixtures and checks that.
 
 ### 4. AlfredKit (`ios/AlfredKit/Sources/AlfredKit/`)
 
 - The model in a file of its own (`Settings.swift`, `Idea.swift`), shared enums in `Values.swift`.
 - `Command.swift`: the case, encoded with the contract's keys. `Event.swift`: the case for the event type. `Timeline.swift`: the event's case in the switch, as a no-op when it is not part of the chat. `Responses.swift`: response bodies. `AlfredClient.swift`: the call that sends the command or reads the route.
-- Tests: `ResponseFixtureTests` maps every response fixture by file name to its type and fails on a name it does not know, so add each new file there. Add `<Area>FixtureTests` for the values the fixtures carry, and `AlfredClientTests` for the new calls (path, method, body).
+- Tests: `<Area>FixtureTests` for the values the fixtures carry, and `AlfredClientTests` for the new calls (path, method, body).
 
 ### 5. Docs
 
@@ -62,8 +60,6 @@ swift test --package-path ios/AlfredKit
 xcodegen generate --spec ios/project.yml
 xcodebuild -project ios/Alfred.xcodeproj -scheme Alfred -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build CODE_SIGNING_ALLOWED=NO build
 ```
-
-The app build catches app code broken by a changed AlfredKit API (a new enum case in an exhaustive switch). CI runs the same (`check`, `alfredkit`, `app`).
 
 ## The server and app PRs
 

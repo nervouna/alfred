@@ -11,6 +11,7 @@ import {
   BotIdSchema,
   BotListSchema,
   BotSchema,
+  CommandSchema,
   ComputerAccessSchema,
   ComputerExecSchema,
   DEFAULT_BOT_ID,
@@ -120,7 +121,7 @@ function schemaNamed(name: string): ZodType {
     .filter((candidate) => base === candidate || base.startsWith(`${candidate}-`))
     .sort((a, b) => b.length - a.length)[0];
   const schema = key === undefined ? undefined : SCHEMAS_BY_NAME[key];
-  if (schema === undefined) throw new Error(`${name} names no schema`);
+  if (schema === undefined) throw new Error(`${name} names no schema: add the schema to SCHEMAS_BY_NAME, keyed by the file name without -<case>`);
   return schema;
 }
 
@@ -134,6 +135,9 @@ function parseWith(schema: ZodType): Parser {
     return { ok: false, error: JSON.stringify(result.error.issues) };
   };
 }
+
+// How to write a fixture the tests accept: build the object, parse it with its schema, and save the result.
+const CANONICAL = 'save JSON.stringify(<the schema\'s parse of it>, null, 2) + "\\n": a 2-space indent, a trailing newline, only the schema\'s keys, in its order';
 
 // How each directory of valid fixtures is parsed. The parsed value must re-serialise to the file's exact text.
 const VALID_FIXTURES: Record<string, Parser> = {
@@ -154,7 +158,7 @@ test("every event fixture parses as an Event and re-serialises to the same JSON"
     const text = readFixture("events", name);
     const parsed = EventSchema.safeParse(JSON.parse(text));
     assert.ok(parsed.success, `${name} does not parse`);
-    assert.equal(`${JSON.stringify(parsed.data, null, 2)}\n`, text, `${name} is not in canonical form`);
+    assert.equal(`${JSON.stringify(parsed.data, null, 2)}\n`, text, `${name} is not in canonical form: ${CANONICAL}`);
   }
 });
 
@@ -167,8 +171,19 @@ test("every command, live, response, request and pairing fixture parses and re-s
       const text = readFixture(dir, name);
       const result = parse(name, JSON.parse(text));
       if (!result.ok) throw new Error(`${dir}/${name} does not parse: ${result.error}`);
-      assert.equal(`${JSON.stringify(result.value, null, 2)}\n`, text, `${dir}/${name} is not in canonical form`);
+      assert.equal(`${JSON.stringify(result.value, null, 2)}\n`, text, `${dir}/${name} is not in canonical form: ${CANONICAL}`);
     }
+  }
+});
+
+test("every command, event and live event type has a fixture", () => {
+  const covered = (dir: string) => new Set(fixtureNames(dir).map((name) => (JSON.parse(readFixture(dir, name)) as { type: string }).type));
+  const unions = { commands: CommandSchema, events: EventSchema, live: LiveEventSchema };
+  for (const [dir, union] of Object.entries(unions)) {
+    const have = covered(dir);
+    const types = union.options.flatMap((option) => [...option.shape.type.values]);
+    const missing = types.filter((type) => !have.has(type));
+    assert.deepEqual(missing, [], `fixtures/api/${dir}/ needs a fixture of each type, at least one per shape`);
   }
 });
 
