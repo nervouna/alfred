@@ -151,7 +151,7 @@ private struct MessageList: View {
                             case let .item(.message(message), _, _):
                                 MessageRow(message: message, kind: content.kinds.kind(of: message), taskTitle: model.taskLabel(for: message))
                             case let .item(.question(record), _, _): QuestionCard(model: model, record: record)
-                            case let .part(text, _, index, _): PartRow(text: text, index: index)
+                            case let .part(text, _, index, kind, _): PartRow(text: text, index: index, kind: kind)
                             }
                         }
                         // Behind the row and past its edges, so that it changes nothing of the row's size or place.
@@ -313,13 +313,15 @@ private struct MessageList: View {
             if isShown { paced += 1 } else { hidden = true }
             return .item(item, id: key.rowId, isShown: isShown)
         }
+        let kinds = BubbleKinds(messages: timeline.messages, draftParts: draftParts)
         // The draft parts, and the prefix of them that shows.
         for (reply, offset, texts) in drafts {
+            let kind = kinds.kind(ofDraftPartOf: reply.runId, isWhole: reply.isWhole)
             for (index, text) in texts.enumerated() {
                 let key = ReplyPacing.Key(runId: reply.runId, index: offset + index)
                 let isShown = pacing.shows(key, at: time)
                 if isShown { paced += 1 } else { hidden = true }
-                rows.append(.part(text, id: key.rowId, index: index, isShown: isShown))
+                rows.append(.part(text, id: key.rowId, index: index, kind: kind, isShown: isShown))
             }
         }
         // Alfred types until every bubble of the reply has shown: the bubble stays between them, so the list does not jump
@@ -334,7 +336,7 @@ private struct MessageList: View {
             typingSteps: steps.isEmpty ? heldSteps : steps,
             pending: timeline.pending.count,
             pacedRows: paced,
-            kinds: BubbleKinds(messages: timeline.messages, draftParts: draftParts)
+            kinds: kinds
         )
     }
 
@@ -527,18 +529,18 @@ private struct ListContent {
 private enum ListRow: Identifiable {
     case item(TimelineItem, id: String, isShown: Bool)
     /// The text of a draft part, its id, its place among the draft's parts, and whether it shows.
-    case part(String, id: String, index: Int, isShown: Bool)
+    case part(String, id: String, index: Int, kind: BubbleKind, isShown: Bool)
 
     var id: String {
         switch self {
-        case let .item(_, id, _), let .part(_, id, _, _): id
+        case let .item(_, id, _), let .part(_, id, _, _, _): id
         }
     }
 
     /// Whether the row shows: one of Alfred's bubbles that waits to come out is folded to nothing.
     var isShown: Bool {
         switch self {
-        case let .item(_, _, isShown), let .part(_, _, _, isShown): isShown
+        case let .item(_, _, isShown), let .part(_, _, _, _, isShown): isShown
         }
     }
 }
@@ -878,9 +880,11 @@ private struct PartRow: View {
     let text: String
     /// Its place among the parts the draft shows.
     let index: Int
+    /// What the part's bubble is, for where it is cut.
+    let kind: BubbleKind
 
     var body: some View {
-        Bubble(text: text, isOwner: false, kind: .part, identifier: index == 0 ? "message.draft" : "message.draft.\(index)")
+        Bubble(text: text, isOwner: false, kind: kind, identifier: index == 0 ? "message.draft" : "message.draft.\(index)")
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

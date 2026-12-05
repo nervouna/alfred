@@ -40,6 +40,13 @@ public struct BubbleKinds: Sendable {
         let others = (stored[runId] ?? 0) - (message.text.isEmpty ? 0 : 1) + (drafted[runId] ?? 0)
         return others > 0 ? .part : .longForm
     }
+
+    /// The kind of a draft part of `runId`. While the run writes, a part shows only once a separator has closed it, so it
+    /// is a part of several. Once the run has ended (`isWhole`) the draft is the whole reply: its only bubble is long-form,
+    /// as the stored message that takes its place will be, so the bubble is not cut only when that message lands.
+    public func kind(ofDraftPartOf runId: String, isWhole: Bool) -> BubbleKind {
+        !isWhole || (stored[runId] ?? 0) + (drafted[runId] ?? 0) > 1 ? .part : .longForm
+    }
 }
 
 /// Whether a bubble of Alfred's is cut off, in lines of body text at the current text size.

@@ -56,6 +56,18 @@ final class BubbleCutTests: XCTestCase {
         XCTAssertEqual(kinds.kind(of: reply), .longForm)
     }
 
+    func testADraftPartIsAPartUnlessItIsTheWholeReplyOfARunThatEnded() throws {
+        let none = BubbleKinds(messages: [], draftParts: ["k7m2qa": 1])
+        // A separator closed it while the run writes: more is to come.
+        XCTAssertEqual(none.kind(ofDraftPartOf: "k7m2qa", isWhole: false), .part)
+        // The run ended with one bubble: the stored message that replaces it is long-form too.
+        XCTAssertEqual(none.kind(ofDraftPartOf: "k7m2qa", isWhole: true), .longForm)
+        XCTAssertEqual(BubbleKinds(messages: [], draftParts: ["k7m2qa": 2]).kind(ofDraftPartOf: "k7m2qa", isWhole: true), .part)
+        // The last part of a reply whose first messages are stored.
+        let stored = BubbleKinds(messages: [try message("a", runId: "k7m2qa")], draftParts: ["k7m2qa": 1])
+        XCTAssertEqual(stored.kind(ofDraftPartOf: "k7m2qa", isWhole: true), .part)
+    }
+
     func testTheCutHasItsMarginPerKind() {
         let line = 20.0
         // Long-form: whole up to fifteen lines, cut past them.
