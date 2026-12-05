@@ -8,7 +8,8 @@ import SwiftUI
 ///
 /// It loads `GET /api/documents/<id>` when it appears, and again when the stream says the document has a new version.
 /// The document itself comes from the model's catalog when the catalog knows it, so the file can open before the
-/// detail arrives. A screen opened from a message starts on the version that message delivered, and says when a newer
+/// detail arrives. When it does not (the app was just started), the screen opens on the file the cache holds for the
+/// version the document was last known at, and while a newer version is fetched that file stays on screen. A screen opened from a message starts on the version that message delivered, and says when a newer
 /// one exists.
 ///
 /// The owner annotates here. On the current version of a Markdown or text document, selecting text within a block offers
@@ -252,8 +253,14 @@ struct DocumentScreen: View {
             Text("文档会回到修订之前，作为新的一版；这批批注退回给你。")
         }
         .task { await load() }
-        .task(id: AnchorJob(url: download.loadedURL, version: download.key?.version, kind: document?.kind)) {
+        .task(id: AnchorJob(url: download.loadedURL, version: download.shownVersion, kind: document?.kind)) {
             await readAnchor()
+        }
+        .task(id: CacheJob(version: download.shownVersion, current: document?.version)) {
+            // The file on screen is the current version: the next open can start from it.
+            if let document, download.shownVersion == document.version {
+                model.fileCache?.recordCurrent(documentId: documentId, path: document.path, version: document.version)
+            }
         }
         .task(id: ReanchorJob(version: document?.version, anchor: anchorText?.id, isCurrent: isCurrent)) {
             reanchorDrafts()
@@ -340,6 +347,9 @@ struct DocumentScreen: View {
                 previousVersion: document.kind == .markdown ? DocumentPresentation.previous(of: shown, in: versions) : nil,
                 download: download
             )
+        } else if let known = model.fileCache?.lastKnown(documentId: documentId) {
+            // Neither the catalog nor the detail has the document yet: open on the file it was last known at.
+            FileViewer(path: known.path, version: selected ?? known.version, download: download)
         } else if let failure {
             ContentUnavailableView {
                 Label("无法载入这份文档", systemImage: "exclamationmark.triangle")
@@ -444,6 +454,11 @@ struct DocumentScreen: View {
         let kind: DocumentKind?
     }
 
+    private struct CacheJob: Hashable {
+        let version: String?
+        let current: String?
+    }
+
     private struct ReanchorJob: Hashable {
         let version: String?
         let anchor: UUID?
@@ -452,7 +467,7 @@ struct DocumentScreen: View {
 
     /// Reads the file on screen and makes the text its passages anchor on, for a Markdown or text document.
     private func readAnchor() async {
-        guard let url = download.loadedURL, let version = download.key?.version, let kind = document?.kind,
+        guard let url = download.loadedURL, let version = download.shownVersion, let kind = document?.kind,
               kind == .markdown || kind == .text
         else {
             anchor = nil

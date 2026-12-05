@@ -14,7 +14,10 @@ struct MacDocumentScreen: View {
         Group {
             if let document = model.documentCatalog.document(id: documentId) {
                 // The version keys the download: a new version at the same path is fetched, not the old file kept.
-                MacFileScreen(path: document.path, version: document.version, title: document.title)
+                MacFileScreen(path: document.path, version: document.version, title: document.title, documentId: documentId)
+            } else if let known = model.fileCache?.lastKnown(documentId: documentId) {
+                // The catalog has not got the document yet: open on the file it was last known at.
+                MacFileScreen(path: known.path, version: known.version, documentId: documentId)
             } else if model.documentCatalog.hasLoaded {
                 ContentUnavailableView("找不到这个文档", systemImage: "doc.questionmark")
             } else if let failure = model.documentFailure {
@@ -44,13 +47,20 @@ struct MacFileScreen: View {
     /// The version to show; `nil` is the file as it is now.
     var version: String?
     var title: String?
+    /// The document the file is the current version of, so the cache can open on it next time.
+    var documentId: String?
     @Environment(AppModel.self) private var model
     @State private var download = FileDownload()
 
     var body: some View {
         content
             .task(id: FileDownload.Key(path: path, version: version)) {
-                await download.ensureLoaded(path: path, version: version, using: model.client)
+                await download.ensureLoaded(path: path, version: version, using: model.client, cache: model.fileCache)
+            }
+            .task(id: download.shownVersion) {
+                if let documentId, let version, download.shownVersion == version {
+                    model.fileCache?.recordCurrent(documentId: documentId, path: path, version: version)
+                }
             }
             .navigationTitle(title ?? DocumentPresentation.name(of: path))
     }
@@ -68,14 +78,14 @@ struct MacFileScreen: View {
                     .accessibilityIdentifier("viewer.failure")
             } actions: {
                 Button("重试") {
-                    Task { await download.load(path: path, version: version, using: model.client) }
+                    Task { await download.load(path: path, version: version, using: model.client, cache: model.fileCache) }
                 }
                 .accessibilityIdentifier("viewer.retry")
             }
         case let .loaded(url):
             MacFileContent(url: url, kind: FileViewerKind(path: path))
                 // A reloaded file is a new screen: nothing of the one before it stays.
-                .id(url)
+                .id(FileViewerKind(path: path) == .markdown ? AnyHashable(download.generation) : AnyHashable(url))
         }
     }
 }
