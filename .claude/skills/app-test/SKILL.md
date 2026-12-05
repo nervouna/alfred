@@ -50,7 +50,6 @@ env -u CLAUDE_CODE_ENTRYPOINT ALFRED_STATE_DIR="$S/state" ALFRED_WORKSPACE="$S/w
 
 - The directories are scratch, never the deployed instance's state or workspace. The path stays short because the API socket's path must fit in about 104 bytes: that is why it is under `/tmp` and not the session's scratchpad.
 - The dev key's file is named in the project memory, not in this public repo; if memory has none, ask the user. Read it in the command that starts the stack and never print it. A subagent does not inherit `ALFRED_ANTHROPIC_API_KEY`, so its brief must say this.
-- `CLAUDE_CODE_ENTRYPOINT`, which a Claude Code session passes down, makes the API refuse the key.
 - If another `app-dev` holds port 8787, pass `--port <n>`.
 - `--seed-bot` creates the bot `helper` (助手, haiku, budget $0.5) before Alfred starts and adds nothing to the chat: it combines with any seed, and a stack started again keeps its one `helper`.
 - Wait for the pairing (a `Monitor` until-loop on the log, not `sleep`), then take its JSON:
@@ -63,24 +62,9 @@ env -u CLAUDE_CODE_ENTRYPOINT ALFRED_STATE_DIR="$S/state" ALFRED_WORKSPACE="$S/w
 
 ## The groups
 
-| Group | Stack | Model | Notes |
-|---|---|---|---|
-| `ChatUITests`, `RunsUITests`, `QuestionsUITests`, `TasksUITests` | plain | haiku, a fraction of a cent per test | |
-| `ChatHeaderUITests`, `ChatScrollUITests`, `SettingsUITests` | plain | none (`/status`, `/model` are answered by Alfred) | `SettingsUITests` changes the stack's model and leaves it on haiku |
-| `ProfileUITests` | plain | none | replaces the workspace's `ALFRED.md` and leaves it so; its conflict test saves a second version through the workbench API with the pairing's device token |
-| `PushUITests` | plain | none | needs the push loop (below) |
-| `ShareUITests` | plain | haiku | needs a photo (below) |
-| `DocumentsUITests` | `--seed-documents` | none | |
-| `AnnotationsUITests` | `--seed-documents` | its second test, a few cents | |
-| `ChatSearchUITests` | `--seed-bot --seed-chat` | none | searches the chats and opens #104 (a message of a run) and #151; needs a log with no other message: a new stack every run |
-| `CollapsedMessageUITests` | `--seed-long-message` | none | the seed is nine messages: a long one that collapses, a reply of three parts of one run and an 11 to 13 line answer with no run that stay whole; needs a log with no other message: a new stack every run |
-| `ChatScrollCollapsedUITests` | `--seed-long-chat` | none | needs a log with no other message: a new stack every run |
-| `MemoryUITests` | `--seed-memories` | none | renames, adds and deletes memories: a new stack every run; tests run in name order, and the last three change memories behind the app's back through the workbench API |
-| `BotsUITests` | `--seed-bot` | haiku, a fraction of a cent (under $0.05) | one message to 助手; an app still paired from an earlier run unpairs through Alfred's chat |
-| `WatchersUITests` | `--seed-bot --seed-watcher --watcher-fixture <file>` (a file with `{"price": 42}`) | none | deletes a watcher: a new stack every run |
-| `IdeasUITests` | `--seed-ideas` | none | uses up the seeded ideas: a new stack every run; tests run in name order |
+Each class's header names the stack it needs (the `app-dev.ts` flags), what it spends and what it leaves changed. One plain stack can serve `ChatUITests`, `RunsUITests`, `QuestionsUITests`, `TasksUITests`, `ChatHeaderUITests`, `ChatScrollUITests`, `SettingsUITests`, `ProfileUITests`, `PushUITests` and `ShareUITests`, since each test starts from the pairing screen, and one `--seed-documents` stack `DocumentsUITests` and `AnnotationsUITests`. Every other class needs a new stack every run: `ChatSearchUITests`, `CollapsedMessageUITests` and `ChatScrollCollapsedUITests` need a log with no other message, and `MemoryUITests`, `IdeasUITests` and `WatchersUITests` use up what they seed.
 
-The plain groups can share one stack: each test starts from the pairing screen. When each group gets its own stack instead, the app may still be paired with the last one, which is gone: `ChatScrollUITests` then fails on `no menu button` with 这台设备已被撤销或未配对 on screen. Uninstall the app before that group (`xcrun simctl uninstall "$UDID" com.example.alfred`, inside `simq run`). `ChatHeaderUITests.testTheFirstMessageIsNotCoveredByTheAvatar` gives up after 120 s of swiping back, so run it against a short history (it sorts first in the plain group).
+When each group gets its own stack, the app may still be paired with the last one, which is gone: `ChatScrollUITests` then fails on `no menu button` with 这台设备已被撤销或未配对 on screen. Uninstall the app before that group (`xcrun simctl uninstall "$UDID" com.example.alfred`, inside `simq run`). `ChatHeaderUITests.testTheFirstMessageIsNotCoveredByTheAvatar` gives up after 120 s of swiping back, so run it against a short history (it sorts first in the plain group).
 
 ## Run
 

@@ -1,0 +1,76 @@
+// Rules about the repository's own code that a change could break without any other test noticing.
+// Each failure message says what to do instead.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { test } from "node:test";
+
+const ROOT = path.join(import.meta.dirname, "..");
+
+/** Tracked files matching git pathspecs (a `*` crosses directories). */
+function tracked(...pathspecs: string[]): string[] {
+  return execFileSync("git", ["ls-files", "-z", "--", ...pathspecs], { cwd: ROOT, encoding: "utf8" }).split("\0").filter(Boolean);
+}
+
+const read = (file: string) => fs.readFileSync(path.join(ROOT, file), "utf8");
+
+test("every module that calls the SDK's query passes env: agentEnv()", () => {
+  const importsQuery = /import\s*\{[^}]*\bquery\b[^}]*\}\s*from\s*"@anthropic-ai\/claude-agent-sdk"/;
+  const callers = tracked("src/*.ts").filter((file) => !file.endsWith(".test.ts") && importsQuery.test(read(file)));
+  assert.ok(callers.length >= 4, `found only ${callers.join(", ")}`);
+  for (const file of callers) {
+    assert.match(
+      read(file),
+      /\benv: agentEnv\(\)/,
+      `${file} calls query without env: agentEnv(). Without it the SDK hands the Claude Code subprocess this process's environment, ` +
+        "and a CLAUDE_CODE_ENTRYPOINT inherited from a Claude Code session makes the API refuse the key.",
+    );
+  }
+});
+
+test("a view both apps draw has no #if on the platform", () => {
+  const files = tracked("ios/SharedUI/*.swift");
+  assert.ok(files.length > 0, "ios/SharedUI has Swift files");
+  for (const file of files) {
+    read(file)
+      .split("\n")
+      .forEach((line, i) => {
+        assert.doesNotMatch(
+          line,
+          /^\s*#(if|elseif)\b.*\b(os|canImport|targetEnvironment)\(/,
+          `${file}:${i + 1}: split a view that differs by platform into per-platform files (as ios/Alfred/Chat/Surface.swift does) instead of #if`,
+        );
+      });
+  }
+});
+
+test("the Mac app hands the system only web links and its own settings pane", () => {
+  const why = "files in the workspace are written by the agent, and one opened by another app or Launch Services runs outside Alfred's boundaries";
+  for (const file of tracked("ios/AlfredMac/*.swift", "ios/SharedUI/*.swift")) {
+    const lines = read(file).split("\n");
+    lines.forEach((line, i) => {
+      const where = `${file}:${i + 1}`;
+      assert.doesNotMatch(line, /activateFileViewerSelecting|selectFile\(|openApplication|openFile|\.open\(\s*\[/, `${where}: show the file inertly in the app instead: ${why}`);
+      if (/NSWorkspace\.shared\.open\(/.test(line)) {
+        const guard = lines.slice(Math.max(0, i - 3), i + 1).join("\n");
+        assert.match(guard, /WebLink\.opens\(|"x-apple\.systempreferences:/, `${where}: open only a URL that WebLink.opens accepts: ${why}`);
+      }
+      if (/OpenURLAction\s*\{/.test(line)) {
+        assert.match(line, /WebLink\.opens\(/, `${where}: an OpenURLAction passes only what WebLink.opens accepts: ${why}`);
+      }
+    });
+  }
+});
+
+test("relative imports name the .ts file", () => {
+  const jsImport = /(?:from\s*|import\s*\(\s*)["'](\.{1,2}\/[^"']*)\.js["']/;
+  for (const file of tracked("src/*.ts", "scripts/*.ts", "runner/*.ts")) {
+    read(file)
+      .split("\n")
+      .forEach((line, i) => {
+        const found = jsImport.exec(line);
+        assert.equal(found, null, `${file}:${i + 1}: import ${found?.[1]}.ts: Node runs the TypeScript directly and has no .js to load, though tsc accepts either`);
+      });
+  }
+});
