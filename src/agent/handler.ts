@@ -752,7 +752,7 @@ export function agentOptions(params: {
    * The friction ledger and the owner's messages the tools may quote: with `ask`, Alfred's attended chat is offered the
    * friction tools (friction-tools.ts). Never a bot's chat, a task or a revision run.
    */
-  friction?: { store: FrictionStore; quotable: () => QuotableMessage[] };
+  friction?: { store: FrictionStore; quotable: () => QuotableMessage[]; tell?: (text: string) => Promise<void> };
   /**
    * The owner's tasks: with `ask`, to confirm, the run is offered the task tools (task-tools.ts). A run of a task is
    * never offered them, and neither is a run that could not ask the owner to confirm.
@@ -834,7 +834,7 @@ export function agentOptions(params: {
   // The watcher tools: Alfred's chat always, a bot's chat when it names watcher_propose; the run's own bot owns what is proposed.
   const watcherTools = params.watchers && params.ask && !unattended && (offered ? offered.watchers : true) ? watcherToolDefinitions(params.watchers, params.ask, bot?.id, params.abortController?.signal, fetchJson, params.tasks) : undefined;
   // The friction tools: Alfred's attended main thread only, with the ledger (friction-tools.ts). Never a bot's chat, a task or a revision run.
-  const frictionTools = params.friction && params.ask && !unattended && !bot ? frictionToolDefinitions({ store: params.friction.store, ask: params.ask, quotable: params.friction.quotable, signal: params.abortController?.signal }) : undefined;
+  const frictionTools = params.friction && params.ask && !unattended && !bot ? frictionToolDefinitions({ store: params.friction.store, ask: params.ask, quotable: params.friction.quotable, tell: params.friction.tell, signal: params.abortController?.signal }) : undefined;
   // bot_ask: Alfred's attended main thread, and a bot's when it names the tool, with an owner to ask (bot-ask-tool.ts). Never an unattended run, an asked run included.
   const botAskTools = params.botAsk && params.ask && !unattended && (offered ? offered.botAsk : true) ? botAskToolDefinitions(params.botAsk, params.ask, params.abortController?.signal) : undefined;
   // The computer access tools: Alfred's own attended chat only, never a bot's chat (a bot may not propose its own grant).
@@ -1294,7 +1294,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       subagentRun: (agentId) => run.background.recorderOf(agentId),
       subagentRunId: (toolUseId) => run.background.runIdFor(toolUseId),
       ask: unattended ? undefined : (questions, signal) => askOwner(userId, run, questions, signal),
-      friction: unattended || !friction ? undefined : { store: friction, quotable: () => quotableMessages(events) },
+      friction: unattended || !friction ? undefined : { store: friction, quotable: () => quotableMessages(events), tell: (text) => run.out.text(text) },
       tasks,
       bots,
       watchers,

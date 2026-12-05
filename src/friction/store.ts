@@ -47,7 +47,7 @@ export const SIGNAL_NAMES: Record<Signal, string> = {
 const EARLY_ADDITIONS_BEFORE = "2026-12-04T12:00:00.000Z";
 
 const chars = (text: string): number => Array.from(text).length;
-const IdSchema = z.string().regex(/^[2-9a-hjkmnp-z]{6}$/, "must be a six-character id");
+export const IdSchema = z.string().regex(/^[2-9a-hjkmnp-z]{6}$/, "must be a six-character id");
 const IsoSchema = z.iso.datetime();
 /** One sentence of text: not blank, at most `max` characters. */
 const sentence = (max: number) =>

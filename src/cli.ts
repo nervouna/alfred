@@ -26,6 +26,7 @@ import { documentCommands } from "./documents/commands.ts";
 import { startDocuments } from "./documents/startup.ts";
 import { EventLog, sharedEventLog } from "./events.ts";
 import { humanAge } from "./files.ts";
+import { FrictionLinks, gapsLine, listGaps, readFrictionLinks, runLinkCommand } from "./friction/links.ts";
 import { FrictionStore } from "./friction/store.ts";
 import { startDailyFriction } from "./friction/schedule.ts";
 import { summarize } from "./friction/summary.ts";
@@ -62,6 +63,13 @@ const USAGE = `usage: node src/cli.ts <command>
   pdf <source> [output]      render a Markdown or HTML file to PDF
   memory-scan                extract long-term memories from new transcript entries now
   friction                   show counts of the friction ledger (never its text); works while Alfred runs
+  friction link <record> <issue>...
+                             record the issues that cover a gap marked right (state filed); said again it replaces them
+  friction live <record>     mark a filed gap live
+  friction ask <record>      mark a gap as waiting for the owner's decision
+  friction unlink <record>   remove a gap's entry
+  friction gaps [none|asked|filed|live]
+                             list the gaps marked right with their text (for a run on the host; the output goes in no issue, PR, commit or log)
   workbench [--dev]          serve the read-only workbench (--dev: no Access check, loopback only)
   apns-test [text]           send a test notification to every device with a push registration
   pair [--name <name>] [--json]
@@ -267,7 +275,8 @@ async function cmdPdf(args: string[]): Promise<void> {
 
 /** Prints counts of the friction ledger and nothing of its text. It only reads the file, so it works while Alfred runs. */
 function cmdFriction(args: string[]): void {
-  if (args.length) throw new Error("usage: friction");
+  const [sub, ...more] = args;
+  if (sub !== undefined) return cmdFrictionLinks(sub, more);
   const records = new FrictionStore().records();
   // Only reads: the run log, and one pass over the event log (a new EventLog, not the shared one) for the times of the messages the records quote.
   let runs: ReturnType<typeof readRunLog> | undefined;
@@ -285,6 +294,20 @@ function cmdFriction(args: string[]): void {
     messageTimes = undefined;
   }
   for (const line of summarize(records, { runs, messageTimes })) console.log(line);
+  console.log(gapsLine(records, readFrictionLinks()));
+}
+
+/**
+ * `friction link|live|ask|unlink <record> ...` write the links file (friction-links.json), never the ledger, and work while
+ * Alfred runs; `friction gaps [state]` prints the gaps marked right with their text, for a development run on the host.
+ */
+function cmdFrictionLinks(sub: string, args: string[]): void {
+  const records = new FrictionStore().records();
+  if (sub === "gaps") {
+    for (const line of listGaps(args, records, readFrictionLinks())) console.log(line);
+    return;
+  }
+  for (const line of runLinkCommand(sub, args, records, new FrictionLinks())) console.log(line);
 }
 
 async function cmdMemoryScan(): Promise<void> {
