@@ -56,8 +56,7 @@ final class CollapsedMessageUITests: XCTestCase {
     @MainActor
     func testABubbleIsNotCutForAFewHiddenLines() throws {
         let app = try launchPaired()
-        let tenLines = UIFont.preferredFont(forTextStyle: .body).lineHeight * 10
-        let lineHeight = tenLines / 10
+        let lineHeight = UIFont.preferredFont(forTextStyle: .body).lineHeight
         let cases = [
             (id: "message.out.seed-long-5", last: "第一条的末行"),
             (id: "message.out.seed-long-9", last: "没有运行的末行"),
@@ -65,18 +64,22 @@ final class CollapsedMessageUITests: XCTestCase {
         for (id, last) in cases {
             let bubble = element(id, in: app)
             XCTAssertTrue(bubble.waitForExistence(timeout: patience), "\(id) is not in the chat\n\(app.debugDescription)")
-            // The whole text is in the bubble: taller than ten lines, with its last line inside it.
-            XCTAssertGreaterThan(bubble.frame.height, tenLines + 16, "\(id) is not taller than ten lines: \(bubble.frame)")
+            // The whole text is in the bubble: taller than ten lines of text (the bubble's padding is 16 pt), and not a button,
+            // which a cut bubble is.
+            let lines = (bubble.frame.height - 16) / lineHeight
+            print("bubble \(id): height \(bubble.frame.height) pt, \(lines) body lines")
+            XCTAssertGreaterThan(lines, 10, "\(id) is not taller than ten lines: \(bubble.frame)")
+            XCTAssertNotEqual(bubble.elementType, .button, "\(id) is cut: \(bubble.frame)\n\(app.debugDescription)")
             XCTAssertTrue(bubble.label.contains(last), "\(id) lost its text: \(bubble.label)")
-            let text = app.staticTexts[last]
-            XCTAssertTrue(
-                !text.exists || (text.frame.minY >= bubble.frame.minY && text.frame.maxY <= bubble.frame.maxY + 1),
-                "the last line of \(id) is outside the bubble: \(text.frame), \(bubble.frame)\n\(app.debugDescription)"
-            )
-            print("bubble \(id): height \(bubble.frame.height) pt, \(bubble.frame.height / lineHeight) body lines")
-            // It does not open the reader.
-            bubble.tap()
+            // A tap does not open the reader. It lands at the bubble's left edge: the avatar hangs over the middle of the
+            // top of the list, and a bubble that sits there would take the tap.
+            let origin = app.coordinate(withNormalizedOffset: .zero)
+            // The part of the bubble between the header's avatar (above 270 pt) and the composer (below 700 pt).
+            let y = min(max(bubble.frame.midY, max(bubble.frame.minY + 10, 270)), min(bubble.frame.maxY - 10, 700))
+            origin.withOffset(CGVector(dx: bubble.frame.minX + 20, dy: y)).tap()
             XCTAssertFalse(close(in: app).waitForExistence(timeout: 2), "\(id) opened the reader\n\(app.debugDescription)")
+            XCTAssertFalse(element("profile.page", in: app).exists, "the tap on \(id) opened the profile\n\(app.debugDescription)")
+            XCTAssertTrue(bubble.exists, "the chat is gone after the tap on \(id)\n\(app.debugDescription)")
         }
     }
 
