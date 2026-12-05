@@ -2,7 +2,7 @@
 // nothing of their text. It reads the files and writes nothing, so it works while Alfred runs.
 
 import { localDate } from "../files.ts";
-import type { RunRecord } from "../runs.ts";
+import { isChatRun, type RunRecord } from "../runs.ts";
 import { SIGNALS } from "./store.ts";
 import type { FrictionRecord } from "./store.ts";
 
@@ -69,10 +69,10 @@ function againstRuns(records: SummaryRecord[], context: SummaryContext | undefin
   const { runs, messageTimes } = context;
   const runStarts = new Map(runs.map((run) => [run.id, run.startedAt]));
   const dated = records.map((record) => ({ record, ...dayOf(record, runStarts, messageTimes) }));
-  // The runs of Alfred's chat by the local day they started: kind task, no taskId, no botId, any end status.
+  // The runs of Alfred's chat by the local day they started.
   const chatRuns = new Map<string, number>();
   for (const run of runs) {
-    if (run.kind !== "task" || run.taskId !== undefined || run.botId !== undefined || Number.isNaN(Date.parse(run.startedAt))) continue;
+    if (!isChatRun(run) || Number.isNaN(Date.parse(run.startedAt))) continue;
     const day = localDate(new Date(run.startedAt));
     chatRuns.set(day, (chatRuns.get(day) ?? 0) + 1);
   }

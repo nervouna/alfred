@@ -89,6 +89,11 @@ export interface RunRecord {
   error?: string;
 }
 
+/** A run of Alfred's chat: kind task, no taskId, no botId, any end status. The friction and replies counts both use it. */
+export function isChatRun(run: Pick<RunRecord, "kind" | "taskId" | "botId">): boolean {
+  return run.kind === "task" && run.taskId === undefined && run.botId === undefined;
+}
+
 /**
  * What a run used of one model, whole non-negative numbers. `input` is the uncached input, `cacheWrite` every cache write
  * whatever its lifetime. `thinking` is already inside `output` and is present only when the SDK reported it.

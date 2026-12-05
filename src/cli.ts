@@ -36,6 +36,7 @@ import { startDailyIdeas } from "./ideas/schedule.ts";
 import { IdeaStore } from "./ideas/store.ts";
 import { describeError, log, logToFile } from "./log.ts";
 import { BROWSERS_PATH, renderPdf } from "./pdf.ts";
+import { replyLines, sinceOf } from "./replies.ts";
 import { LOG_FILE, readRunLog, startHeartbeat } from "./runs.ts";
 import { settingsCommands } from "./settings/commands.ts";
 import { SettingsStore } from "./settings/store.ts";
@@ -70,6 +71,8 @@ const USAGE = `usage: node src/cli.ts <command>
   friction unlink <record>   remove a gap's entry
   friction gaps [none|asked|filed|live]
                              list the gaps marked right with their text (for a run on the host; the output goes in no issue, PR, commit or log)
+  replies [--since <YYYY-MM-DD>]
+                             count the replies in Alfred's chat and in its scheduled tasks by length and shape (never their text); the last 14 days unless --since; works while Alfred runs
   workbench [--dev]          serve the read-only workbench (--dev: no Access check, loopback only)
   apns-test [text]           send a test notification to every device with a push registration
   pair [--name <name>] [--json]
@@ -295,6 +298,15 @@ function cmdFriction(args: string[]): void {
   }
   for (const line of summarize(records, { runs, messageTimes })) console.log(line);
   console.log(gapsLine(records, readFrictionLinks()));
+}
+
+/** Prints counts of the replies and nothing of their text. It only reads the event log and the run log, so it works while Alfred runs. */
+function cmdReplies(args: string[]): void {
+  const since = sinceOf(args, new Date());
+  const runs = readRunLog();
+  const messages = [];
+  for (const event of new EventLog().readSince(0, Number.POSITIVE_INFINITY)) if (event.type === "message.created") messages.push(event.data);
+  for (const line of replyLines({ messages, runs, since })) console.log(line);
 }
 
 /**
@@ -545,6 +557,9 @@ try {
       break;
     case "friction":
       cmdFriction(args);
+      break;
+    case "replies":
+      cmdReplies(args);
       break;
     case "workbench":
       await cmdWorkbench(args);
