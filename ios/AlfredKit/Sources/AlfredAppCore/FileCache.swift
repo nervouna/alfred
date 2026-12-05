@@ -58,6 +58,11 @@ public final class FileCache {
         self.now = now
         index = Self.readIndex(in: directory)
         sweepOrphans()
+        // Holds end with the app: a cache a hold kept over its bound is trimmed at the next start.
+        if totalSize > maxBytes {
+            evict(keeping: "")
+            saveIndex()
+        }
     }
 
     /// The app's cache: `Alfred/Files` in the Caches directory.
@@ -180,7 +185,16 @@ public final class FileCache {
     public func release(path: String, version: String) {
         let id = Self.id(path: path, version: version)
         guard let count = holds[id] else { return }
-        holds[id] = count > 1 ? count - 1 : nil
+        guard count == 1 else {
+            holds[id] = count - 1
+            return
+        }
+        holds[id] = nil
+        // A hold may have kept the cache over its bound while files were stored: trim it now that one less is held.
+        if totalSize > maxBytes {
+            evict(keeping: "")
+            saveIndex()
+        }
     }
 
     /// Removes every file and what was known: the pairing is gone.
