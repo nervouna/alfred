@@ -519,3 +519,38 @@ test("friction_review's result counts a gap the owner just marked right as none"
 
   assert.match(textOf(result), /none 1, asked 0/);
 });
+
+test("the gap list friction_review sends is no run's words: neither reader that takes Alfred's messages holds a line of it", async () => {
+  const { EventLog } = await import("../events.ts");
+  const { recorded, appOutbound } = await import("../channels.ts");
+  const { collectInputs } = await import("../ideas/generate.ts");
+  const { collectFriction } = await import("../friction/read.ts");
+  const dir = path.join(tmp, "gap-list-readers");
+  const events = new EventLog(path.join(dir, "events.jsonl"));
+  const workspace = path.join(dir, "workspace");
+  const now = () => new Date();
+  const map = new Map<string, Link>();
+  // The handler's tell: the run's outbound is not used for it, so the message is recorded without a runId.
+  const out = recorded(appOutbound(), events, { workspace });
+  const s = stack([{ taps: ["先跳过"] }], { tell: (text) => out.text(text), links: () => map });
+  // The owner's message and Alfred's answer to it are the readers' input, so a reader that finds nothing would not pass.
+  events.append("message.created", { id: "m-owner", channel: "app", direction: "in", text: "上次的日报没有图表。", files: [], at: new Date().toISOString() });
+  events.append("message.created", { id: "m-alfred", channel: "app", direction: "out", text: "好的，我下次加上。", files: [], at: new Date().toISOString(), runId: "k7m2qa" });
+  const sentences = ["测试缺口甲：Alfred 不能导出日历。", "测试缺口乙：卡片的按钮挡住了输入框。"];
+  sentences.forEach((what, i) => {
+    const gap = s.store.addOwned({ signal: "gap", what, quotes: [{ messageId: "m-owner", text: "上次的日报没有图表。" }] });
+    map.set(gap.id, { state: "filed", issues: [9100 + i] });
+  });
+  await s.call("friction_review", {});
+
+  const sent = events.readSince(0).flatMap((event) => (event.type === "message.created" && event.data.direction === "out" && event.data.text.includes("测试缺口") ? [event.data] : []));
+  assert.equal(sent.length, 1, "the list is recorded once");
+  assert.equal(sent[0]?.runId, undefined, "the list has no runId");
+
+  const ideaInputs = collectInputs({ workspace, ideas: { list: () => [] }, events, now, runs: () => [] });
+  const friction = collectFriction({ events, now });
+  const seen = JSON.stringify([ideaInputs.conversation, friction.entries]);
+  for (const sentence of sentences) assert.ok(!seen.includes(sentence.slice(0, 12)), `a reader holds the list: ${sentence}`);
+  assert.ok(ideaInputs.conversation.some((m) => m.text.includes("日报没有图表")), "idea generation reads the owner's message");
+  assert.ok(friction.entries.some((entry) => entry.kind === "owner" && entry.text.includes("日报没有图表")), "the friction reading reads the owner's message");
+});
