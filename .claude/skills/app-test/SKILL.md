@@ -16,15 +16,10 @@ What the tests check is in each test file's header; how to write one is in `ios/
 
 ## The simulator
 
-Create one simulator per session and pass it to every run:
+Take one simulator from the global list agents may use, `${XDG_CONFIG_HOME:-$HOME/.config}/agent-guard/simulators` (one `<UDID> <name>` per line; the iPhone 18 Pro unless `simq status` shows another session on it), and pass it to every run of the session. Below, `$UDID` is its UDID. The global agent-guard refuses `simctl create` and `clone`.
 
-```bash
-UDID=$(xcrun simctl create alfred-test com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro com.apple.CoreSimulator.SimRuntime.iOS-27-0)
-```
-
-- A new simulator boots in ~30 s (3–4 s after that) and its first-boot setup slows the whole machine for minutes, so never make one per run.
 - Never boot it yourself: `simq run` boots it and shuts it down.
-- Keep only the test build (`com.example.alfred`) on it. With the phone's build (`io.damao.alfred`) also installed, `ShareUITests` picks the wrong share extension.
+- Other sessions use these simulators too. Before `ShareUITests`, uninstall the phone's build if it is there (`xcrun simctl uninstall "$UDID" io.damao.alfred`, inside `simq run`): with both builds installed, the test picks the wrong share extension.
 - Keep its hardware keyboard off, or `RunsUITests` and `PushUITests` fail on `the keyboard stayed up`.
 
 ## Build
@@ -36,7 +31,7 @@ xcodebuild build-for-testing -project ios/Alfred.xcodeproj -scheme Alfred -desti
 
 - Run `xcodegen generate` again after adding a file: a stale project runs 0 tests of it and still exits 0.
 - Build with the default signing and never with `CODE_SIGNING_ALLOWED=NO`. An unsigned app has no keychain entitlement, so pairing fails (`pairing.error` 无法把配对信息存入钥匙串) and every UI test fails at the same step. `ios/README.md` uses that flag only to check that the app compiles.
-- Two runs at once need two simulators and two derived-data paths: two `xcodebuild` on one path clash. A `cp -R ios/build <other path>` of the built one, run with `test-without-building -derivedDataPath <other path>`, is enough.
+- Two runs at once need two simulators from the list and two derived-data paths: two `xcodebuild` on one path clash. A `cp -R ios/build <other path>` of the built one, run with `test-without-building -derivedDataPath <other path>`, is enough.
 
 ## The stack
 
