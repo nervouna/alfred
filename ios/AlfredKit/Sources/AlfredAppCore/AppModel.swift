@@ -49,6 +49,8 @@ public final class AppModel {
         /// The whole parts of the draft: while the run runs, those a separator has closed, so that a bubble shows only
         /// once its text is complete; afterwards, all of them.
         public let parts: [String]
+        /// Whether the run has ended, so that `parts` is the whole reply and no part is still to come.
+        public let isWhole: Bool
         /// Whether the chat shows Alfred typing: the run runs, has not answered since the owner's last message or has
         /// started writing again, and is not waiting on the owner's answer to a question.
         public let isTyping: Bool
@@ -1501,7 +1503,7 @@ public final class AppModel {
                 guard isRunning || !parts.isEmpty else { return nil }
                 let started = timeline.runs[runId]?.startedAt ?? .distantPast
                 let isTyping = isRunning && (draft != nil || !hasAnswered(runId, in: timeline)) && !asksTheOwner(runId, in: timeline)
-                return (started, LiveReply(runId: runId, parts: parts, isTyping: isTyping, stepText: stepText(of: runId, in: timeline)))
+                return (started, LiveReply(runId: runId, parts: parts, isWhole: !isRunning, isTyping: isTyping, stepText: stepText(of: runId, in: timeline)))
             }
             .sorted { ($0.0, $0.1.runId) < ($1.0, $1.1.runId) }
             .map(\.1)

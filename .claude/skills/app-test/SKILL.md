@@ -73,7 +73,7 @@ env -u CLAUDE_CODE_ENTRYPOINT ALFRED_STATE_DIR="$S/state" ALFRED_WORKSPACE="$S/w
 | `DocumentsUITests` | `--seed-documents` | none | |
 | `AnnotationsUITests` | `--seed-documents` | its second test, a few cents | |
 | `ChatSearchUITests` | `--seed-bot --seed-chat` | none | searches the chats and opens #104 (a message of a run) and #151; needs a log with no other message: a new stack every run |
-| `CollapsedMessageUITests` | `--seed-long-message` | none | needs a log with no other message: a new stack every run |
+| `CollapsedMessageUITests` | `--seed-long-message` | none | the seed is nine messages: a long one that collapses, a reply of three parts of one run and an 11 to 13 line answer with no run that stay whole; needs a log with no other message: a new stack every run |
 | `ChatScrollCollapsedUITests` | `--seed-long-chat` | none | needs a log with no other message: a new stack every run |
 | `MemoryUITests` | `--seed-memories` | none | renames, adds and deletes memories: a new stack every run; tests run in name order, and the last three change memories behind the app's back through the workbench API |
 | `BotsUITests` | `--seed-bot` | haiku, a fraction of a cent (under $0.05) | one message to 助手; an app still paired from an earlier run unpairs through Alfred's chat |
@@ -112,7 +112,7 @@ TEST_RUNNER_ALFRED_PAIRING="$PAIRING" simq run --device "$UDID" -- \
 - Known first-run flakes: rerun once on the same simulator before blaming a change. They are the share tests and `SettingsUITests.test1TheTabIsTheFifthAndShowsEveryRow` on a new simulator, and `ChatUITests.testPairThenChat` as the first test against a fresh `app-dev`.
 - `BUILD INTERRUPTED` or exit 143 while another session's `xcodebuild` runs is not your failure: leave the other run alone and rerun on your own simulator.
 - When a test fails while the `app-dev` log shows the answer was sent, find which side lacks it with a probe (`ios/AlfredUITests/CLAUDE.md`).
-- `ChatScrollUITests.testSendingFromTheComposerGoesToTheEnd` failing on `no reply to the message sent` against a stack that has run for an hour or more: `/status` has grown past ten lines and collapsed into a Button, and the test looks for a staticText. Rerun on a fresh stack.
+- `ChatScrollUITests.testSendingFromTheComposerGoesToTheEnd` failing on `no reply to the message sent` against a stack that has run for an hour or more: `/status` has grown past fifteen lines and collapsed into a Button, and the test looks for a staticText. Rerun on a fresh stack.
 
 ## Screenshots
 

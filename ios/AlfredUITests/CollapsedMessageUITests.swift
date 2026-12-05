@@ -5,7 +5,10 @@ import XCTest
 /// returns to the chat. A short message does not react to a tap. It runs no model. The pairing comes from the environment
 /// variable `ALFRED_PAIRING` (pass `TEST_RUNNER_ALFRED_PAIRING` to xcodebuild); without it the test skips itself.
 ///
-/// The long message is 24 paragraphs `第 n 段` and a last one, `最后一行`.
+/// The long message is 24 paragraphs `第 n 段` and a last one, `最后一行`. After it the seed has a reply of three parts of one
+/// run (the first 12 to 14 lines, ending in `第一条的末行`) and an answer with no run of 11 to 13 lines (ending in
+/// `没有运行的末行`): taller than ten lines, and still whole, because a bubble is cut only past ten lines plus a margin
+/// (five for the answer, twenty for a part).
 final class CollapsedMessageUITests: XCTestCase {
     private let patience: TimeInterval = 30
     private let lastLine = "最后一行"
@@ -48,6 +51,36 @@ final class CollapsedMessageUITests: XCTestCase {
         XCTAssertTrue(close.waitForNonExistence(timeout: patience), "the reader stayed open\n\(app.debugDescription)")
         XCTAssertTrue(long.waitForExistence(timeout: patience), "the chat did not return\n\(app.debugDescription)")
         assertLastLineIsCut(of: long, in: app)
+    }
+
+    @MainActor
+    func testABubbleIsNotCutForAFewHiddenLines() throws {
+        let app = try launchPaired()
+        let lineHeight = UIFont.preferredFont(forTextStyle: .body).lineHeight
+        let cases = [
+            (id: "message.out.seed-long-5", last: "第一条的末行"),
+            (id: "message.out.seed-long-9", last: "没有运行的末行"),
+        ]
+        for (id, last) in cases {
+            let bubble = element(id, in: app)
+            XCTAssertTrue(bubble.waitForExistence(timeout: patience), "\(id) is not in the chat\n\(app.debugDescription)")
+            // The whole text is in the bubble: taller than ten lines of text (the bubble's padding is 16 pt), and not a button,
+            // which a cut bubble is.
+            let lines = (bubble.frame.height - 16) / lineHeight
+            print("bubble \(id): height \(bubble.frame.height) pt, \(lines) body lines")
+            XCTAssertGreaterThan(lines, 10, "\(id) is not taller than ten lines: \(bubble.frame)")
+            XCTAssertNotEqual(bubble.elementType, .button, "\(id) is cut: \(bubble.frame)\n\(app.debugDescription)")
+            XCTAssertTrue(bubble.label.contains(last), "\(id) lost its text: \(bubble.label)")
+            // A tap does not open the reader. It lands at the bubble's left edge: the avatar hangs over the middle of the
+            // top of the list, and a bubble that sits there would take the tap.
+            let origin = app.coordinate(withNormalizedOffset: .zero)
+            // The part of the bubble between the header's avatar (above 270 pt) and the composer (below 700 pt).
+            let y = min(max(bubble.frame.midY, max(bubble.frame.minY + 10, 270)), min(bubble.frame.maxY - 10, 700))
+            origin.withOffset(CGVector(dx: bubble.frame.minX + 20, dy: y)).tap()
+            XCTAssertFalse(close(in: app).waitForExistence(timeout: 2), "\(id) opened the reader\n\(app.debugDescription)")
+            XCTAssertFalse(element("profile.page", in: app).exists, "the tap on \(id) opened the profile\n\(app.debugDescription)")
+            XCTAssertTrue(bubble.exists, "the chat is gone after the tap on \(id)\n\(app.debugDescription)")
+        }
     }
 
     /// The cut-off text stays in the accessibility tree, but below the bubble's bottom edge, where it is not drawn.
