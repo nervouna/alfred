@@ -49,6 +49,8 @@ export function describeSchedule(schedule: Schedule): string {
       return `每天 ${schedule.time}`;
     case "weekly":
       return `每周${schedule.days.map((day) => WEEKDAYS[day - 1] ?? "").join("、")} ${schedule.time}`;
+    case "monthly":
+      return `每月 ${schedule.days.join("、")} 日 ${schedule.time}`;
     case "interval":
       return schedule.hours === 1 ? "每小时" : `每 ${schedule.hours} 小时`;
   }

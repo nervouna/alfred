@@ -107,14 +107,18 @@ public struct TaskForm: Equatable {
     /// Sets the schedule fields to `schedule`.
     private mutating func show(_ schedule: Schedule) {
         switch schedule {
-        case let .daily(time):
+        case let .daily(time, _):
             kind = .daily
             self.time = time
-        case let .weekly(days, time):
+        case let .weekly(days, time, _):
             kind = .weekly
             self.days = Set(days)
             self.time = time
-        case let .interval(hours):
+        case let .monthly(_, time, _):
+            // The form has no monthly kind yet (the app issue adds it): it shows the time as a daily one.
+            kind = .daily
+            self.time = time
+        case let .interval(hours, _):
             kind = .interval
             self.hours = hours
         case let .once(at):

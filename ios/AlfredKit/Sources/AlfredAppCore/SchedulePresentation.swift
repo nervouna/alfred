@@ -13,11 +13,13 @@ public enum SchedulePresentation {
     public static func words(_ schedule: Schedule, ownerZone: String?, deviceZone: TimeZone = .current, now: Date = Date()) -> String {
         let note = zoneNote(ownerZone: ownerZone, deviceZone: deviceZone, now: now).map { "（\($0)）" } ?? ""
         switch schedule {
-        case let .daily(time):
+        case let .daily(time, _):
             return "每天 \(clock(time))\(note)"
-        case let .weekly(days, time):
+        case let .weekly(days, time, _):
             return "\(weekdays(days)) \(clock(time))\(note)"
-        case let .interval(hours):
+        case let .monthly(days, time, _):
+            return "每月 \(days.map(String.init).joined(separator: "、")) 日 \(clock(time))\(note)"
+        case let .interval(hours, _):
             return "每 \(hours) 小时"
         case let .once(at):
             return "\(RunPresentation.dateTime(at, in: deviceZone)) 一次"

@@ -1,0 +1,10 @@
+{
+  "type": "task.create",
+  "title": "追踪一批货",
+  "brief": "查这批货的物流状态，只报告新的节点。",
+  "schedule": {
+    "kind": "daily",
+    "time": "09:00",
+    "until": "2026-12-31"
+  }
+}

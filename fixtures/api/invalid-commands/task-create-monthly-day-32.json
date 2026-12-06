@@ -1,0 +1,13 @@
+{
+  "type": "task.create",
+  "title": "月初库存核对",
+  "brief": "核对库存。",
+  "schedule": {
+    "kind": "monthly",
+    "days": [
+      1,
+      32
+    ],
+    "time": "09:00"
+  }
+}

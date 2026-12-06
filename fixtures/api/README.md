@@ -33,7 +33,8 @@ Alfred asks the owner a question mid-run with `question.asked` and records how i
 
 A task is a brief the agent runs on a schedule. Alfred emits `task.updated` with the whole task on every change, including `nextRunAt`, `lastRunId`, `lastRunAt` and `skips`. A run, or a message a run delivered, names its task with `taskId`.
 
-- `schedule.kind` is `once` (at an ISO timestamp), `daily` (at a time), `weekly` (`days` then a time) or `interval` (`hours`). A time is `HH:MM` from `00:00` to `23:59`. `days` are 1 to 7, 1 being Monday, in strictly ascending order. `hours` are 1 to 168.
+- `schedule.kind` is `once` (at an ISO timestamp), `daily` (at a time), `weekly` (`days` then a time), `monthly` (`days` then a time) or `interval` (`hours`). A time is `HH:MM` from `00:00` to `23:59`. Weekly `days` are 1 to 7, 1 being Monday, in strictly ascending order. Monthly `days` are 1 to 31, 1 to 31 of them, in strictly ascending order; a day the month does not have (31 in April) is skipped for that month, not moved. `hours` are 1 to 168.
+- `until` is optional on `daily`, `weekly`, `monthly` and `interval`, never on `once`: a local date `YYYY-MM-DD` that exists on the calendar, the last day, inclusive, on which the task may run. A task without it runs on. Schedules from before `until` and `monthly` keep their shape.
 - Schedules are computed in the zone `timeZone` that `GET /api/tasks` names. A task list is newest created first, and a task detail's runs are newest first.
 - `nextRunAt` is present only while the task is `active`.
 - `skips` are the runs a task missed (`missed`) or skipped because the day's (`daily-cap`) or the month's (`monthly-cap`) spend cap was reached, newest first. A reader must accept a reason it does not know.
