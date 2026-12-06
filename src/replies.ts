@@ -9,7 +9,7 @@ import { isChatRun, type RunRecord } from "./runs.ts";
 export type ReplyMessage = Pick<Message, "direction" | "text" | "runId" | "error">;
 export type ReplyRun = Pick<RunRecord, "id" | "kind" | "taskId" | "botId" | "startedAt">;
 
-/** A line a run appends to its last message: runFooter's two forms, and the lines of backgroundFooter (handler.ts). */
+/** A line a run appended to its last message: the two forms of the run footer sent before #475, and the lines of backgroundFooter (handler.ts). */
 const FOOTER_LINE = /^(工作台：\S+|（运行 \S+）|后台运行 .+|来自运行 .+)$/;
 /** A line that starts a list: a dash, a star or a bullet and a space, or a number and `.`, `、` or `)`. */
 const LIST_LINE = /^(?:[-*•] |\d+[.、)])/;
