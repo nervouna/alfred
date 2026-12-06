@@ -675,6 +675,8 @@ export function externalSpendHooks(servers: readonly ExternalServer[], runId: st
             // Appended first, then released: a call beside this one never sees neither. An entry that cannot be appended keeps the reservation.
             if (!appendExternalSpend(entry) && reservation) {
               reservation.unwritten = entry;
+              // What it held for the stand-in's lookup is not part of the entry: the lookup, when it was sent, has a reservation of its own.
+              delete reservation.lookupUsd;
               return {};
             }
           }

@@ -218,6 +218,8 @@ export function settleReservation(r: Reservation, file = EXTERNAL_SPEND_LOG): vo
     const entry = r.unwritten ?? { at: new Date().toISOString(), runId: r.runId, server: r.server, tool: r.tool, units: 1, usd: r.usd, estimated: true as const, reserveUsd: r.usd, ...(r.role ? { role: r.role } : {}) };
     if (!appendExternalSpend(entry, file)) {
       r.unwritten = entry;
+      // What it held for a lookup is not part of the entry: the lookup, when it was sent, has a reservation of its own.
+      delete r.lookupUsd;
       return;
     }
   }

@@ -634,6 +634,39 @@ test("a lookup whose entry cannot be written stays held after the page settled, 
   }
 });
 
+test("a lookup that gets no answer and whose entry cannot be written stays held, and is written once later at its price as a reserve", async () => {
+  for (const [i, later] of (["the next page", "the run's end"] as const).entries()) {
+    const name = `xn${i}`;
+    const run = `run-lost-unwritten-${i}`;
+    const servers = xServers({}, true, name);
+    const hooks = externalSpendHooks(servers, run);
+    let lost = true;
+    const fake = fakeFetch(ok);
+    const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (lost && String(input).endsWith("/users/me")) throw new TypeError("fetch failed");
+      return fake.impl(input, init);
+    }) as typeof fetch;
+    const { def } = standIn(servers, run, impl);
+    await pre(servers, run, X_FOLLOWING_TOOL, { max_results: 3 });
+    failAppendsOf("get_users_me");
+    try {
+      await post(hooks, true, await call(def, { max_results: 3 }));
+      assert.deepEqual(readExternalSpend().filter((e) => e.runId === run), [], later);
+      near(heldUsd(name, run), 0.01, `${later}: the lost lookup stays held after the call settled`);
+    } finally {
+      mock.restoreAll();
+    }
+    lost = false;
+    if (later === "the next page") await call(def, { max_results: 3 });
+    else settleRun(run);
+    settleRun(run);
+    // The next page asks for the id again, and that answered lookup is an entry of its own.
+    const lookups = ofRun(run, "get_users_me").map((e) => [e.usd, e.reserveUsd]);
+    assert.deepEqual(lookups, later === "the next page" ? [[0.01, 0.01], [0.01, undefined]] : [[0.01, 0.01]], later);
+    assert.equal(heldUsd(name, run), 0, later);
+  }
+});
+
 test("two calls that share one lookup record its price once, when its answer is lost and when its entry cannot be written", async () => {
   for (const [i, how] of (["lost", "unwritten"] as const).entries()) {
     const name = `xs${i}`;
@@ -706,14 +739,18 @@ test("a page whose entry cannot be written stays held at what it records, and th
   const cases: Array<[string, (url: string) => Reply, boolean, number]> = [
     ["a priced page, PostToolUse", ok, true, 0.003],
     ["an unreadable page, PostToolUseFailure", (url) => (url.endsWith("/me") ? ok(url) : { body: "<html>" }), false, 0.55],
+    ["a priced page with the id already known, PostToolUse", ok, true, 0.003],
   ];
   for (const [i, [label, reply, viaPost, usd]] of cases.entries()) {
     const name = `xp${i}`;
     const run = `run-page-unwritten-${i}`;
     const servers = xServers({}, true, name);
     const hooks = externalSpendHooks(servers, run);
+    const { def } = standIn(servers, run, fakeFetch(reply).impl);
+    // With the id known, the call sends no lookup, and what it reserved for one must not stay held with its unwritten page.
+    if (label.includes("already known")) await call(def, { max_results: 3 });
     await pre(servers, run, X_FOLLOWING_TOOL, { max_results: 3 });
-    const result = await call(standIn(servers, run, fakeFetch(reply).impl).def, { max_results: 3 });
+    const result = await call(def, { max_results: 3 });
     failAppendsOf("get_users_me_following");
     try {
       await (viaPost ? post(hooks, true, result) : post(hooks, false, undefined, "u1", textOf(result)));
