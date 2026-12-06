@@ -9,13 +9,14 @@ import Foundation
 /// kinds, `立即`, which sends no schedule (Alfred then runs the task a minute after it is accepted).
 public struct TaskForm: Equatable {
     public enum Kind: Hashable, Sendable {
-        case now, daily, weekly, interval, once
+        case now, daily, weekly, monthly, interval, once
 
         public var title: String {
             switch self {
             case .now: "立即"
             case .daily: "每天"
             case .weekly: "每周"
+            case .monthly: "每月"
             case .interval: "每隔"
             case .once: "一次"
             }
@@ -27,6 +28,7 @@ public struct TaskForm: Equatable {
         case blankTitle
         case blankBrief
         case noWeekday
+        case noMonthDay
         case oncePassed
         case badBudget
 
@@ -35,6 +37,7 @@ public struct TaskForm: Equatable {
             case .blankTitle: "请填写标题"
             case .blankBrief: "请填写任务说明"
             case .noWeekday: "请至少选一个星期"
+            case .noMonthDay: "请至少选一个日期"
             case .oncePassed: "执行时间已过，请选一个之后的时间"
             case .badBudget: "上限需大于 0，且不超过 \(Int(TaskForm.maxBudgetUsd)) 美元"
             }
@@ -48,7 +51,7 @@ public struct TaskForm: Equatable {
     /// The cap a form starts with, in USD.
     public static let defaultBudgetUsd = 2.0
     /// The kinds every form offers.
-    public static let ordinaryKinds: [Kind] = [.daily, .weekly, .interval, .once]
+    public static let ordinaryKinds: [Kind] = [.daily, .weekly, .monthly, .interval, .once]
 
     public var title = ""
     public var brief = ""
@@ -57,7 +60,13 @@ public struct TaskForm: Equatable {
     public var time = TimeOfDay(hour: 8, minute: 0)
     /// The ISO weekdays of a weekly schedule, 1 for Monday to 7 for Sunday.
     public var days: Set<Int> = [1, 2, 3, 4, 5]
+    /// The days of the month of a monthly schedule, 1 to 31.
+    public var monthDays: Set<Int> = [1]
     public var hours = 6
+    /// The last day of a recurring schedule, or `nil` for none. A one-time run has none, so it is not sent for `一次`.
+    public var until: LocalDate?
+    /// The day the switch for a last day starts at: a month from when the form was made.
+    public private(set) var lastDayDraft: LocalDate
     public var onceAt: Date
     public var model = TaskModel.haiku
     /// The cap as typed, in USD.
@@ -68,11 +77,29 @@ public struct TaskForm: Equatable {
     public private(set) var isAccepting = false
     /// Whether a task can start `立即`: a one-off idea has no schedule of its own.
     private var offersNow = false
+    /// The schedule fields as the edited task showed them, to tell whether the owner touched any.
+    private var shownFields: ScheduleFields?
+
+    /// Everything the schedule is made of, side by side.
+    private struct ScheduleFields: Equatable {
+        var kind: Kind
+        var time: TimeOfDay
+        var days: Set<Int>
+        var monthDays: Set<Int>
+        var hours: Int
+        var onceAt: Date
+        var until: LocalDate?
+    }
+
+    private var scheduleFields: ScheduleFields {
+        ScheduleFields(kind: kind, time: time, days: days, monthDays: monthDays, hours: hours, onceAt: onceAt, until: until)
+    }
 
     /// A form for a new task.
     public init(now: Date = Date()) {
         original = nil
         onceAt = Self.defaultOnce(after: now)
+        lastDayDraft = Self.lastDayDraft(after: now)
     }
 
     /// A form that accepts `idea`: its title, brief and model, a recurring idea's schedule, and a cap of two dollars, or
@@ -81,6 +108,7 @@ public struct TaskForm: Equatable {
         original = nil
         isAccepting = true
         onceAt = Self.defaultOnce(after: now)
+        lastDayDraft = Self.lastDayDraft(after: now)
         title = idea.title
         brief = idea.brief
         model = idea.model
@@ -97,30 +125,36 @@ public struct TaskForm: Equatable {
     public init(editing task: AlfredTask) {
         original = task
         onceAt = Self.defaultOnce(after: Date())
+        lastDayDraft = Self.lastDayDraft(after: Date())
         title = task.title
         brief = task.brief
         model = task.model
         budgetText = String(format: "%g", task.budgetUsd)
         show(task.schedule)
+        shownFields = scheduleFields
     }
 
     /// Sets the schedule fields to `schedule`.
     private mutating func show(_ schedule: Schedule) {
         switch schedule {
-        case let .daily(time, _):
+        case let .daily(time, until):
             kind = .daily
             self.time = time
-        case let .weekly(days, time, _):
+            self.until = until
+        case let .weekly(days, time, until):
             kind = .weekly
             self.days = Set(days)
             self.time = time
-        case let .monthly(_, time, _):
-            // The form has no monthly kind yet (the app issue adds it): it shows the time as a daily one.
-            kind = .daily
+            self.until = until
+        case let .monthly(days, time, until):
+            kind = .monthly
+            monthDays = Set(days)
             self.time = time
-        case let .interval(hours, _):
+            self.until = until
+        case let .interval(hours, until):
             kind = .interval
             self.hours = hours
+            self.until = until
         case let .once(at):
             kind = .once
             onceAt = at
@@ -153,11 +187,17 @@ public struct TaskForm: Equatable {
     /// The schedule the form's fields describe. For `立即` that is the one-time fields', which are not sent.
     public var schedule: Schedule {
         switch kind {
-        case .daily: .daily(time: time)
-        case .weekly: .weekly(days: days.sorted(), time: time)
-        case .interval: .interval(hours: hours)
+        case .daily: .daily(time: time, until: until)
+        case .weekly: .weekly(days: days.sorted(), time: time, until: until)
+        case .monthly: .monthly(days: monthDays.sorted(), time: time, until: until)
+        case .interval: .interval(hours: hours, until: until)
         case .once, .now: .once(at: onceAt)
         }
+    }
+
+    /// Turns the last day on, at `lastDayDraft`, or off.
+    public mutating func setLastDay(on isOn: Bool) {
+        until = isOn ? lastDayDraft : nil
     }
 
     /// The cap as a number, when the text reads as one. A decimal comma counts as a point.
@@ -176,6 +216,7 @@ public struct TaskForm: Equatable {
         if Self.trimmed(title).isEmpty { problems.append(.blankTitle) }
         if Self.trimmed(brief).isEmpty { problems.append(.blankBrief) }
         if kind == .weekly, days.isEmpty { problems.append(.noWeekday) }
+        if kind == .monthly, monthDays.isEmpty { problems.append(.noMonthDay) }
         if kind == .once, onceAt <= now, original?.schedule != schedule { problems.append(.oncePassed) }
         if !(budget.map { $0 > 0 && $0 <= Self.maxBudgetUsd } ?? false) { problems.append(.badBudget) }
         return problems
@@ -208,7 +249,8 @@ public struct TaskForm: Equatable {
         let changes = TaskChanges(
             title: title != Self.trimmed(original.title) ? title : nil,
             brief: brief != Self.trimmed(original.brief) ? brief : nil,
-            schedule: schedule != original.schedule ? schedule : nil,
+            // A schedule the owner did not touch is not sent: the form only rebuilds it from its fields.
+            schedule: scheduleFields != shownFields && schedule != original.schedule ? schedule : nil,
             model: model != original.model ? model : nil,
             budgetUsd: budget.flatMap { abs($0 - original.budgetUsd) > 1e-9 ? $0 : nil }
         )
@@ -232,6 +274,20 @@ public struct TaskForm: Equatable {
     public static func timeOfDay(of date: Date) -> TimeOfDay {
         let parts = utc.dateComponents([.hour, .minute], from: date)
         return TimeOfDay(hour: parts.hour ?? 0, minute: parts.minute ?? 0)
+    }
+
+    /// A last day as a date at midnight UTC; a picker set to UTC shows the day as it is.
+    public static func date(of day: LocalDate) -> Date {
+        utc.date(from: DateComponents(year: day.year, month: day.month, day: day.day)) ?? Date(timeIntervalSince1970: 0)
+    }
+
+    public static func localDate(of date: Date) -> LocalDate {
+        let parts = utc.dateComponents([.year, .month, .day], from: date)
+        return LocalDate(year: parts.year ?? 1970, month: parts.month ?? 1, day: parts.day ?? 1)
+    }
+
+    private static func lastDayDraft(after now: Date) -> LocalDate {
+        localDate(of: utc.date(byAdding: .month, value: 1, to: now) ?? now)
     }
 
     /// An hour from `now`, rounded up to a multiple of five minutes.

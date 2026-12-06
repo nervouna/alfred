@@ -13,14 +13,14 @@ public enum SchedulePresentation {
     public static func words(_ schedule: Schedule, ownerZone: String?, deviceZone: TimeZone = .current, now: Date = Date()) -> String {
         let note = zoneNote(ownerZone: ownerZone, deviceZone: deviceZone, now: now).map { "（\($0)）" } ?? ""
         switch schedule {
-        case let .daily(time, _):
-            return "每天 \(clock(time))\(note)"
-        case let .weekly(days, time, _):
-            return "\(weekdays(days)) \(clock(time))\(note)"
-        case let .monthly(days, time, _):
-            return "每月 \(days.map(String.init).joined(separator: "、")) 日 \(clock(time))\(note)"
-        case let .interval(hours, _):
-            return "每 \(hours) 小时"
+        case let .daily(time, until):
+            return "每天 \(clock(time))\(note)" + lastDay(until, now: now)
+        case let .weekly(days, time, until):
+            return "\(weekdays(days)) \(clock(time))\(note)" + lastDay(until, now: now)
+        case let .monthly(days, time, until):
+            return "每月 \(monthDays(days)) 日 \(clock(time))\(note)" + lastDay(until, now: now)
+        case let .interval(hours, until):
+            return "每 \(hours) 小时" + lastDay(until, now: now)
         case let .once(at):
             return "\(RunPresentation.dateTime(at, in: deviceZone)) 一次"
         }
@@ -35,6 +35,36 @@ public enum SchedulePresentation {
               owner.secondsFromGMT(for: now) != deviceZone.secondsFromGMT(for: now)
         else { return nil }
         return city(of: owner)
+    }
+
+    /// ` 到 12-31`, with the year when it is not this one (in UTC); nothing without a last day.
+    private static func lastDay(_ until: LocalDate?, now: Date) -> String {
+        guard let until else { return "" }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let thisYear = calendar.component(.year, from: now)
+        let monthDay = String(format: "%02d-%02d", until.month, until.day)
+        return until.year == thisYear ? " 到 \(monthDay)" : " 到 \(String(format: "%04d", until.year))-\(monthDay)"
+    }
+
+    /// `1、15`; a run of three or more days is a range, `1–5`.
+    private static func monthDays(_ days: [Int]) -> String {
+        var parts: [String] = []
+        var run: [Int] = []
+        func flush() {
+            if run.count >= 3, let first = run.first, let last = run.last {
+                parts.append("\(first)–\(last)")
+            } else {
+                parts += run.map(String.init)
+            }
+            run = []
+        }
+        for day in Set(days).sorted() {
+            if let last = run.last, day != last + 1 { flush() }
+            run.append(day)
+        }
+        flush()
+        return parts.joined(separator: "、")
     }
 
     /// `08:00`.
