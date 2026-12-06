@@ -69,6 +69,24 @@ test("a one-time task whose time has passed is refused, and nothing is written",
   assert.equal(events.readSince(0).length, 0);
 });
 
+test("a monthly schedule or a last day is refused until the server runs them, on create and on update, also when paused", () => {
+  const { file, events, store } = open();
+  const monthly: Schedule = { kind: "monthly", days: [1, 2, 3], time: "08:00" };
+  const until: Schedule = { kind: "daily", time: "08:00", until: "2026-12-31" };
+  assert.throws(() => store.create({ title: "月初", brief: "x", schedule: monthly }, "chat"), InvalidTask);
+  assert.throws(() => store.create({ title: "到期", brief: "x", schedule: until }, "chat"), InvalidTask);
+  assert.equal(fs.existsSync(file), false);
+  assert.equal(events.readSince(0).length, 0);
+  const task = store.create({ title: "早报", brief: "x", schedule: morning }, "chat");
+  store.update(task.id, { status: "paused" });
+  for (const schedule of [monthly, until]) {
+    assert.throws(() => store.update(task.id, { schedule }), InvalidTask);
+    assert.throws(() => store.update(task.id, { schedule, status: "active" }), InvalidTask);
+  }
+  assert.deepEqual(store.get(task.id)?.schedule, morning);
+  assert.equal(store.get(task.id)?.status, "paused");
+});
+
 test("pausing drops the next run, and resuming counts from now", () => {
   const { store } = open();
   const task = store.create({ title: "晨报", brief: "x", schedule: morning }, "manual");

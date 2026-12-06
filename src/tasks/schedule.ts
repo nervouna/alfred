@@ -11,6 +11,17 @@ export const MISSED_RUN_MS = 6 * HOUR_MS;
 const MAX_OCCURRENCES = 1000;
 
 /**
+ * Why a schedule the contract allows cannot run yet, or undefined when it can. `monthly` and `until` are in the
+ * contract (#478) before the server runs them (#479), and an app build without #478 fails its whole task list on a
+ * `monthly` task, so nothing may store either until then.
+ */
+export function notRunnableYet(schedule: Schedule): string | undefined {
+  if (schedule.kind === "monthly") return "Monthly schedules are not available yet.";
+  if ("until" in schedule && schedule.until !== undefined) return "A last day (until) is not available yet.";
+  return undefined;
+}
+
+/**
  * The first scheduled time strictly after `after`, or undefined when there is none (a one-time task whose time
  * has passed). For an interval, `previous` is the occurrence the cadence counts from: the first
  * previous + k × hours (k ≥ 1) after `after`. Without it, the next time is after + hours.
