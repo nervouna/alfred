@@ -1,0 +1,10 @@
+{
+  "type": "task.create",
+  "title": "月初库存核对",
+  "brief": "核对库存。",
+  "schedule": {
+    "kind": "daily",
+    "time": "09:00",
+    "until": "2026-02-30"
+  }
+}

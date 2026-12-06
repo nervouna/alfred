@@ -1,0 +1,19 @@
+{
+  "type": "task.create",
+  "title": "月初库存核对",
+  "brief": "每月 1 到 5 日核对仓库库存，列出低于安全线的品项。",
+  "schedule": {
+    "kind": "monthly",
+    "days": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "time": "09:00",
+    "until": "2027-06-30"
+  },
+  "model": "sonnet",
+  "budgetUsd": 1
+}

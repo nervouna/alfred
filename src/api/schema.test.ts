@@ -436,6 +436,61 @@ test("a weekly task's weekdays are 1 to 7 (Monday is 1) in strictly ascending or
   for (const hours of [0, 169, 1.5]) assert.equal(interval(hours), false, String(hours));
 });
 
+test("a monthly task's days are 1 to 31 in strictly ascending order, 1 to 31 of them", () => {
+  const monthly = (days: unknown) => taskCreate({ kind: "monthly", days, time: "08:30" }).ok;
+  assert.equal(monthly([1]), true);
+  assert.equal(monthly([1, 15, 31]), true, "a day some months lack is allowed");
+  assert.equal(monthly(Array.from({ length: 31 }, (_, index) => index + 1)), true, "every day");
+  for (const days of [[], [0], [32], [5, 1], [1, 1], [1.5], [-1], ["1"]]) assert.equal(monthly(days), false, JSON.stringify(days));
+  assert.equal(monthly(undefined), false, "no days");
+  assert.equal(taskCreate({ kind: "monthly", days: [1], time: "24:00" }).ok, false, "the same time as the others");
+  assert.equal(taskCreate({ kind: "monthly", days: [1], time: "08:30", day: 1 }).ok, false, "a command's schedule is strict");
+});
+
+test("until is a calendar date on daily, weekly, monthly and interval schedules, and never on once", () => {
+  const withUntil = (schedule: Record<string, unknown>, until: unknown) => taskCreate({ ...schedule, until }).ok;
+  const recurring = [
+    { kind: "daily", time: "09:00" },
+    { kind: "weekly", days: [1], time: "09:00" },
+    { kind: "monthly", days: [1], time: "09:00" },
+    { kind: "interval", hours: 6 },
+  ];
+  for (const schedule of recurring) {
+    assert.equal(taskCreate(schedule).ok, true, `${schedule.kind} without until`);
+    assert.equal(withUntil(schedule, "2026-12-31"), true, `${schedule.kind} until`);
+    assert.equal(withUntil(schedule, "2028-02-29"), true, `${schedule.kind} until a leap day`);
+    for (const until of ["2026-12-1", "2026-13-01", "2026-02-30", "2027-02-29", "2026-00-10", "2026-12-00", "26-12-31", "2026/12/31", "2026-12-31T00:00", 20261231, null, ""]) {
+      assert.equal(withUntil(schedule, until), false, `${schedule.kind} until ${JSON.stringify(until)}`);
+    }
+  }
+  assert.equal(withUntil({ kind: "once", at: "2026-12-20T01:00:00.000Z" }, "2026-12-31"), false, "once has no last day");
+});
+
+test("a task in an event or response keeps until, and one that predates until still parses", () => {
+  const task = (schedule: unknown) =>
+    TaskSchema.safeParse({
+      id: "m4k9ds",
+      title: "月初库存核对",
+      brief: "核对库存。",
+      origin: "chat",
+      schedule,
+      status: "active",
+      model: "sonnet",
+      budgetUsd: 1,
+      createdAt: "2026-12-01T01:00:00.000Z",
+      updatedAt: "2026-12-01T01:00:00.000Z",
+      skips: [],
+    });
+  const monthly = task({ kind: "monthly", days: [1, 31], time: "09:00", until: "2027-06-30" });
+  assert.ok(monthly.success);
+  assert.deepEqual(monthly.data.schedule, { kind: "monthly", days: [1, 31], time: "09:00", until: "2027-06-30" });
+  const old = task({ kind: "weekly", days: [1], time: "09:00" });
+  assert.ok(old.success);
+  assert.equal("until" in old.data.schedule, false, "an old task has no until key");
+  assert.equal(task({ kind: "monthly", days: [0], time: "09:00" }).success, false, "a response checks the days too");
+  assert.equal(task({ kind: "yearly", time: "09:00" }).success, false, "no other kind");
+});
+
 test("a task.update needs a change besides its taskId", () => {
   assert.equal(parseCommand({ type: "task.update", taskId: "p3r8vx" }).ok, false, "no change");
   assert.equal(parseCommand({ type: "task.update", taskId: "p3r8vx", status: "paused" }).ok, true);
