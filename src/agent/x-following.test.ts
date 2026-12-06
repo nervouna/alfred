@@ -66,6 +66,7 @@ function standIn(servers = xServers(), runId = "run-x", impl: typeof fetch = fak
   return { offer, def: offer.tools[0]! };
 }
 const call = (def: ReturnType<typeof standIn>["def"], args: Record<string, unknown> = {}) => def.handler(args as never, {}) as Promise<{ content: { text: string }[]; isError?: boolean }>;
+const near = (a: number, b: number, message?: string) => assert.ok(Math.abs(a - b) < 1e-9, `${message ?? ""} ${a} is not ${b}`);
 const textOf = (r: { content: { text: string }[] }) => r.content.map((c) => c.text).join("");
 
 function pre(servers: ReturnType<typeof xServers>, runId: string, tool_name: string, tool_input: object = {}, extra: object = {}, options: { unattended?: boolean } = {}) {
@@ -340,12 +341,12 @@ test("maxPerRun, maxUsdPerRun and maxUsdPerMonth each deny the stand-in, countin
     const servers = xServers({ [cap]: 0.6 }, true, cap === "maxUsdPerRun" ? "x" : "xm");
     const reserved = decision(await pre(servers, run, X_FOLLOWING_TOOL, { max_results: 5 }));
     assert.equal(reserved?.permissionDecision, undefined, cap);
-    assert.equal(heldUsd(servers[0]!.name, run), 0.55);
+    near(heldUsd(servers[0]!.name, run), 0.56);
     const refused = decision(await pre(servers, run, X_FOLLOWING_TOOL, { max_results: 5 }, { tool_use_id: "u2" }));
     assert.equal(refused?.permissionDecision, "deny", cap);
     assert.match(refused?.permissionDecisionReason ?? "", pattern);
     assert.match(refused?.permissionDecisionReason ?? "", new RegExp(`mcp__${servers[0]!.name}__get_users_me_following`));
-    assert.equal(heldUsd(servers[0]!.name, run), 0.55, "a refused call holds nothing");
+    near(heldUsd(servers[0]!.name, run), 0.56, "a refused call holds nothing");
   }
 });
 
@@ -366,7 +367,7 @@ test("a page of 3 accounts is recorded as one entry of the hosted tool and its r
   const servers = xServers();
   const hooks = externalSpendHooks(servers, "run-rec");
   assert.ok(!denied(await pre(servers, "run-rec", X_FOLLOWING_TOOL, { max_results: 3 })));
-  assert.equal(heldUsd("x", "run-rec"), 0.55, "reserved before it is sent");
+  near(heldUsd("x", "run-rec"), 0.56, "reserved before it is sent, with the lookup");
   const fake = fakeFetch(ok);
   const result = await call(standIn(servers, "run-rec", fake.impl).def, { max_results: 3 });
   await post(hooks, true, result);
@@ -434,12 +435,98 @@ test("a lost answer stays counted, and a run that ends while a call is under way
   assert.equal(heldUsd("x", "run-lost"), 0);
   // The run ends with a call under way: recorded at the reserve, and a late answer adds nothing.
   await pre(servers, "run-end", X_FOLLOWING_TOOL, { max_results: 3 });
-  assert.equal(heldUsd("x", "run-end"), 0.55);
+  near(heldUsd("x", "run-end"), 0.56);
   settleRun("run-end");
   assert.equal(heldUsd("x", "run-end"), 0);
   const hooksEnd = externalSpendHooks(servers, "run-end");
   await post(hooksEnd, true, [{ type: "text", text: JSON.stringify(accounts(3)) }]);
   assert.deepEqual(readExternalSpend().filter((e) => e.runId === "run-end").map((e) => [e.server, e.tool, e.usd]), [["x", "get_users_me_following", 0.55]]);
+});
+
+test("a call reserves the page and the lookup of the account: a cap that fits only the page denies it, and sends no request", async () => {
+  // The hosted reserve is 0.55 and the file prices get_users_me at 0.01.
+  for (const [cap, name] of [["maxUsdPerRun", "xl1"], ["maxUsdPerMonth", "xl2"]] as const) {
+    const fake = fakeFetch(ok);
+    const tight = xServers({ [cap]: 0.555 }, true, name);
+    const out = decision(await pre(tight, `run-lk-${name}`, X_FOLLOWING_TOOL, { max_results: 5 }));
+    assert.equal(out?.permissionDecision, "deny", cap);
+    assert.match(out?.permissionDecisionReason ?? "", new RegExp(`mcp__${name}__get_users_me_following was not called`));
+    assert.equal(heldUsd(name, `run-lk-${name}`), 0);
+    assert.equal(fake.calls.length, 0);
+    // A cap that fits both admits it, and holds both, whether or not the id is already known in the run.
+    const roomy = xServers({ [cap]: 0.56 }, true, `${name}b`);
+    assert.ok(!denied(await pre(roomy, `run-lk-${name}b`, X_FOLLOWING_TOOL, { max_results: 5 })), cap);
+    near(heldUsd(`${name}b`, `run-lk-${name}b`), 0.56);
+  }
+  const known = xServers({}, true, "xl3");
+  const hooks = externalSpendHooks(known, "run-lk-known");
+  const impl = fakeFetch(ok).impl;
+  const { def } = standIn(known, "run-lk-known", impl);
+  await pre(known, "run-lk-known", X_FOLLOWING_TOOL, { max_results: 2 });
+  await post(hooks, true, await call(def, { max_results: 2 }));
+  await pre(known, "run-lk-known", X_FOLLOWING_TOOL, { max_results: 2 }, { tool_use_id: "u2" });
+  near(heldUsd("xl3", "run-lk-known"), 0.56, "the id is known, the lookup is reserved all the same");
+  // A file that gives the lookup no price reserves the page alone.
+  const spend = { ...(FILE.spend as Record<string, unknown>) };
+  delete spend.get_users_me;
+  const free = xServers({ spend, maxUsdPerRun: undefined, maxUsdPerMonth: undefined }, true, "xl4");
+  await pre(free, "run-lk-free", X_FOLLOWING_TOOL, { max_results: 2 });
+  near(heldUsd("xl4", "run-lk-free"), 0.55);
+});
+
+test("two calls started together against a cap that fits one page and one lookup: one is denied", async () => {
+  const servers = xServers({ maxUsdPerRun: 1.1 }, true, "xl5");
+  const [a, b] = await Promise.all([
+    pre(servers, "run-lk-race", X_FOLLOWING_TOOL, { max_results: 5 }, { tool_use_id: "a" }),
+    pre(servers, "run-lk-race", X_FOLLOWING_TOOL, { max_results: 5 }, { tool_use_id: "b" }),
+  ]);
+  assert.deepEqual([denied(a), denied(b)].sort(), [false, true]);
+  const month = xServers({ maxUsdPerMonth: 1.1 }, true, "xl6");
+  const [c, d] = await Promise.all([
+    pre(month, "run-lk-race-a", X_FOLLOWING_TOOL, { max_results: 5 }),
+    pre(month, "run-lk-race-b", X_FOLLOWING_TOOL, { max_results: 5 }),
+  ]);
+  assert.deepEqual([denied(c), denied(d)].sort(), [false, true]);
+});
+
+test("the failure hook counts the stand-in's errors that may have been charged, and gives a plain refusal back", async () => {
+  const lost = (url: string): Response => {
+    if (url.endsWith("/me")) return new Response('{"data":{"id":"42"}}', { status: 200 });
+    throw new TypeError("fetch failed");
+  };
+  const cases: Array<[string, (url: string) => Response | Reply]> = [
+    ["a malformed 200", (url) => (url.endsWith("/me") ? { body: { data: { id: "42" } } } : { body: "<html>" })],
+    ["no answer to the page", lost],
+    ["no answer to the lookup", () => { throw new TypeError("fetch failed"); }],
+  ];
+  for (const [i, [label, reply]] of cases.entries()) {
+    const run = `run-fh-${i}`;
+    const servers = xServers(following({ maxPerRun: 1 }), true, `xf${i}`);
+    const hooks = externalSpendHooks(servers, run);
+    assert.ok(!denied(await pre(servers, run, X_FOLLOWING_TOOL, { max_results: 3 })), label);
+    const impl = (async (url: string) => {
+      const r = reply(url);
+      return r instanceof Response ? r : new Response(typeof r.body === "string" ? r.body : JSON.stringify(r.body ?? {}), { status: r.status ?? 200 });
+    }) as unknown as typeof fetch;
+    const result = await call(standIn(servers, run, impl).def, { max_results: 3 });
+    assert.equal(result.isError, true, label);
+    // The failure hook gets the error text the SDK reports for the tool's error result.
+    await post(hooks, false, undefined, "u1", textOf(result));
+    const page = readExternalSpend().filter((e) => e.runId === run && e.tool === "get_users_me_following");
+    assert.deepEqual(page.map((e) => e.usd), [0.55], label);
+    assert.equal(heldUsd(`xf${i}`, run), 0, label);
+    assert.ok(denied(await pre(servers, run, X_FOLLOWING_TOOL, { max_results: 3 }, { tool_use_id: "u2" })), `${label}: the call stays counted`);
+  }
+  // A plain refusal of X (a 403 for the lookup) is not charged: nothing is recorded and the call is given back.
+  const servers = xServers(following({ maxPerRun: 1 }), true, "xf-403");
+  const hooks = externalSpendHooks(servers, "run-fh-403");
+  await pre(servers, "run-fh-403", X_FOLLOWING_TOOL, { max_results: 3 });
+  const refused = await call(standIn(servers, "run-fh-403", fakeFetch(() => ({ status: 403, body: { title: "Forbidden" } })).impl).def, { max_results: 3 });
+  assert.equal(refused.isError, true);
+  await post(hooks, false, undefined, "u1", textOf(refused));
+  assert.deepEqual(readExternalSpend().filter((e) => e.runId === "run-fh-403"), []);
+  assert.equal(heldUsd("xf-403", "run-fh-403"), 0);
+  assert.ok(!denied(await pre(servers, "run-fh-403", X_FOLLOWING_TOOL, { max_results: 3 }, { tool_use_id: "u2" })), "given back to maxPerRun");
 });
 
 test("two calls at once against a cap that fits one: one is denied", async () => {

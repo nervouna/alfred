@@ -51,6 +51,8 @@ export const X_MCP_URL = "https://api.x.com/mcp";
 export const X_FOLLOWING_TOOL = `mcp__${OWN_SERVER}__x_following`;
 export const X_FOLLOWING_HOSTED = "get_users_me_following";
 export const X_FOLLOWING_UNREADABLE = "X answered, but ";
+/** The hosted tool whose price the stand-in's account lookup (`GET /2/users/me`) is recorded at, and reserved at on every call. */
+export const X_FOLLOWING_LOOKUP = "get_users_me";
 /** What a call of the stand-in is read as when `max_results` is left out: the file's ceiling, else this. */
 const X_FOLLOWING_DEFAULT = 50;
 
@@ -490,6 +492,14 @@ export function checkExternalTool(servers: readonly ExternalServer[], toolName: 
   return `${nameOf(found)} is not offered ${where}: the owner's configuration does not name it for that.`;
 }
 
+/**
+ * Whether a failed call of the stand-in may have been charged: its error says so in words of its own (x-following.ts). One rule for
+ * both spend hooks, whichever of them the SDK routes the tool's error result to.
+ */
+function standInMayHaveBeenCharged(toolName: string, text: string | undefined): boolean {
+  return toolName === X_FOLLOWING_TOOL && text?.includes(X_FOLLOWING_UNREADABLE) === true;
+}
+
 /** The server, the tool and what the file says the tool costs, for a call of `toolName` on a configured server. */
 function spendOf(servers: readonly ExternalServer[], toolName: string): { server: string; tool: string; name: string; spend: ToolSpend } | undefined {
   if (toolName !== X_FOLLOWING_TOOL && (!toolName.startsWith("mcp__") || toolName.startsWith(`mcp__${OWN_SERVER}__`))) return undefined;
@@ -539,7 +549,7 @@ export function externalToolGuard(servers: readonly ExternalServer[], options: {
         if (checked && !checked.ok) return deny(input, checked.reason);
         const limit = reserveRunCall(servers, input.tool_name, options.runId);
         if (limit.reason) return deny(input, limit.reason);
-        const held = holdForCaps(servers, { ...input, tool_name: name }, options.runId, Boolean(checked), options.now?.() ?? new Date());
+        const held = holdForCaps(servers, { ...input, tool_name: name }, options.runId, Boolean(checked), options.now?.() ?? new Date(), input.tool_name === X_FOLLOWING_TOOL);
         if (held.reason) {
           limit.release?.();
           return deny(input, held.reason);
@@ -585,12 +595,16 @@ function holdForCaps(
   runId: string | undefined,
   pending: boolean,
   now: Date,
+  standIn = false,
 ): { reason?: string; reservation?: Reservation } {
   const found = spendOf(servers, input.tool_name);
   if (!found || runId === undefined) return {};
   const server = servers.find((s) => s.name === found.server);
   const { spend } = found;
-  const need = spend.reserveUsd ?? spend.priceUsd ?? 0;
+  const reserve = spend.reserveUsd ?? spend.priceUsd ?? 0;
+  // A call of the stand-in may also pay for the lookup of the owner's account, on every call: the id kept in a run does not make it free.
+  const lookup = standIn ? (server?.spend[X_FOLLOWING_LOOKUP]?.priceUsd ?? 0) : 0;
+  const need = reserve + lookup;
   if (server && (server.maxUsdPerRun !== undefined || server.maxUsdPerMonth !== undefined)) {
     const month = localMonth(now);
     let spent: { run: number; month: number };
@@ -609,7 +623,7 @@ function holdForCaps(
     }
   }
   const role = input.agent_id && input.agent_type ? { role: input.agent_type } : {};
-  const reservation: Reservation = { runId, toolUseId: input.tool_use_id, server: found.server, tool: found.tool, usd: need, record: spend.priceUsd !== undefined || spend.perResult !== undefined, pending, ...role };
+  const reservation: Reservation = { runId, toolUseId: input.tool_use_id, server: found.server, tool: found.tool, usd: reserve, ...(lookup ? { lookupUsd: lookup } : {}), record: spend.priceUsd !== undefined || spend.perResult !== undefined, pending, ...role };
   holdCall(reservation);
   return { reservation };
 }
@@ -634,7 +648,7 @@ export function externalSpendHooks(servers: readonly ExternalServer[], runId: st
           if (settledByRunEnd(runId, input.tool_use_id)) return {};
           const reservation = reservationOf(runId, input.tool_use_id);
           // An error of the stand-in whose request may have been charged says so in words of its own: it is recorded like an answer that cannot be read.
-          const unreadable = input.tool_name === X_FOLLOWING_TOOL && answerText(input.tool_response)?.startsWith(X_FOLLOWING_UNREADABLE) === true;
+          const unreadable = standInMayHaveBeenCharged(input.tool_name, answerText(input.tool_response));
           if ((input.tool_response as { isError?: unknown } | null)?.isError === true && !unreadable) {
             releaseCall(runId, found.name);
             if (reservation) releaseReservation(reservation);
@@ -675,7 +689,7 @@ export function externalSpendHooks(servers: readonly ExternalServer[], runId: st
           const found = spendOf(servers, input.tool_name);
           if (!found || settledByRunEnd(runId, input.tool_use_id)) return {};
           const reservation = reservationOf(runId, input.tool_use_id);
-          if (outcomeUnknown(input.error, input.is_interrupt === true)) {
+          if (outcomeUnknown(input.error, input.is_interrupt === true) || standInMayHaveBeenCharged(input.tool_name, input.error)) {
             if (reservation) settleReservation(reservation);
             return {};
           }

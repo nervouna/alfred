@@ -139,6 +139,8 @@ export interface Reservation {
   tool: string;
   /** What the call is assumed to cost at most. */
   usd: number;
+  /** What the call also holds for a lookup it may pay for first (the stand-in's account lookup): counted by the caps while the call is under way, never recorded as the call's own entry. */
+  lookupUsd?: number;
   /** Whether the call is recorded when it ends without an answer: the tool has a price. */
   record: boolean;
   /** Whether the call still waits for the owner's card: it was not let through, and a run's end leaves nothing for it. */
@@ -179,7 +181,7 @@ export function settledByRunEnd(runId: string, toolUseId: string): boolean {
 /** What the calls under way on `server` have reserved: those of one run, or of every run. */
 export function heldUsd(server: string, runId?: string): number {
   let sum = 0;
-  for (const list of reservations.values()) for (const r of list) if (r.server === server && (runId === undefined || r.runId === runId)) sum += r.usd;
+  for (const list of reservations.values()) for (const r of list) if (r.server === server && (runId === undefined || r.runId === runId)) sum += r.usd + (r.lookupUsd ?? 0);
   return sum;
 }
 

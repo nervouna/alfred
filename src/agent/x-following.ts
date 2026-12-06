@@ -13,12 +13,12 @@ import type { SdkMcpToolDefinition } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 
 import { appendExternalSpend } from "../spend.ts";
-import { X_FOLLOWING_HOSTED, X_FOLLOWING_TOOL, X_FOLLOWING_UNREADABLE, followingDefaultMax, standInServer } from "./external.ts";
+import { X_FOLLOWING_HOSTED, X_FOLLOWING_LOOKUP, X_FOLLOWING_TOOL, X_FOLLOWING_UNREADABLE, followingDefaultMax, standInServer } from "./external.ts";
 import type { ExternalServer } from "./external.ts";
 import { anySignal, callSignal, fail, ok } from "./tools.ts";
 
 const ORIGIN = "https://api.x.com";
-const ME_TOOL = "get_users_me";
+const ME_TOOL = X_FOLLOWING_LOOKUP;
 const ID = /^[0-9]{1,20}$/;
 const PAGINATION_TOKEN = /^[A-Za-z0-9_-]{1,200}$/;
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -128,7 +128,8 @@ function xFollowingTool(server: ExternalServer, authorization: string, run: { ru
       try {
         got = await get(`${ORIGIN}/2/users/me`, run.signal);
       } catch {
-        return { error: "The request to X for the owner's account did not complete, so nothing was read." };
+        // The request may have reached X, which may have charged it: the marker is how the spend hook knows to count the call.
+        return { error: `${X_FOLLOWING_UNREADABLE}no answer came back for the owner's account, so nothing was read. The call may have been charged.` };
       }
       if (got.status !== 200) return { error: refusal(got) };
       // X answered, so the lookup is recorded at the price the file gives it, whatever the answer holds.
