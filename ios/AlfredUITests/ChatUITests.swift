@@ -315,6 +315,81 @@ final class ChatUITests: XCTestCase {
         XCTAssertTrue(app.keyboards.firstMatch.exists, "the keyboard went away after the send")
     }
 
+    /// A hardware keyboard's Return sends what is typed, empties the composer, and with nothing to send does nothing.
+    /// It needs no model (`/status` is answered by Alfred). Only `typeKey("\n", ...)` reaches the app's key commands:
+    /// `typeKey("\r", ...)` and `typeKey(.return, ...)` are typed as the Return key and the app sees no press.
+    @MainActor
+    func testHardwareReturnSendsTheMessage() throws {
+        guard let pairing = ProcessInfo.processInfo.environment["ALFRED_PAIRING"], !pairing.isEmpty else {
+            throw XCTSkip("ALFRED_PAIRING is not set: start scripts/app-dev.ts and pass its pairing to run this test")
+        }
+        continueAfterFailure = false
+
+        let app = XCUIApplication()
+        app.launch()
+        unpairIfPaired(app)
+        UIPasteboard.general.string = pairing
+        app.buttons["粘贴配对信息"].tap()
+        XCTAssertTrue(composer(in: app).waitForExistence(timeout: patience), "the chat did not appear\n\(app.debugDescription)")
+        XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
+        waitUntilStable { messageIds(in: app).count }
+
+        let field = composer(in: app)
+        field.tap()
+        // A marker no earlier message has: rows the keyboard uncovers must not count as sent now.
+        let marker = "/status " + UUID().uuidString.prefix(6).lowercased()
+        field.typeText(marker)
+        field.typeKey("\n", modifierFlags: [])
+        let sentMessages = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'message.in.' AND label == %@", marker))
+        let sent = sentMessages.firstMatch
+        XCTAssertTrue(sent.waitForExistence(timeout: patience), "Return did not send the message\n\(app.debugDescription)")
+        let deadline = Date().addingTimeInterval(3)
+        while Date() < deadline {
+            let now = field.value as? String ?? ""
+            XCTAssertTrue(now.isEmpty || now == "消息", "the composer holds \"\(now)\" after the send")
+            usleep(250_000)
+        }
+
+        // Nothing to send: Return sends nothing and adds no line break. A hardware key hides the software keyboard,
+        // so the field is tapped to be the target of the next one.
+        field.tap()
+        field.typeKey("\n", modifierFlags: [])
+        sleep(2)
+        XCTAssertEqual(sentMessages.count, 1, "Return with an empty composer sent something")
+        let after = field.value as? String ?? ""
+        XCTAssertTrue(after.isEmpty || after == "消息", "Return with an empty composer left \"\(after)\"")
+    }
+
+    /// Shift-Return breaks the line and sends nothing.
+    @MainActor
+    func testHardwareShiftReturnBreaksTheLine() throws {
+        guard let pairing = ProcessInfo.processInfo.environment["ALFRED_PAIRING"], !pairing.isEmpty else {
+            throw XCTSkip("ALFRED_PAIRING is not set: start scripts/app-dev.ts and pass its pairing to run this test")
+        }
+        continueAfterFailure = false
+
+        let app = XCUIApplication()
+        app.launch()
+        unpairIfPaired(app)
+        UIPasteboard.general.string = pairing
+        app.buttons["粘贴配对信息"].tap()
+        XCTAssertTrue(composer(in: app).waitForExistence(timeout: patience), "the chat did not appear\n\(app.debugDescription)")
+        XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
+        waitUntilStable { messageIds(in: app).count }
+
+        let field = composer(in: app)
+        field.tap()
+        let marker = "/status " + UUID().uuidString.prefix(6).lowercased()
+        field.typeText(marker)
+        field.typeKey("\n", modifierFlags: .shift)
+        sleep(1)
+        let text = field.value as? String ?? ""
+        XCTAssertEqual(text, marker + "\n", "Shift-Return did not break the line: \"\(text)\"")
+        sleep(2)
+        let sent = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'message.in.' AND label CONTAINS %@", marker))
+        XCTAssertEqual(sent.count, 0, "Shift-Return sent the message")
+    }
+
     /// A pairing whose device token the server does not know leaves the app on the pairing screen, with the reason.
     @MainActor
     func testARefusedDeviceStaysOnThePairingScreen() throws {
