@@ -1161,10 +1161,11 @@ private struct Composer: View {
                     // The whole row takes the tap, not only the line of text in it.
                     .contentShape(.rect)
                     .onTapGesture { isFocused = true }
-                    // A hardware keyboard's Return: sends as the Mac does. The software keyboard's Return does not come
-                    // here; it still inserts a line break.
-                    .background(ComposerReturnKey(isActive: isFocused, canSend: canSend, send: send))
                     .accessibilityIdentifier("composer")
+                    // A hardware keyboard's Return: sends as the Mac does. The software keyboard's Return does not come
+                    // here; it still inserts a line break. After the identifier, so the background view does not
+                    // take it as a second element named composer.
+                    .background(ComposerReturnKey(isActive: isFocused, canSend: canSend, send: send))
                 sendSlot
             }
         }
