@@ -1,0 +1,188 @@
+// x_following: reads who the owner follows on X, in place of the hosted X server's `get_users_me_following`, which X refuses to this app.
+//
+// A run gets it when the owner's file offers the hosted tool to the run's main thread (external.ts: `standInServer`). It is governed
+// by that entry: external.ts resolves a call of it to the hosted tool, so who is offered it, its `maxArg`, `maxPerRun`, the caps, the
+// reservation and the entry in the external spend log are the hosted tool's. This file only makes the two requests.
+//
+// The run's token (the Authorization header of the X server in the run's list, read once at the run's start; this file never reads the
+// token file) is sent only to `https://api.x.com/2/users/me` and `https://api.x.com/2/users/<id>/following`. No argument of the agent
+// is part of the host, the path or a header, and a redirect is never followed. Nothing of a token, header or body is logged or returned.
+
+import { tool } from "@anthropic-ai/claude-agent-sdk";
+import type { SdkMcpToolDefinition } from "@anthropic-ai/claude-agent-sdk";
+import { z } from "zod";
+
+import { appendExternalSpend } from "../spend.ts";
+import { X_FOLLOWING_HOSTED, X_FOLLOWING_TOOL, X_FOLLOWING_UNREADABLE, followingDefaultMax, standInServer } from "./external.ts";
+import type { ExternalServer } from "./external.ts";
+import { anySignal, callSignal, fail, ok } from "./tools.ts";
+
+const ORIGIN = "https://api.x.com";
+const ME_TOOL = "get_users_me";
+const ID = /^[0-9]{1,20}$/;
+const PAGINATION_TOKEN = /^[A-Za-z0-9_-]{1,200}$/;
+const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_BODY_BYTES = 256 * 1024;
+const MAX_TITLE_CHARS = 100;
+export const MAX_RESULTS_LIMIT = 1000;
+
+/** The only addresses the token is sent to; a request for any other is a bug and is refused before it is made. */
+const ALLOWED_URL = /^https:\/\/api\.x\.com\/2\/users\/(?:me|[0-9]{1,20}\/following(?:\?[A-Za-z0-9_=&-]*)?)$/;
+
+export interface XFollowingDeps {
+  fetch?: typeof fetch;
+  timeoutMs?: number;
+}
+
+/** What agentOptions takes from the stand-in: its tool definitions (none when the run has none), the names to allow, and whether it is there. */
+export interface XFollowing {
+  on: boolean;
+  tools: SdkMcpToolDefinition<any>[];
+  /** The run's allowed external tool names with the hosted tool taken out and the stand-in put in; the list itself when the run has no stand-in. */
+  allowed(external: string[]): string[];
+}
+
+/** The stand-in for a run: only for the X server of the run's list that has a token in its Authorization header and whose hosted tool the file offers the main thread. */
+export function xFollowingForRun(
+  servers: readonly ExternalServer[],
+  run: { unattended: boolean; canAsk: boolean; runId: string; signal?: AbortSignal },
+  deps: XFollowingDeps = {},
+): XFollowing {
+  const server = standInServer(servers, run.unattended, run.canAsk);
+  const authorization = server?.headers.Authorization;
+  if (!server || !authorization) return { on: false, tools: [], allowed: (external) => external };
+  const hosted = `mcp__${server.name}__${X_FOLLOWING_HOSTED}`;
+  return {
+    on: true,
+    tools: [xFollowingTool(server, authorization, run, deps)],
+    allowed: (external) => [...external.filter((name) => name !== hosted), X_FOLLOWING_TOOL],
+  };
+}
+
+type Got = { status: number; body: string | undefined };
+
+/** Reads at most MAX_BODY_BYTES of a body, counted as it arrives; undefined when there is more. */
+async function readBody(res: Response): Promise<string | undefined> {
+  if (!res.body) {
+    const text = await res.text();
+    return Buffer.byteLength(text) > MAX_BODY_BYTES ? undefined : text;
+  }
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_BODY_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      return undefined;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function parseObject(text: string | undefined): Record<string, unknown> | undefined {
+  if (text === undefined) return undefined;
+  try {
+    const value: unknown = JSON.parse(text);
+    return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+/** "X answered 429: Too Many Requests": the status and X's `title` cut short, and nothing else of the body. */
+function refusal(got: Got): string {
+  const title = parseObject(got.body)?.title;
+  const text = typeof title === "string" ? title.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ").trim().slice(0, MAX_TITLE_CHARS) : "";
+  return `X answered ${got.status}${text ? `: ${text}` : ""}.`;
+}
+
+function xFollowingTool(server: ExternalServer, authorization: string, run: { runId: string; signal?: AbortSignal }, deps: XFollowingDeps) {
+  const doFetch = deps.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
+  const timeoutMs = deps.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  let userId: string | undefined;
+  let lookup: Promise<{ id: string } | { error: string }> | undefined;
+
+  /** One GET of an allowed address with the run's token: no redirect, a timeout, the run's stop, and a limit on the body. */
+  async function get(url: string, signal: AbortSignal | undefined): Promise<Got> {
+    if (!ALLOWED_URL.test(url)) throw new Error("refused address");
+    const res = await doFetch(url, {
+      method: "GET",
+      headers: { Authorization: authorization, Accept: "application/json" },
+      redirect: "error",
+      signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]),
+    });
+    return { status: res.status, body: res.status === 200 || res.status >= 400 ? await readBody(res) : undefined };
+  }
+
+  /** The owner's id, asked for once and kept for the run; calls at the same time share the one request. */
+  function me(): Promise<{ id: string } | { error: string }> {
+    if (userId) return Promise.resolve({ id: userId });
+    lookup ??= (async () => {
+      let got: Got;
+      try {
+        got = await get(`${ORIGIN}/2/users/me`, run.signal);
+      } catch {
+        return { error: "The request to X for the owner's account did not complete, so nothing was read." };
+      }
+      if (got.status !== 200) return { error: refusal(got) };
+      // X answered, so the lookup is recorded at the price the file gives it, whatever the answer holds.
+      const price = server.spend[ME_TOOL]?.priceUsd;
+      if (price !== undefined) {
+        appendExternalSpend({ at: new Date().toISOString(), runId: run.runId, server: server.name, tool: ME_TOOL, units: 1, usd: price, estimated: true });
+      }
+      const id = (parseObject(got.body)?.data as { id?: unknown } | undefined)?.id;
+      if (typeof id !== "string" || !ID.test(id)) return { error: "X's answer for the owner's account was not what was expected, so nothing was read." };
+      userId = id;
+      return { id };
+    })().finally(() => {
+      lookup = undefined;
+    });
+    return lookup;
+  }
+
+  return tool(
+    "x_following",
+    "Read who the owner follows on X, one page a call: max_results accounts (1 to 1000), each with id, name and username. The answer's meta.next_token goes in pagination_token for the next page. Each account returned costs money.",
+    {
+      max_results: z.number().int().min(1).max(MAX_RESULTS_LIMIT).optional().describe("Accounts to return, 1 to 1000; the owner's configuration may set a lower ceiling"),
+      pagination_token: z.string().regex(PAGINATION_TOKEN).optional().describe("meta.next_token of the previous page"),
+    },
+    async ({ max_results, pagination_token }, extra) => {
+      const signal = anySignal(run.signal, callSignal(extra));
+      if (signal?.aborted) return fail("The run was stopped; nothing was read.");
+      const max = max_results ?? followingDefaultMax(server);
+      const ceiling = server.spend[X_FOLLOWING_HOSTED]?.maxArg?.max_results;
+      if (!Number.isInteger(max) || max < 1 || max > MAX_RESULTS_LIMIT || (ceiling !== undefined && max > ceiling)) {
+        return fail(`max_results must be a whole number from 1 to ${ceiling ?? MAX_RESULTS_LIMIT}.`);
+      }
+      if (pagination_token !== undefined && !PAGINATION_TOKEN.test(pagination_token)) return fail("pagination_token is not a token X gives.");
+      const owner = await me();
+      if ("error" in owner) return fail(owner.error);
+      if (signal?.aborted) return fail("The run was stopped; nothing was read.");
+      let got: Got;
+      try {
+        got = await get(`${ORIGIN}/2/users/${owner.id}/following?max_results=${max}${pagination_token === undefined ? "" : `&pagination_token=${pagination_token}`}`, signal);
+      } catch (err) {
+        // The request may have reached X, which may have charged it: this text is how the spend hook knows to count it.
+        const why = signal?.aborted ? "the run was stopped" : err instanceof DOMException && err.name === "TimeoutError" ? "it timed out" : "the request failed";
+        return fail(`${X_FOLLOWING_UNREADABLE}no answer came back (${why}). The call may have been charged.`);
+      }
+      if (got.status !== 200) return fail(refusal(got));
+      const body = parseObject(got.body);
+      const rows = body?.data === undefined && isRecord(body?.meta) && body.meta.result_count === 0 ? [] : body?.data;
+      if (!body || !Array.isArray(rows) || !rows.every((a) => isRecord(a) && typeof a.id === "string" && typeof a.username === "string")) {
+        return fail(`${X_FOLLOWING_UNREADABLE}the answer was not the JSON expected, or was over ${MAX_BODY_BYTES / 1024} KiB. The call may have been charged.`);
+      }
+      const meta = isRecord(body.meta) ? body.meta : {};
+      const next = meta.next_token;
+      const data = rows.map((a: Record<string, unknown>) => ({ id: a.id, name: typeof a.name === "string" ? a.name : "", username: a.username }));
+      return ok(JSON.stringify({ data, meta: { result_count: typeof meta.result_count === "number" ? meta.result_count : data.length, ...(typeof next === "string" && PAGINATION_TOKEN.test(next) ? { next_token: next } : {}) } }));
+    },
+  );
+}

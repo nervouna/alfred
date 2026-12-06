@@ -34,7 +34,7 @@ import { appendExternalSpend, heldUsd, holdCall, releaseCall, releaseReservation
 import type { ExternalSpend, Reservation } from "../spend.ts";
 import { STATE_DIR, readJson } from "../store.ts";
 import { askAndReadCall, checkCall } from "./external-confirm.ts";
-import { RESULT_PATH, answerObject, checkMaxArg, outcomeUnknown, priceResults } from "./external-price.ts";
+import { RESULT_PATH, answerObject, answerText, checkMaxArg, outcomeUnknown, priceResults } from "./external-price.ts";
 import { QUESTION_HOOK_TIMEOUT_SECONDS } from "./questions.ts";
 import type { AskOwner } from "./questions.ts";
 
@@ -42,6 +42,17 @@ export const EXTERNAL_SERVERS_FILE = path.join(STATE_DIR, "mcp-servers.json");
 
 /** Alfred's own in-process server, which every run has and the owner's file cannot name. */
 export const OWN_SERVER = "alfred";
+
+/**
+ * The stand-in for the hosted X server's `get_users_me_following` (x-following.ts): the server that hosts it, the stand-in's name, the
+ * hosted tool it takes the place of, and the start of the text of an error whose request may have been charged.
+ */
+export const X_MCP_URL = "https://api.x.com/mcp";
+export const X_FOLLOWING_TOOL = `mcp__${OWN_SERVER}__x_following`;
+export const X_FOLLOWING_HOSTED = "get_users_me_following";
+export const X_FOLLOWING_UNREADABLE = "X answered, but ";
+/** What a call of the stand-in is read as when `max_results` is left out: the file's ceiling, else this. */
+const X_FOLLOWING_DEFAULT = 50;
 
 /** What the owner's file says a tool costs: the estimated price of a call, and how many calls one run may make. Either may be absent. */
 export interface ToolSpend {
@@ -417,6 +428,9 @@ export function mediaOffer(servers: readonly ExternalServer[], unattended: boole
 /** The tools a subagent's definition lists beyond its role's own: what the file names for subagents, and save_media when one of them is a media tool. */
 export function subagentExternalTools(servers: readonly ExternalServer[], unattended: boolean): string[] {
   const names = servers.flatMap((s) => subagentTools(s, unattended).map((t) => `mcp__${s.name}__${t}`));
+  // The stand-in goes with the hosted tool: to subagents only when the file names the hosted tool for them.
+  const standIn = standInServer(servers, unattended);
+  if (standIn && subagentTools(standIn, unattended).includes(X_FOLLOWING_HOSTED)) names.push(X_FOLLOWING_TOOL);
   return mediaOffer(servers, unattended).subagents ? [...names, SAVE_MEDIA_TOOL] : names;
 }
 
@@ -425,6 +439,12 @@ export function subagentExternalTools(servers: readonly ExternalServer[], unatte
  * end in "_", so the name is not split on "__". Undefined when no configured server's prefix matches.
  */
 function serverOfTool(servers: readonly ExternalServer[], toolName: string): { server: ExternalServer; tool: string } | undefined {
+  // The one place that resolves the stand-in: it is the hosted tool of the X server, and every check, reservation, record and release
+  // below goes by that server and tool, so the owner's entry for the hosted tool governs it.
+  if (toolName === X_FOLLOWING_TOOL) {
+    const server = xServer(servers);
+    return server && { server, tool: X_FOLLOWING_HOSTED };
+  }
   let found: { server: ExternalServer; tool: string } | undefined;
   for (const server of servers) {
     const prefix = `mcp__${server.name}__`;
@@ -435,28 +455,47 @@ function serverOfTool(servers: readonly ExternalServer[], toolName: string): { s
   return found;
 }
 
+/** The configured server that hosts the tool the stand-in takes the place of: the entry at X's URL that is signed in to with OAuth. */
+function xServer(servers: readonly ExternalServer[]): ExternalServer | undefined {
+  return servers.find((s) => s.url === X_MCP_URL && s.oauth !== undefined);
+}
+
+/** The full name of a resolved tool, `mcp__<server>__<tool>`: what a call of the stand-in is counted and reported as. */
+const nameOf = (found: { server: ExternalServer; tool: string }): string => `mcp__${found.server.name}__${found.tool}`;
+
+/** The X server a run gets the stand-in for: when the owner's file offers the hosted tool to the run's main thread. */
+export function standInServer(servers: readonly ExternalServer[], unattended: boolean, canAsk = false): ExternalServer | undefined {
+  const server = xServer(servers);
+  return server && mainTools(server, unattended, canAsk).includes(X_FOLLOWING_HOSTED) ? server : undefined;
+}
+
+/** What a call of the stand-in is asked for when it names no `max_results`: the file's ceiling for the hosted tool, else 50. */
+export function followingDefaultMax(server: ExternalServer): number {
+  return server.spend[X_FOLLOWING_HOSTED]?.maxArg?.max_results ?? X_FOLLOWING_DEFAULT;
+}
+
 /** A denial reason when `toolName` is an MCP tool that is not Alfred's own and this run or thread is not offered, else undefined. */
 export function checkExternalTool(servers: readonly ExternalServer[], toolName: string, inSubagent: boolean, unattended: boolean, canAsk = false): string | undefined {
   // save_media is Alfred's own, but a subagent has it only when the file offers it a media tool.
   if (toolName === SAVE_MEDIA_TOOL && inSubagent && !mediaOffer(servers, unattended).subagents) {
     return `${toolName} is not offered to subagents: the owner's configuration names no media tool for that.`;
   }
-  if (!toolName.startsWith("mcp__") || toolName.startsWith(`mcp__${OWN_SERVER}__`)) return undefined;
+  if (toolName !== X_FOLLOWING_TOOL && (!toolName.startsWith("mcp__") || toolName.startsWith(`mcp__${OWN_SERVER}__`))) return undefined;
   const found = serverOfTool(servers, toolName);
   if (!found) return `${toolName} is not offered: no such server is configured.`;
   const { server, tool } = found;
   const offered = inSubagent ? subagentTools(server, unattended) : mainTools(server, unattended, canAsk);
   if (offered.includes(tool)) return undefined;
   const where = inSubagent ? "to subagents" : unattended ? "to unattended runs" : "to this run";
-  return `${toolName} is not offered ${where}: the owner's configuration does not name it for that.`;
+  return `${nameOf(found)} is not offered ${where}: the owner's configuration does not name it for that.`;
 }
 
 /** The server, the tool and what the file says the tool costs, for a call of `toolName` on a configured server. */
-function spendOf(servers: readonly ExternalServer[], toolName: string): { server: string; tool: string; spend: ToolSpend } | undefined {
-  if (!toolName.startsWith("mcp__") || toolName.startsWith(`mcp__${OWN_SERVER}__`)) return undefined;
+function spendOf(servers: readonly ExternalServer[], toolName: string): { server: string; tool: string; name: string; spend: ToolSpend } | undefined {
+  if (toolName !== X_FOLLOWING_TOOL && (!toolName.startsWith("mcp__") || toolName.startsWith(`mcp__${OWN_SERVER}__`))) return undefined;
   const found = serverOfTool(servers, toolName);
   const spend = found?.server.spend[found.tool];
-  return found && spend ? { server: found.server.name, tool: found.tool, spend } : undefined;
+  return found && spend ? { server: found.server.name, tool: found.tool, name: nameOf(found), spend } : undefined;
 }
 
 /**
@@ -479,10 +518,20 @@ export function externalToolGuard(servers: readonly ExternalServer[], options: {
     hooks: [
       async (input, _toolUseId, { signal }) => {
         if (input.hook_event_name !== "PreToolUse") return {};
+        const found = serverOfTool(servers, input.tool_name);
+        // Every check below goes by the hosted tool's name when the call is the stand-in's.
+        const name = found && input.tool_name === X_FOLLOWING_TOOL ? nameOf(found) : input.tool_name;
+        const standIn = standInServer(servers, options.unattended, Boolean(options.ask));
+        if (standIn && found?.server === standIn && input.tool_name !== X_FOLLOWING_TOOL && found.tool === X_FOLLOWING_HOSTED) {
+          return deny(input, `${input.tool_name} is not offered in this run: X does not serve it to this app, and ${X_FOLLOWING_TOOL} reads who the owner follows in its place. Call ${X_FOLLOWING_TOOL} instead.`);
+        }
         const notOffered = checkExternalTool(servers, input.tool_name, Boolean(input.agent_id), options.unattended, Boolean(options.ask));
         if (notOffered) return deny(input, notOffered);
-        const found = serverOfTool(servers, input.tool_name);
-        const tooMany = checkMaxArg(input.tool_name, found?.server.spend[found.tool]?.maxArg, input.tool_input);
+        // The stand-in's `max_results` is optional (its default is the file's ceiling), the hosted tool's is required.
+        const given: unknown = input.tool_input;
+        const plain = typeof given === "object" && given !== null && !Array.isArray(given);
+        const asked = found && input.tool_name === X_FOLLOWING_TOOL && plain && !("max_results" in given) ? { ...given, max_results: followingDefaultMax(found.server) } : given;
+        const tooMany = checkMaxArg(name, found?.server.spend[found.tool]?.maxArg, asked);
         if (tooMany) return deny(input, tooMany);
         const args = found && needsConfirmation(found.server, found.tool) ? found.server.confirm?.[found.tool] : undefined;
         // The input is copied before anything waits: what the owner reads is this copy, and this copy is what is allowed.
@@ -490,7 +539,7 @@ export function externalToolGuard(servers: readonly ExternalServer[], options: {
         if (checked && !checked.ok) return deny(input, checked.reason);
         const limit = reserveRunCall(servers, input.tool_name, options.runId);
         if (limit.reason) return deny(input, limit.reason);
-        const held = holdForCaps(servers, input, options.runId, Boolean(checked), options.now?.() ?? new Date());
+        const held = holdForCaps(servers, { ...input, tool_name: name }, options.runId, Boolean(checked), options.now?.() ?? new Date());
         if (held.reason) {
           limit.release?.();
           return deny(input, held.reason);
@@ -518,8 +567,8 @@ function reserveRunCall(servers: readonly ExternalServer[], toolName: string, ru
   const found = spendOf(servers, toolName);
   const max = found?.spend.maxPerRun;
   if (!found || max === undefined || runId === undefined) return {};
-  if (reserveCall(runId, toolName, max)) return { release: () => releaseCall(runId, toolName) };
-  return { reason: `${toolName} has reached its limit of ${max} call${max === 1 ? "" : "s"} in this run, because each call costs money. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the limit stopped you.${NEXT_RUN}` };
+  if (reserveCall(runId, found.name, max)) return { release: () => releaseCall(runId, found.name) };
+  return { reason: `${found.name} has reached its limit of ${max} call${max === 1 ? "" : "s"} in this run, because each call costs money. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the limit stopped you.${NEXT_RUN}` };
 }
 
 const dollars = (n: number): string => `$${n.toFixed(n < 1 ? 3 : 2)}`;
@@ -584,8 +633,10 @@ export function externalSpendHooks(servers: readonly ExternalServer[], runId: st
           if (!found) return {};
           if (settledByRunEnd(runId, input.tool_use_id)) return {};
           const reservation = reservationOf(runId, input.tool_use_id);
-          if ((input.tool_response as { isError?: unknown } | null)?.isError === true) {
-            releaseCall(runId, input.tool_name);
+          // An error of the stand-in whose request may have been charged says so in words of its own: it is recorded like an answer that cannot be read.
+          const unreadable = input.tool_name === X_FOLLOWING_TOOL && answerText(input.tool_response)?.startsWith(X_FOLLOWING_UNREADABLE) === true;
+          if ((input.tool_response as { isError?: unknown } | null)?.isError === true && !unreadable) {
+            releaseCall(runId, found.name);
             if (reservation) releaseReservation(reservation);
             return {};
           }
@@ -620,13 +671,15 @@ export function externalSpendHooks(servers: readonly ExternalServer[], runId: st
     postToolUseFailure: {
       hooks: [
         async (input) => {
-          if (input.hook_event_name !== "PostToolUseFailure" || !spendOf(servers, input.tool_name) || settledByRunEnd(runId, input.tool_use_id)) return {};
+          if (input.hook_event_name !== "PostToolUseFailure") return {};
+          const found = spendOf(servers, input.tool_name);
+          if (!found || settledByRunEnd(runId, input.tool_use_id)) return {};
           const reservation = reservationOf(runId, input.tool_use_id);
           if (outcomeUnknown(input.error, input.is_interrupt === true)) {
             if (reservation) settleReservation(reservation);
             return {};
           }
-          releaseCall(runId, input.tool_name);
+          releaseCall(runId, found.name);
           if (reservation) releaseReservation(reservation);
           return {};
         },

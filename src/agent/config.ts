@@ -551,6 +551,8 @@ export interface PromptContext {
   media?: boolean;
   /** Whether an external MCP server is attached, so the prompt says its tools are loaded with ToolSearch; default false. */
   externalTools?: boolean;
+  /** Whether x_following is offered, so the prompt says who the owner follows is read with it; default false. */
+  xFollowing?: boolean;
   /** Whether the task tools are offered, so the prompt says how to use them; default false. */
   tasks?: boolean;
   /** Which bot tools are offered (bot-proposal-tools.ts), so the prompt says how to use them; true is "propose", default none. */
@@ -643,6 +645,9 @@ const MEDIA_SECTION = `# Media
 const EXTERNAL_TOOLS_SECTION = `# External tools
 The tools of an external server are loaded with ToolSearch before their first use, and a tool that ToolSearch lists may still not be offered to you in this run, in which case a call of it is refused.`;
 
+/** Added to that section in a run that has the x_following tool (x-following.ts). */
+const X_FOLLOWING_SENTENCE = "Who the owner follows on X is read with x_following, not with the X server's own tool.";
+
 /** When to use the AskUserQuestion tool, as the last bullet of the reply rules. */
 const ASK_LINE =
   "- The AskUserQuestion tool asks the owner a question with a few options and waits for the answer, however long it takes. Use it when a choice between a few options blocks progress and you cannot decide it yourself; never for things you can decide.";
@@ -707,7 +712,7 @@ ${workspace}
   if (context.computers) sections.push(COMPUTERS_SECTION);
   if (context.computerExec) sections.push(COMPUTER_EXEC_SECTION);
   if (context.media) sections.push(MEDIA_SECTION);
-  if (context.externalTools) sections.push(EXTERNAL_TOOLS_SECTION);
+  if (context.externalTools) sections.push(context.xFollowing ? `${EXTERNAL_TOOLS_SECTION} ${X_FOLLOWING_SENTENCE}` : EXTERNAL_TOOLS_SECTION);
   sections.push(rulesPromptSection(context.rootRules, context.botRules), memorySection(context.memory ?? { lines: [], total: 0 }));
   return sections.join("\n\n");
 }

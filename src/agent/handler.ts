@@ -140,6 +140,7 @@ import { ResponseLedger, addTokens, modelSpend, subagentTranscript, unitPrices }
 import type { ModelSpend } from "./cost.ts";
 import { externalOffer, externalServersForRun, externalSpendHooks, externalToolGuard, mediaOffer, subagentExternalTools } from "./external.ts";
 import { withOAuthTokens } from "./mcp-oauth.ts";
+import { xFollowingForRun } from "./x-following.ts";
 import { resolveInside, workspaceGuard } from "./guard.ts";
 import { TaskInput, answeredBy } from "./input.ts";
 import { EXTRACT_MODEL, MEMORY_LOCK_FILE, MEMORY_SCAN_LOCK_FILE, MemoryScanScheduler, failedScanCost, failedScanModels, scanTranscripts, transcriptDirs } from "./memory-scan.ts";
@@ -857,6 +858,8 @@ export function agentOptions(params: {
   // Calls of priced external tools count in the run they belong to; a run with no record of its own (a bare query) gets a fresh id.
   const runId = params.run?.id ?? crypto.randomUUID();
   const spend = externalSpendHooks(external, runId);
+  // x_following stands in for the hosted X server's following list when the file offers that tool (x-following.ts).
+  const xFollowing = xFollowingForRun(external, { unattended: Boolean(unattended), canAsk: Boolean(params.ask), runId, signal: params.abortController?.signal });
   postToolUse.push(spend.postToolUse);
   const postToolUseFailure = [disclosure, ...(admission ? [agentFailureHook(admission)] : []), spend.postToolUseFailure];
   // spend_query: Alfred's attended chat only (it needs the owner to ask, like the task tools); a bot has it, in its chat and in its own task and revision runs, only when its `tools` name it.
@@ -883,10 +886,11 @@ export function agentOptions(params: {
       botAsk: Boolean(botAskTools),
       media: media.main,
       externalTools: search,
+      xFollowing: xFollowing.on,
       ...(bot ? { bot: { id: bot.id, name: bot.name, description: bot.description, instructions: bot.instructions }, botRules: rules.loadHome(botHome(bot.id)), unattended: Boolean(unattended) } : {}),
     }),
     tools,
-    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(frictionTools ? FRICTION_TOOL_NAMES : []), ...(watcherTools ? WATCHER_TOOL_NAMES : []), ...(botAskTools ? BOT_ASK_TOOL_NAMES : []), ...(computerTools ? COMPUTER_ACCESS_TOOL_NAMES : []), ...(execTools ? COMPUTER_EXEC_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES.filter((n) => botProposals === "propose" || n.endsWith("bot_list")) : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...(quiet ? QUIET_TOOL_NAMES : []), ...(search ? [SEARCH_TOOL] : []), ...offer.allowedTools],
+    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(frictionTools ? FRICTION_TOOL_NAMES : []), ...(watcherTools ? WATCHER_TOOL_NAMES : []), ...(botAskTools ? BOT_ASK_TOOL_NAMES : []), ...(computerTools ? COMPUTER_ACCESS_TOOL_NAMES : []), ...(execTools ? COMPUTER_EXEC_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES.filter((n) => botProposals === "propose" || n.endsWith("bot_list")) : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...(quiet ? QUIET_TOOL_NAMES : []), ...(search ? [SEARCH_TOOL] : []), ...xFollowing.allowed(offer.allowedTools)],
     plugins: skillPlugins(),
     skills: "all",
     agents: subagents ? subagentDefinitions({ external: subagentExternalTools(external, Boolean(unattended)), generateImage, unattended: Boolean(unattended) }) : undefined,
@@ -895,7 +899,7 @@ export function agentOptions(params: {
     disallowedTools: ["Agent(fork)"],
     // Not a way to grant anything: the CLI enables AskUserQuestion only when a canUseTool is set (see questions.ts).
     canUseTool: params.ask ? denyPermissionPrompts : undefined,
-    mcpServers: { alfred: createAlfredTools(params.out, params.abortController?.signal, params.run, [...(taskTools ?? []), ...(frictionTools ?? []), ...(watcherTools ?? []), ...(computerTools ?? []), ...(execTools ?? []), ...(botTools ?? []), ...(botAskTools ?? [])], params.documents, replying, spendQuery, { mediaOrigins: media.main ? media.origins : [], generateImage }, quiet), ...offer.mcpServers },
+    mcpServers: { alfred: createAlfredTools(params.out, params.abortController?.signal, params.run, [...(taskTools ?? []), ...(frictionTools ?? []), ...(watcherTools ?? []), ...(computerTools ?? []), ...(execTools ?? []), ...(botTools ?? []), ...(botAskTools ?? []), ...xFollowing.tools], params.documents, replying, spendQuery, { mediaOrigins: media.main ? media.origins : [], generateImage }, quiet), ...offer.mcpServers },
     // A server's headers travel in the initialize request, never on the command line.
     mcpServersDelivery: "initialize",
     hooks: {
