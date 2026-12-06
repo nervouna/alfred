@@ -566,6 +566,8 @@ test("an idea that does not map onto a draft is logged and dropped, and the othe
     idea({ title: "坏模型", model: "gpt-5" }),
     idea({ title: "坏时间", schedule: { kind: "daily", time: "25:00" } }),
     idea({ title: "空简报", brief: "   " }),
+    idea({ title: "每月", schedule: { kind: "monthly", days: [1], time: "08:00" } }), // not runnable before #479
+    idea({ title: "到期", schedule: { kind: "daily", time: "08:00", until: "2026-12-31" } }),
     "不是一个对象",
   ];
 
