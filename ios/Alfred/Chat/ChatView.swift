@@ -1163,22 +1163,7 @@ private struct Composer: View {
                     .onTapGesture { isFocused = true }
                     // A hardware keyboard's Return: sends as the Mac does. The software keyboard's Return does not come
                     // here; it still inserts a line break.
-                    .onKeyPress(.return, phases: .down) { press in
-                        let decision = ComposerKey.returnPress(
-                            shiftHeld: press.modifiers.contains(.shift),
-                            hasMarkedText: ComposerMarkedText.isComposing(),
-                            canSend: canSend
-                        )
-                        switch decision {
-                        case .send:
-                            send()
-                            return .handled
-                        case .nothing:
-                            return .handled
-                        case .newline, .confirmComposition:
-                            return .ignored
-                        }
-                    }
+                    .background(ComposerReturnKey(isActive: isFocused, canSend: canSend, send: send))
                     .accessibilityIdentifier("composer")
                 sendSlot
             }
