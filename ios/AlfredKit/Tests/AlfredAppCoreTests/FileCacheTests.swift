@@ -102,6 +102,57 @@ final class FileCacheTests: XCTestCase {
         XCTAssertLessThanOrEqual(cache.totalSize, 100)
     }
 
+    func testAHeldFileIsNotEvictedAndIsEvictableOnceReleased() throws {
+        let cache = makeCache(maxBytes: 100)
+        cache.store(try download("a.md", bytes: 40), path: "a.md", version: v1)
+        cache.hold(path: "a.md", version: v1)
+        cache.store(try download("b.md", bytes: 40), path: "b.md", version: v1)
+
+        cache.store(try download("c.md", bytes: 40), path: "c.md", version: v1)
+
+        XCTAssertNotNil(cache.file(path: "a.md", version: v1), "a file a screen holds is not evicted, though it is the oldest")
+        XCTAssertNil(cache.file(path: "b.md", version: v1), "the oldest file nobody holds goes instead")
+        XCTAssertNotNil(cache.file(path: "c.md", version: v1))
+
+        cache.release(path: "a.md", version: v1)
+        cache.store(try download("d.md", bytes: 40), path: "d.md", version: v1)
+
+        XCTAssertNil(cache.file(path: "a.md", version: v1), "released, it is the oldest again")
+        XCTAssertNotNil(cache.file(path: "d.md", version: v1))
+    }
+
+    func testReleasingTheLastHoldTrimsACacheTheHoldKeptOverItsBound() throws {
+        let folder = makeFolder()
+        let cache = makeCache(in: folder, maxBytes: 100)
+        cache.store(try download("a.md", bytes: 60), path: "a.md", version: v1)
+        cache.hold(path: "a.md", version: v1)
+        cache.hold(path: "a.md", version: v1)
+        cache.store(try download("b.md", bytes: 60), path: "b.md", version: v1)
+        XCTAssertEqual(cache.totalSize, 120, "held, the older file stays though the cache is over its bound")
+
+        cache.release(path: "a.md", version: v1)
+        XCTAssertEqual(cache.totalSize, 120, "another hold remains")
+
+        cache.release(path: "a.md", version: v1)
+        XCTAssertEqual(cache.totalSize, 60, "the last release trims the cache to its bound")
+        XCTAssertNotNil(cache.file(path: "b.md", version: v1))
+        XCTAssertEqual(makeCache(in: folder, maxBytes: 100).totalSize, 60, "the trimmed index is saved")
+    }
+
+    func testACacheLeftOverItsBoundIsTrimmedWhenItOpens() throws {
+        let folder = makeFolder()
+        let cache = makeCache(in: folder, maxBytes: 100)
+        cache.store(try download("a.md", bytes: 60), path: "a.md", version: v1)
+        cache.hold(path: "a.md", version: v1)
+        cache.store(try download("b.md", bytes: 60), path: "b.md", version: v1)
+
+        // The app ends while the hold is on: nobody holds anything in the next launch.
+        let reopened = makeCache(in: folder, maxBytes: 100)
+
+        XCTAssertEqual(reopened.totalSize, 60)
+        XCTAssertNotNil(reopened.file(path: "b.md", version: v1))
+    }
+
     func testAFileOverTheBoundAloneIsNotKept() throws {
         let cache = makeCache(maxBytes: 100)
         let downloaded = try download("big.pdf", bytes: 101)

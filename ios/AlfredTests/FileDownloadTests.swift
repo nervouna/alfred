@@ -222,6 +222,81 @@ final class FileDownloadTests: XCTestCase {
         XCTAssertEqual(download.generation, generation, "the new version replaces the stale one in the same view")
     }
 
+    func testAVersionEvictedFromTheCacheIsLoadedAgainWhenTheScreenComesBack() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "download-evict-" + UUID().uuidString, directoryHint: .isDirectory)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let cache = FileCache(directory: folder)
+        let (client, server) = try makeClient(replies: [file("one"), file("again")])
+        let download = FileDownload()
+        await download.ensureLoaded(path: "a.md", version: "v1", using: client, cache: cache)
+        let evicted = try XCTUnwrap(download.loadedURL)
+        // The cache's eviction removes the folder of a file it keeps.
+        try FileManager.default.removeItem(at: evicted.deletingLastPathComponent())
+
+        await download.ensureLoaded(path: "a.md", version: "v1", using: client, cache: cache)
+
+        guard case let .loaded(url) = download.state else { return XCTFail("\(download.state)") }
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "again")
+        XCTAssertEqual(server.log.count, 2, "the evicted file is fetched again, not shown")
+    }
+
+    func testTheLiveFileRemovedFromDiskIsLoadedAgainWhenEnsured() async throws {
+        let (client, server) = try makeClient(replies: [file("one"), file("two")])
+        let download = FileDownload()
+        await download.ensureLoaded(path: "a.md", using: client)
+        let gone = try XCTUnwrap(download.loadedURL)
+        try FileManager.default.removeItem(at: gone)
+
+        await download.ensureLoaded(path: "a.md", using: client)
+
+        guard case let .loaded(url) = download.state else { return XCTFail("\(download.state)") }
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "two")
+        XCTAssertEqual(server.log.count, 2)
+    }
+
+    func testAFileTheScreenHoldsIsNotEvictedByAnotherDownload() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "download-held-" + UUID().uuidString, directoryHint: .isDirectory)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let cache = FileCache(directory: folder, maxBytes: 100)
+        let (client, _) = try makeClient(replies: [file(String(repeating: "a", count: 60))])
+        let download = FileDownload()
+        await download.ensureLoaded(path: "a.md", version: "v1", using: client, cache: cache)
+        let shown = try XCTUnwrap(download.loadedURL)
+
+        let other = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: other) }
+        let big = other.appending(path: "b.md")
+        try Data(count: 80).write(to: big)
+        cache.store(big, path: "b.md", version: "v1")
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: shown.path), "the file on screen survives the eviction")
+        XCTAssertEqual(download.loadedURL, shown)
+    }
+
+    func testANewVersionOverTheBoundStaysOnDiskWhenTheOldOneIsReleased() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "download-swap-" + UUID().uuidString, directoryHint: .isDirectory)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        let cache = FileCache(directory: folder, maxBytes: 100)
+        let (client, _) = try makeClient(replies: [
+            file(String(repeating: "b", count: 60)), file(String(repeating: "1", count: 30)), file(String(repeating: "2", count: 50)),
+        ])
+        // Another screen holds a file that keeps the cache near its bound.
+        let other = FileDownload()
+        await other.ensureLoaded(path: "b.md", version: "v1", using: client, cache: cache)
+        let download = FileDownload()
+        await download.ensureLoaded(path: "a.md", version: "v1", using: client, cache: cache)
+
+        // The new version takes the cache over its bound while the old one is still held.
+        await download.load(path: "a.md", version: "v2", using: client, cache: cache)
+
+        let shown = try XCTUnwrap(download.loadedURL)
+        XCTAssertEqual(download.shownVersion, "v2")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: shown.path), "releasing the old version does not evict the new one on screen")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(other.loadedURL).path))
+        XCTAssertLessThanOrEqual(cache.totalSize, 110, "the released old version goes")
+    }
+
     func testAFailedVersionKeepsItsReasonAndARetryCanSucceed() async throws {
         let (client, _) = try makeClient(replies: [
             StubReply(status: 404, chunks: [Data(#"{"error":"There is no such file."}"#.utf8)]),

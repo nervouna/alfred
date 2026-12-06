@@ -40,6 +40,15 @@ final class FileDownload {
     /// stale one it showed: a view that keeps its identity across that keeps its scroll position.
     private(set) var generation = 0
     @ObservationIgnored private var files: [Key: URL] = [:]
+    /// The cached version `state` shows (or an earlier one, while a newer is on its way): held in the cache, so eviction
+    /// does not remove a file on screen.
+    @ObservationIgnored private var held: Held?
+
+    private struct Held {
+        let cache: FileCache
+        let path: String
+        let version: String
+    }
 
     init() {}
 
@@ -48,9 +57,11 @@ final class FileDownload {
         if case let .loaded(url) = state { url } else { nil }
     }
 
-    /// Makes the file `state`, unless it already is: a screen that comes back does not fetch again.
+    /// Makes the file `state`, unless it already is and is still on disk: a screen that comes back does not fetch again,
+    /// but a file the cache or the system removed meanwhile is fetched again.
     func ensureLoaded(path: String, version: String? = nil, using client: AlfredClient?, cache: FileCache? = nil) async {
-        if key == Key(path: path, version: version), case .loaded = state, !isStale { return }
+        if key == Key(path: path, version: version), case let .loaded(url) = state, !isStale,
+           FileManager.default.fileExists(atPath: url.path) { return }
         await load(path: path, version: version, using: client, cache: cache)
     }
 
@@ -58,11 +69,13 @@ final class FileDownload {
     func load(path: String, version: String? = nil, using client: AlfredClient?, cache: FileCache? = nil) async {
         let wanted = Key(path: path, version: version)
         key = wanted
-        if let version, let held = cache?.file(path: path, version: version) {
-            show(held, version: version, stale: false, replacingStale: false)
+        if let version, let cachedFile = cache?.file(path: path, version: version) {
+            show(cachedFile, version: version, stale: false, replacingStale: false)
+            hold(path: path, version: version, in: cache)
         } else if let stale = cache?.staleFile(path: path, notVersion: version) {
             // The file already on screen stays the same view: it keeps its scroll position until the refresh arrives.
             show(stale.url, version: stale.version, stale: true, replacingStale: loadedURL == stale.url)
+            hold(path: path, version: stale.version, in: cache)
         } else {
             state = .loading
             shownVersion = nil
@@ -74,6 +87,7 @@ final class FileDownload {
             // A newer request replaced this one while the file was on its way.
             guard key == wanted else { return }
             show(url, version: version, stale: false, replacingStale: isStale)
+            hold(path: path, version: version, in: cache)
         } catch where LoadFailure.isCancellation(error) {
             // The screen went away. It loads again when it comes back.
             return
@@ -82,6 +96,16 @@ final class FileDownload {
             // An earlier version that is on screen stays: a document opens without the server.
             if !isStale { state = .failed(LoadFailure.message(for: error)) }
         }
+    }
+
+    /// Holds the cached file of `version` (and releases the one held before), so the cache keeps it while it is shown.
+    /// A live file or a file without a cache holds nothing.
+    private func hold(path: String, version: String?, in cache: FileCache?) {
+        let next = cache.flatMap { cache in version.map { Held(cache: cache, path: path, version: $0) } }
+        // The new hold comes first: a release can trim the cache, and the file about to be shown must not be trimmed.
+        if let next { next.cache.hold(path: next.path, version: next.version) }
+        if let held { held.cache.release(path: held.path, version: held.version) }
+        held = next
     }
 
     private func show(_ url: URL, version: String?, stale: Bool, replacingStale: Bool) {
@@ -130,6 +154,7 @@ final class FileDownload {
     }
 
     isolated deinit {
+        if let held { held.cache.release(path: held.path, version: held.version) }
         for url in files.values {
             remove(folderOf: url)
         }
