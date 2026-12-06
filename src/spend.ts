@@ -139,7 +139,10 @@ export interface Reservation {
   tool: string;
   /** What the call is assumed to cost at most. */
   usd: number;
-  /** What the call also holds for a lookup it may pay for first (the stand-in's account lookup): counted by the caps while the call is under way, never recorded as the call's own entry. */
+  /**
+   * What the call also holds for a lookup it may pay for first (the stand-in's account lookup): counted by the caps while the call is
+   * under way, never recorded as the call's own entry. When the lookup is sent, its own reservation takes this over (`holdLookup`).
+   */
   lookupUsd?: number;
   /** Whether the call is recorded when it ends without an answer: the tool has a price. */
   record: boolean;
@@ -164,6 +167,27 @@ export function holdCall(r: Reservation): void {
 /** The reservation of a call, or undefined when it has none (it was never held, or its run has ended). */
 export function reservationOf(runId: string, toolUseId: string): Reservation | undefined {
   return reservations.get(callKey(runId, toolUseId))?.[0];
+}
+
+/**
+ * Holds `r`, the reservation of a lookup that is about to be sent (x-following.ts), taking over in the same step what one call of the run
+ * under way on the same server holds for it (`lookupUsd`): what the caps admitted for that call now holds the lookup, until the lookup is
+ * recorded or refused. With no such call, `r` is held on its own. Only reservations with `lookupUsd` change.
+ */
+export function holdLookup(r: Reservation): void {
+  for (const list of reservations.values()) {
+    const call = list.find((c) => c.runId === r.runId && c.server === r.server && c.lookupUsd);
+    if (call) {
+      delete call.lookupUsd;
+      break;
+    }
+  }
+  holdCall(r);
+}
+
+/** Whether `r` is still held: neither released nor settled by its run's end. */
+export function isHeld(r: Reservation): boolean {
+  return reservations.get(callKey(r.runId, r.toolUseId))?.includes(r) === true;
 }
 
 export function releaseReservation(r: Reservation): void {

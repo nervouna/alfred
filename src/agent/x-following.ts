@@ -2,7 +2,8 @@
 //
 // A run gets it when the owner's file offers the hosted tool to the run's main thread (external.ts: `standInServer`). It is governed
 // by that entry: external.ts resolves a call of it to the hosted tool, so who is offered it, its `maxArg`, `maxPerRun`, the caps, the
-// reservation and the entry in the external spend log are the hosted tool's. This file only makes the two requests.
+// reservation and the entry in the external spend log are the hosted tool's. This file makes the two requests, and keeps the books of
+// the first: the account lookup is held from before it is sent until it is recorded (see `me`), apart from the call that sent it.
 //
 // The run's token (the Authorization header of the X server in the run's list, read once at the run's start; this file never reads the
 // token file) is sent only to `https://api.x.com/2/users/me` and `https://api.x.com/2/users/<id>/following`. No argument of the agent
@@ -12,7 +13,8 @@ import { tool } from "@anthropic-ai/claude-agent-sdk";
 import type { SdkMcpToolDefinition } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 
-import { appendExternalSpend } from "../spend.ts";
+import { appendExternalSpend, holdLookup, isHeld, releaseReservation, settleReservation } from "../spend.ts";
+import type { Reservation } from "../spend.ts";
 import { X_FOLLOWING_HOSTED, X_FOLLOWING_LOOKUP, X_FOLLOWING_TOOL, X_FOLLOWING_UNREADABLE, followingDefaultMax, standInServer } from "./external.ts";
 import type { ExternalServer } from "./external.ts";
 import { anySignal, callSignal, fail, ok } from "./tools.ts";
@@ -107,6 +109,14 @@ function xFollowingTool(server: ExternalServer, authorization: string, run: { ru
   const timeoutMs = deps.timeoutMs ?? REQUEST_TIMEOUT_MS;
   let userId: string | undefined;
   let lookup: Promise<{ id: string } | { error: string }> | undefined;
+  let lookups = 0;
+  /** Lookups whose entry could not be written: held against the caps, and written again at every call and at the run's end (`settleRun`). */
+  let unwritten: Reservation[] = [];
+
+  function writeAgain(): void {
+    for (const r of unwritten) if (isHeld(r)) settleReservation(r);
+    unwritten = unwritten.filter(isHeld);
+  }
 
   /** One GET of an allowed address with the run's token: no redirect, a timeout, the run's stop, and a limit on the body. */
   async function get(url: string, signal: AbortSignal | undefined): Promise<Got> {
@@ -120,22 +130,43 @@ function xFollowingTool(server: ExternalServer, authorization: string, run: { ru
     return { status: res.status, body: res.status === 200 || res.status >= 400 ? await readBody(res) : undefined };
   }
 
-  /** The owner's id, asked for once and kept for the run; calls at the same time share the one request. */
+  /**
+   * The owner's id, asked for once and kept for the run; calls at the same time share the one request. The lookup's cost is kept here,
+   * where what happened to the request is known, and never by the calls that wait for it: with a price in the file, it is held before it
+   * is sent (taking over what a call reserved for it), then given back when X refuses it, recorded at its price when X answers, recorded
+   * at its price as a reserve when no answer comes, and left held, to be written again, when the entry cannot be written. A run that ended
+   * meanwhile has settled it, and a late answer adds nothing.
+   */
   function me(): Promise<{ id: string } | { error: string }> {
+    writeAgain();
     if (userId) return Promise.resolve({ id: userId });
     lookup ??= (async () => {
+      const price = server.spend[ME_TOOL]?.priceUsd;
+      const hold: Reservation | undefined =
+        price === undefined ? undefined : { runId: run.runId, toolUseId: `x_following lookup ${++lookups}`, server: server.name, tool: ME_TOOL, usd: price, record: true, pending: false };
+      if (hold) holdLookup(hold);
+      const keep = (): void => {
+        if (hold && isHeld(hold)) unwritten.push(hold);
+      };
       let got: Got;
       try {
         got = await get(`${ORIGIN}/2/users/me`, run.signal);
       } catch {
-        // The request may have reached X, which may have charged it: the marker is how the spend hook knows to count the call.
-        return { error: `${X_FOLLOWING_UNREADABLE}no answer came back for the owner's account, so nothing was read. The call may have been charged.` };
+        // The request may have reached X, which may have charged it.
+        if (hold && isHeld(hold)) settleReservation(hold);
+        keep();
+        return { error: "No answer came back for the owner's account, so nothing was read. That lookup may have been charged, and is counted." };
       }
-      if (got.status !== 200) return { error: refusal(got) };
+      if (got.status !== 200) {
+        if (hold) releaseReservation(hold);
+        return { error: refusal(got) };
+      }
       // X answered, so the lookup is recorded at the price the file gives it, whatever the answer holds.
-      const price = server.spend[ME_TOOL]?.priceUsd;
-      if (price !== undefined) {
-        appendExternalSpend({ at: new Date().toISOString(), runId: run.runId, server: server.name, tool: ME_TOOL, units: 1, usd: price, estimated: true });
+      if (hold && price !== undefined && isHeld(hold)) {
+        const entry = { at: new Date().toISOString(), runId: run.runId, server: server.name, tool: ME_TOOL, units: 1, usd: price, estimated: true as const };
+        if (appendExternalSpend(entry)) releaseReservation(hold);
+        else hold.unwritten = entry;
+        keep();
       }
       const id = (parseObject(got.body)?.data as { id?: unknown } | undefined)?.id;
       if (typeof id !== "string" || !ID.test(id)) return { error: "X's answer for the owner's account was not what was expected, so nothing was read." };

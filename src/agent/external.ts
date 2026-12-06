@@ -603,6 +603,7 @@ function holdForCaps(
   const { spend } = found;
   const reserve = spend.reserveUsd ?? spend.priceUsd ?? 0;
   // A call of the stand-in may also pay for the lookup of the owner's account, on every call: the id kept in a run does not make it free.
+  // When the lookup is sent, its own reservation takes this over (x-following.ts); the call's entry never records it.
   const lookup = standIn ? (server?.spend[X_FOLLOWING_LOOKUP]?.priceUsd ?? 0) : 0;
   const need = reserve + lookup;
   if (server && (server.maxUsdPerRun !== undefined || server.maxUsdPerMonth !== undefined)) {

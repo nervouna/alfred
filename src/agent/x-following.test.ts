@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { after, afterEach, test } from "node:test";
+import { after, afterEach, mock, test } from "node:test";
 
 import { z } from "zod";
 
@@ -466,6 +466,10 @@ test("a call reserves the page and the lookup of the account: a cap that fits on
   await post(hooks, true, await call(def, { max_results: 2 }));
   await pre(known, "run-lk-known", X_FOLLOWING_TOOL, { max_results: 2 }, { tool_use_id: "u2" });
   near(heldUsd("xl3", "run-lk-known"), 0.56, "the id is known, the lookup is reserved all the same");
+  // No lookup request is made, so what the call held for it is simply released with the call.
+  await post(hooks, true, await call(def, { max_results: 2 }), "u2");
+  assert.equal(heldUsd("xl3", "run-lk-known"), 0);
+  assert.equal(ofRun("run-lk-known", "get_users_me").length, 1);
   // A file that gives the lookup no price reserves the page alone.
   const spend = { ...(FILE.spend as Record<string, unknown>) };
   delete spend.get_users_me;
@@ -497,7 +501,6 @@ test("the failure hook counts the stand-in's errors that may have been charged, 
   const cases: Array<[string, (url: string) => Response | Reply]> = [
     ["a malformed 200", (url) => (url.endsWith("/me") ? { body: { data: { id: "42" } } } : { body: "<html>" })],
     ["no answer to the page", lost],
-    ["no answer to the lookup", () => { throw new TypeError("fetch failed"); }],
   ];
   for (const [i, [label, reply]] of cases.entries()) {
     const run = `run-fh-${i}`;
@@ -517,16 +520,23 @@ test("the failure hook counts the stand-in's errors that may have been charged, 
     assert.equal(heldUsd(`xf${i}`, run), 0, label);
     assert.ok(denied(await pre(servers, run, X_FOLLOWING_TOOL, { max_results: 3 }, { tool_use_id: "u2" })), `${label}: the call stays counted`);
   }
-  // A plain refusal of X (a 403 for the lookup) is not charged: nothing is recorded and the call is given back.
-  const servers = xServers(following({ maxPerRun: 1 }), true, "xf-403");
-  const hooks = externalSpendHooks(servers, "run-fh-403");
-  await pre(servers, "run-fh-403", X_FOLLOWING_TOOL, { max_results: 3 });
-  const refused = await call(standIn(servers, "run-fh-403", fakeFetch(() => ({ status: 403, body: { title: "Forbidden" } })).impl).def, { max_results: 3 });
-  assert.equal(refused.isError, true);
-  await post(hooks, false, undefined, "u1", textOf(refused));
-  assert.deepEqual(readExternalSpend().filter((e) => e.runId === "run-fh-403"), []);
-  assert.equal(heldUsd("xf-403", "run-fh-403"), 0);
-  assert.ok(!denied(await pre(servers, "run-fh-403", X_FOLLOWING_TOOL, { max_results: 3 }, { tool_use_id: "u2" })), "given back to maxPerRun");
+  // A plain refusal of X (a 403 for the lookup, a 429 for the page) is not charged: nothing is recorded for it and the call is given back.
+  for (const [label, reply, lookups] of [
+    ["a 403 for the lookup", () => ({ status: 403, body: { title: "Forbidden" } }), []],
+    ["a 429 for the page", (url: string) => (url.endsWith("/me") ? ok(url) : { status: 429, body: { title: "Too Many Requests" } }), [0.01]],
+  ] as Array<[string, (url: string) => Reply, number[]]>) {
+    const run = `run-fh-${label}`;
+    const servers = xServers(following({ maxPerRun: 1 }), true, "xf-refused");
+    const hooks = externalSpendHooks(servers, run);
+    await pre(servers, run, X_FOLLOWING_TOOL, { max_results: 3 });
+    const refused = await call(standIn(servers, run, fakeFetch(reply).impl).def, { max_results: 3 });
+    assert.equal(refused.isError, true, label);
+    await post(hooks, false, undefined, "u1", textOf(refused));
+    assert.deepEqual(ofRun(run, "get_users_me_following"), [], label);
+    assert.deepEqual(ofRun(run, "get_users_me").map((e) => e.usd), lookups, label);
+    assert.equal(heldUsd("xf-refused", run), 0, label);
+    assert.ok(!denied(await pre(servers, run, X_FOLLOWING_TOOL, { max_results: 3 }, { tool_use_id: "u2" })), `${label}: given back to maxPerRun`);
+  }
 });
 
 test("two calls at once against a cap that fits one: one is denied", async () => {
@@ -551,6 +561,170 @@ test("the lookup of the owner's account is recorded once per run, however many p
   delete spend.get_users_me;
   await call(standIn(xServers({ spend, maxUsdPerRun: undefined, maxUsdPerMonth: undefined }), "run-me-free").def, { max_results: 2 });
   assert.equal(readExternalSpend().filter((e) => e.runId === "run-me-free").length, 0);
+});
+
+// Invariant 4 for the lookup of the owner's account: the tool holds and records it itself, at the moment it knows what happened to it.
+
+const lookupLost = (async () => {
+  throw new TypeError("fetch failed");
+}) as typeof fetch;
+/** Makes appending entries of the given tool to the external spend log fail, as a full disk would, until `mock.restoreAll()`. */
+function failAppendsOf(tool: string): void {
+  const real = fs.appendFileSync;
+  mock.method(fs, "appendFileSync", (...args: Parameters<typeof fs.appendFileSync>) => {
+    if (args[0] === EXTERNAL_SPEND_LOG && String(args[1]).includes(`"tool":"${tool}"`)) throw new Error("disk full");
+    real(...args);
+  });
+}
+const ofRun = (run: string, tool: string) => readExternalSpend().filter((e) => e.runId === run && e.tool === tool);
+
+test("a lookup that gets no answer is recorded at its price whichever hook settles the call, even when the page reserves less", async () => {
+  for (const [i, via] of (["PostToolUse", "PostToolUseFailure", "the run's end"] as const).entries()) {
+    const name = `xg${i}`;
+    const run = `run-lost-lookup-${i}`;
+    const servers = xServers(following({ perResult: { data: 0.001 }, reserveUsd: 0.005, maxArg: { max_results: 5 }, maxPerRun: 1 }), true, name);
+    const hooks = externalSpendHooks(servers, run);
+    assert.ok(!denied(await pre(servers, run, X_FOLLOWING_TOOL, { max_results: 3 })), via);
+    const result = await call(standIn(servers, run, lookupLost).def, { max_results: 3 });
+    assert.equal(result.isError, true, via);
+    if (via === "PostToolUse") await post(hooks, true, result);
+    else if (via === "PostToolUseFailure") await post(hooks, false, undefined, "u1", textOf(result));
+    else settleRun(run);
+    const all = readExternalSpend().filter((e) => e.runId === run);
+    assert.ok(all.reduce((sum, e) => sum + e.usd, 0) >= 0.01 - 1e-9, `${via}: ${JSON.stringify(all)}`);
+    assert.deepEqual(ofRun(run, "get_users_me").map((e) => [e.usd, e.reserveUsd]), [[0.01, 0.01]], via);
+    // The page was never sent: a hook that knows it records nothing for it; the run's end, told nothing, records its reserve.
+    assert.deepEqual(ofRun(run, "get_users_me_following").map((e) => e.usd), via === "the run's end" ? [0.005] : [], via);
+    assert.equal(heldUsd(name, run), 0, via);
+    // The lookup's cost is its own entry, so a call whose page was never sent is given back to maxPerRun like any refused call.
+    if (via !== "the run's end") assert.ok(!denied(await pre(servers, run, X_FOLLOWING_TOOL, { max_results: 3 }, { tool_use_id: "u2" })), via);
+    settleRun(run);
+    assert.equal(ofRun(run, "get_users_me").length, 1, `${via}: the run's end adds nothing more`);
+  }
+});
+
+test("a lookup whose entry cannot be written stays held after the page settled, counts against the caps, and is written once later", async () => {
+  for (const [i, later] of (["the next page", "the run's end"] as const).entries()) {
+    const name = `xw${i}`;
+    const run = `run-unwritten-${i}`;
+    // The page costs 0.003 and the next call reserves 0.56: 0.57 fits them without the lookup's 0.01, and not with it.
+    const servers = xServers({ maxUsdPerRun: 0.57 }, true, name);
+    const hooks = externalSpendHooks(servers, run);
+    const { def } = standIn(servers, run);
+    assert.ok(!denied(await pre(servers, run, X_FOLLOWING_TOOL, { max_results: 3 })), later);
+    failAppendsOf("get_users_me");
+    try {
+      await post(hooks, true, await call(def, { max_results: 3 }));
+      assert.deepEqual(ofRun(run, "get_users_me_following").map((e) => e.usd), [0.003], later);
+      assert.deepEqual(ofRun(run, "get_users_me"), [], later);
+      near(heldUsd(name, run), 0.01, `${later}: the lookup stays held after the page settled`);
+      const next = decision(await pre(servers, run, X_FOLLOWING_TOOL, { max_results: 3 }, { tool_use_id: "u2" }));
+      assert.equal(next?.permissionDecision, "deny", later);
+      assert.match(next?.permissionDecisionReason ?? "", /cap of \$0\.570 for one run/, later);
+    } finally {
+      mock.restoreAll();
+    }
+    if (later === "the next page") await call(def, { max_results: 3, pagination_token: "NEXT_1" });
+    else settleRun(run);
+    assert.deepEqual(ofRun(run, "get_users_me").map((e) => [e.usd, e.reserveUsd]), [[0.01, undefined]], later);
+    assert.equal(heldUsd(name, run), 0, later);
+    await call(def, { max_results: 3, pagination_token: "NEXT_2" });
+    settleRun(run);
+    assert.equal(ofRun(run, "get_users_me").length, 1, `${later}: written exactly once`);
+  }
+});
+
+test("two calls that share one lookup record its price once, when its answer is lost and when its entry cannot be written", async () => {
+  for (const [i, how] of (["lost", "unwritten"] as const).entries()) {
+    const name = `xs${i}`;
+    const run = `run-shared-${i}`;
+    const servers = xServers({}, true, name);
+    const hooks = externalSpendHooks(servers, run);
+    for (const id of ["a", "b"]) assert.ok(!denied(await pre(servers, run, X_FOLLOWING_TOOL, { max_results: 3 }, { tool_use_id: id })), how);
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const fake = fakeFetch(ok);
+    const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith("/users/me")) await gate;
+      if (how === "lost" && String(input).endsWith("/users/me")) throw new TypeError("fetch failed");
+      return fake.impl(input, init);
+    }) as typeof fetch;
+    const { def } = standIn(servers, run, impl);
+    if (how === "unwritten") failAppendsOf("get_users_me");
+    try {
+      const both = Promise.all([call(def, { max_results: 3 }), call(def, { max_results: 3 })]);
+      open();
+      const [a, b] = await both;
+      await post(hooks, true, a, "a");
+      await post(hooks, false, undefined, "b", textOf(b));
+      if (how === "unwritten") near(heldUsd(name, run), 0.01, "held once after both calls settled");
+    } finally {
+      mock.restoreAll();
+    }
+    settleRun(run);
+    assert.deepEqual(ofRun(run, "get_users_me").map((e) => e.usd), [0.01], how);
+    assert.equal(heldUsd(name, run), 0, how);
+  }
+});
+
+test("a run that ends while the lookup is under way records it once, and its late answer adds nothing", async () => {
+  const servers = xServers({}, true, "xe");
+  const run = "run-end-lookup";
+  const hooks = externalSpendHooks(servers, run);
+  await pre(servers, run, X_FOLLOWING_TOOL, { max_results: 3 });
+  let open!: () => void;
+  const gate = new Promise<void>((resolve) => (open = resolve));
+  const fake = fakeFetch(ok);
+  const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+    if (String(input).endsWith("/users/me")) await gate;
+    return fake.impl(input, init);
+  }) as typeof fetch;
+  const pending = call(standIn(servers, run, impl).def, { max_results: 3 });
+  await new Promise((resolve) => setImmediate(resolve));
+  settleRun(run);
+  assert.equal(heldUsd("xe", run), 0);
+  open();
+  await post(hooks, true, await pending);
+  assert.deepEqual(ofRun(run, "get_users_me").map((e) => e.usd), [0.01]);
+  assert.deepEqual(ofRun(run, "get_users_me_following").map((e) => e.usd), [0.55]);
+  assert.equal(heldUsd("xe", run), 0);
+});
+
+test("a lookup answered with an id that is not one is recorded at its price, and the page that was never sent records nothing", async () => {
+  const servers = xServers({}, true, "xb");
+  const run = "run-bad-id";
+  const hooks = externalSpendHooks(servers, run);
+  await pre(servers, run, X_FOLLOWING_TOOL, { max_results: 3 });
+  const result = await call(standIn(servers, run, fakeFetch(() => ({ body: { data: { id: "1/../2" } } })).impl).def, { max_results: 3 });
+  assert.equal(result.isError, true);
+  await post(hooks, true, result);
+  assert.deepEqual(readExternalSpend().filter((e) => e.runId === run).map((e) => [e.tool, e.usd]), [["get_users_me", 0.01]]);
+  assert.equal(heldUsd("xb", run), 0);
+});
+
+test("a page whose entry cannot be written stays held at what it records, and the run's end writes it once", async () => {
+  const cases: Array<[string, (url: string) => Reply, boolean, number]> = [
+    ["a priced page, PostToolUse", ok, true, 0.003],
+    ["an unreadable page, PostToolUseFailure", (url) => (url.endsWith("/me") ? ok(url) : { body: "<html>" }), false, 0.55],
+  ];
+  for (const [i, [label, reply, viaPost, usd]] of cases.entries()) {
+    const name = `xp${i}`;
+    const run = `run-page-unwritten-${i}`;
+    const servers = xServers({}, true, name);
+    const hooks = externalSpendHooks(servers, run);
+    await pre(servers, run, X_FOLLOWING_TOOL, { max_results: 3 });
+    const result = await call(standIn(servers, run, fakeFetch(reply).impl).def, { max_results: 3 });
+    failAppendsOf("get_users_me_following");
+    try {
+      await (viaPost ? post(hooks, true, result) : post(hooks, false, undefined, "u1", textOf(result)));
+      near(heldUsd(name, run), 0.55, label);
+    } finally {
+      mock.restoreAll();
+    }
+    settleRun(run);
+    assert.deepEqual(ofRun(run, "get_users_me_following").map((e) => e.usd), [usd], label);
+    assert.equal(heldUsd(name, run), 0, label);
+  }
 });
 
 test("a stopped run reads nothing", async () => {
