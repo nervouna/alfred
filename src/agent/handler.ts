@@ -1881,9 +1881,11 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
   async function runTaskRun(item: QueuedTaskRun): Promise<void> {
     const task = tasks?.get(item.taskId);
     if (!tasks || !task) return;
-    // An occurrence that waited in the queue may find its task paused, or ended, since. A one-time task is done
-    // by now whatever happened: the store marks it done when its run falls due. A run now is the owner's call.
-    if (item.scheduled && (task.status === "paused" || (task.status === "done" && task.schedule.kind !== "once"))) {
+    // An occurrence that waited in the queue may find its task paused since. A task is done by now whatever
+    // happened when the store took its last run (a one-time task, or a recurring one that reached its `until`), so
+    // done does not drop it; the owner pausing or ending a task drops its queued runs at once (stopTaskRuns). A
+    // run now is the owner's call.
+    if (item.scheduled && task.status === "paused") {
       log.info(`task ${task.id} is ${task.status}: dropping its queued run due ${item.scheduledAt.toISOString()}`);
       return;
     }

@@ -43,3 +43,27 @@ test("an interval keeps its elapsed hours across a change", () => {
   assert.deepEqual(nextOccurrence(everyDay, at("2026-03-07T12:00:00-05:00")), at("2026-03-08T13:00:00-04:00"), "24 hours later is 13:00 EDT the next day");
   assert.deepEqual(nextOccurrence(everyDay, at("2026-03-08T12:00:00-04:00"), at("2026-03-07T12:00:00-05:00")), at("2026-03-08T13:00:00-04:00"));
 });
+
+test("a monthly time keeps its local hour across both changes, and a time in the gap or the repeated hour runs once", () => {
+  const monthly: Schedule = { kind: "monthly", days: [1, 8], time: "02:30" };
+  assert.deepEqual(occurrencesBetween(monthly, at("2026-03-01T00:00:00-05:00"), at("2026-03-31T00:00:00-04:00")), [
+    at("2026-03-01T02:30:00-05:00"),
+    at("2026-03-08T03:30:00-04:00"), // 02:30 does not exist on 8 March; Date gives 03:30 EDT
+  ]);
+  const fall: Schedule = { kind: "monthly", days: [1], time: "01:30" };
+  assert.deepEqual(occurrencesBetween(fall, at("2026-10-15T00:00:00-04:00"), at("2026-12-02T00:00:00-05:00")), [
+    at("2026-11-01T01:30:00-04:00"), // 1 November's 01:30 occurs twice; the first instance
+    at("2026-12-01T01:30:00-05:00"),
+  ]);
+  const times = occurrencesBetween({ kind: "monthly", days: [1], time: "08:00" }, at("2026-01-01T00:00:00-05:00"), at("2026-12-31T00:00:00-05:00"));
+  assert.equal(times.length, 12);
+  assert.ok(times.every((t) => t.getHours() === 8 && t.getMinutes() === 0), "every run is at 08:00 local");
+});
+
+test("until is a local day: the run on it happens even when it is the day of a change", () => {
+  const daily: Schedule = { kind: "daily", time: "03:30", until: "2026-03-08" };
+  assert.deepEqual(occurrencesBetween(daily, at("2026-03-06T12:00:00-05:00"), at("2026-03-12T00:00:00-04:00")), [at("2026-03-07T03:30:00-05:00"), at("2026-03-08T03:30:00-04:00")]);
+  const late: Schedule = { kind: "daily", time: "23:30", until: "2026-11-01" };
+  assert.equal(nextOccurrence(late, at("2026-11-01T23:30:00-05:00")), undefined, "the 25-hour day's last run is the last");
+  assert.deepEqual(nextOccurrence(late, at("2026-10-31T23:30:00-04:00")), at("2026-11-01T23:30:00-05:00"));
+});

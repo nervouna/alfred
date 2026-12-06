@@ -69,22 +69,103 @@ test("a one-time task whose time has passed is refused, and nothing is written",
   assert.equal(events.readSince(0).length, 0);
 });
 
-test("a monthly schedule or a last day is refused until the server runs them, on create and on update, also when paused", () => {
+/** Runs `body` with the monthly setting on or off, and puts it back. */
+function withMonthly<T>(value: string | undefined, body: () => T): T {
+  const before = process.env.ALFRED_MONTHLY_TASKS;
+  if (value === undefined) delete process.env.ALFRED_MONTHLY_TASKS;
+  else process.env.ALFRED_MONTHLY_TASKS = value;
+  try {
+    return body();
+  } finally {
+    if (before === undefined) delete process.env.ALFRED_MONTHLY_TASKS;
+    else process.env.ALFRED_MONTHLY_TASKS = before;
+  }
+}
+
+test("a monthly schedule is refused unless the setting is on, on create and on update, also when paused; a last day is not", () => {
   const { file, events, store } = open();
   const monthly: Schedule = { kind: "monthly", days: [1, 2, 3], time: "08:00" };
-  const until: Schedule = { kind: "daily", time: "08:00", until: "2026-12-31" };
-  assert.throws(() => store.create({ title: "月初", brief: "x", schedule: monthly }, "chat"), InvalidTask);
-  assert.throws(() => store.create({ title: "到期", brief: "x", schedule: until }, "chat"), InvalidTask);
+  withMonthly(undefined, () => {
+    assert.throws(() => store.create({ title: "月初", brief: "x", schedule: monthly }, "chat"), InvalidTask);
+  });
   assert.equal(fs.existsSync(file), false);
   assert.equal(events.readSince(0).length, 0);
   const task = store.create({ title: "早报", brief: "x", schedule: morning }, "chat");
   store.update(task.id, { status: "paused" });
-  for (const schedule of [monthly, until]) {
-    assert.throws(() => store.update(task.id, { schedule }), InvalidTask);
-    assert.throws(() => store.update(task.id, { schedule, status: "active" }), InvalidTask);
-  }
+  withMonthly("0", () => {
+    assert.throws(() => store.update(task.id, { schedule: monthly }), InvalidTask);
+    assert.throws(() => store.update(task.id, { schedule: monthly, status: "active" }), InvalidTask);
+  });
   assert.deepEqual(store.get(task.id)?.schedule, morning);
   assert.equal(store.get(task.id)?.status, "paused");
+
+  const until = { kind: "daily", time: "08:00", until: "2026-12-31" } as const;
+  withMonthly(undefined, () => assert.equal(store.update(task.id, { schedule: until })?.schedule.kind, "daily"));
+  const on = withMonthly("1", () => store.create({ title: "月初", brief: "x", schedule: monthly }, "chat"));
+  assert.equal(on.nextRunAt, "2026-11-01T00:00:00.000Z", "the 1st, 08:00 in Taipei");
+  withMonthly("true", () => assert.equal(store.update(task.id, { schedule: monthly })?.schedule.kind, "monthly"));
+});
+
+test("a last day that has passed is refused on create and on update, also when paused, and nothing is written", () => {
+  const { file, events, store } = open();
+  const past: Schedule = { kind: "daily", time: "08:00", until: "2026-10-25" };
+  assert.throws(() => store.create({ title: "过了", brief: "x", schedule: past }, "chat"), InvalidTask);
+  // Today is the last day, but today's 08:00 has gone: no run is left either.
+  assert.throws(() => store.create({ title: "今天", brief: "x", schedule: { kind: "daily", time: "08:00", until: "2026-10-26" } }, "chat"), InvalidTask);
+  assert.equal(fs.existsSync(file), false);
+  const task = store.create({ title: "早报", brief: "x", schedule: morning }, "chat");
+  store.update(task.id, { status: "paused" });
+  assert.throws(() => store.update(task.id, { schedule: past }), InvalidTask);
+  assert.deepEqual(store.get(task.id)?.schedule, morning);
+  assert.equal(events.readSince(0).length, 2, "the create and the pause");
+});
+
+test("a last day is inclusive: a run on that day happens, the one after is none, and the task is done when the last run is taken", () => {
+  const { events, store } = open();
+  clock = at("2026-12-30T00:00:00Z"); // 08:00 on 30 December in Taipei
+  const task = store.create({ title: "年终", brief: "x", schedule: { kind: "daily", time: "09:00", until: "2026-12-31" } }, "chat");
+  assert.equal(task.nextRunAt, "2026-12-30T01:00:00.000Z");
+  clock = at("2026-12-30T01:00:00Z");
+  assert.equal(store.takeDue().length, 1);
+  assert.equal(store.get(task.id)?.nextRunAt, "2026-12-31T01:00:00.000Z", "the boundary day still runs");
+  assert.equal(store.get(task.id)?.status, "active");
+  clock = at("2026-12-31T01:00:00Z");
+  const last = store.takeDue();
+  assert.equal(last.length, 1, "its last run is handed over");
+  assert.equal(last[0]?.task.status, "done");
+  assert.equal("nextRunAt" in (store.get(task.id) ?? {}), false);
+  assert.deepEqual(updates(events).slice(-1), [[task.id, "done"]], "the event says it is done");
+  clock = at("2027-01-01T01:00:00Z");
+  assert.deepEqual(store.takeDue(), [], "nothing after the last day");
+});
+
+test("a monthly task runs on its days, skips a month that has none of them, and is done after its last day", () => {
+  const { store } = open();
+  clock = at("2027-01-30T00:00:00Z");
+  const task = withMonthly("1", () => store.create({ title: "月底", brief: "x", schedule: { kind: "monthly", days: [29, 30, 31], time: "09:00", until: "2027-03-01" } }, "chat"));
+  const seen: string[] = [];
+  for (let i = 0; i < 8 && store.get(task.id)?.status === "active"; i++) {
+    clock = at(store.get(task.id)?.nextRunAt ?? "");
+    for (const run of store.takeDue()) seen.push(run.scheduledAt.toISOString());
+  }
+  assert.deepEqual(seen, ["2027-01-30T01:00:00.000Z", "2027-01-31T01:00:00.000Z"], "February has none of 29 to 31");
+  assert.equal(store.get(task.id)?.status, "done", "29 to 31 March are after the last day");
+});
+
+test("a recurring task whose last day passes while it is paused, then resumed, does not run and is done", () => {
+  const { events, store } = open();
+  const task = store.create({ title: "到期", brief: "x", schedule: { kind: "weekly", days: [1, 2, 3, 4, 5, 6, 7], time: "09:00", until: "2026-10-28" } }, "chat");
+  store.update(task.id, { status: "paused" });
+  clock = at("2026-11-02T01:00:00Z");
+  assert.deepEqual(store.takeDue(), [], "paused tasks never run");
+  const resumed = store.update(task.id, { status: "active" });
+  assert.equal(resumed?.status, "done");
+  assert.equal(resumed && "nextRunAt" in resumed, false);
+  assert.deepEqual(updates(events).slice(-1), [[task.id, "done"]]);
+  clock = at("2026-11-09T01:00:00Z");
+  assert.deepEqual(store.takeDue(), [], "no run after the last day");
+  // Resuming a done task whose last day has passed stays done too.
+  assert.equal(store.update(task.id, { status: "active" })?.status, "done");
 });
 
 test("pausing drops the next run, and resuming counts from now", () => {

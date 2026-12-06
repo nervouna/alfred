@@ -3,6 +3,7 @@
 // daylight-saving changes, so no library is needed. Interval times are elapsed hours and keep their cadence.
 
 import type { Schedule } from "../api/schema.ts";
+import { localDate } from "../files.ts";
 
 const HOUR_MS = 3_600_000;
 /** A run missed by at most this long still runs; an older miss is skipped. */
@@ -10,23 +11,35 @@ export const MISSED_RUN_MS = 6 * HOUR_MS;
 /** The most occurrences one occurrencesBetween call returns: a guard against a runaway loop, not a limit the owner sees. */
 const MAX_OCCURRENCES = 1000;
 
-/**
- * Why a schedule the contract allows cannot run yet, or undefined when it can. `monthly` and `until` are in the
- * contract (#478) before the server runs them (#479), and an app build without #478 fails its whole task list on a
- * `monthly` task, so nothing may store either until then.
- */
-export function notRunnableYet(schedule: Schedule): string | undefined {
-  if (schedule.kind === "monthly") return "Monthly schedules are not available yet.";
-  if ("until" in schedule && schedule.until !== undefined) return "A last day (until) is not available yet.";
+/** The variable that lets tasks be given a `monthly` schedule. Off unless it is 1 or true; read at each use. */
+export const MONTHLY_TASKS_VARIABLE = "ALFRED_MONTHLY_TASKS";
+
+/** Whether new schedules may be `monthly`: an app build before the one that decodes it fails its whole task list on such a task (#478). */
+export function monthlyTasksEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  const value = env[MONTHLY_TASKS_VARIABLE]?.trim().toLowerCase();
+  return value === "1" || value === "true";
+}
+
+/** Why a schedule may not be stored or proposed now, or undefined when it may: `monthly` while the setting is off. */
+export function refusedSchedule(schedule: Schedule, env: Record<string, string | undefined> = process.env): string | undefined {
+  if (schedule.kind === "monthly" && !monthlyTasksEnabled(env)) {
+    return `Monthly schedules are not turned on (${MONTHLY_TASKS_VARIABLE}); use a daily or weekly schedule.`;
+  }
   return undefined;
 }
 
 /**
- * The first scheduled time strictly after `after`, or undefined when there is none (a one-time task whose time
- * has passed). For an interval, `previous` is the occurrence the cadence counts from: the first
+ * The first scheduled time strictly after `after`, or undefined when there is none: a one-time task whose time has
+ * passed, or a recurring one whose next time falls on a local day after its `until`. For an interval, `previous` is the occurrence the cadence counts from: the first
  * previous + k × hours (k ≥ 1) after `after`. Without it, the next time is after + hours.
  */
 export function nextOccurrence(schedule: Schedule, after: Date, previous?: Date): Date | undefined {
+  const next = nextBeforeUntil(schedule, after, previous);
+  if (next === undefined || schedule.kind === "once" || schedule.until === undefined) return next;
+  return localDate(next) > schedule.until ? undefined : next;
+}
+
+function nextBeforeUntil(schedule: Schedule, after: Date, previous?: Date): Date | undefined {
   switch (schedule.kind) {
     case "once": {
       const at = new Date(schedule.at);
@@ -38,6 +51,8 @@ export function nextOccurrence(schedule: Schedule, after: Date, previous?: Date)
       const days = schedule.days;
       return nextLocalTime(after, schedule.time, (weekday) => days.includes(weekday));
     }
+    case "monthly":
+      return nextMonthlyTime(after, schedule.days, schedule.time, schedule.until);
     case "interval": {
       const step = schedule.hours * HOUR_MS;
       if (previous === undefined) return new Date(after.getTime() + step);
@@ -74,6 +89,27 @@ function nextLocalTime(after: Date, time: string, onDay: (weekday: number) => bo
     const candidate = new Date(year, month, day + offset, hours, minutes);
     const weekday = candidate.getDay() === 0 ? 7 : candidate.getDay();
     if (candidate > after && onDay(weekday)) return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * The first local HH:MM after `after` on one of the days of a month. A day the month lacks (31 in April, 30 and 29
+ * in most Februaries) is skipped, not moved. A time inside a daylight-saving gap comes out where Date puts it. It
+ * stops once a month starts after `until` (a local day, inclusive), which the caller then rejects.
+ */
+function nextMonthlyTime(after: Date, days: number[], time: string, until: string | undefined): Date | undefined {
+  const hours = Number(time.slice(0, 2));
+  const minutes = Number(time.slice(3, 5));
+  // The longest stretch without a run is Jan 31 to Mar 31 (day 31 alone is skipped in 30-day months and February).
+  for (let offset = 0; offset <= 14; offset++) {
+    const first = new Date(after.getFullYear(), after.getMonth() + offset, 1);
+    if (until !== undefined && localDate(first) > until) return undefined;
+    for (const day of days) {
+      const candidate = new Date(first.getFullYear(), first.getMonth(), day, hours, minutes);
+      if (candidate.getMonth() !== first.getMonth()) continue; // the month has no such day
+      if (candidate > after) return candidate;
+    }
   }
   return undefined;
 }

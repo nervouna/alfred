@@ -16,6 +16,7 @@ import type { Question, Schedule, Task } from "../api/schema.ts";
 import type { BotStore } from "../bots/store.ts";
 import { firstLine, localStamp } from "../files.ts";
 import { describeError, log } from "../log.ts";
+import { monthlyTasksEnabled, refusedSchedule } from "../tasks/schedule.ts";
 import { InvalidTask } from "../tasks/store.ts";
 import type { TaskChanges, TaskStore } from "../tasks/store.ts";
 import { escapeMarkdown } from "./literal-text.ts";
@@ -42,6 +43,11 @@ function ownerZone(): string {
 
 /** A schedule in words, without the zone. */
 export function describeSchedule(schedule: Schedule): string {
+  const text = describeKind(schedule);
+  return "until" in schedule && schedule.until !== undefined ? `${text}，到 ${schedule.until} 为止` : text;
+}
+
+function describeKind(schedule: Schedule): string {
   switch (schedule.kind) {
     case "once":
       return `仅一次，${localStamp(new Date(schedule.at))}`;
@@ -176,7 +182,8 @@ const { type: _type, webhook: _webhook, ...updateFields } = TaskUpdateSchema.sha
  * `bots` is the bot store: a task may be made for one of its bots; without it only Alfred's tasks can be made.
  */
 export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: AbortSignal, bots?: BotStore) {
-  const scheduleHelp = `{kind: "daily", time: "HH:MM"}, {kind: "weekly", days: [1 to 7, Monday is 1, ascending], time: "HH:MM"}, {kind: "interval", hours: 1 to 168} or {kind: "once", at: an ISO time in UTC ending in Z}. A time of day is in the owner's time zone, ${ownerZone()}.`;
+  const monthlyHelp = monthlyTasksEnabled() ? ` {kind: "monthly", days: [1 to 31, ascending], time: "HH:MM"} runs on those days of each month; a month without a day skips it.` : "";
+  const scheduleHelp = `{kind: "daily", time: "HH:MM"}, {kind: "weekly", days: [1 to 7, Monday is 1, ascending], time: "HH:MM"}, {kind: "interval", hours: 1 to 168} or {kind: "once", at: an ISO time in UTC ending in Z}.${monthlyHelp} A time of day is in the owner's time zone, ${ownerZone()}. Every kind but once may add until: "YYYY-MM-DD", the last local day it runs, inclusive; after it the task is done. Use until when the owner says when the work should stop, instead of writing "stop after date X" in the brief.`;
 
   const tapped = (question: Question, extra: unknown, unchanged: string) => askToConfirm(ask, signal, question, extra, unchanged);
 
@@ -213,6 +220,8 @@ export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: Ab
         if (!bots) return fail("No task was created: bots cannot be given tasks here, so leave botId out.");
         if (!bots.get(owner)) return fail(`No task was created: there is no bot "${owner}". The bots are: ${bots.list().map((b) => b.id).join(", ") || "none"}.`);
       }
+      const unavailable = refusedSchedule(schedule);
+      if (unavailable) return fail(`No task was created: ${unavailable}`);
       const question = confirmation("新任务", [
         `创建定时任务「${title}」？`,
         ...(owner !== undefined ? [botLine(bots, owner)] : []),
@@ -251,6 +260,8 @@ export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: Ab
       if (!current) return fail(`There is no task ${taskId}, so nothing changed. task_list shows the ids.`);
       if (Object.values(given).every((value) => value === undefined)) return fail("Name at least one field to change.");
       const changes = realChanges(current, given);
+      const unavailable = changes.schedule === undefined ? undefined : refusedSchedule(changes.schedule);
+      if (unavailable) return fail(`Task ${taskId} was not changed: ${unavailable}`);
       if (Object.keys(changes).length === 0) return ok(`Task ${taskId} already has those values, so nothing changed.`);
       if (needsTap(changes)) {
         const question = confirmation("改任务", [
