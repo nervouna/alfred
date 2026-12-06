@@ -566,8 +566,7 @@ test("an idea that does not map onto a draft is logged and dropped, and the othe
     idea({ title: "坏模型", model: "gpt-5" }),
     idea({ title: "坏时间", schedule: { kind: "daily", time: "25:00" } }),
     idea({ title: "空简报", brief: "   " }),
-    idea({ title: "每月", schedule: { kind: "monthly", days: [1], time: "08:00" } }), // not runnable before #479
-    idea({ title: "到期", schedule: { kind: "daily", time: "08:00", until: "2026-12-31" } }),
+    idea({ title: "每月", schedule: { kind: "monthly", days: [1], time: "08:00" } }), // the monthly setting is off
     "不是一个对象",
   ];
 
@@ -588,6 +587,23 @@ test("an idea that does not map onto a draft is logged and dropped, and the othe
     "the first drop is logged with the run and why",
   );
   assert.ok(warnings.some((line) => /dropping idea 3: schedule is a once schedule/.test(line)));
+});
+
+test("a monthly schedule is a draft only with the monthly setting on; a last day is one always", () => {
+  const monthly = idea({ title: "每月", schedule: { kind: "monthly", days: [1], time: "08:00" } });
+  const until = idea({ title: "到期", schedule: { kind: "daily", time: "08:00", until: "2026-12-31" } });
+  const before = process.env.ALFRED_MONTHLY_TASKS;
+  try {
+    delete process.env.ALFRED_MONTHLY_TASKS;
+    assert.equal(draftFrom(monthly).ok, false);
+    assert.equal(draftFrom(until).ok, true);
+    process.env.ALFRED_MONTHLY_TASKS = "1";
+    const on = draftFrom(monthly);
+    assert.equal(on.ok && on.idea.draft.schedule?.kind, "monthly");
+  } finally {
+    if (before === undefined) delete process.env.ALFRED_MONTHLY_TASKS;
+    else process.env.ALFRED_MONTHLY_TASKS = before;
+  }
 });
 
 test("more than three ideas: only the first three are read", async () => {
