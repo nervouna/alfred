@@ -157,6 +157,7 @@ import { AgentStateStore, OWNER } from "./state.ts";
 import type { AgentUserState, RevisionDelivery, RunRef, TaskDelivery } from "./state.ts";
 import { SubagentTracker, agentFailureHook, subagentGuard, subagentRulesHook, unattendedAdmission, writeScope } from "./subagents.ts";
 import type { AgentAdmission, LiveSubagent } from "./subagents.ts";
+import { DEFERRED_TOOL_NAMES } from "./deferred.ts";
 import { TASK_TOOL_NAMES, readConfirmation, taskToolDefinitions } from "./task-tools.ts";
 import { FRICTION_TOOL_NAMES, frictionToolDefinitions, quotableMessages } from "./friction-tools.ts";
 import type { QuotableMessage } from "./friction-tools.ts";
@@ -849,7 +850,11 @@ export function agentOptions(params: {
   // An attached external server's tools are deferred and loaded through ToolSearch, not all put into the prompt (docs/agent.md).
   // ToolSearch gives no right to call anything: externalToolGuard and the subagent guard decide each call as before.
   const search = Object.keys(offer.mcpServers).length > 0;
-  const tools = search ? [...baseTools, SEARCH_TOOL] : baseTools;
+  // Alfred's attended chat loads the tools few runs call (the task, bot, watcher, computer access and friction tools, and spend_query) through
+  // ToolSearch too, when it is offered one of them. A run that is not that chat, or has none of them, defers nothing and gets no ToolSearch from it.
+  const deferring = !bot && !unattended && Boolean(taskTools || botTools || watcherTools || frictionTools || computerTools);
+  const searching = search || deferring;
+  const tools = searching ? [...baseTools, SEARCH_TOOL] : baseTools;
   // Media: save_media only for a run that is offered a media tool, and Alfred's own image tool only when no configured server offers one.
   const media = mediaOffer(external, Boolean(unattended), Boolean(params.ask));
   const alfredTools = (offered ? offered.alfred : ALFRED_TOOL_NAMES).filter((name) => !media.externalImage || name !== "mcp__alfred__generate_image");
@@ -883,10 +888,13 @@ export function agentOptions(params: {
       botAsk: Boolean(botAskTools),
       media: media.main,
       externalTools: search,
+      deferred: deferring,
+      friction: Boolean(frictionTools),
+      spend: spendQuery,
       ...(bot ? { bot: { id: bot.id, name: bot.name, description: bot.description, instructions: bot.instructions }, botRules: rules.loadHome(botHome(bot.id)), unattended: Boolean(unattended) } : {}),
     }),
     tools,
-    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(frictionTools ? FRICTION_TOOL_NAMES : []), ...(watcherTools ? WATCHER_TOOL_NAMES : []), ...(botAskTools ? BOT_ASK_TOOL_NAMES : []), ...(computerTools ? COMPUTER_ACCESS_TOOL_NAMES : []), ...(execTools ? COMPUTER_EXEC_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES.filter((n) => botProposals === "propose" || n.endsWith("bot_list")) : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...(quiet ? QUIET_TOOL_NAMES : []), ...(search ? [SEARCH_TOOL] : []), ...offer.allowedTools],
+    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(frictionTools ? FRICTION_TOOL_NAMES : []), ...(watcherTools ? WATCHER_TOOL_NAMES : []), ...(botAskTools ? BOT_ASK_TOOL_NAMES : []), ...(computerTools ? COMPUTER_ACCESS_TOOL_NAMES : []), ...(execTools ? COMPUTER_EXEC_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES.filter((n) => botProposals === "propose" || n.endsWith("bot_list")) : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...(quiet ? QUIET_TOOL_NAMES : []), ...(searching ? [SEARCH_TOOL] : []), ...offer.allowedTools],
     plugins: skillPlugins(),
     skills: "all",
     agents: subagents ? subagentDefinitions({ external: subagentExternalTools(external, Boolean(unattended)), generateImage, unattended: Boolean(unattended) }) : undefined,
@@ -895,7 +903,7 @@ export function agentOptions(params: {
     disallowedTools: ["Agent(fork)"],
     // Not a way to grant anything: the CLI enables AskUserQuestion only when a canUseTool is set (see questions.ts).
     canUseTool: params.ask ? denyPermissionPrompts : undefined,
-    mcpServers: { alfred: createAlfredTools(params.out, params.abortController?.signal, params.run, [...(taskTools ?? []), ...(frictionTools ?? []), ...(watcherTools ?? []), ...(computerTools ?? []), ...(execTools ?? []), ...(botTools ?? []), ...(botAskTools ?? [])], params.documents, replying, spendQuery, { mediaOrigins: media.main ? media.origins : [], generateImage }, quiet), ...offer.mcpServers },
+    mcpServers: { alfred: createAlfredTools(params.out, params.abortController?.signal, params.run, [...(taskTools ?? []), ...(frictionTools ?? []), ...(watcherTools ?? []), ...(computerTools ?? []), ...(execTools ?? []), ...(botTools ?? []), ...(botAskTools ?? [])], params.documents, replying, spendQuery, { mediaOrigins: media.main ? media.origins : [], generateImage }, quiet, deferring ? new Set(DEFERRED_TOOL_NAMES) : undefined), ...offer.mcpServers },
     // A server's headers travel in the initialize request, never on the command line.
     mcpServersDelivery: "initialize",
     hooks: {
