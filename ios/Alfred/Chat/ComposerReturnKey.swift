@@ -5,10 +5,10 @@ import UIKit
 /// Catches a hardware keyboard's Return and Shift-Return while the composer is focused, as two key commands with
 /// priority over the system behaviour, and decides what they do through `ComposerKey.returnPress`.
 ///
-/// `onKeyPress` does not see a hardware Return in the vertical-axis `TextField`: the text view behind it takes the key
-/// and, in the simulator, neither inserts a line break nor lets the press through. A key command is offered by the view
-/// controller that hosts the field, which is in the responder chain of the focused text view, and it is delivered only
-/// for hardware keys: the software keyboard's Return still inserts a line break.
+/// `onKeyPress` never sees a hardware Return in the vertical-axis `TextField` on iOS (a catch-all handler saw the
+/// letters typed and no Return), and the text view alone does not break the line either. A key command is offered by
+/// the view controller that hosts the field, which is in the responder chain of the focused text view, and it is
+/// delivered only for hardware keys: the software keyboard's Return still inserts a line break.
 struct ComposerReturnKey: UIViewRepresentable {
     /// The composer has focus: the commands are installed only then, so no other text field loses its Return.
     var isActive: Bool
