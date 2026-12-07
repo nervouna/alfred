@@ -116,6 +116,18 @@ final class IdeasUITests: XCTestCase {
         XCTAssertTrue(row.label.contains("已采纳"), "the history does not say the idea was accepted: \(row.label)")
         snapshot("3b-weekly-accepted")
 
+        // The next idea is handled at once, with no tab change or relaunch: its accept form opens on it.
+        let once = try openCard(titled: onceTitle, in: app)
+        tapButton("idea.accept.", of: once, in: app)
+        let form = element("task.form.title", in: app)
+        XCTAssertTrue(form.waitForExistence(timeout: patience), "the accept form did not open on the next idea\n\(app.debugDescription)")
+        XCTAssertEqual(form.value as? String, onceTitle, "the accept form is not for the next idea")
+        // Cancelled, so the one-off idea stays open for test4.
+        tapWhenSettled(element("task.form.cancel", in: app), in: app)
+        XCTAssertTrue(form.waitForNonExistence(timeout: patience), "the form stayed open after cancelling")
+        XCTAssertTrue(app.tabBars.buttons["想法"].isSelected, "cancelling the form left the 想法 tab")
+        XCTAssertTrue(cardExists(titled: onceTitle, in: app), "cancelling the form closed the one-off idea")
+
         // Its row in 历史 opens the task in 任务: the detail shows what the form made.
         row.tap()
         XCTAssertTrue(element("task.brief", in: app).waitForExistence(timeout: patience), "the task's detail did not open\n\(app.debugDescription)")
@@ -127,21 +139,9 @@ final class IdeasUITests: XCTestCase {
         XCTAssertEqual(element("task.status", in: app).label, "已启用")
         snapshot("3c-weekly-task")
 
-        // End it, then back to the ideas: the next one is handled at once, with no tab change or relaunch.
+        // End it.
         endTask(in: app)
         XCTAssertTrue(wait(timeout: patience) { element("task.status", in: app).label == "已结束" }, "the task did not show as 已结束\n\(app.debugDescription)")
-        app.navigationBars.buttons["任务"].tap()
-        openTab("想法", in: app)
-        let once = try openCard(titled: onceTitle, in: app)
-        tapButton("idea.accept.", of: once, in: app)
-        let form = element("task.form.title", in: app)
-        XCTAssertTrue(form.waitForExistence(timeout: patience), "the accept form did not open on the next idea\n\(app.debugDescription)")
-        XCTAssertEqual(form.value as? String, onceTitle, "the accept form is not for the next idea")
-        // Cancelled, so the one-off idea stays open for test4.
-        tapWhenSettled(element("task.form.cancel", in: app), in: app)
-        XCTAssertTrue(form.waitForNonExistence(timeout: patience), "the form stayed open after cancelling")
-        XCTAssertTrue(app.tabBars.buttons["想法"].isSelected, "cancelling the form left the 想法 tab")
-        XCTAssertTrue(cardExists(titled: onceTitle, in: app), "cancelling the form closed the one-off idea")
     }
 
     @MainActor
