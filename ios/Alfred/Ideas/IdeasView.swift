@@ -9,9 +9,8 @@ import SwiftUI
 struct IdeasView: View {
     @Environment(AppModel.self) private var model
     @State private var showsHistory = false
-    /// The idea whose accept form is open, and the task it made, to open once the form is gone.
+    /// The idea whose accept form is open.
     @State private var accepting: AlfredIdea?
-    @State private var acceptedTaskId: String?
     /// The idea the reasons dialog is asking about, and the one whose reason and note are being written.
     @State private var rejecting: AlfredIdea?
     @State private var annotating: AlfredIdea?
@@ -84,8 +83,8 @@ struct IdeasView: View {
                     generateControl(button: "ideas.generate", progress: "ideas.generating")
                 }
             }
-            .sheet(item: $accepting, onDismiss: openAcceptedTask) { idea in
-                TaskFormView(accepting: idea) { task in acceptedTaskId = task.id }
+            .sheet(item: $accepting) { idea in
+                TaskFormView(accepting: idea) { _ in }
             }
             .sheet(item: $annotating) { idea in
                 RejectSheet(idea: idea)
@@ -149,13 +148,6 @@ struct IdeasView: View {
         } catch {
             failure = LoadFailure.commandMessage(for: error)
         }
-    }
-
-    /// The accept form has closed. When it made a task, the 任务 tab shows it.
-    private func openAcceptedTask() {
-        guard let taskId = acceptedTaskId else { return }
-        acceptedTaskId = nil
-        model.openTask(id: taskId)
     }
 
     // MARK: Before the list is there
