@@ -55,6 +55,8 @@ export const X_FOLLOWING_UNREADABLE = "X answered, but ";
 export const X_FOLLOWING_LOOKUP = "get_users_me";
 /** What a call of the stand-in is read as when `max_results` is left out: the file's ceiling, else this. */
 const X_FOLLOWING_DEFAULT = 50;
+/** The most accounts one call of the stand-in may ask X for, whatever the file says. */
+export const X_FOLLOWING_MAX_RESULTS = 1000;
 
 /** What the owner's file says a tool costs: the estimated price of a call, and how many calls one run may make. Either may be absent. */
 export interface ToolSpend {
@@ -443,8 +445,9 @@ export function subagentExternalTools(servers: readonly ExternalServer[], unatte
 function serverOfTool(servers: readonly ExternalServer[], toolName: string): { server: ExternalServer; tool: string } | undefined {
   // The one place that resolves the stand-in: it is the hosted tool of the X server, and every check, reservation, record and release
   // below goes by that server and tool, so the owner's entry for the hosted tool governs it.
+  // With no stand-in possible (no X entry, or one that prices no lookup), a call of it resolves to nothing and is denied as unconfigured.
   if (toolName === X_FOLLOWING_TOOL) {
-    const server = xServer(servers);
+    const server = standInHost(servers);
     return server && { server, tool: X_FOLLOWING_HOSTED };
   }
   let found: { server: ExternalServer; tool: string } | undefined;
@@ -457,23 +460,74 @@ function serverOfTool(servers: readonly ExternalServer[], toolName: string): { s
   return found;
 }
 
-/** The configured server that hosts the tool the stand-in takes the place of: the entry at X's URL that is signed in to with OAuth. */
-function xServer(servers: readonly ExternalServer[]): ExternalServer | undefined {
-  return servers.find((s) => s.url === X_MCP_URL && s.oauth !== undefined);
+/**
+ * The price the file gives the stand-in's account lookup, or undefined when it gives none. 0 is a price: the owner says the lookup is
+ * free, and it is then held and recorded at 0 like any tool priced at 0.
+ */
+export function lookupPrice(server: ExternalServer): number | undefined {
+  const price = server.spend[X_FOLLOWING_LOOKUP]?.priceUsd;
+  return typeof price === "number" && Number.isFinite(price) && price >= 0 ? price : undefined;
+}
+
+/**
+ * The configured server the stand-in can exist for: the entry at X's URL that is signed in to with OAuth and prices the account lookup,
+ * a paid request that must never be outside the caps (#503, scope 5).
+ */
+function standInHost(servers: readonly ExternalServer[]): ExternalServer | undefined {
+  const server = servers.find((s) => s.url === X_MCP_URL && s.oauth !== undefined);
+  return server && lookupPrice(server) !== undefined ? server : undefined;
 }
 
 /** The full name of a resolved tool, `mcp__<server>__<tool>`: what a call of the stand-in is counted and reported as. */
 const nameOf = (found: { server: ExternalServer; tool: string }): string => `mcp__${found.server.name}__${found.tool}`;
 
-/** The X server a run gets the stand-in for: when the owner's file offers the hosted tool to the run's main thread. */
+/** The X server a run gets the stand-in for: when the owner's file prices the lookup and offers the hosted tool to the run's main thread. */
 export function standInServer(servers: readonly ExternalServer[], unattended: boolean, canAsk = false): ExternalServer | undefined {
-  const server = xServer(servers);
+  const server = standInHost(servers);
   return server && mainTools(server, unattended, canAsk).includes(X_FOLLOWING_HOSTED) ? server : undefined;
 }
 
 /** What a call of the stand-in is asked for when it names no `max_results`: the file's ceiling for the hosted tool, else 50. */
 export function followingDefaultMax(server: ExternalServer): number {
   return server.spend[X_FOLLOWING_HOSTED]?.maxArg?.max_results ?? X_FOLLOWING_DEFAULT;
+}
+
+/**
+ * The number of accounts a call of the stand-in sends to X as `max_results`, from the call's input: the one place both the tool (what
+ * it sends) and the guard (what it holds) read it, so they cannot drift. Left out, it is `followingDefaultMax`. Undefined for an input
+ * the call must not be made with: not an object, or a `max_results` that is not a whole number (a number, not a string) from 1 to the
+ * file's ceiling and 1000. The guard denies such a call before anything is held.
+ */
+export function followingPageSize(server: ExternalServer, input: unknown): number | undefined {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) return undefined;
+  const given = (input as Record<string, unknown>).max_results;
+  const n = given === undefined ? followingDefaultMax(server) : given;
+  const ceiling = Math.min(X_FOLLOWING_MAX_RESULTS, server.spend[X_FOLLOWING_HOSTED]?.maxArg?.max_results ?? X_FOLLOWING_MAX_RESULTS);
+  return typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= ceiling ? n : undefined;
+}
+
+/**
+ * What one call of the stand-in that asks for `n` accounts can cost at most, as the spend hooks price its answer (#503, scope 5a): the
+ * tool returns only `data` (at most `n` accounts, x-following.ts refuses more) and `meta`, and asks X for no expansions. So the entry's
+ * `priceUsd` plus `n` times the price at `data`, and nothing for a path under `includes`, which the answer never holds. Never more than
+ * the entry's `reserveUsd`, which is sized for expansions. When the entry prices results in a way this does not cover (no `data` path,
+ * or a path at `meta` or under `data.`), or none at all, what the hosted tool would hold.
+ */
+function followingReserve(spend: ToolSpend, n: number | undefined): number {
+  const reserve = spend.reserveUsd ?? spend.priceUsd ?? 0;
+  const { perResult } = spend;
+  if (!perResult) return reserve;
+  const paths = Object.keys(perResult);
+  const known = (p: string) => p === "data" || p === "includes" || p.startsWith("includes.");
+  if (n === undefined || !Object.hasOwn(perResult, "data") || !paths.every(known)) return reserve;
+  return Math.min(reserve, (spend.priceUsd ?? 0) + n * (perResult.data ?? 0));
+}
+
+/** What a call holds against the caps for itself, and records when its answer cannot be priced: the stand-in's real ceiling, else the entry's reserve. */
+function callReserve(found: { server: string; tool: string; spend: ToolSpend }, servers: readonly ExternalServer[], toolName: string, toolInput: unknown): number {
+  const server = servers.find((s) => s.name === found.server);
+  if (toolName === X_FOLLOWING_TOOL && server) return followingReserve(found.spend, followingPageSize(server, toolInput));
+  return found.spend.reserveUsd ?? found.spend.priceUsd ?? 0;
 }
 
 /** A denial reason when `toolName` is an MCP tool that is not Alfred's own and this run or thread is not offered, else undefined. */
@@ -543,13 +597,18 @@ export function externalToolGuard(servers: readonly ExternalServer[], options: {
         const asked = found && input.tool_name === X_FOLLOWING_TOOL && plain && !("max_results" in given) ? { ...given, max_results: followingDefaultMax(found.server) } : given;
         const tooMany = checkMaxArg(name, found?.server.spend[found.tool]?.maxArg, asked);
         if (tooMany) return deny(input, tooMany);
+        // What the hosted check lets through and the stand-in would not send (a string of digits, a page over 1000 with no ceiling in the
+        // file): denied here, so the hold below is always sized for the number the tool sends.
+        if (found && input.tool_name === X_FOLLOWING_TOOL && followingPageSize(found.server, given) === undefined) {
+          return deny(input, `${name} was not called: max_results must be a whole number from 1 to ${Math.min(X_FOLLOWING_MAX_RESULTS, found.server.spend[found.tool]?.maxArg?.max_results ?? X_FOLLOWING_MAX_RESULTS)}, or left out. Call it again with max_results within that ceiling.`);
+        }
         const args = found && needsConfirmation(found.server, found.tool) ? found.server.confirm?.[found.tool] : undefined;
         // The input is copied before anything waits: what the owner reads is this copy, and this copy is what is allowed.
         const checked = found && args && options.ask ? checkCall(found.server.name, found.tool, args, input.tool_input) : undefined;
         if (checked && !checked.ok) return deny(input, checked.reason);
         const limit = reserveRunCall(servers, input.tool_name, options.runId);
         if (limit.reason) return deny(input, limit.reason);
-        const held = holdForCaps(servers, { ...input, tool_name: name }, options.runId, Boolean(checked), options.now?.() ?? new Date(), input.tool_name === X_FOLLOWING_TOOL);
+        const held = holdForCaps(servers, input, options.runId, Boolean(checked), options.now?.() ?? new Date());
         if (held.reason) {
           limit.release?.();
           return deny(input, held.reason);
@@ -591,21 +650,22 @@ const dollars = (n: number): string => `$${n.toFixed(n < 1 ? 3 : 2)}`;
  */
 function holdForCaps(
   servers: readonly ExternalServer[],
-  input: { tool_name: string; tool_use_id: string; agent_id?: string; agent_type?: string },
+  input: { tool_name: string; tool_use_id: string; tool_input?: unknown; agent_id?: string; agent_type?: string },
   runId: string | undefined,
   pending: boolean,
   now: Date,
-  standIn = false,
 ): { reason?: string; reservation?: Reservation } {
   const found = spendOf(servers, input.tool_name);
   if (!found || runId === undefined) return {};
   const server = servers.find((s) => s.name === found.server);
   const { spend } = found;
-  const reserve = spend.reserveUsd ?? spend.priceUsd ?? 0;
+  // A call of the stand-in holds its real ceiling for the number of accounts it sends (`followingReserve`), a hosted call its entry's reserve.
+  const reserve = callReserve(found, servers, input.tool_name, input.tool_input);
   // A call of the stand-in may also pay for the lookup of the owner's account, on every call: the id kept in a run does not make it free.
   // When the lookup is sent, its own reservation takes this over (x-following.ts); the call's entry never records it.
-  const lookup = standIn ? (server?.spend[X_FOLLOWING_LOOKUP]?.priceUsd ?? 0) : 0;
+  const lookup = input.tool_name === X_FOLLOWING_TOOL && server ? (lookupPrice(server) ?? 0) : 0;
   const need = reserve + lookup;
+  const toolName = found.name;
   if (server && (server.maxUsdPerRun !== undefined || server.maxUsdPerMonth !== undefined)) {
     const month = localMonth(now);
     let spent: { run: number; month: number };
@@ -613,14 +673,14 @@ function holdForCaps(
       spent = serverSpend(server.name, runId, month);
     } catch (err) {
       log.warn(`reading the external spend log failed: ${err instanceof Error ? err.message : "unreadable"}`);
-      return { reason: `${input.tool_name} was not called: the record of what ${server.name} has cost could not be read, so its caps cannot be checked. Do not retry it; go on without it.` };
+      return { reason: `${toolName} was not called: the record of what ${server.name} has cost could not be read, so its caps cannot be checked. Do not retry it; go on without it.` };
     }
     if (server.maxUsdPerRun !== undefined && spent.run + heldUsd(server.name, runId) + need > server.maxUsdPerRun + EPSILON) {
-      return { reason: `${input.tool_name} was not called: ${server.name} has reached its cap of ${dollars(server.maxUsdPerRun)} for one run, counting calls under way. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the cap stopped you.${NEXT_RUN}` };
+      return { reason: `${toolName} was not called: ${server.name} has reached its cap of ${dollars(server.maxUsdPerRun)} for one run, counting calls under way. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the cap stopped you.${NEXT_RUN}` };
     }
     if (server.maxUsdPerMonth !== undefined && spent.month + heldUsd(server.name) + need > server.maxUsdPerMonth + EPSILON) {
       const next = localDate(new Date(now.getFullYear(), now.getMonth() + 1, 1));
-      return { reason: `${input.tool_name} was not called: ${server.name} has reached its cap of ${dollars(server.maxUsdPerMonth)} for this month, counting calls under way. The month ends on ${next}, when the cap starts again. Do not retry it before then: go on without it, or say in your reply that the cap stopped you.` };
+      return { reason: `${toolName} was not called: ${server.name} has reached its cap of ${dollars(server.maxUsdPerMonth)} for this month, counting calls under way. The month ends on ${next}, when the cap starts again. Do not retry it before then: go on without it, or say in your reply that the cap stopped you.` };
     }
   }
   const role = input.agent_id && input.agent_type ? { role: input.agent_type } : {};
@@ -632,7 +692,7 @@ function holdForCaps(
 /**
  * PostToolUse and PostToolUseFailure hooks of the tools that have a price. A call that succeeded is appended to the external spend
  * log: `priceUsd` plus the results' price (`perResult`, read from the JSON answer), with `units` the results counted, and an answer
- * that cannot be read as a JSON object is recorded at the call's `reserveUsd`, so it is never free. Then the call's reservation is
+ * that cannot be read as a JSON object is recorded at what the call reserved (`reserveUsd`, or the stand-in's ceiling), so it is never free. Then the call's reservation is
  * released, in that order, so a call beside it never sees neither. A call that failed leaves no entry and is given back to the run's
  * `maxPerRun` count and its reservation. A call whose run ended before its answer was settled by that end (`settleRun`): nothing is
  * added. One whose answer was lost (external-price.ts, `outcomeUnknown`) may have been charged: it stays counted and is recorded at
@@ -655,7 +715,7 @@ export function externalSpendHooks(servers: readonly ExternalServer[], runId: st
             if (reservation) releaseReservation(reservation);
             return {};
           }
-          const { priceUsd, perResult, reserveUsd } = found.spend;
+          const { priceUsd, perResult } = found.spend;
           if (priceUsd !== undefined || perResult !== undefined) {
             // agent_id is set only inside a subagent, and agent_type then names its type; the main thread gets no role.
             const role = input.agent_id && input.agent_type ? { role: input.agent_type } : {};
@@ -665,7 +725,8 @@ export function externalSpendHooks(servers: readonly ExternalServer[], runId: st
               entry = { ...base, units: 1, usd: priceUsd ?? 0 };
             } else {
               const answer = answerObject(input.tool_response);
-              const reserve = reservation?.usd ?? reserveUsd ?? 0;
+              // What the call held; with no reservation, what it would have held (for the stand-in, its ceiling, never the file's reserve).
+              const reserve = reservation?.usd ?? callReserve(found, servers, input.tool_name, input.tool_input);
               if (!answer) entry = { ...base, units: 0, usd: reserve, reserveUsd: reserve };
               else {
                 const results = priceResults(answer, perResult);

@@ -1,6 +1,7 @@
 // x_following: reads who the owner follows on X, in place of the hosted X server's `get_users_me_following`, which X refuses to this app.
 //
-// A run gets it when the owner's file offers the hosted tool to the run's main thread (external.ts: `standInServer`). It is governed
+// A run gets it when the owner's file prices the account lookup and offers the hosted tool to the run's main thread (external.ts:
+// `standInServer`). It is governed
 // by that entry: external.ts resolves a call of it to the hosted tool, so who is offered it, its `maxArg`, `maxPerRun`, the caps, the
 // reservation and the entry in the external spend log are the hosted tool's. This file makes the two requests, and keeps the books of
 // the first: the account lookup is held from before it is sent until it is recorded (see `me`), apart from the call that sent it.
@@ -15,7 +16,7 @@ import { z } from "zod";
 
 import { appendExternalSpend, holdLookup, isHeld, releaseReservation, settleReservation } from "../spend.ts";
 import type { Reservation } from "../spend.ts";
-import { X_FOLLOWING_HOSTED, X_FOLLOWING_LOOKUP, X_FOLLOWING_TOOL, X_FOLLOWING_UNREADABLE, followingDefaultMax, standInServer } from "./external.ts";
+import { X_FOLLOWING_HOSTED, X_FOLLOWING_LOOKUP, X_FOLLOWING_MAX_RESULTS, X_FOLLOWING_TOOL, X_FOLLOWING_UNREADABLE, followingPageSize, lookupPrice, standInServer } from "./external.ts";
 import type { ExternalServer } from "./external.ts";
 import { anySignal, callSignal, fail, ok } from "./tools.ts";
 
@@ -26,7 +27,7 @@ const PAGINATION_TOKEN = /^[A-Za-z0-9_-]{1,200}$/;
 const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_BODY_BYTES = 256 * 1024;
 const MAX_TITLE_CHARS = 100;
-export const MAX_RESULTS_LIMIT = 1000;
+const MAX_RESULTS_LIMIT = X_FOLLOWING_MAX_RESULTS;
 
 /** The only addresses the token is sent to; a request for any other is a bug and is refused before it is made. */
 const ALLOWED_URL = /^https:\/\/api\.x\.com\/2\/users\/(?:me|[0-9]{1,20}\/following(?:\?[A-Za-z0-9_=&-]*)?)$/;
@@ -132,37 +133,38 @@ function xFollowingTool(server: ExternalServer, authorization: string, run: { ru
 
   /**
    * The owner's id, asked for once and kept for the run; calls at the same time share the one request. The lookup's cost is kept here,
-   * where what happened to the request is known, and never by the calls that wait for it: with a price in the file, it is held before it
-   * is sent (taking over what a call reserved for it), then given back when X refuses it, recorded at its price when X answers, recorded
-   * at its price as a reserve when no answer comes, and left held, to be written again, when the entry cannot be written. A run that ended
+   * where what happened to the request is known, and never by the calls that wait for it: it is held at the file's price before it is
+   * sent (taking over what a call reserved for it), then given back when X refuses it, recorded at its price when X answers, recorded at
+   * its price as a reserve when no answer comes, and left held, to be written again, when the entry cannot be written. A run that ended
    * meanwhile has settled it, and a late answer adds nothing.
    */
   function me(): Promise<{ id: string } | { error: string }> {
     writeAgain();
     if (userId) return Promise.resolve({ id: userId });
     lookup ??= (async () => {
-      const price = server.spend[ME_TOOL]?.priceUsd;
-      const hold: Reservation | undefined =
-        price === undefined ? undefined : { runId: run.runId, toolUseId: `x_following lookup ${++lookups}`, server: server.name, tool: ME_TOOL, usd: price, record: true, pending: false };
-      if (hold) holdLookup(hold);
+      const price = lookupPrice(server);
+      // The stand-in exists only for a file that prices the lookup (standInServer); without a price nothing is sent.
+      if (price === undefined) return { error: "The owner's configuration gives the account lookup no price, so nothing was read." };
+      const hold: Reservation = { runId: run.runId, toolUseId: `x_following lookup ${++lookups}`, server: server.name, tool: ME_TOOL, usd: price, record: true, pending: false };
+      holdLookup(hold);
       const keep = (): void => {
-        if (hold && isHeld(hold)) unwritten.push(hold);
+        if (isHeld(hold)) unwritten.push(hold);
       };
       let got: Got;
       try {
         got = await get(`${ORIGIN}/2/users/me`, run.signal);
       } catch {
         // The request may have reached X, which may have charged it.
-        if (hold && isHeld(hold)) settleReservation(hold);
+        if (isHeld(hold)) settleReservation(hold);
         keep();
         return { error: "No answer came back for the owner's account, so nothing was read. That lookup may have been charged, and is counted." };
       }
       if (got.status !== 200) {
-        if (hold) releaseReservation(hold);
+        releaseReservation(hold);
         return { error: refusal(got) };
       }
       // X answered, so the lookup is recorded at the price the file gives it, whatever the answer holds.
-      if (hold && price !== undefined && isHeld(hold)) {
+      if (isHeld(hold)) {
         const entry = { at: new Date().toISOString(), runId: run.runId, server: server.name, tool: ME_TOOL, units: 1, usd: price, estimated: true as const };
         if (appendExternalSpend(entry)) releaseReservation(hold);
         else hold.unwritten = entry;
@@ -188,10 +190,11 @@ function xFollowingTool(server: ExternalServer, authorization: string, run: { ru
     async ({ max_results, pagination_token }, extra) => {
       const signal = anySignal(run.signal, callSignal(extra));
       if (signal?.aborted) return fail("The run was stopped; nothing was read.");
-      const max = max_results ?? followingDefaultMax(server);
-      const ceiling = server.spend[X_FOLLOWING_HOSTED]?.maxArg?.max_results;
-      if (!Number.isInteger(max) || max < 1 || max > MAX_RESULTS_LIMIT || (ceiling !== undefined && max > ceiling)) {
-        return fail(`max_results must be a whole number from 1 to ${ceiling ?? MAX_RESULTS_LIMIT}.`);
+      // The number the guard held for (external.ts), read from the same input in the same way.
+      const max = followingPageSize(server, { max_results });
+      if (max === undefined) {
+        const ceiling = server.spend[X_FOLLOWING_HOSTED]?.maxArg?.max_results;
+        return fail(`max_results must be a whole number from 1 to ${Math.min(ceiling ?? MAX_RESULTS_LIMIT, MAX_RESULTS_LIMIT)}.`);
       }
       if (pagination_token !== undefined && !PAGINATION_TOKEN.test(pagination_token)) return fail("pagination_token is not a token X gives.");
       const owner = await me();
@@ -208,7 +211,8 @@ function xFollowingTool(server: ExternalServer, authorization: string, run: { ru
       if (got.status !== 200) return fail(refusal(got));
       const body = parseObject(got.body);
       const rows = body?.data === undefined && isRecord(body?.meta) && body.meta.result_count === 0 ? [] : body?.data;
-      if (!body || !Array.isArray(rows) || !rows.every((a) => isRecord(a) && typeof a.id === "string" && typeof a.username === "string")) {
+      // More accounts than asked for would cost more than the call held: it is recorded at the hold, like any answer that cannot be read.
+      if (!body || !Array.isArray(rows) || rows.length > max || !rows.every((a) => isRecord(a) && typeof a.id === "string" && typeof a.username === "string")) {
         return fail(`${X_FOLLOWING_UNREADABLE}the answer was not the JSON expected, or was over ${MAX_BODY_BYTES / 1024} KiB. The call may have been charged.`);
       }
       const meta = isRecord(body.meta) ? body.meta : {};
