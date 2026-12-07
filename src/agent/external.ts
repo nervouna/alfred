@@ -509,8 +509,9 @@ export function followingPageSize(server: ExternalServer, input: unknown): numbe
 /**
  * What one call of the stand-in that asks for `n` accounts can cost at most, as the spend hooks price its answer (#503, scope 5a): the
  * tool returns only `data` (at most `n` accounts, x-following.ts refuses more) and `meta`, and asks X for no expansions. So the entry's
- * `priceUsd` plus `n` times the price at `data`, and nothing for a path under `includes`, which the answer never holds. Never more than
- * the entry's `reserveUsd`, which is sized for expansions. When the entry prices results in a way this does not cover (no `data` path,
+ * `priceUsd` plus `n` times the price at `data`, and nothing for a path under `includes`, which the answer never holds. Not capped at
+ * the entry's `reserveUsd`: with no `maxArg` in the file a page can cost more than it, and a hold below the cost would let one call cross
+ * a cap. When the entry prices results in a way this does not cover (no `data` path,
  * or a path at `meta` or under `data.`), or none at all, what the hosted tool would hold.
  */
 function followingReserve(spend: ToolSpend, n: number | undefined): number {
@@ -520,7 +521,7 @@ function followingReserve(spend: ToolSpend, n: number | undefined): number {
   const paths = Object.keys(perResult);
   const known = (p: string) => p === "data" || p === "includes" || p.startsWith("includes.");
   if (n === undefined || !Object.hasOwn(perResult, "data") || !paths.every(known)) return reserve;
-  return Math.min(reserve, (spend.priceUsd ?? 0) + n * (perResult.data ?? 0));
+  return (spend.priceUsd ?? 0) + n * (perResult.data ?? 0);
 }
 
 /** What a call holds against the caps for itself, and records when its answer cannot be priced: the stand-in's real ceiling, else the entry's reserve. */

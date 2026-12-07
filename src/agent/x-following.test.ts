@@ -369,7 +369,7 @@ test("in a run with the stand-in, a call of the hosted tool is denied with a rea
 //  2. A lookup priced at 0: the stand-in exists, holds and records 0 for it ............... "a lookup priced at 0 is a price"
 //  3. max_results above the ceiling or not sendable: denied before any hold or count ...... "max_results above the ceiling, or one the tool would not send"
 //  4. max_results left out: held for the number sent, also by a hook with no reservation .. "a call that leaves max_results out"
-//  5. The hold: 0.06 for 50, 0.56 for 1000, hosted tools as before ........................ "with the example prices a call for 50 accounts holds 0.06"
+//  5. The hold: 0.06 for 50, 1.01 for 1000, hosted tools as before ........................ "with the example prices a call for 50 accounts holds 0.06"
 //  6. The hold by the shape of perResult .................................................. "the hold follows the entry's perResult"
 //  7. maxPerRun and the two caps ........................................................... "maxPerRun, maxUsdPerRun and maxUsdPerMonth each deny the stand-in"
 //  8. A cap that fits the page but not the lookup .......................................... "a call reserves the page and the lookup of the account"
@@ -866,16 +866,22 @@ test("a lookup priced at 0 is a price: the stand-in exists, holds nothing for th
   assert.equal(heldUsd("xz", run), 0);
 });
 
-// Scope 5a: a call of the stand-in holds its real ceiling, never more than the hosted reserve, plus the lookup.
+// Scope 5a: a call of the stand-in holds its real ceiling, also when that is above the hosted reserve, plus the lookup.
 
-test("with the example prices a call for 50 accounts holds 0.06 and one for 1000 holds 0.56, and hosted tools hold as before", async () => {
+test("with the example prices a call for 50 accounts holds 0.06 and one for 1000 holds 1.01, and hosted tools hold as before", async () => {
   const servers = xServers({}, true, "xh");
   assert.ok(!denied(await pre(servers, "run-hold-50", X_FOLLOWING_TOOL, { max_results: 50 })));
   near(heldUsd("xh", "run-hold-50"), 0.06);
   // maxArg 50 denies 1000 before anything is held, and config refuses a reserve below a full page of maxArg: so no maxArg here.
   const noCeiling = xServers(following({ maxArg: undefined }), true, "xh1k");
   assert.ok(!denied(await pre(noCeiling, "run-hold-1000", X_FOLLOWING_TOOL, { max_results: 1000 })));
-  near(heldUsd("xh1k", "run-hold-1000"), 0.56, "min(0.55, 1.00) and the lookup");
+  near(heldUsd("xh1k", "run-hold-1000"), 1.01, "1000 accounts at 0.001 and the lookup, above the file's reserve of 0.55");
+  // A cap between the file's reserve and the page's cost admits no such call: the hold is what the page can cost, so one call cannot cross it.
+  const capped = xServers({ ...following({ maxArg: undefined }), maxUsdPerRun: 0.6 }, true, "xh1c");
+  assert.ok(denied(await pre(capped, "run-hold-capped", X_FOLLOWING_TOOL, { max_results: 1000 })));
+  assert.equal(heldUsd("xh1c", "run-hold-capped"), 0);
+  assert.ok(!denied(await pre(capped, "run-hold-capped", X_FOLLOWING_TOOL, { max_results: 500 })));
+  near(heldUsd("xh1c", "run-hold-capped"), 0.51);
   // Hosted tools hold their reserve: the followers list beside it, and the following list itself in a run without the stand-in.
   assert.ok(!denied(await pre(servers, "run-hold-hosted", "mcp__xh__get_users_me_followers", { max_results: 50 })));
   near(heldUsd("xh", "run-hold-hosted"), 0.55);
@@ -921,7 +927,7 @@ test("max_results above the ceiling, or one the tool would not send, is denied b
   }
   // Nothing was counted against maxPerRun 1: a valid call still passes, at its own hold.
   assert.ok(!denied(await pre(open, "run-invalid", X_FOLLOWING_TOOL, { max_results: 1000 }, { tool_use_id: "valid" })));
-  near(heldUsd("xj", "run-invalid"), 0.56);
+  near(heldUsd("xj", "run-invalid"), 1.01);
 });
 
 test("the hold follows the entry's perResult: data and expansions as priced, anything else at the hosted reserve", async () => {
