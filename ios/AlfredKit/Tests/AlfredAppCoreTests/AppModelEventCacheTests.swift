@@ -240,6 +240,49 @@ final class AppModelEventCacheTests: XCTestCase {
         XCTAssertEqual(second.after, 2, "the cache is not trusted until the server has shown its last event")
     }
 
+    /// A reply of run `r1` in Alfred's chat.
+    private func reply(_ id: Int) -> [String: Any] {
+        var event = message(id, text: "回复\(id)")
+        var data = event["data"] as? [String: Any] ?? [:]
+        data["runId"] = "r1"
+        event["data"] = data
+        return event
+    }
+
+    private func typing(_ model: AppModel) -> [AppModel.LiveReply] {
+        model.liveReplies(botId: nil).filter(\.isTyping)
+    }
+
+    func testARunCachedAsRunningKeepsItsTypingBubbleButIsNotPacedUntilTheBacklogConfirmsIt() async throws {
+        // The chat paces only a run it sees typing once confirmed: one cached as running may have ended while the app was
+        // closed, and the replies the backlog brings for it are stored already.
+        try writeCache(log)
+        let bed = try makeBed(cache: cache())
+        XCTAssertEqual(typing(bed.model).map(\.runId), ["r1"], "a run cached as running keeps its typing bubble")
+        XCTAssertEqual(typing(bed.model).map(\.isConfirmed), [false])
+
+        _ = try await start(bed)
+        bed.model.background()
+        let stream = try await start(bed, stream: 2)
+        XCTAssertEqual(typing(bed.model).map(\.isConfirmed), [false], "a connection that dropped before its backlog confirms nothing")
+
+        // The run answered and ended while the app was closed: its replies show, its typing bubble goes.
+        stream.continuation.yield(
+            try backlog([log[6], reply(8), reply(9), TestData.runEvent(10, run: TestData.runObject("r1"), at: at)])
+        )
+        await eventually { bed.model.chats.lastEventId == 10 }
+        XCTAssertEqual(texts(bed.model), ["你好 Alfred", "第六条", "回复8", "回复9"])
+        XCTAssertEqual(typing(bed.model).map(\.runId), [])
+    }
+
+    func testARunStillRunningAfterTheBacklogIsConfirmed() async throws {
+        try writeCache(log)
+        let bed = try makeBed(cache: cache())
+        let stream = try await start(bed)
+        stream.continuation.yield(try backlog([log[6]]))
+        await eventually { self.typing(bed.model).map(\.isConfirmed) == [true] }
+    }
+
     // MARK: Invariant 1
 
     func testACacheMissingItsLastEventsIsCaughtUpByTheStreamWithNoEventSkippedOrDoubled() async throws {

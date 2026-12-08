@@ -54,6 +54,10 @@ public final class AppModel {
         /// Whether the chat shows Alfred typing: the run runs, has not answered since the owner's last message or has
         /// started writing again, and is not waiting on the owner's answer to a question.
         public let isTyping: Bool
+        /// Whether the stream's backlog has confirmed this state: false for a run known only from the cached events of a
+        /// cold launch, which keeps its typing bubble but may have ended while the app was closed. Only a run the chat sees
+        /// typing once confirmed has its bubbles paced; the stored replies the backlog brings for any other show at once.
+        public let isConfirmed: Bool
         public let stepText: String?
 
         public var id: String { runId }
@@ -248,7 +252,7 @@ public final class AppModel {
     /// Counts the streams started, so a stream that ended can tell it is not the current one.
     @ObservationIgnored private var streamGeneration = 0
     /// Whether the stream has delivered its backlog since the pairing: a chat first listed before that would count the
-    /// replay of its old history as unread.
+    /// replay of its old history as unread, and a run cached as running is not confirmed (`LiveReply.isConfirmed`).
     @ObservationIgnored private var hasBacklog = false
 
     public init(
@@ -1599,7 +1603,7 @@ public final class AppModel {
                 guard isRunning || !parts.isEmpty else { return nil }
                 let started = timeline.runs[runId]?.startedAt ?? .distantPast
                 let isTyping = isRunning && (draft != nil || !hasAnswered(runId, in: timeline)) && !asksTheOwner(runId, in: timeline)
-                return (started, LiveReply(runId: runId, parts: parts, isWhole: !isRunning, isTyping: isTyping, stepText: stepText(of: runId, in: timeline)))
+                return (started, LiveReply(runId: runId, parts: parts, isWhole: !isRunning, isTyping: isTyping, isConfirmed: hasBacklog, stepText: stepText(of: runId, in: timeline)))
             }
             .sorted { ($0.0, $0.1.runId) < ($1.0, $1.1.runId) }
             .map(\.1)
