@@ -47,7 +47,7 @@ struct FileViewer: View {
     var body: some View {
         content
             .task(id: FileDownload.Key(path: path, version: version)) {
-                await download.ensureLoaded(path: path, version: version, using: model.client)
+                await download.ensureLoaded(path: path, version: version, using: model.client, cache: model.fileCache)
             }
     }
 
@@ -64,7 +64,7 @@ struct FileViewer: View {
                     .accessibilityIdentifier("viewer.failure")
             } actions: {
                 Button("重试") {
-                    Task { await download.load(path: path, version: version, using: model.client) }
+                    Task { await download.load(path: path, version: version, using: model.client, cache: model.fileCache) }
                 }
                 .accessibilityIdentifier("viewer.retry")
             }
@@ -74,8 +74,26 @@ struct FileViewer: View {
                 kind: FileViewerKind(path: path),
                 comparison: previousVersion.map { Comparison(path: path, version: $0, download: download) }
             )
-            // A file of another version is another screen: nothing of the one before it stays.
-            .id(url)
+            // A file of another version is another screen: nothing of the one before it stays. A Markdown or text file
+            // that replaces the earlier version of the same document keeps its view, and with it the scroll position.
+            .id(ViewIdentity(kind: FileViewerKind(path: path), url: url, generation: download.generation))
+        }
+    }
+}
+
+/// What a viewer is the same screen by.
+private struct ViewIdentity: Hashable {
+    let url: URL?
+    let generation: Int?
+
+    init(kind: FileViewerKind, url: URL, generation: Int) {
+        switch kind {
+        case .markdown, .text:
+            self.url = nil
+            self.generation = generation
+        default:
+            self.url = url
+            self.generation = nil
         }
     }
 }
@@ -181,7 +199,7 @@ private struct MarkdownFile: View {
         comparisonFailed = false
         guard let comparison else { return }
         do {
-            let file = try await comparison.download.file(path: comparison.path, version: comparison.version, using: model.client)
+            let file = try await comparison.download.file(path: comparison.path, version: comparison.version, using: model.client, cache: model.fileCache)
             let previous = MarkdownDocument.blocks(from: try FileText.read(file).text)
             changed = await Task.detached { MarkdownChanges.changedBlockIds(previous: previous, current: current) }.value
         } catch where LoadFailure.isCancellation(error) {

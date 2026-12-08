@@ -11,7 +11,7 @@ How the agent is set up: sessions, memory, workspace rules, skills, the sandbox 
 
 ## Replies
 
-A reply may be several messages: the agent separates them with a line holding only `<!-- split -->` (`reply.ts`, which splits outside fenced code blocks), and chat and task runs send one message per part, in order, with the run and background footers on the last. The prompt sets the lengths and the limit of three; code enforces neither. Error and cap replies are never split.
+A reply may be several messages: the agent separates them with a line holding only `<!-- split -->` (`reply.ts`, which splits outside fenced code blocks), and chat and task runs send one message per part, in order, with the run and background footers on the last. The prompt asks for one or two sentences a message, one or two messages a reply in conversation, and more only when the owner asks, then as several short messages; long text goes in a document, and a scheduled task's brief keeps its own length. Code enforces none of it: the breaks are the model's. `node src/cli.ts replies` prints the counts (`replies.ts`). Error and cap replies are never split.
 
 ## Long-term memory
 

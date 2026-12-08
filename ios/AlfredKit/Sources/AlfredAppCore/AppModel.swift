@@ -49,6 +49,8 @@ public final class AppModel {
         /// The whole parts of the draft: while the run runs, those a separator has closed, so that a bubble shows only
         /// once its text is complete; afterwards, all of them.
         public let parts: [String]
+        /// Whether the run has ended, so that `parts` is the whole reply and no part is still to come.
+        public let isWhole: Bool
         /// Whether the chat shows Alfred typing: the run runs, has not answered since the owner's last message or has
         /// started writing again, and is not waiting on the owner's answer to a question.
         public let isTyping: Bool
@@ -155,6 +157,8 @@ public final class AppModel {
     public var chatPath: [ChatRoute] = []
     /// The comments on documents that the owner wrote and has not submitted. They are kept on the phone.
     public let annotationDrafts: DraftStore
+    /// The workspace files kept on disk, `nil` for a model made without one. Unpairing removes them.
+    public let fileCache: FileCache?
     /// Whether the event stream is connected right now.
     public private(set) var isConnected = false
     /// The access error that stopped the stream, until the owner pairs again or retries.
@@ -246,6 +250,7 @@ public final class AppModel {
         pushEnvironment: PushEnvironment? = nil,
         pushApp: PushApp? = nil,
         draftFile: DraftFile? = nil,
+        fileCache: FileCache? = nil,
         seenIdeas: SeenIdeas = SeenIdeas(),
         seenChats: SeenChats = SeenChats(),
         settingsCoalescing: Duration = .milliseconds(500),
@@ -255,6 +260,7 @@ public final class AppModel {
     ) {
         self.store = store
         annotationDrafts = DraftStore(file: draftFile)
+        self.fileCache = fileCache
         self.seenIdeas = seenIdeas
         self.seenChats = seenChats
         self.settingsCoalescing = settingsCoalescing
@@ -357,6 +363,7 @@ public final class AppModel {
         composerText = ""
         taskOpenRequest = nil
         annotationDrafts.clear()
+        fileCache?.clear()
         failedClientIds = []
         AttachmentStaging.discard(draftAttachments + outgoingAttachments.values.flatMap { $0 })
         draftAttachments = []
@@ -1496,7 +1503,7 @@ public final class AppModel {
                 guard isRunning || !parts.isEmpty else { return nil }
                 let started = timeline.runs[runId]?.startedAt ?? .distantPast
                 let isTyping = isRunning && (draft != nil || !hasAnswered(runId, in: timeline)) && !asksTheOwner(runId, in: timeline)
-                return (started, LiveReply(runId: runId, parts: parts, isTyping: isTyping, stepText: stepText(of: runId, in: timeline)))
+                return (started, LiveReply(runId: runId, parts: parts, isWhole: !isRunning, isTyping: isTyping, stepText: stepText(of: runId, in: timeline)))
             }
             .sorted { ($0.0, $0.1.runId) < ($1.0, $1.1.runId) }
             .map(\.1)

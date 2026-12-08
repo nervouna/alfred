@@ -15,6 +15,17 @@ final class DocumentPresentationTests: XCTestCase {
         XCTAssertEqual(Presentation.folder(of: "hi.md"), "")
     }
 
+    // MARK: The current version on screen
+
+    func testCommentsAreOnlyAboutTheCurrentVersionTheOwnerSees() {
+        XCTAssertTrue(Presentation.showsCurrent(selected: nil, current: "v2", shown: "v2", isStale: false))
+        XCTAssertTrue(Presentation.showsCurrent(selected: "v2", current: "v2", shown: "v2", isStale: false))
+        XCTAssertFalse(Presentation.showsCurrent(selected: "v1", current: "v2", shown: "v1", isStale: false), "an older version")
+        XCTAssertFalse(Presentation.showsCurrent(selected: nil, current: "v2", shown: "v1", isStale: true), "an earlier cached version while v2 is on its way")
+        XCTAssertFalse(Presentation.showsCurrent(selected: nil, current: "v2", shown: nil, isStale: false), "nothing shown yet")
+        XCTAssertFalse(Presentation.showsCurrent(selected: nil, current: "v2", shown: "v2", isStale: true))
+    }
+
     // MARK: What made a version
 
     func testEachReasonHasItsWord() {

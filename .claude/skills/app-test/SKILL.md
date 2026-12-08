@@ -16,15 +16,10 @@ What the tests check is in each test file's header; how to write one is in `ios/
 
 ## The simulator
 
-Create one simulator per session and pass it to every run:
+Take one simulator from the global list agents may use, `${XDG_CONFIG_HOME:-$HOME/.config}/agent-guard/simulators` (one `<UDID> <name>` per line; the iPhone 18 Pro unless `simq status` shows another session on it), and pass it to every run of the session. Below, `$UDID` is its UDID. The global agent-guard refuses `simctl create` and `clone`.
 
-```bash
-UDID=$(xcrun simctl create alfred-test com.apple.CoreSimulator.SimDeviceType.iPhone-18-Pro com.apple.CoreSimulator.SimRuntime.iOS-27-0)
-```
-
-- A new simulator boots in ~30 s (3–4 s after that) and its first-boot setup slows the whole machine for minutes, so never make one per run.
 - Never boot it yourself: `simq run` boots it and shuts it down.
-- Keep only the test build (`com.example.alfred`) on it. With the phone's build (`io.damao.alfred`) also installed, `ShareUITests` picks the wrong share extension.
+- Other sessions use these simulators too. Before `ShareUITests`, uninstall the phone's build if it is there (`xcrun simctl uninstall "$UDID" io.damao.alfred`, inside `simq run`): with both builds installed, the test picks the wrong share extension.
 - Keep its hardware keyboard off, or `RunsUITests` and `PushUITests` fail on `the keyboard stayed up`.
 
 ## Build
@@ -36,7 +31,7 @@ xcodebuild build-for-testing -project ios/Alfred.xcodeproj -scheme Alfred -desti
 
 - Run `xcodegen generate` again after adding a file: a stale project runs 0 tests of it and still exits 0.
 - Build with the default signing and never with `CODE_SIGNING_ALLOWED=NO`. An unsigned app has no keychain entitlement, so pairing fails (`pairing.error` 无法把配对信息存入钥匙串) and every UI test fails at the same step. `ios/README.md` uses that flag only to check that the app compiles.
-- Two runs at once need two simulators and two derived-data paths: two `xcodebuild` on one path clash. A `cp -R ios/build <other path>` of the built one, run with `test-without-building -derivedDataPath <other path>`, is enough.
+- Two runs at once need two simulators from the list and two derived-data paths: two `xcodebuild` on one path clash. A `cp -R ios/build <other path>` of the built one, run with `test-without-building -derivedDataPath <other path>`, is enough.
 
 ## The stack
 
@@ -50,7 +45,6 @@ env -u CLAUDE_CODE_ENTRYPOINT ALFRED_STATE_DIR="$S/state" ALFRED_WORKSPACE="$S/w
 
 - The directories are scratch, never the deployed instance's state or workspace. The path stays short because the API socket's path must fit in about 104 bytes: that is why it is under `/tmp` and not the session's scratchpad.
 - The dev key's file is named in the project memory, not in this public repo; if memory has none, ask the user. Read it in the command that starts the stack and never print it. A subagent does not inherit `ALFRED_ANTHROPIC_API_KEY`, so its brief must say this.
-- `CLAUDE_CODE_ENTRYPOINT`, which a Claude Code session passes down, makes the API refuse the key.
 - If another `app-dev` holds port 8787, pass `--port <n>`.
 - `--seed-bot` creates the bot `helper` (助手, haiku, budget $0.5) before Alfred starts and adds nothing to the chat: it combines with any seed, and a stack started again keeps its one `helper`.
 - Wait for the pairing (a `Monitor` until-loop on the log, not `sleep`), then take its JSON:
@@ -63,24 +57,9 @@ env -u CLAUDE_CODE_ENTRYPOINT ALFRED_STATE_DIR="$S/state" ALFRED_WORKSPACE="$S/w
 
 ## The groups
 
-| Group | Stack | Model | Notes |
-|---|---|---|---|
-| `ChatUITests`, `RunsUITests`, `QuestionsUITests`, `TasksUITests` | plain | haiku, a fraction of a cent per test | |
-| `ChatHeaderUITests`, `ChatScrollUITests`, `SettingsUITests` | plain | none (`/status`, `/model` are answered by Alfred) | `SettingsUITests` changes the stack's model and leaves it on haiku |
-| `ProfileUITests` | plain | none | replaces the workspace's `ALFRED.md` and leaves it so; its conflict test saves a second version through the workbench API with the pairing's device token |
-| `PushUITests` | plain | none | needs the push loop (below) |
-| `ShareUITests` | plain | haiku | needs a photo (below) |
-| `DocumentsUITests` | `--seed-documents` | none | |
-| `AnnotationsUITests` | `--seed-documents` | its second test, a few cents | |
-| `ChatSearchUITests` | `--seed-bot --seed-chat` | none | searches the chats and opens #104 (a message of a run) and #151; needs a log with no other message: a new stack every run |
-| `CollapsedMessageUITests` | `--seed-long-message` | none | needs a log with no other message: a new stack every run |
-| `ChatScrollCollapsedUITests` | `--seed-long-chat` | none | needs a log with no other message: a new stack every run |
-| `MemoryUITests` | `--seed-memories` | none | renames, adds and deletes memories: a new stack every run; tests run in name order, and the last three change memories behind the app's back through the workbench API |
-| `BotsUITests` | `--seed-bot` | haiku, a fraction of a cent (under $0.05) | one message to 助手; an app still paired from an earlier run unpairs through Alfred's chat |
-| `WatchersUITests` | `--seed-bot --seed-watcher --watcher-fixture <file>` (a file with `{"price": 42}`) | none | deletes a watcher: a new stack every run |
-| `IdeasUITests` | `--seed-ideas` | none | uses up the seeded ideas: a new stack every run; tests run in name order |
+Each class's header names the stack it needs (the `app-dev.ts` flags), what it spends and what it leaves changed. One plain stack can serve `ChatUITests`, `RunsUITests`, `QuestionsUITests`, `TasksUITests`, `ChatHeaderUITests`, `ChatScrollUITests`, `SettingsUITests`, `ProfileUITests`, `PushUITests` and `ShareUITests`, since each test starts from the pairing screen, and one `--seed-documents` stack `DocumentsUITests` and `AnnotationsUITests`. Every other class needs a new stack every run: `ChatSearchUITests`, `CollapsedMessageUITests` and `ChatScrollCollapsedUITests` need a log with no other message, and `MemoryUITests`, `IdeasUITests` and `WatchersUITests` use up what they seed.
 
-The plain groups can share one stack: each test starts from the pairing screen. When each group gets its own stack instead, the app may still be paired with the last one, which is gone: `ChatScrollUITests` then fails on `no menu button` with 这台设备已被撤销或未配对 on screen. Uninstall the app before that group (`xcrun simctl uninstall "$UDID" com.example.alfred`, inside `simq run`). `ChatHeaderUITests.testTheFirstMessageIsNotCoveredByTheAvatar` gives up after 120 s of swiping back, so run it against a short history (it sorts first in the plain group).
+When each group gets its own stack, the app may still be paired with the last one, which is gone: `ChatScrollUITests` then fails on `no menu button` with 这台设备已被撤销或未配对 on screen. Uninstall the app before that group (`xcrun simctl uninstall "$UDID" com.example.alfred`, inside `simq run`). `ChatHeaderUITests.testTheFirstMessageIsNotCoveredByTheAvatar` gives up after 120 s of swiping back, so run it against a short history (it sorts first in the plain group).
 
 ## Run
 
@@ -103,7 +82,7 @@ TEST_RUNNER_ALFRED_PAIRING="$PAIRING" simq run --device "$UDID" -- \
   ```
 
   and pass `TEST_RUNNER_ALFRED_PUSH_DIR="$S/push"` to the run. Stop the loop if the run ends without `done`. `PushUITests` has two tests and each ends the loop with `done`: run each with its own `-only-testing:AlfredUITests/PushUITests/<test>`, a fresh push directory and a loop of its own. The question test asks Alfred a question (haiku).
-- Do not load every core during a UI test (see `CLAUDE.md` on timer tests): with every core busy one test sent two messages in 500 s. A few `nice -n 10 yes` at most.
+- Do not load every core during a UI test: with every core busy one test sent two messages in 500 s. A few `nice -n 10 yes` at most.
 
 ## Read the result
 
@@ -112,7 +91,7 @@ TEST_RUNNER_ALFRED_PAIRING="$PAIRING" simq run --device "$UDID" -- \
 - Known first-run flakes: rerun once on the same simulator before blaming a change. They are the share tests and `SettingsUITests.test1TheTabIsTheFifthAndShowsEveryRow` on a new simulator, and `ChatUITests.testPairThenChat` as the first test against a fresh `app-dev`.
 - `BUILD INTERRUPTED` or exit 143 while another session's `xcodebuild` runs is not your failure: leave the other run alone and rerun on your own simulator.
 - When a test fails while the `app-dev` log shows the answer was sent, find which side lacks it with a probe (`ios/AlfredUITests/CLAUDE.md`).
-- `ChatScrollUITests.testSendingFromTheComposerGoesToTheEnd` failing on `no reply to the message sent` against a stack that has run for an hour or more: `/status` has grown past ten lines and collapsed into a Button, and the test looks for a staticText. Rerun on a fresh stack.
+- `ChatScrollUITests.testSendingFromTheComposerGoesToTheEnd` failing on `no reply to the message sent` against a stack that has run for an hour or more: `/status` has grown past fifteen lines and collapsed into a Button, and the test looks for a staticText. Rerun on a fresh stack.
 
 ## Screenshots
 

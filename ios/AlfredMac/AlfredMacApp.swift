@@ -70,6 +70,7 @@ extension AppModel {
             push: LivePushSystem(),
             pushEnvironment: PushToken.environment(),
             pushApp: .mac,
+            fileCache: FileCache.standard(),
             seenIdeas: SeenIdeas(defaults: .standard),
             seenChats: SeenChats(defaults: .standard)
         )

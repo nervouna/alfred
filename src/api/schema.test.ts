@@ -11,6 +11,7 @@ import {
   BotIdSchema,
   BotListSchema,
   BotSchema,
+  CommandSchema,
   ComputerAccessSchema,
   ComputerExecSchema,
   DEFAULT_BOT_ID,
@@ -120,7 +121,7 @@ function schemaNamed(name: string): ZodType {
     .filter((candidate) => base === candidate || base.startsWith(`${candidate}-`))
     .sort((a, b) => b.length - a.length)[0];
   const schema = key === undefined ? undefined : SCHEMAS_BY_NAME[key];
-  if (schema === undefined) throw new Error(`${name} names no schema`);
+  if (schema === undefined) throw new Error(`${name} names no schema: add the schema to SCHEMAS_BY_NAME, keyed by the file name without -<case>`);
   return schema;
 }
 
@@ -134,6 +135,9 @@ function parseWith(schema: ZodType): Parser {
     return { ok: false, error: JSON.stringify(result.error.issues) };
   };
 }
+
+// How to write a fixture the tests accept: build the object, parse it with its schema, and save the result.
+const CANONICAL = 'save JSON.stringify(<the schema\'s parse of it>, null, 2) + "\\n": a 2-space indent, a trailing newline, only the schema\'s keys, in its order';
 
 // How each directory of valid fixtures is parsed. The parsed value must re-serialise to the file's exact text.
 const VALID_FIXTURES: Record<string, Parser> = {
@@ -154,7 +158,7 @@ test("every event fixture parses as an Event and re-serialises to the same JSON"
     const text = readFixture("events", name);
     const parsed = EventSchema.safeParse(JSON.parse(text));
     assert.ok(parsed.success, `${name} does not parse`);
-    assert.equal(`${JSON.stringify(parsed.data, null, 2)}\n`, text, `${name} is not in canonical form`);
+    assert.equal(`${JSON.stringify(parsed.data, null, 2)}\n`, text, `${name} is not in canonical form: ${CANONICAL}`);
   }
 });
 
@@ -167,8 +171,19 @@ test("every command, live, response, request and pairing fixture parses and re-s
       const text = readFixture(dir, name);
       const result = parse(name, JSON.parse(text));
       if (!result.ok) throw new Error(`${dir}/${name} does not parse: ${result.error}`);
-      assert.equal(`${JSON.stringify(result.value, null, 2)}\n`, text, `${dir}/${name} is not in canonical form`);
+      assert.equal(`${JSON.stringify(result.value, null, 2)}\n`, text, `${dir}/${name} is not in canonical form: ${CANONICAL}`);
     }
+  }
+});
+
+test("every command, event and live event type has a fixture", () => {
+  const covered = (dir: string) => new Set(fixtureNames(dir).map((name) => (JSON.parse(readFixture(dir, name)) as { type: string }).type));
+  const unions = { commands: CommandSchema, events: EventSchema, live: LiveEventSchema };
+  for (const [dir, union] of Object.entries(unions)) {
+    const have = covered(dir);
+    const types = union.options.flatMap((option) => [...option.shape.type.values]);
+    const missing = types.filter((type) => !have.has(type));
+    assert.deepEqual(missing, [], `fixtures/api/${dir}/ needs a fixture of each type, at least one per shape`);
   }
 });
 
@@ -419,6 +434,61 @@ test("a weekly task's weekdays are 1 to 7 (Monday is 1) in strictly ascending or
   assert.equal(interval(1), true);
   assert.equal(interval(168), true);
   for (const hours of [0, 169, 1.5]) assert.equal(interval(hours), false, String(hours));
+});
+
+test("a monthly task's days are 1 to 31 in strictly ascending order, 1 to 31 of them", () => {
+  const monthly = (days: unknown) => taskCreate({ kind: "monthly", days, time: "08:30" }).ok;
+  assert.equal(monthly([1]), true);
+  assert.equal(monthly([1, 15, 31]), true, "a day some months lack is allowed");
+  assert.equal(monthly(Array.from({ length: 31 }, (_, index) => index + 1)), true, "every day");
+  for (const days of [[], [0], [32], [5, 1], [1, 1], [1.5], [-1], ["1"]]) assert.equal(monthly(days), false, JSON.stringify(days));
+  assert.equal(monthly(undefined), false, "no days");
+  assert.equal(taskCreate({ kind: "monthly", days: [1], time: "24:00" }).ok, false, "the same time as the others");
+  assert.equal(taskCreate({ kind: "monthly", days: [1], time: "08:30", day: 1 }).ok, false, "a command's schedule is strict");
+});
+
+test("until is a calendar date on daily, weekly, monthly and interval schedules, and never on once", () => {
+  const withUntil = (schedule: Record<string, unknown>, until: unknown) => taskCreate({ ...schedule, until }).ok;
+  const recurring = [
+    { kind: "daily", time: "09:00" },
+    { kind: "weekly", days: [1], time: "09:00" },
+    { kind: "monthly", days: [1], time: "09:00" },
+    { kind: "interval", hours: 6 },
+  ];
+  for (const schedule of recurring) {
+    assert.equal(taskCreate(schedule).ok, true, `${schedule.kind} without until`);
+    assert.equal(withUntil(schedule, "2026-12-31"), true, `${schedule.kind} until`);
+    assert.equal(withUntil(schedule, "2028-02-29"), true, `${schedule.kind} until a leap day`);
+    for (const until of ["2026-12-1", "2026-13-01", "2026-02-30", "2027-02-29", "2026-00-10", "2026-12-00", "26-12-31", "2026/12/31", "2026-12-31T00:00", 20261231, null, ""]) {
+      assert.equal(withUntil(schedule, until), false, `${schedule.kind} until ${JSON.stringify(until)}`);
+    }
+  }
+  assert.equal(withUntil({ kind: "once", at: "2026-12-20T01:00:00.000Z" }, "2026-12-31"), false, "once has no last day");
+});
+
+test("a task in an event or response keeps until, and one that predates until still parses", () => {
+  const task = (schedule: unknown) =>
+    TaskSchema.safeParse({
+      id: "m4k9ds",
+      title: "月初库存核对",
+      brief: "核对库存。",
+      origin: "chat",
+      schedule,
+      status: "active",
+      model: "sonnet",
+      budgetUsd: 1,
+      createdAt: "2026-12-01T01:00:00.000Z",
+      updatedAt: "2026-12-01T01:00:00.000Z",
+      skips: [],
+    });
+  const monthly = task({ kind: "monthly", days: [1, 31], time: "09:00", until: "2027-06-30" });
+  assert.ok(monthly.success);
+  assert.deepEqual(monthly.data.schedule, { kind: "monthly", days: [1, 31], time: "09:00", until: "2027-06-30" });
+  const old = task({ kind: "weekly", days: [1], time: "09:00" });
+  assert.ok(old.success);
+  assert.equal("until" in old.data.schedule, false, "an old task has no until key");
+  assert.equal(task({ kind: "monthly", days: [0], time: "09:00" }).success, false, "a response checks the days too");
+  assert.equal(task({ kind: "yearly", time: "09:00" }).success, false, "no other kind");
 });
 
 test("a task.update needs a change besides its taskId", () => {

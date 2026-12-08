@@ -5,6 +5,7 @@ import path from "node:path";
 import { after, test } from "node:test";
 
 import { appOutbound } from "../channels.ts";
+import { SPLIT } from "./reply.ts";
 
 // store.ts reads these at import time, so set them before loading the modules under test.
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "alfred-options-")));
@@ -167,8 +168,6 @@ test("the reply rules are for the app: HTML reports are sent as they are, a PDF 
   assert.match(section, /Simplified Chinese/);
   assert.match(section, /phone screen/);
   assert.match(section, /up to about 1500 characters/);
-  assert.match(section, /an everyday reply is the default for everything, including open questions/);
-  assert.match(section, /Write a brief only when the owner asks for research/);
   assert.match(section, /An image shows in the chat when it is a file in the workspace/);
   assert.match(section, /self-contained HTML file with its charts drawn as inline SVG, delivered as it is with the deliver tool/);
   assert.match(section, /inline scripts and SVG charts work, with no network access/);
@@ -178,6 +177,53 @@ test("the reply rules are for the app: HTML reports are sent as they are, a PDF 
   assert.match(section, /ambiguous/);
   assert.doesNotMatch(prompt, /never send (an )?HTML/i);
   assert.deepEqual(prompt.match(/^# Replying in .*$/gm), ["# Replying in the app"], "one reply section, and it is the app's");
+});
+
+const replySection = (prompt: string): string => /# Replying in the app\n([\s\S]*?)\n\n/.exec(prompt)?.[1] ?? "";
+
+test("the reply section asks for short messages: per message, one or two messages a reply, a document for long text, a brief for a task", () => {
+  prepareWorkspace();
+  const section = replySection(String(agentOptions({ out: appOutbound(), model: "sonnet" }).systemPrompt));
+  assert.match(section, /In conversation, text like a person: short messages, each one or two sentences of plain text, with no line break, Markdown or list inside a message\./);
+  assert.match(section, /Most replies are one or two messages/);
+  assert.match(section, /is a document: write a Markdown file/);
+  assert.match(section, /A scheduled task's final reply is a brief: one message whose first sentence is the conclusion; Markdown is allowed, up to about 1500 characters\./);
+  for (const old of ["at most three messages", "end by offering to go deeper", "Write a brief only when"]) assert.ok(!section.includes(old), old);
+});
+
+test("every example in the reply section follows the rule it teaches: at most two messages, one short line each, no list, no offer at the end", () => {
+  prepareWorkspace();
+  const section = replySection(String(agentOptions({ out: appOutbound(), model: "sonnet" }).systemPrompt));
+  // An example is the run of indented lines under its bullet; its separator lines cut it into messages.
+  const blocks: string[][] = [];
+  let block: string[] | undefined;
+  for (const line of section.split("\n")) {
+    if (/^  \S/.test(line)) (block ??= []).push(line.slice(2));
+    else if (block) {
+      blocks.push(block);
+      block = undefined;
+    }
+  }
+  if (block) blocks.push(block);
+  assert.ok(blocks.length >= 3, `${blocks.length} examples`);
+  for (const lines of blocks) {
+    const messages: string[][] = [[]];
+    for (const line of lines) {
+      if (line.trim() === SPLIT) messages.push([]);
+      else messages[messages.length - 1]?.push(line);
+    }
+    const texts = messages.map((m) => m.join("\n").trim()).filter(Boolean);
+    const shown = texts.join(" | ");
+    assert.ok(texts.length >= 1 && texts.length <= 2, `${texts.length} messages: ${shown}`);
+    for (const text of texts) {
+      assert.ok(!text.includes("\n"), `one line: ${text}`);
+      assert.ok([...text].length <= 60, `at most 60 characters: ${text}`);
+      assert.doesNotMatch(text, /^(#|[-*•] |\d+[.、)])/, `no list or heading: ${text}`);
+    }
+    const last = texts[texts.length - 1] ?? "";
+    assert.doesNotMatch(last, /^需要我.*吗[？?]?$/, `no offer at the end: ${shown}`);
+    assert.doesNotMatch(last, /^要我.*展开/, `no offer at the end: ${shown}`);
+  }
 });
 
 test("an unattended run, such as a scheduled task's, keeps no session, has its own budget, offers no questions and may not write memory, rules or skills", async () => {

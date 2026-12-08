@@ -8,7 +8,8 @@ import SwiftUI
 ///
 /// It loads `GET /api/documents/<id>` when it appears, and again when the stream says the document has a new version.
 /// The document itself comes from the model's catalog when the catalog knows it, so the file can open before the
-/// detail arrives. A screen opened from a message starts on the version that message delivered, and says when a newer
+/// detail arrives. When it does not (the app was just started), the screen opens on the file the cache holds for the
+/// version the document was last known at, and while a newer version is fetched that file stays on screen. A screen opened from a message starts on the version that message delivered, and says when a newer
 /// one exists.
 ///
 /// The owner annotates here. On the current version of a Markdown or text document, selecting text within a block offers
@@ -85,14 +86,17 @@ struct DocumentScreen: View {
 
     // MARK: Annotations
 
-    /// Whether the version on screen is the current one.
-    private var isCurrent: Bool {
-        guard let document else { return false }
-        return selected == nil || selected == document.version
-    }
-
     private var takesPassages: Bool {
         document.map { $0.kind == .markdown || $0.kind == .text } ?? false
+    }
+
+    /// Whether the file on screen is the current version: what annotating and submitting act on. An earlier cached
+    /// version that shows while the current one is on its way is not.
+    private var showsCurrent: Bool {
+        guard let document else { return false }
+        return DocumentPresentation.showsCurrent(
+            selected: selected, current: document.version, shown: download.shownVersion, isStale: download.isStale
+        )
     }
 
     /// The anchor text of the version on screen, when it has been read.
@@ -128,7 +132,7 @@ struct DocumentScreen: View {
 
     /// The drafts the submit button sends, on the current version.
     private var batch: [StoredDraft] {
-        guard isCurrent else { return [] }
+        guard showsCurrent else { return [] }
         return model.annotationDrafts.list.batch(documentId: documentId, in: anchorText)
     }
 
@@ -156,7 +160,7 @@ struct DocumentScreen: View {
     private var passageAnnotating: PassageAnnotating {
         let text = anchorText
         return PassageAnnotating(
-            isEnabled: isCurrent && takesPassages && text != nil,
+            isEnabled: showsCurrent && takesPassages && text != nil,
             highlights: highlights,
             annotate: { piece, range, selection in
                 guard let target = text?.target(selecting: range, of: selection, in: piece) else { return }
@@ -175,7 +179,7 @@ struct DocumentScreen: View {
             },
             reedit: { annotation in
                 guard let document else { return }
-                model.reedit(annotation, current: document.version, text: isCurrent ? anchorText : nil)
+                model.reedit(annotation, current: document.version, text: showsCurrent ? anchorText : nil)
             },
             hasDraftFrom: { annotation in drafts.contains { $0.origin == annotation.id } }
         )
@@ -252,10 +256,16 @@ struct DocumentScreen: View {
             Text("文档会回到修订之前，作为新的一版；这批批注退回给你。")
         }
         .task { await load() }
-        .task(id: AnchorJob(url: download.loadedURL, version: download.key?.version, kind: document?.kind)) {
+        .task(id: AnchorJob(url: download.loadedURL, version: download.shownVersion, kind: document?.kind)) {
             await readAnchor()
         }
-        .task(id: ReanchorJob(version: document?.version, anchor: anchorText?.id, isCurrent: isCurrent)) {
+        .task(id: CacheJob(version: download.shownVersion, current: document?.version)) {
+            // The file on screen is the current version: the next open can start from it.
+            if let document, download.shownVersion == document.version {
+                model.fileCache?.recordCurrent(documentId: documentId, path: document.path, version: document.version)
+            }
+        }
+        .task(id: ReanchorJob(version: document?.version, anchor: anchorText?.id, isCurrent: showsCurrent)) {
             reanchorDrafts()
         }
         .onChange(of: document?.version) {
@@ -294,7 +304,7 @@ struct DocumentScreen: View {
             } label: {
                 Image(systemName: "square.and.pencil")
             }
-            .disabled(document == nil || !isCurrent)
+            .disabled(document == nil || !showsCurrent)
             .accessibilityLabel("整篇批注")
             .accessibilityIdentifier("document.annotateWhole")
         }
@@ -340,6 +350,9 @@ struct DocumentScreen: View {
                 previousVersion: document.kind == .markdown ? DocumentPresentation.previous(of: shown, in: versions) : nil,
                 download: download
             )
+        } else if let known = model.fileCache?.lastKnown(documentId: documentId) {
+            // Neither the catalog nor the detail has the document yet: open on the file it was last known at.
+            FileViewer(path: known.path, version: selected ?? known.version, download: download)
         } else if let failure {
             ContentUnavailableView {
                 Label("无法载入这份文档", systemImage: "exclamationmark.triangle")
@@ -408,7 +421,7 @@ struct DocumentScreen: View {
     }
 
     private func submit() async {
-        guard let document, !isSubmitting else { return }
+        guard let document, showsCurrent, !isSubmitting else { return }
         isSubmitting = true
         notice = nil
         defer { isSubmitting = false }
@@ -444,6 +457,11 @@ struct DocumentScreen: View {
         let kind: DocumentKind?
     }
 
+    private struct CacheJob: Hashable {
+        let version: String?
+        let current: String?
+    }
+
     private struct ReanchorJob: Hashable {
         let version: String?
         let anchor: UUID?
@@ -452,7 +470,7 @@ struct DocumentScreen: View {
 
     /// Reads the file on screen and makes the text its passages anchor on, for a Markdown or text document.
     private func readAnchor() async {
-        guard let url = download.loadedURL, let version = download.key?.version, let kind = document?.kind,
+        guard let url = download.loadedURL, let version = download.shownVersion, let kind = document?.kind,
               kind == .markdown || kind == .text
         else {
             anchor = nil
@@ -472,7 +490,7 @@ struct DocumentScreen: View {
     /// Drafts written on an earlier version are anchored on the current one once it is on screen: a passage takes the
     /// context it has there, and one that does not fit stays as it was.
     private func reanchorDrafts() {
-        guard let document, isCurrent else { return }
+        guard let document, showsCurrent else { return }
         if takesPassages {
             guard let anchorText else { return }
             model.annotationDrafts.reanchor(documentId: documentId, to: document.version, in: anchorText)

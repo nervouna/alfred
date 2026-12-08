@@ -14,6 +14,8 @@ import { localDate } from "../files.ts";
 import { collapse, findQuote } from "../friction/quote.ts";
 import { SIGNALS, SIGNAL_NAMES, checkOwnedDraft } from "../friction/store.ts";
 import type { FrictionRecord, FrictionStore, OwnedDraft } from "../friction/store.ts";
+import { OWNER_LABELS, countStates, ownerGapMessage, readFrictionLinks } from "../friction/links.ts";
+import type { Link } from "../friction/links.ts";
 import { describeError, log } from "../log.ts";
 import { escapeMarkdown } from "./literal-text.ts";
 import type { AskOwner } from "./questions.ts";
@@ -71,33 +73,50 @@ export function frictionToolDefinitions({
   store,
   ask,
   quotable,
+  tell,
+  links = readFrictionLinks,
   signal,
 }: {
   store: FrictionStore;
   ask: AskOwner;
   quotable: () => QuotableMessage[];
+  /** Sends the owner a message of Alfred's code (the handler's out.text). */
+  tell?: (text: string) => Promise<void>;
+  /** The gap links, read at each use. */
+  links?: () => Map<string, Link>;
   signal?: AbortSignal;
 }) {
   const skipped = new Set<string>();
+  let told = false;
   const unmarkedCount = () => store.records().filter((record) => record.verdict === undefined).length;
 
   const review = tool(
     "friction_review",
-    "Ask the owner, by a tap in the app, whether each of up to four records of the friction ledger that are not yet marked is right, newest first. Use it when the owner asks to look at the ledger (看看摩擦账本). Only a tap on 对 or 不对 marks a record; 先跳过 leaves it unmarked and it is not asked again in this run. A typed answer marks nothing and is handed back to you as what the owner wrote. Reviewing changes no memory, rule or task, and nothing acts on the ledger. Its result gives counts and ids only.",
+    "Ask the owner, by a tap in the app, whether each of up to four records of the friction ledger that are not yet marked is right, newest first. Use it when the owner asks to look at the ledger (看看摩擦账本). Only a tap on 对 or 不对 marks a record; 先跳过 leaves it unmarked and it is not asked again in this run. A typed answer marks nothing and is handed back to you as what the owner wrote. Reviewing changes no memory, rule or task, and nothing acts on the ledger. It also tells the owner which gaps are waiting, in progress or live. Its result gives counts and ids only.",
     {},
     async (_args, extra) => {
+      const gaps = links();
+      if (!told) {
+        told = true;
+        const message = ownerGapMessage(store.records(), gaps, escapeMarkdown);
+        if (message !== undefined && tell) await tell(message).catch((err) => log.warn(`friction gaps message failed: ${describeError(err)}`));
+      }
+      const gapCounts = () => {
+        const counts = countStates(store.records(), gaps);
+        return ` Gaps marked right, by state: none ${counts.none}, asked ${counts.asked} (${OWNER_LABELS.asked}), filed ${counts.filed} (${OWNER_LABELS.filed}), live ${counts.live} (${OWNER_LABELS.live}).`;
+      };
       const candidates = store
         .records()
         .reverse()
         .filter((record) => record.verdict === undefined && !skipped.has(record.id))
         .slice(0, REVIEW_AT_ONCE);
-      if (candidates.length === 0) return ok("No unmarked friction record is left to review.");
+      if (candidates.length === 0) return ok(`No unmarked friction record is left to review.${gapCounts()}`);
       const questions = candidates.map(reviewQuestion);
       const outcome = await ask(questions, anySignal(signal, callSignal(extra)) ?? new AbortController().signal);
       if ("cancelled" in outcome) return fail("The question was cancelled (the run was stopped or ended), so no record was marked.");
       if (outcome.via !== "tap") {
         const wrote = outcome.answers[questions[0]?.question ?? ""] ?? "";
-        return ok(`No record was marked: the owner did not tap an answer but wrote this instead: ${JSON.stringify(wrote)}. ${unmarkedCount()} unmarked record(s) are left.`);
+        return ok(`No record was marked: the owner did not tap an answer but wrote this instead: ${JSON.stringify(wrote)}. ${unmarkedCount()} unmarked record(s) are left.${gapCounts()}`);
       }
       const marked: string[] = [];
       const passed: string[] = [];
@@ -120,7 +139,7 @@ export function frictionToolDefinitions({
         `Marked ${marked.length}${marked.length ? `: ${marked.join(", ")}` : ""}.`,
         `Skipped ${passed.length}.`,
         ...(unanswered.length ? [`No answer for ${unanswered.length}.`] : []),
-        `${unmarkedCount()} unmarked record(s) left.`,
+        `${unmarkedCount()} unmarked record(s) left.${gapCounts()}`,
       ];
       return ok(parts.join(" "));
     },
