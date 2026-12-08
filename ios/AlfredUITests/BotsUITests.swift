@@ -133,7 +133,7 @@ final class BotsUITests: XCTestCase {
             throw XCTSkip("ALFRED_PAIRING is not set: start scripts/app-dev.ts --seed-bot and pass its pairing to run this test")
         }
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = alfredApp()
         app.launch()
         unpairIfPaired(app)
         UIPasteboard.general.string = pairing

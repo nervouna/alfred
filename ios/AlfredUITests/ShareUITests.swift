@@ -18,7 +18,7 @@ final class ShareUITests: XCTestCase {
         }
         continueAfterFailure = false
 
-        let app = XCUIApplication()
+        let app = alfredApp()
         app.launch()
         unpairIfPaired(app)
         UIPasteboard.general.string = pairing
@@ -57,7 +57,7 @@ final class ShareUITests: XCTestCase {
         }
         continueAfterFailure = false
 
-        let app = XCUIApplication()
+        let app = alfredApp()
         app.launch()
         unpairIfPaired(app)
 
