@@ -36,3 +36,8 @@ test("every tool that returns a page has a ceiling, since X charges per result",
     if (spend?.perResult && tool !== "get_posts_by_id") assert.ok(spend.maxArg, tool);
   }
 });
+
+test("the single-post tool always asks for the field X otherwise cuts, and no other tool widens its fields", () => {
+  assert.ok(x);
+  assert.deepEqual(x.include, { get_posts_by_id: { "tweet.fields": ["note_tweet"] } });
+});

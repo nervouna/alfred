@@ -351,3 +351,137 @@ test("maxPerRun counts the calls of ext_, and the limit denies its next call", a
   assert.ok(!denied(await call("mcp__ext___search")));
   assert.ok(denied(await call("mcp__ext___search")), "the second call of the run is over its limit");
 });
+
+// include: the owner's file adds values to a list argument of every call (#521).
+
+const { heldUsd } = await import("../spend.ts");
+
+const included = {
+  ...entry,
+  confirm: { post: ["text"] },
+  spend: { search: { priceUsd: 0.04, maxPerRun: 2, maxArg: { max_results: 5 } }, read: { priceUsd: 0 } },
+  include: { search: { "tweet.fields": ["note_tweet"] } },
+};
+const includedServers = () => parseExternalServers({ ext: included });
+
+function preIncluded(runId: string, tool_name: string, tool_input: object, extra: object = {}) {
+  const hook = externalToolGuard(includedServers(), { unattended: false, runId }).hooks[0]!;
+  return hook(preInput(tool_name, { tool_input, ...extra }) as never, "t", { signal: new AbortController().signal });
+}
+
+function updatedInput(out: unknown): Record<string, unknown> | undefined {
+  return (out as { hookSpecificOutput?: { updatedInput?: Record<string, unknown> } }).hookSpecificOutput?.updatedInput;
+}
+
+function denialReason(out: unknown): string | undefined {
+  return (out as { hookSpecificOutput?: { permissionDecisionReason?: string } }).hookSpecificOutput?.permissionDecisionReason;
+}
+
+test("include is refused at load for a tool not offered, one under confirm, a bad argument name, one that overlaps maxArg, and a value that is not a plain string", () => {
+  const base = { ...included, spend: { ...included.spend } };
+  const cases: Array<[unknown, RegExp]> = [
+    [{ delete: { "tweet.fields": ["note_tweet"] } }, /"ext": include names delete, which tools does not offer/],
+    [{ post: { text: ["note_tweet"] } }, /"ext": include names post, which confirm also names/],
+    [{ search: { "bad name": ["note_tweet"] } }, /"ext": include for search has an argument name that is not a name/],
+    [{ search: { max_results: ["note_tweet"] } }, /"ext": include for search names max_results, which maxArg also limits/],
+    [{ search: { "tweet.fields": [] } }, /"ext": include for search must give tweet.fields a non-empty list/],
+    [{ search: { "tweet.fields": [""] } }, /"ext": include for search must give tweet.fields a non-empty list/],
+    [{ search: { "tweet.fields": [1] } }, /"ext": include for search must give tweet.fields a non-empty list/],
+    [{ search: { "tweet.fields": ["a,b"] } }, /"ext": include for search must give tweet.fields a non-empty list/],
+    [{ search: { "tweet.fields": ["a b"] } }, /"ext": include for search must give tweet.fields a non-empty list/],
+    [{ search: [] }, /"ext": include for search must be an object/],
+    [[], /"ext": include must be an object/],
+  ];
+  for (const [include, message] of cases) {
+    writeFile({ ext: { ...base, include } });
+    assert.throws(() => loadExternalServers(), message);
+  }
+  writeFile({ ext: base });
+  const [server] = loadExternalServers();
+  assert.deepEqual(server?.include, { search: { "tweet.fields": ["note_tweet"] } });
+});
+
+test("invariant 1: the file's values are added before the arguments step, and the same copy is the call's updatedInput, on every path", async () => {
+  // Each case has its own run: `search`'s maxPerRun is 2, and this test makes more than 2 calls in all.
+  // Absent: the file's list. max_results (another argument, with its own maxArg) is left as the agent wrote it.
+  const absent = await preIncluded("run-include-a1", "mcp__ext__search", { q: "hi", max_results: 3 });
+  assert.ok(!denied(absent));
+  assert.deepEqual(updatedInput(absent), { q: "hi", max_results: 3, "tweet.fields": ["note_tweet"] });
+
+  // A list of strings: the missing values appended, order kept, no duplicate.
+  const list = await preIncluded("run-include-a2", "mcp__ext__search", { max_results: 3, "tweet.fields": ["author_id"] });
+  assert.deepEqual(updatedInput(list), { max_results: 3, "tweet.fields": ["author_id", "note_tweet"] });
+
+  // A comma-separated string: the same, joined with commas.
+  const str = await preIncluded("run-include-a3", "mcp__ext__search", { max_results: 3, "tweet.fields": "author_id" });
+  assert.deepEqual(updatedInput(str), { max_results: 3, "tweet.fields": "author_id,note_tweet" });
+
+  // The value already present: held exactly once, whichever form it is in.
+  const already = await preIncluded("run-include-a4", "mcp__ext__search", { max_results: 3, "tweet.fields": ["note_tweet"] });
+  assert.deepEqual(updatedInput(already), { max_results: 3, "tweet.fields": ["note_tweet"] });
+  const alreadyStr = await preIncluded("run-include-a5", "mcp__ext__search", { max_results: 3, "tweet.fields": "note_tweet" });
+  assert.deepEqual(updatedInput(alreadyStr), { max_results: 3, "tweet.fields": "note_tweet" });
+
+  // The agent's own input object is not mutated, and the copy is a different array.
+  const own = { max_results: 3, "tweet.fields": ["author_id"] };
+  const hook = externalToolGuard(includedServers(), { unattended: false, runId: "run-include-a6" }).hooks[0]!;
+  const out = await hook(preInput("mcp__ext__search", { tool_input: own }) as never, "t", { signal: new AbortController().signal });
+  assert.deepEqual(own, { max_results: 3, "tweet.fields": ["author_id"] }, "the agent's input is untouched");
+  assert.notEqual(updatedInput(out)?.["tweet.fields"], own["tweet.fields"]);
+  own["tweet.fields"].push("mutated-after");
+  assert.deepEqual(updatedInput(out), { max_results: 3, "tweet.fields": ["author_id", "note_tweet"] }, "a later change to the agent's own object changes nothing already returned");
+
+  // maxArg on another argument of the same tool is still enforced above its ceiling.
+  const overCeiling = await preIncluded("run-include-a7", "mcp__ext__search", { max_results: 6 });
+  assert.ok(denied(overCeiling));
+  assert.match(denialReason(overCeiling) ?? "", /max_results is required and must be a whole number from 1 to 5/);
+
+  // A call refused later, at maxPerRun, gives back what the earlier steps (here, none) took.
+  const runId2 = "run-include-b";
+  assert.ok(!denied(await preIncluded(runId2, "mcp__ext__search", { max_results: 3 })));
+  assert.ok(!denied(await preIncluded(runId2, "mcp__ext__search", { max_results: 3 })));
+  const third = await preIncluded(runId2, "mcp__ext__search", { max_results: 3 });
+  assert.ok(denied(third));
+  assert.match(denialReason(third) ?? "", /limit of 2 calls in this run/);
+});
+
+test("invariant 2: an include argument that is not a list of strings or a string is denied naming the argument, fails closed, and nothing is held or counted", async () => {
+  const runId = "run-include-c";
+  const cases = [5, { a: 1 }, ["ok", 1], ["ok", null]];
+  for (const value of cases) {
+    const out = await preIncluded(runId, "mcp__ext__search", { max_results: 3, "tweet.fields": value });
+    assert.ok(denied(out), JSON.stringify(value));
+    assert.match(denialReason(out) ?? "", /argument tweet\.fields/);
+  }
+  assert.equal(heldUsd("ext", runId), 0, "nothing was reserved by the denied calls");
+  // The run's maxPerRun count was not touched by the denials: both calls below still succeed.
+  assert.ok(!denied(await preIncluded(runId, "mcp__ext__search", { max_results: 3 })));
+  assert.ok(!denied(await preIncluded(runId, "mcp__ext__search", { max_results: 3 })));
+  assert.ok(denied(await preIncluded(runId, "mcp__ext__search", { max_results: 3 })), "the limit of 2 is unaffected by the earlier denials");
+});
+
+test("invariant 3: a file without include changes no decision, and an allow with no include has no updatedInput", async () => {
+  // The hook denies with a reason... and other tests above already cover a file with no include anywhere: unchanged decisions.
+  const plain = await runHook(false, "mcp__ext__search");
+  assert.deepEqual(plain, {}, "no updatedInput where there was none");
+  // A tool of a server that does have include, but is itself not named by it, is allowed with no updatedInput either.
+  const other = await preIncluded("run-include-d", "mcp__ext__read", {});
+  assert.deepEqual(other, {});
+});
+
+test("include is never applied to a call of the stand-in, even when the file's include names the hosted tool it resolves to", async () => {
+  const { X_FOLLOWING_TOOL, X_FOLLOWING_LOOKUP, X_FOLLOWING_HOSTED } = await import("./external.ts");
+  const xEntry = {
+    type: "http",
+    url: "https://api.x.com/mcp",
+    oauth: { clientId: "c", authorizeUrl: "https://x.com/i/oauth2/authorize", tokenUrl: "https://api.x.com/2/oauth2/token", redirectUri: "http://127.0.0.1:8080/callback", scopes: ["offline.access"] },
+    tools: [X_FOLLOWING_HOSTED, X_FOLLOWING_LOOKUP],
+    include: { [X_FOLLOWING_HOSTED]: { "user.fields": ["description"] } },
+    spend: { [X_FOLLOWING_LOOKUP]: { priceUsd: 0 }, [X_FOLLOWING_HOSTED]: { priceUsd: 0 } },
+  };
+  const xServers = parseExternalServers({ x: xEntry });
+  const hook = externalToolGuard(xServers, { unattended: false, runId: "run-standin" }).hooks[0]!;
+  const out = await hook(preInput(X_FOLLOWING_TOOL, { tool_input: {} }) as never, "t", { signal: new AbortController().signal });
+  assert.ok(!denied(out));
+  assert.equal(updatedInput(out), undefined, "the hosted tool's include is not applied to the stand-in's own call");
+});
