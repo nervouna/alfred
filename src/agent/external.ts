@@ -16,9 +16,11 @@
 // map from the tool to the argument names a call may carry. Such a tool is in `tools` and in neither `unattended` nor `subagents`,
 // and is offered only to a run that has an owner to ask.
 // `include` names, for a tool of `tools`, a map from an argument to a non-empty list of non-empty strings the owner's file always
-// adds to that argument of every call (docs/agent.md, "Pricing external tools by what they return"): a tool whose default answer
-// leaves something out unless a field is asked for. A tool under `confirm` cannot also have `include` (a card never shows a call
-// other than the one the agent wrote), and an argument of `include` cannot also be in that tool's `maxArg`.
+// adds to that argument of every call (docs/agent.md, "Always sending a field the hosted answer otherwise leaves out"): a tool whose
+// default answer leaves something out unless a field is asked for. A tool under `confirm` cannot also have `include` (a card never
+// shows a call other than the one the agent wrote), and an argument of `include` cannot also be in that tool's `maxArg`. It is never
+// applied to the stand-in's own call: `x_following` is Alfred's own tool, not an entry's, even though every other check in this file
+// resolves it to the hosted tool it stands in for.
 // `spend` is about a tool that costs money outside Anthropic: `priceUsd` is the owner's estimate per call, recorded in the
 // external spend log (src/spend.ts) for each call that succeeds, and `maxPerRun` caps its calls in one run. A tool that is paid by
 // what it returns has `perResult` (a dotted path in the JSON answer to a price, on top of `priceUsd`) and then `reserveUsd`, what one
@@ -636,22 +638,24 @@ function applyInclude(toolName: string, include: Readonly<Record<string, readonl
   } catch {
     return { input, reason: `${toolName} was not called: the owner's configured values could not be added to it; its input could not be copied.` };
   }
+  // An assignment to an argument named "__proto__" (ARGUMENT_NAME lets it through) would set the prototype, not a property.
+  const setArgument = (argument: string, value: unknown) => Object.defineProperty(copy, argument, { value, enumerable: true, writable: true, configurable: true });
   for (const [argument, values] of Object.entries(include)) {
     const current = Object.hasOwn(copy, argument) ? copy[argument] : undefined;
     if (current === undefined || current === null) {
-      copy[argument] = [...values];
+      setArgument(argument, [...values]);
       continue;
     }
     if (Array.isArray(current)) {
       if (current.some((v) => typeof v !== "string")) return { input, reason: includeMismatch(toolName, argument) };
       const missing = values.filter((v) => !current.includes(v));
-      copy[argument] = [...current, ...missing];
+      setArgument(argument, [...current, ...missing]);
       continue;
     }
     if (typeof current === "string") {
       const parts = current.split(",").map((p) => p.trim());
       const missing = values.filter((v) => !parts.includes(v));
-      copy[argument] = missing.length ? (current === "" ? missing.join(",") : [current, ...missing].join(",")) : current;
+      if (missing.length) setArgument(argument, current === "" ? missing.join(",") : [current, ...missing].join(","));
       continue;
     }
     return { input, reason: includeMismatch(toolName, argument) };

@@ -422,30 +422,39 @@ test("invariant 1: the file's values are added before the arguments step, and th
   const alreadyStr = await preIncluded("run-include-a5", "mcp__ext__search", { max_results: 3, "tweet.fields": "note_tweet" });
   assert.deepEqual(updatedInput(alreadyStr), { max_results: 3, "tweet.fields": "note_tweet" });
 
-  // The agent's own input object is not mutated, and the copy is a different array.
-  const own = { max_results: 3, "tweet.fields": ["author_id"] };
+  // The agent's own input object is not mutated (a deep clone, not a shallow one: a nested value is untouched too), and the copy
+  // holds a different array for the argument include changed.
+  const own = { max_results: 3, "tweet.fields": ["author_id"], filter: { lang: "en" } };
   const hook = externalToolGuard(includedServers(), { unattended: false, runId: "run-include-a6" }).hooks[0]!;
   const out = await hook(preInput("mcp__ext__search", { tool_input: own }) as never, "t", { signal: new AbortController().signal });
-  assert.deepEqual(own, { max_results: 3, "tweet.fields": ["author_id"] }, "the agent's input is untouched");
+  assert.deepEqual(own, { max_results: 3, "tweet.fields": ["author_id"], filter: { lang: "en" } }, "the agent's input is untouched");
   assert.notEqual(updatedInput(out)?.["tweet.fields"], own["tweet.fields"]);
   own["tweet.fields"].push("mutated-after");
-  assert.deepEqual(updatedInput(out), { max_results: 3, "tweet.fields": ["author_id", "note_tweet"] }, "a later change to the agent's own object changes nothing already returned");
+  own.filter.lang = "mutated-after";
+  assert.deepEqual(
+    updatedInput(out),
+    { max_results: 3, "tweet.fields": ["author_id", "note_tweet"], filter: { lang: "en" } },
+    "a later change to the agent's own object, nested value included, changes nothing already returned",
+  );
 
   // maxArg on another argument of the same tool is still enforced above its ceiling.
   const overCeiling = await preIncluded("run-include-a7", "mcp__ext__search", { max_results: 6 });
   assert.ok(denied(overCeiling));
   assert.match(denialReason(overCeiling) ?? "", /max_results is required and must be a whole number from 1 to 5/);
 
-  // A call refused later, at maxPerRun, gives back what the earlier steps (here, none) took.
+  // A call refused later, at maxPerRun, gives back what the earlier steps (here, none) took: the third call holds nothing more than
+  // the first two did.
   const runId2 = "run-include-b";
   assert.ok(!denied(await preIncluded(runId2, "mcp__ext__search", { max_results: 3 })));
   assert.ok(!denied(await preIncluded(runId2, "mcp__ext__search", { max_results: 3 })));
+  const heldAfterTwo = heldUsd("ext", runId2);
   const third = await preIncluded(runId2, "mcp__ext__search", { max_results: 3 });
   assert.ok(denied(third));
   assert.match(denialReason(third) ?? "", /limit of 2 calls in this run/);
+  assert.equal(heldUsd("ext", runId2), heldAfterTwo, "the refused third call reserved nothing on top of the first two");
 });
 
-test("invariant 2: an include argument that is not a list of strings or a string is denied naming the argument, fails closed, and nothing is held or counted", async () => {
+test("invariant 2: an include argument that is not a list of strings or a string, or the whole input not being an object, is denied naming the argument, fails closed, and nothing is held or counted", async () => {
   const runId = "run-include-c";
   const cases = [5, { a: 1 }, ["ok", 1], ["ok", null]];
   for (const value of cases) {
@@ -453,6 +462,10 @@ test("invariant 2: an include argument that is not a list of strings or a string
     assert.ok(denied(out), JSON.stringify(value));
     assert.match(denialReason(out) ?? "", /argument tweet\.fields/);
   }
+  // The whole input not being an object: denied, with no argument to name, and nothing held or counted either.
+  const hook = externalToolGuard(includedServers(), { unattended: false, runId }).hooks[0]!;
+  const notAnObject = await hook(preInput("mcp__ext__search", { tool_input: [] }) as never, "t", { signal: new AbortController().signal });
+  assert.ok(denied(notAnObject));
   assert.equal(heldUsd("ext", runId), 0, "nothing was reserved by the denied calls");
   // The run's maxPerRun count was not touched by the denials: both calls below still succeed.
   assert.ok(!denied(await preIncluded(runId, "mcp__ext__search", { max_results: 3 })));
