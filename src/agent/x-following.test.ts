@@ -816,7 +816,9 @@ test("a file that gives the lookup no price offers no stand-in: options as witho
   const cases: Array<[string, Record<string, unknown>]> = [
     // A cap needs every tool priced, so a file with caps can leave the lookup unpriced only by not offering it.
     ["no caps, get_users_me offered without a price", { ...FILE, spend: unpricedSpend, maxUsdPerRun: undefined, maxUsdPerMonth: undefined }],
-    ["caps, get_users_me not offered", { ...FILE, tools: without(FILE.tools, "get_users_me"), unattended: without(FILE.unattended, "get_users_me"), spend: unpricedSpend }],
+    ["caps, get_users_me not offered", { ...FILE, tools: without(FILE.tools, "get_users_me"), unattended: without(FILE.unattended, "get_users_me"), spend: unpricedSpend }],    // The lookup is held and recorded at one number: an entry whose cost depends on the answer, or that holds more than its price, is no price for it.
+    ["get_users_me priced by what it returns", { ...FILE, spend: { ...unpricedSpend, get_users_me: { priceUsd: 0.01, perResult: { data: 0.5 }, reserveUsd: 0.51 } } }],
+    ["get_users_me with a hold above its price", { ...FILE, spend: { ...unpricedSpend, get_users_me: { priceUsd: 0.01, reserveUsd: 0.2 } } }],
   ];
   for (const [i, [label, entry]] of cases.entries()) {
     const name = `xu${i}`;

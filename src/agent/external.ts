@@ -462,10 +462,14 @@ function serverOfTool(servers: readonly ExternalServer[], toolName: string): { s
 
 /**
  * The price the file gives the stand-in's account lookup, or undefined when it gives none. 0 is a price: the owner says the lookup is
- * free, and it is then held and recorded at 0 like any tool priced at 0.
+ * free, and it is then held and recorded at 0 like any tool priced at 0. The lookup is held and recorded at this one number, so an
+ * entry that also prices it by what it returns (`perResult`) or holds more than its price (`reserveUsd`) gives it no price here, and
+ * there is then no stand-in: a hold is what the request can cost by the whole entry, never a part of it.
  */
 export function lookupPrice(server: ExternalServer): number | undefined {
-  const price = server.spend[X_FOLLOWING_LOOKUP]?.priceUsd;
+  const entry = server.spend[X_FOLLOWING_LOOKUP];
+  if (!entry || entry.perResult !== undefined || entry.reserveUsd !== undefined) return undefined;
+  const price = entry.priceUsd;
   return typeof price === "number" && Number.isFinite(price) && price >= 0 ? price : undefined;
 }
 
