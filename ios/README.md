@@ -30,6 +30,8 @@ The credentials are one keychain item (service `alfred`) in the group named by t
 
 The app follows `/api/events` from the `Timeline`'s last event id while the scene is active; a background scene drops the stream and the next foreground resumes from the same id. Each connect also reads the task and idea lists again.
 
+The stored events the app has applied are kept as their frames' text, one per line, in `Caches/Alfred/Events/events.jsonl` (`EventCache`), including those this build cannot decode, so a later build decodes them. A cold launch applies them in `AppModel.init`, before the first frame, and the stream resumes one event before the cache's last line to check that the server holds the same text at that id; a missing or different event means another log (a restored backup, a fresh `app-dev` at the same address), and the app discards the cache and replays from event 0 without unpairing. A damaged file keeps its whole lines before the damage; a pairing or an unpair deletes it, and a write that began before is dropped.
+
 The composer takes photos and files: at most 10 files of 50 MiB (`AttachmentLimits`). A photo Claude cannot read (HEIC, HEIF, TIFF, RAW) becomes a JPEG with ImageIO (`PhotoExport`). Files upload one after another (`POST /api/uploads`), then `message.send` names them; a retry uploads only the failed ones.
 
 A `question.asked` event is a card in event order. With one single-select question a tap on an option sends `question.answer` at once; otherwise `提交` sends all answers, a multi-select question's labels joined by `, `. A run that ends with the question open closes it.
