@@ -313,6 +313,50 @@ test("a bot that names watcher_propose gets both watcher tools and the Watchers 
   }
 });
 
+test("every bot's attended chat has friction_add, never friction_review, with the Friction ledger section (not the deferred line), whatever its tools name", async () => {
+  const { FrictionStore } = await import("../friction/store.ts");
+  prepareWorkspace();
+  ensureBotHome(workspace, BOT.id);
+  const friction = { store: new FrictionStore({ file: path.join(fs.mkdtempSync(path.join(tmp, "friction-")), "friction.json") }), quotable: () => [] };
+  const named = bot([]);
+
+  const chat = agentOptions({ out: appOutbound(), model: "opus", ask, bot: named, friction });
+  assert.deepEqual(botAlfredTools(chat).filter((n) => n.startsWith("friction_")), ["friction_add"]);
+  assert.ok(chat.allowedTools?.includes("mcp__alfred__friction_add"));
+  assert.ok(!chat.allowedTools?.includes("mcp__alfred__friction_review"));
+  assert.match(String(chat.systemPrompt), /^# Friction ledger\nfriction_add records a case the owner names, where something went wrong for them\. Use it when the owner says that something went wrong and should be noted\.$/m);
+  assert.doesNotMatch(String(chat.systemPrompt), /Find them with ToolSearch/);
+
+  const others = {
+    "its task run": agentOptions({ out: appOutbound(), model: "opus", ask, bot: named, friction, task: { budgetUsd: 1 } }),
+    "its revision run": agentOptions({ out: appOutbound(), model: "opus", ask, bot: named, friction, revision: { budgetUsd: 1 } }),
+    "its asked run": agentOptions({ out: appOutbound(), model: "opus", ask, bot: named, friction, asked: { budgetUsd: 1 } }),
+    "its chat with no ask": agentOptions({ out: appOutbound(), model: "opus", bot: named, friction }),
+    "its chat with no ledger": agentOptions({ out: appOutbound(), model: "opus", ask, bot: named }),
+  };
+  for (const [what, options] of Object.entries(others)) {
+    assert.deepEqual(botAlfredTools(options).filter((n) => n.startsWith("friction_")), [], what);
+    assert.ok(!options.allowedTools?.some((n) => n.includes("friction_")), what);
+    assert.doesNotMatch(String(options.systemPrompt), /# Friction ledger/, what);
+  }
+});
+
+test("a subagent's call to friction_add is denied in a bot's chat that has it, as it is in Alfred's", async () => {
+  const { FrictionStore } = await import("../friction/store.ts");
+  const { checkSubagentTool, subagentGuard } = await import("./subagents.ts");
+  assert.match(checkSubagentTool("mcp__alfred__friction_add") ?? "", /Subagents may not use the friction ledger/);
+  const friction = { store: new FrictionStore({ file: path.join(fs.mkdtempSync(path.join(tmp, "friction-subagent-")), "friction.json") }), quotable: () => [] };
+  const options = botOptions(["Agent"], { friction });
+  assert.ok(options.allowedTools?.includes("mcp__alfred__friction_add"), "the run itself has the tool, so the denial is not vacuous");
+  const guard = subagentGuard(workspace);
+  const input = { hook_event_name: "PreToolUse", tool_name: "mcp__alfred__friction_add", tool_input: { what: "x", quote: "x", signal: "other" }, tool_use_id: "t", session_id: "s", transcript_path: "", cwd: "", agent_id: "a1", agent_type: "researcher" };
+  const denied = await guard.hooks[0]?.(input as never, "t", { signal: new AbortController().signal });
+  assert.equal((denied as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision, "deny");
+  // The main thread's own call (no agent_id) is not a subagent's and is not denied by this guard.
+  const main = await guard.hooks[0]?.({ ...input, agent_id: undefined, agent_type: undefined } as never, "t", { signal: new AbortController().signal });
+  assert.notEqual((main as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision, "deny");
+});
+
 test("a bot's watcher_propose fetches with the real fetchJson only after the tap: a private host is refused, and nothing is created", async () => {
   prepareWorkspace();
   ensureBotHome(workspace, BOT.id);

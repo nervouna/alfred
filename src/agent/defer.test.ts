@@ -153,7 +153,7 @@ test("a task's run, a revision's and an asked run have none of the deferred tool
   }
 });
 
-test("a bot's chat has none of the computer access tools, in the registry or in allowedTools, whatever its tools name, and defers nothing", () => {
+test("a bot's chat has none of the computer access tools or friction_review, in the registry or in allowedTools, whatever its tools name, has friction_add unconditionally, and defers nothing", () => {
   prepareWorkspace();
   withExternal();
   ensureBotHome(workspace, "naming");
@@ -161,11 +161,14 @@ test("a bot's chat has none of the computer access tools, in the registry or in 
   const ignored: string[][] = [];
   const options = agentOptions({ ...chatParams(), bot: bot("naming", every), onIgnoredTools: (n) => ignored.push(n) });
   assert.ok(hasSearch(options.tools as string[]), "the external server brings ToolSearch, so the test is not vacuous");
-  for (const name of ["computer_access_list", "computer_access_propose", "task_create", "task_list", "friction_add", "friction_review"]) {
+  for (const name of ["computer_access_list", "computer_access_propose", "task_create", "task_list", "friction_review"]) {
     assert.ok(!names(options).includes(PREFIX + name), `${name} is registered`);
     assert.ok(!options.allowedTools?.includes(PREFIX + name), `${name} is allowed`);
   }
-  assert.deepEqual(deferredIn(options), [], "a bot's chat defers nothing");
+  // friction_add is given to every bot's chat (#504), whatever its tools name, and is still not deferred.
+  assert.ok(names(options).includes(PREFIX + "friction_add"), "friction_add is registered");
+  assert.ok(options.allowedTools?.includes(PREFIX + "friction_add"), "friction_add is allowed");
+  assert.deepEqual(deferredIn(options), [], "a bot's chat defers nothing, friction_add included");
   assert.ok(ignored.flat().includes(PREFIX + "computer_access_propose"), "the name is ignored, not granted");
 });
 
