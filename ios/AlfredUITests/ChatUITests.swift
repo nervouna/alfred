@@ -17,7 +17,7 @@ final class ChatUITests: XCTestCase {
         }
         continueAfterFailure = false
 
-        let app = XCUIApplication()
+        let app = alfredApp()
         app.launch()
         unpairIfPaired(app)
 
@@ -70,7 +70,7 @@ final class ChatUITests: XCTestCase {
         }
         continueAfterFailure = false
 
-        let app = XCUIApplication()
+        let app = alfredApp()
         app.launch()
         unpairIfPaired(app)
         UIPasteboard.general.string = pairing
@@ -95,7 +95,7 @@ final class ChatUITests: XCTestCase {
         }
         continueAfterFailure = false
 
-        let app = XCUIApplication()
+        let app = alfredApp()
         app.launch()
         unpairIfPaired(app)
         UIPasteboard.general.string = pairing
@@ -167,7 +167,7 @@ final class ChatUITests: XCTestCase {
         }
         continueAfterFailure = false
 
-        let app = XCUIApplication()
+        let app = alfredApp()
         app.launch()
         unpairIfPaired(app)
         UIPasteboard.general.string = pairing
@@ -281,7 +281,7 @@ final class ChatUITests: XCTestCase {
         }
         continueAfterFailure = false
 
-        let app = XCUIApplication()
+        let app = alfredApp()
         app.launchArguments += ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN", "-AppleKeyboards", "(zh_Hans-Pinyin)"]
         app.launch()
         unpairIfPaired(app)
@@ -325,7 +325,7 @@ final class ChatUITests: XCTestCase {
         }
         continueAfterFailure = false
 
-        let app = XCUIApplication()
+        let app = alfredApp()
         app.launch()
         unpairIfPaired(app)
         UIPasteboard.general.string = pairing
@@ -368,7 +368,7 @@ final class ChatUITests: XCTestCase {
         }
         continueAfterFailure = false
 
-        let app = XCUIApplication()
+        let app = alfredApp()
         app.launch()
         unpairIfPaired(app)
         UIPasteboard.general.string = pairing
@@ -399,7 +399,7 @@ final class ChatUITests: XCTestCase {
         let token = try XCTUnwrap(pairing.range(of: #""token":"[^"]+""#, options: .regularExpression))
         let refused = pairing.replacingCharacters(in: token, with: #""token":"NOT-A-DEVICE-TOKEN""#)
 
-        let app = XCUIApplication()
+        let app = alfredApp()
         app.launch()
         unpairIfPaired(app)
 
