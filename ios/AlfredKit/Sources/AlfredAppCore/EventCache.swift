@@ -14,7 +14,8 @@ import Synchronization
 ///
 /// A file that cannot be read is removed; a damaged one keeps the lines before the first that is not a whole event with
 /// an id above the line before it, and is cut back to them. A write that fails stops the writes of this launch, so a
-/// line is never missing between two others: the next launch keeps what was written and the stream brings the rest.
+/// line is never missing between two others: the next launch keeps what was written and the stream brings the rest. A
+/// frame that cannot be a line (its text holds a line feed, or its JSON names another id) stops the writes the same way.
 @MainActor
 public final class EventCache {
     /// A line of the file: the frame, and its event when this build can decode it.
@@ -43,6 +44,8 @@ public final class EventCache {
     private let shared = Shared()
     /// The id of the last line written or asked for: a frame at or below it is not written again.
     public private(set) var lastId: Int64 = 0
+    /// A frame could not be written as a line: nothing after it is written until the next launch or clear.
+    private var isStopped = false
 
     public init(file: URL, writer: Writer? = nil) {
         self.file = file
@@ -95,9 +98,15 @@ public final class EventCache {
 
     /// Appends the frames after the last line, in order. A frame at or below the last line's id is already there.
     public func append(_ frames: [StoredFrame]) {
+        guard !isStopped else { return }
         var text = ""
         var last = lastId
-        for frame in frames where frame.id > last && Self.isLine(frame) {
+        for frame in frames where frame.id > last {
+            guard Self.isLine(frame) else {
+                // A frame that cannot be a line would leave a hole after it: keep what came before and write no more.
+                isStopped = true
+                break
+            }
             text += frame.text
             text += "\n"
             last = frame.id
@@ -123,6 +132,7 @@ public final class EventCache {
     /// Removes the file, and drops every write asked for before.
     public func clear() {
         lastId = 0
+        isStopped = false
         shared.state.withLock { current in
             current.generation += 1
             current.isBroken = false
@@ -149,9 +159,10 @@ public final class EventCache {
         return Line(frame: StoredFrame(id: id, text: text), event: decoded)
     }
 
-    /// Whether a frame can be a line: one line of text whose JSON names the frame's id, so that it reads back the same.
+    /// Whether a frame can be a line: text without the line feed that ends a line (other line separators, which JSON
+    /// leaves raw, are fine), whose JSON names the frame's id, so that it reads back the same.
     private static func isLine(_ frame: StoredFrame) -> Bool {
-        guard !frame.text.contains(where: \.isNewline),
+        guard !frame.text.utf8.contains(UInt8(ascii: "\n")),
               let found = try? JSONDecoder().decode(Identified.self, from: Data(frame.text.utf8))
         else { return false }
         return found.id == frame.id

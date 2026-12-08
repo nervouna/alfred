@@ -195,7 +195,8 @@ final class AppModelEventCacheTests: XCTestCase {
         XCTAssertEqual(bed.model.runs["r1"]?.status, .running, "a run cached as running is shown running")
         XCTAssertTrue(bed.streams.opened.isEmpty)
         XCTAssertTrue(bed.server.log.isEmpty, "applying the cache asks the server for nothing, not even the ideas")
-        XCTAssertEqual(bed.model.unreadCount(botId: "helper"), 0, "the cache does not count as the stream's backlog")
+        XCTAssertNil(bed.model.seenChats.eventId(of: "helper"), "the cache does not count as the stream's backlog")
+        XCTAssertNil(bed.model.seenChats.eventId(of: Bot.alfredId))
     }
 
     func testAModelWithoutACacheOrWithoutAPairingAppliesNothing() throws {
@@ -448,10 +449,46 @@ final class AppModelEventCacheTests: XCTestCase {
         XCTAssertEqual(next.after, 6)
     }
 
+    func testAMessageWithALineSeparatorThatJSONLeavesRawIsKept() async throws {
+        let separated = message(2, text: "前\u{2028}中\u{2029}后")
+        let raw = try text(separated)
+            .replacingOccurrences(of: "\\u2028", with: "\u{2028}")
+            .replacingOccurrences(of: "\\u2029", with: "\u{2029}")
+        XCTAssertTrue(raw.unicodeScalars.contains("\u{2028}"), "the frame holds the separator raw, as JSON.stringify writes it")
+        let bed = try makeBed(cache: cache())
+        let stream = try await start(bed)
+        let events = [log[0], separated, message(3)]
+        stream.continuation.yield(.backlog(try events.map(TestData.streamEvent), stored: [
+            try frame(log[0]), StoredFrame(id: 2, text: raw), try frame(message(3)),
+        ]))
+        await eventually { bed.model.chats.lastEventId == 3 }
+
+        let relaunch = try makeBed(cache: cache())
+        XCTAssertEqual(texts(relaunch.model), ["前\u{2028}中\u{2029}后", "第3条"])
+        XCTAssertEqual(cachedIds(), [1, 2, 3])
+    }
+
+    func testAFrameThatCannotBeALineStopsTheWritesSoNoLineIsMissingBetweenTwoOthers() async throws {
+        let bed = try makeBed(cache: cache())
+        let stream = try await start(bed)
+        let split = try text(message(2)).replacingOccurrences(of: ",", with: ",\n")
+        stream.continuation.yield(.backlog(try [log[0], message(2), message(3)].map(TestData.streamEvent), stored: [
+            try frame(log[0]), StoredFrame(id: 2, text: split), try frame(message(3)),
+        ]))
+        stream.continuation.yield(.received(try TestData.streamEvent(message(4)), stored: try frame(message(4))))
+        await eventually { bed.model.chats.lastEventId == 4 }
+        XCTAssertEqual(cachedIds(), [1])
+
+        let relaunch = try makeBed(cache: cache())
+        let next = try await start(relaunch)
+        XCTAssertEqual(next.after, 0, "the stream brings everything after the last whole line")
+    }
+
     // MARK: Unread
 
     func testUnreadCountsAfterAColdLaunchOverACacheEqualThoseAfterAFullReplay() async throws {
-        let events = log + [bot(8, "scout"), message(9, bot: "scout"), message(10, bot: "helper"), message(11)]
+        // scout is first seen in the cached part and has a reply after it, which counts only if the cache started it.
+        let events = log + [bot(8, "scout"), message(9, bot: "scout"), message(10, bot: "helper"), message(11), message(12, bot: "scout")]
 
         func seen() -> SeenChats {
             let seen = SeenChats()
@@ -467,13 +504,13 @@ final class AppModelEventCacheTests: XCTestCase {
         let replay = try makeBed(cache: nil, seen: seen())
         let replayStream = try await start(replay)
         replayStream.continuation.yield(try backlog(events))
-        await eventually { replay.model.chats.lastEventId == 11 }
+        await eventually { replay.model.chats.lastEventId == 12 }
 
         try writeCache(Array(events.prefix(9)))
         let launch = try makeBed(cache: cache(), seen: seen())
         let stream = try await start(launch)
         stream.continuation.yield(try backlog(Array(events[8...])))
-        await eventually { launch.model.chats.lastEventId == 11 }
+        await eventually { launch.model.chats.lastEventId == 12 }
 
         XCTAssertEqual(counts(launch.model), counts(replay.model))
         XCTAssertEqual(counts(replay.model), [2, 2, 0])
