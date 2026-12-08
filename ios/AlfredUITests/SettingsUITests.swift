@@ -495,10 +495,12 @@ final class SettingsUITests: XCTestCase {
     // MARK: Waiting
 
     /// Opens a tab. The composer keeps the keyboard after a send, and the keyboard covers the tab bar, so it goes first.
+    /// The drag starts at the middle of the screen, as in `ChatUITests`: from a quarter down it did not dismiss the
+    /// keyboard in the chat on the iPhone 18 Pro.
     @MainActor
     private func openTab(_ name: String, in app: XCUIApplication) {
         if app.keyboards.count > 0 {
-            let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
+            let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
             let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.98))
             top.press(forDuration: 0.1, thenDragTo: bottom)
             XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: patience), "the keyboard stayed up")
