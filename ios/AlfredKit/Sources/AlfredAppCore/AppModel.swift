@@ -252,8 +252,11 @@ public final class AppModel {
     /// Counts the streams started, so a stream that ended can tell it is not the current one.
     @ObservationIgnored private var streamGeneration = 0
     /// Whether the stream has delivered its backlog since the pairing: a chat first listed before that would count the
-    /// replay of its old history as unread, and a run cached as running is not confirmed (`LiveReply.isConfirmed`).
+    /// replay of its old history as unread.
     @ObservationIgnored private var hasBacklog = false
+    /// Whether a connection has delivered its whole backlog since the pairing or a rebuild: until then a run known only
+    /// from the cached events is not confirmed (`LiveReply.isConfirmed`).
+    @ObservationIgnored private var hasCaughtUp = false
 
     public init(
         store: any CredentialStore,
@@ -391,6 +394,7 @@ public final class AppModel {
         seenIdeas.clear()
         seenChats.clear()
         hasBacklog = false
+        hasCaughtUp = false
         eventCache?.clear()
         cacheCheck = nil
         lastStoredId = 0
@@ -504,7 +508,7 @@ public final class AppModel {
         case let .skipped(stored):
             guard checkCache(against: [stored]) else { return }
             take([stored])
-        case let .backlog(events, stored):
+        case let .backlog(events, stored, caughtUp):
             guard checkCache(against: stored) else { return }
             // One pass with no suspension, so the views see the list go from what it was to the whole backlog in one
             // update, not grow by an event at a time.
@@ -512,6 +516,7 @@ public final class AppModel {
             for event in events where isNew(event, after: applied) { apply(event) }
             take(stored)
             hasBacklog = true
+            if caughtUp { hasCaughtUp = true }
             noteIdeasSeen()
             noteChatsSeen()
             forgetClosedQuestions()
@@ -568,6 +573,7 @@ public final class AppModel {
         ideaCatalog = IdeaCatalog()
         settingsCatalog = SettingsCatalog()
         hasBacklog = false
+        hasCaughtUp = false
         itemsByEvent = [:]
         search = ChatSearch()
         startStreamIfNeeded()
@@ -1603,7 +1609,7 @@ public final class AppModel {
                 guard isRunning || !parts.isEmpty else { return nil }
                 let started = timeline.runs[runId]?.startedAt ?? .distantPast
                 let isTyping = isRunning && (draft != nil || !hasAnswered(runId, in: timeline)) && !asksTheOwner(runId, in: timeline)
-                return (started, LiveReply(runId: runId, parts: parts, isWhole: !isRunning, isTyping: isTyping, isConfirmed: hasBacklog, stepText: stepText(of: runId, in: timeline)))
+                return (started, LiveReply(runId: runId, parts: parts, isWhole: !isRunning, isTyping: isTyping, isConfirmed: hasCaughtUp, stepText: stepText(of: runId, in: timeline)))
             }
             .sorted { ($0.0, $0.1.runId) < ($1.0, $1.1.runId) }
             .map(\.1)

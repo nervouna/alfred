@@ -275,6 +275,23 @@ final class AppModelEventCacheTests: XCTestCase {
         XCTAssertEqual(typing(bed.model).map(\.runId), [])
     }
 
+    func testAConnectionThatDroppedPartWayThroughItsBacklogConfirmsNothing() async throws {
+        try writeCache(log)
+        let bed = try makeBed(cache: cache())
+        let stream = try await start(bed)
+        let held = [log[6], message(8, bot: "helper")]
+        stream.continuation.yield(.backlog(try held.map(TestData.streamEvent), stored: try frames(held), caughtUp: false))
+        stream.continuation.yield(.disconnected)
+        await eventually { bed.model.chats.lastEventId == 8 }
+        XCTAssertEqual(typing(bed.model).map(\.isConfirmed), [false], "what a dropped connection held back is not the whole backlog")
+
+        stream.continuation.yield(.connected)
+        stream.continuation.yield(try backlog([reply(9), TestData.runEvent(10, run: TestData.runObject("r1"), at: at)]))
+        await eventually { bed.model.chats.lastEventId == 10 }
+        XCTAssertEqual(texts(bed.model), ["你好 Alfred", "第六条", "回复9"])
+        XCTAssertEqual(typing(bed.model).map(\.runId), [])
+    }
+
     func testARunStillRunningAfterTheBacklogIsConfirmed() async throws {
         try writeCache(log)
         let bed = try makeBed(cache: cache())

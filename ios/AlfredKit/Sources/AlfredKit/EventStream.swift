@@ -22,9 +22,9 @@ public enum EventStreamUpdate: Hashable, Sendable {
     case connected
     /// Everything the server had when the connection came up, in order, so the app can apply it in one piece. It is
     /// empty when there was nothing to catch up on. A connection that ends before the server said the backlog was
-    /// complete reports what it got as a `backlog` before its `disconnected`, unless that was nothing. `stored` holds
-    /// the frame of every stored event in it, in order, including those that did not decode.
-    case backlog([StreamEvent], stored: [StoredFrame] = [])
+    /// complete reports what it got as a `backlog` before its `disconnected`, unless that was nothing, with `caughtUp`
+    /// false. `stored` holds the frame of every stored event in it, in order, including those that did not decode.
+    case backlog([StreamEvent], stored: [StoredFrame] = [], caughtUp: Bool = true)
     /// An event after the backlog, with its frame when it is a stored one.
     case received(StreamEvent, stored: StoredFrame? = nil)
     /// A stored frame after the backlog that this build cannot decode.
@@ -114,7 +114,7 @@ public actor EventStream {
         // point has moved past those events, so the next connection would not send them again.
         defer {
             if !caughtUp, !backlog.isEmpty || !backlogFrames.isEmpty {
-                continuation.yield(.backlog(backlog, stored: backlogFrames))
+                continuation.yield(.backlog(backlog, stored: backlogFrames, caughtUp: false))
             }
             backlog = []
             backlogFrames = []

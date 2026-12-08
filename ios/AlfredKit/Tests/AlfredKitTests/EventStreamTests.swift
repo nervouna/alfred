@@ -360,7 +360,7 @@ final class EventStreamTests: XCTestCase {
                 try streamEvent("events/message-created-app-in.json"),
                 try streamEvent("events/run-updated-running.json"),
                 try streamEvent("live/message-delta.json"),
-            ], stored: [try storedFrame("events/message-created-app-in.json"), try storedFrame("events/run-updated-running.json")]),
+            ], stored: [try storedFrame("events/message-created-app-in.json"), try storedFrame("events/run-updated-running.json")], caughtUp: false),
             .disconnected,
             .connected,
             .backlog([]),
@@ -393,7 +393,7 @@ final class EventStreamTests: XCTestCase {
         await task.value
         XCTAssertEqual(Array(updates.all.prefix(4)), [
             .connected,
-            .backlog([try streamEvent("events/message-created-app-in.json")], stored: [try storedFrame("events/message-created-app-in.json")]),
+            .backlog([try streamEvent("events/message-created-app-in.json")], stored: [try storedFrame("events/message-created-app-in.json")], caughtUp: false),
             .disconnected,
             .connected,
         ])
@@ -475,7 +475,7 @@ final class EventStreamTests: XCTestCase {
         await task.value
         XCTAssertEqual(Array(updates.all.prefix(3)), [
             .connected,
-            .backlog([], stored: [StoredFrame(id: 4, text: "{not json")]),
+            .backlog([], stored: [StoredFrame(id: 4, text: "{not json")], caughtUp: false),
             .disconnected,
         ])
     }
