@@ -498,3 +498,11 @@ test("include is never applied to a call of the stand-in, even when the file's i
   assert.ok(!denied(out));
   assert.equal(updatedInput(out), undefined, "the hosted tool's include is not applied to the stand-in's own call");
 });
+
+test("include for a tool named __proto__ is kept as an own entry and applied", async () => {
+  const servers = parseExternalServers(JSON.parse('{"ext":{"type":"http","url":"https://example.com/mcp","tools":["__proto__"],"include":{"__proto__":{"fields":["full"]}}}}'));
+  assert.ok(servers[0]!.include && Object.hasOwn(servers[0]!.include, "__proto__"), "an own entry");
+  const hook = externalToolGuard(servers, { unattended: false, runId: "protoo" }).hooks[0]!;
+  const out = (await hook({ hook_event_name: "PreToolUse", tool_name: "mcp__ext____proto__", tool_input: {} } as never, undefined, { signal: new AbortController().signal })) as { hookSpecificOutput?: { updatedInput?: Record<string, unknown> } };
+  assert.deepEqual(out.hookSpecificOutput?.updatedInput, { fields: ["full"] });
+});

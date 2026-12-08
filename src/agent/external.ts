@@ -222,7 +222,7 @@ function includeMap(name: string, value: unknown, tools: readonly string[], conf
   const bad = (why: string) => new InvalidExternalServers(`${EXTERNAL_SERVERS_FILE}: "${name}": include ${why}`);
   if (value === undefined) return {};
   if (!isRecord(value)) throw bad("must be an object with one entry per tool");
-  const include: Record<string, Record<string, string[]>> = {};
+  const include: [string, Record<string, string[]>][] = [];
   for (const [tool, args] of Object.entries(value)) {
     if (!tools.includes(tool)) throw bad(`names ${tool}, which tools does not offer`);
     if (Object.hasOwn(confirm, tool)) throw bad(`names ${tool}, which confirm also names: a card must never show a call other than the one the agent wrote`);
@@ -236,10 +236,10 @@ function includeMap(name: string, value: unknown, tools: readonly string[], conf
       }
       argEntries.push([argument, [...new Set(list as string[])]]);
     }
-    // fromEntries makes an own property of every name, `__proto__` included, which an assignment would not.
-    include[tool] = Object.fromEntries(argEntries);
+    include.push([tool, Object.fromEntries(argEntries)]);
   }
-  return include;
+  // fromEntries makes an own property of every name, a tool or an argument called `__proto__` included, which an assignment would not.
+  return Object.fromEntries(include);
 }
 
 /**
