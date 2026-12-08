@@ -1,15 +1,34 @@
 import Foundation
 
+/// A stored event's frame as the server sent it: its id and its data, the JSON text of the stored event. The server
+/// sends the same event as the same text every time, so the text is what the app keeps, and a later build decodes it.
+public struct StoredFrame: Hashable, Sendable {
+    public let id: Int64
+    public let text: String
+
+    public init(id: Int64, text: String) {
+        self.id = id
+        self.text = text
+    }
+}
+
 /// What an event stream reports: a connection coming up or going down, the stream events, and the stop on an access
 /// error (401 or 403), after which the stream does not retry. A connection's events arrive in two parts: the backlog
 /// as one `backlog`, then each later event as it happens as a `received`.
+///
+/// Each stored event comes with its frame (`stored`), and so does a stored frame this build cannot decode: in the
+/// backlog its frame is there without an event, after the backlog it is a `skipped`. Live events have no frame.
 public enum EventStreamUpdate: Hashable, Sendable {
     case connected
     /// Everything the server had when the connection came up, in order, so the app can apply it in one piece. It is
     /// empty when there was nothing to catch up on. A connection that ends before the server said the backlog was
-    /// complete reports what it got as a `backlog` before its `disconnected`, unless that was nothing.
-    case backlog([StreamEvent])
-    case received(StreamEvent)
+    /// complete reports what it got as a `backlog` before its `disconnected`, unless that was nothing, with `caughtUp`
+    /// false. `stored` holds the frame of every stored event in it, in order, including those that did not decode.
+    case backlog([StreamEvent], stored: [StoredFrame] = [], caughtUp: Bool = true)
+    /// An event after the backlog, with its frame when it is a stored one.
+    case received(StreamEvent, stored: StoredFrame? = nil)
+    /// A stored frame after the backlog that this build cannot decode.
+    case skipped(StoredFrame)
     case disconnected
     case stopped(AlfredError)
 }
@@ -39,6 +58,8 @@ public actor EventStream {
     private var caughtUp = false
     /// The events the current connection has read since it came up, held until the `caught-up` frame.
     private var backlog: [StreamEvent] = []
+    /// The frames of the stored events in `backlog`, and of those that did not decode.
+    private var backlogFrames: [StoredFrame] = []
 
     public init(
         client: AlfredClient,
@@ -88,11 +109,15 @@ public actor EventStream {
         productive = false
         caughtUp = false
         backlog = []
+        backlogFrames = []
         // However the connection ends, what it held back goes out before the caller reports the drop. The resume
         // point has moved past those events, so the next connection would not send them again.
         defer {
-            if !caughtUp, !backlog.isEmpty { continuation.yield(.backlog(backlog)) }
+            if !caughtUp, !backlog.isEmpty || !backlogFrames.isEmpty {
+                continuation.yield(.backlog(backlog, stored: backlogFrames, caughtUp: false))
+            }
             backlog = []
+            backlogFrames = []
         }
         let bytes = try await client.events(after: lastEventId)
         continuation.yield(.connected)
@@ -112,23 +137,30 @@ public actor EventStream {
             watchdog.touch()
             guard case let .frame(frame) = item else { continue }
             // Only a frame with an id moves the resume point, and that holds for one that does not decode too.
-            if let id = frame.id.flatMap({ Int64($0) }) {
-                lastEventId = max(lastEventId, id)
+            let stored = frame.id.flatMap { Int64($0) }.map { StoredFrame(id: $0, text: frame.data) }
+            if let stored {
+                lastEventId = max(lastEventId, stored.id)
             }
             if frame.event == Self.caughtUpEvent {
                 if !caughtUp {
                     caughtUp = true
-                    continuation.yield(.backlog(backlog))
+                    continuation.yield(.backlog(backlog, stored: backlogFrames))
                     backlog = []
+                    backlogFrames = []
                 }
                 continue
             }
-            guard let event = try? JSONDecoder().decode(StreamEvent.self, from: Data(frame.data.utf8)) else { continue }
-            productive = true
+            let event = try? JSONDecoder().decode(StreamEvent.self, from: Data(frame.data.utf8))
+            if event != nil { productive = true }
             if caughtUp {
-                continuation.yield(.received(event))
+                if let event {
+                    continuation.yield(.received(event, stored: stored))
+                } else if let stored {
+                    continuation.yield(.skipped(stored))
+                }
             } else {
-                backlog.append(event)
+                if let event { backlog.append(event) }
+                if let stored { backlogFrames.append(stored) }
             }
         }
     }

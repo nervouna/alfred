@@ -370,12 +370,13 @@ private struct MessageList: View {
     }
 
     /// Schedules the bubbles of Alfred's replies that are new: the stored messages of the runs it is typing in, then the
-    /// parts of their drafts, which come after them.
+    /// parts of their drafts, which come after them. A run known only from the cached events is not followed until the
+    /// stream's backlog confirms it: the replies the backlog brings for it are stored already and show at once.
     private func pace(using proxy: ScrollViewProxy) {
         let current = Date()
         let replies = ReplyKeys(timeline.messages)
         let live = liveReplies
-        for reply in live where reply.isTyping {
+        for reply in live where reply.isTyping && reply.isConfirmed {
             let count = replies.counts[reply.runId] ?? 0
             pacing.follow(reply.runId, existing: (0..<count).map { ReplyPacing.Key(runId: reply.runId, index: $0) })
         }
