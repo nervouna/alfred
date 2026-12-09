@@ -27,7 +27,7 @@ final class PushUITests: XCTestCase {
         }
         continueAfterFailure = false
 
-        let app = XCUIApplication()
+        let app = alfredApp()
         app.launch()
         unpairIfPaired(app)
         UIPasteboard.general.string = pairing
@@ -103,7 +103,7 @@ final class PushUITests: XCTestCase {
         continueAfterFailure = false
         addTeardownBlock { FileManager.default.createFile(atPath: URL(filePath: handshake).appending(path: "done").path, contents: nil) }
 
-        let app = XCUIApplication()
+        let app = alfredApp()
         app.launch()
         unpairIfPaired(app)
         UIPasteboard.general.string = pairing

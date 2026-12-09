@@ -370,12 +370,13 @@ private struct MessageList: View {
     }
 
     /// Schedules the bubbles of Alfred's replies that are new: the stored messages of the runs it is typing in, then the
-    /// parts of their drafts, which come after them.
+    /// parts of their drafts, which come after them. A run known only from the cached events is not followed until the
+    /// stream's backlog confirms it: the replies the backlog brings for it are stored already and show at once.
     private func pace(using proxy: ScrollViewProxy) {
         let current = Date()
         let replies = ReplyKeys(timeline.messages)
         let live = liveReplies
-        for reply in live where reply.isTyping {
+        for reply in live where reply.isTyping && reply.isConfirmed {
             let count = replies.counts[reply.runId] ?? 0
             pacing.follow(reply.runId, existing: (0..<count).map { ReplyPacing.Key(runId: reply.runId, index: $0) })
         }
@@ -1092,16 +1093,13 @@ private struct Composer: View {
     @State private var loadingPhotos = 0
     @FocusState private var isFocused: Bool
 
-    private var isBlank: Bool {
-        model.composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
     private var room: Int {
         AttachmentLimits.maxCount - model.draftAttachments.count
     }
 
     private var canSend: Bool {
-        (!isBlank || !model.draftAttachments.isEmpty) && !model.isStaging && loadingPhotos == 0
+        ComposerKey.canSend(model.composerText, hasAttachments: !model.draftAttachments.isEmpty)
+            && !model.isStaging && loadingPhotos == 0
     }
 
     private var hasStrip: Bool {
@@ -1165,6 +1163,10 @@ private struct Composer: View {
                     .contentShape(.rect)
                     .onTapGesture { isFocused = true }
                     .accessibilityIdentifier("composer")
+                    // A hardware keyboard's Return: sends as the Mac does. The software keyboard's Return does not come
+                    // here; it still inserts a line break. After the identifier, so the background view does not
+                    // take it as a second element named composer.
+                    .background(ComposerReturnKey(isActive: isFocused, canSend: canSend, send: send))
                 sendSlot
             }
         }
@@ -1196,12 +1198,7 @@ private struct Composer: View {
     private var sendSlot: some View {
         ZStack {
             if canSend {
-                Button {
-                    let sent = model.composerText
-                    model.composerText = ""
-                    Self.resetFocusedTextView()
-                    Task { await model.sendDraft(sent, botId: botId) }
-                } label: {
+                Button(action: send) {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 16, weight: .bold))
                         .foregroundStyle(.white)
@@ -1218,6 +1215,15 @@ private struct Composer: View {
         }
         .frame(width: Self.rowHeight, height: Self.rowHeight)
         .animation(.easeOut(duration: 0.15), value: canSend)
+    }
+
+    /// Sends the typed text as the owner's message, from the send button or a hardware Return.
+    private func send() {
+        guard canSend else { return }
+        let sent = model.composerText
+        model.composerText = ""
+        Self.resetFocusedTextView()
+        Task { await model.sendDraft(sent, botId: botId) }
     }
 
     /// Empties the text view that holds focus, through UIKit. After an input method committed text (a picked candidate,

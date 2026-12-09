@@ -1,9 +1,11 @@
-// The friction ledger's tools for Alfred's own attended chat (agentOptions): review the records the owner has not marked,
-// and add a case the owner names. Only the owner's tap marks a record right or wrong, and only a tap on 确认 stores a case
-// the owner names: a typed answer changes nothing and is handed to the agent as what the owner wrote. Both questions are
-// written here from the record or the draft, never by the agent. No result of these tools holds the text of a record in
-// the ledger: the ledger quotes private conversations, and the agent reads pages from the web. A subagent's call is denied
-// (subagents.ts), and a bot, a task or a revision never gets these tools.
+// The friction ledger's tools for an attended main thread (agentOptions): review the records the owner has not marked,
+// and add a case the owner names. Alfred's own chat has both; a bot's attended chat has only friction_add, on the same
+// terms (an owner to ask, the main thread only), and its quote is searched only in that bot's own chat, never Alfred's or
+// another bot's (quotableMessages). Only the owner's tap marks a record right or wrong, and only a tap on 确认 stores a
+// case the owner names: a typed answer changes nothing and is handed to the agent as what the owner wrote. Both
+// questions are written here from the record or the draft, never by the agent. No result of these tools holds the text
+// of a record in the ledger: the ledger quotes private conversations, and the agent reads pages from the web. A
+// subagent's call is denied (subagents.ts), and a task, a revision or a bot's ask run never gets either tool.
 
 import { tool } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
@@ -23,6 +25,8 @@ import { askToConfirm, confirmation } from "./task-tools.ts";
 import { anySignal, callSignal, fail, ok } from "./tools.ts";
 
 export const FRICTION_TOOL_NAMES = ["mcp__alfred__friction_review", "mcp__alfred__friction_add"];
+/** What a bot's attended chat is offered of the two: friction_add alone. */
+export const FRICTION_ADD_TOOL_NAMES = ["mcp__alfred__friction_add"];
 
 const DAY_MS = 86_400_000;
 /** How many unmarked records one review asks about. */
@@ -39,13 +43,15 @@ export interface QuotableMessage {
 }
 
 /**
- * The owner's messages of the last 24 hours in Alfred's own chat, oldest first, from the event log. Not those in a bot's
- * chat: whether a quote is found can be seen from outside the tool, and Alfred's chat does not hold what was said there.
+ * The owner's messages of the last 24 hours in the chat asked for, oldest first, from the event log: Alfred's own chat
+ * when `chat` is undefined, that bot's chat when it names one. `chat` has no default, so a caller must say which chat
+ * it means; never another chat's: whether a quote is found can be seen from outside the tool, and one chat must not
+ * learn what was said in another.
  */
-export function quotableMessages(events: Pick<EventLog, "readSince">, now: Date = new Date()): QuotableMessage[] {
+export function quotableMessages(events: Pick<EventLog, "readSince">, chat: string | undefined, now: Date = new Date()): QuotableMessage[] {
   const from = now.getTime() - DAY_MS;
   return events.readSince(0, Number.POSITIVE_INFINITY).flatMap((event) => {
-    if (event.type !== "message.created" || event.data.direction !== "in" || event.data.botId !== undefined || Date.parse(event.at) < from) return [];
+    if (event.type !== "message.created" || event.data.direction !== "in" || event.data.botId !== chat || Date.parse(event.at) < from) return [];
     const message = event.data;
     return [{ id: message.id, text: message.text, at: event.at }];
   });
@@ -67,7 +73,10 @@ function reviewQuestion(record: FrictionRecord): Question {
 /**
  * The friction tools over the ledger. `ask` holds a question for the owner (the handler's askOwner) and `signal` is the
  * run's: a stop cancels a question that is open, and the tool then changes nothing. `quotable` gives the owner's
- * messages that friction_add may quote. A record skipped in a run is not asked again in that run: the set is the run's.
+ * messages that friction_add may quote, of the one chat this run is (the caller's, never another's). A record skipped
+ * in a run is not asked again in that run: the set is the run's. With `botId`, the run is a bot's attended chat, which
+ * gets friction_add alone, carrying that bot on every record it adds; without it, Alfred's own chat gets both tools and
+ * adds records with no bot.
  */
 export function frictionToolDefinitions({
   store,
@@ -76,6 +85,7 @@ export function frictionToolDefinitions({
   tell,
   links = readFrictionLinks,
   signal,
+  botId,
 }: {
   store: FrictionStore;
   ask: AskOwner;
@@ -85,6 +95,8 @@ export function frictionToolDefinitions({
   /** The gap links, read at each use. */
   links?: () => Map<string, Link>;
   signal?: AbortSignal;
+  /** The bot whose chat this is; undefined for Alfred's own. */
+  botId?: string;
 }) {
   const skipped = new Set<string>();
   let told = false;
@@ -143,6 +155,7 @@ export function frictionToolDefinitions({
       ];
       return ok(parts.join(" "));
     },
+    { searchHint: "friction ledger review mark records right or wrong" },
   );
 
   const add = tool(
@@ -174,6 +187,7 @@ export function frictionToolDefinitions({
         ...(wanted === undefined ? {} : { wanted }),
         quotes: [{ messageId: found.id, text }],
         signal: chosen,
+        ...(botId === undefined ? {} : { botId }),
       };
       try {
         checkOwnedDraft(draft);
@@ -197,7 +211,8 @@ export function frictionToolDefinitions({
         return fail(`No record was added: ${describeError(err)}`);
       }
     },
+    { searchHint: "friction ledger record something that went wrong or is missing the owner complained about" },
   );
 
-  return [review, add];
+  return botId === undefined ? [review, add] : [add];
 }

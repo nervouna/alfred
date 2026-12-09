@@ -294,6 +294,21 @@ const WeekdaysSchema = z
   .min(1, "must have at least 1 weekday")
   .max(7, "must have at most 7 weekdays")
   .refine((days) => days.every((day, index) => index === 0 || day > (days[index - 1] ?? 0)), "must be in strictly ascending order");
+const DayOfMonthSchema = z.int().min(1, "must be 1 to 31").max(31, "must be 1 to 31");
+const DaysOfMonthSchema = z
+  .array(DayOfMonthSchema)
+  .min(1, "must have at least 1 day")
+  .max(31, "must have at most 31 days")
+  .refine((days) => days.every((day, index) => index === 0 || day > (days[index - 1] ?? 0)), "must be in strictly ascending order");
+// A local date as YYYY-MM-DD that exists on the calendar (2026-02-30 does not).
+const LocalDateSchema = z
+  .string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, "must be a date as YYYY-MM-DD")
+  .refine((text) => {
+    const [year, month, day] = text.split("-").map(Number) as [number, number, number];
+    const date = new Date(Date.UTC(year, month - 1, day));
+    return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+  }, "must be a date that exists");
 const IntervalHoursSchema = z
   .int()
   .min(1, "must be at least 1 hour")
@@ -301,21 +316,27 @@ const IntervalHoursSchema = z
 
 // The shapes of a schedule. A command's schedule is strict; a task in an event or response ignores unknown keys.
 const ONCE_SHAPE = { kind: z.literal("once"), at: IsoTimestampSchema };
-const DAILY_SHAPE = { kind: z.literal("daily"), time: TimeOfDaySchema };
-const WEEKLY_SHAPE = { kind: z.literal("weekly"), days: WeekdaysSchema, time: TimeOfDaySchema };
-const INTERVAL_SHAPE = { kind: z.literal("interval"), hours: IntervalHoursSchema };
+// `until` is the last local day, inclusive, on which a recurring task may run. A once schedule has none.
+const UNTIL_SHAPE = { until: LocalDateSchema.optional() };
+const DAILY_SHAPE = { kind: z.literal("daily"), time: TimeOfDaySchema, ...UNTIL_SHAPE };
+const WEEKLY_SHAPE = { kind: z.literal("weekly"), days: WeekdaysSchema, time: TimeOfDaySchema, ...UNTIL_SHAPE };
+// A day the month does not have (31 in April) is skipped for that month, not moved.
+const MONTHLY_SHAPE = { kind: z.literal("monthly"), days: DaysOfMonthSchema, time: TimeOfDaySchema, ...UNTIL_SHAPE };
+const INTERVAL_SHAPE = { kind: z.literal("interval"), hours: IntervalHoursSchema, ...UNTIL_SHAPE };
 
-/** When a task runs: once at a time, daily or weekly at a time, or every N hours. */
+/** When a task runs: once at a time, daily, weekly or monthly at a time, or every N hours; a recurring one may end on `until`. */
 export const ScheduleSchema = z.discriminatedUnion("kind", [
   z.object(ONCE_SHAPE),
   z.object(DAILY_SHAPE),
   z.object(WEEKLY_SHAPE),
+  z.object(MONTHLY_SHAPE),
   z.object(INTERVAL_SHAPE),
 ]);
 const ScheduleCommandSchema = z.discriminatedUnion("kind", [
   z.strictObject(ONCE_SHAPE),
   z.strictObject(DAILY_SHAPE),
   z.strictObject(WEEKLY_SHAPE),
+  z.strictObject(MONTHLY_SHAPE),
   z.strictObject(INTERVAL_SHAPE),
 ]);
 

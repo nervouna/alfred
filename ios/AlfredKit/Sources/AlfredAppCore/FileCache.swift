@@ -49,6 +49,8 @@ public final class FileCache {
     private var index: Index
     /// Counts the clears: a download that began before one belongs to a pairing that is gone.
     private var generation = 0
+    /// How many screens hold each file (by path and version): a held file is not evicted.
+    private var holds: [String: Int] = [:]
 
     public init(directory: URL, maxBytes: Int64 = FileCache.maxBytes, now: @escaping () -> Date = Date.init) {
         self.directory = directory
@@ -56,6 +58,11 @@ public final class FileCache {
         self.now = now
         index = Self.readIndex(in: directory)
         sweepOrphans()
+        // Holds end with the app: a cache a hold kept over its bound is trimmed at the next start.
+        if totalSize > maxBytes {
+            evict(keeping: "")
+            saveIndex()
+        }
     }
 
     /// The app's cache: `Alfred/Files` in the Caches directory.
@@ -169,6 +176,27 @@ public final class FileCache {
         index.entries.values.reduce(0) { $0 + $1.size }
     }
 
+    /// Keeps the file at a path and version from eviction while a screen shows it. Holds count: each `hold` needs a `release`.
+    public func hold(path: String, version: String) {
+        holds[Self.id(path: path, version: version), default: 0] += 1
+    }
+
+    /// Lets the file at a path and version be evicted again, once every `hold` of it is released.
+    public func release(path: String, version: String) {
+        let id = Self.id(path: path, version: version)
+        guard let count = holds[id] else { return }
+        guard count == 1 else {
+            holds[id] = count - 1
+            return
+        }
+        holds[id] = nil
+        // A hold may have kept the cache over its bound while files were stored: trim it now that one less is held.
+        if totalSize > maxBytes {
+            evict(keeping: "")
+            saveIndex()
+        }
+    }
+
     /// Removes every file and what was known: the pairing is gone.
     public func clear() {
         generation += 1
@@ -181,7 +209,7 @@ public final class FileCache {
     private func evict(keeping keptId: String) {
         var total = totalSize
         guard total > maxBytes else { return }
-        let oldest = index.entries.filter { $0.key != keptId }.sorted { $0.value.usedAt < $1.value.usedAt }
+        let oldest = index.entries.filter { $0.key != keptId && holds[$0.key] == nil }.sorted { $0.value.usedAt < $1.value.usedAt }
         for (id, entry) in oldest {
             guard total > maxBytes else { break }
             try? FileManager.default.removeItem(at: directory.appending(path: entry.folder, directoryHint: .isDirectory))

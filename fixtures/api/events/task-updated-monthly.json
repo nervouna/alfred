@@ -1,0 +1,30 @@
+{
+  "id": 61,
+  "at": "2026-12-01T01:00:00.000Z",
+  "type": "task.updated",
+  "data": {
+    "id": "m4k9ds",
+    "title": "月初库存核对",
+    "brief": "每月 1 到 5 日核对仓库库存，列出低于安全线的品项。",
+    "origin": "chat",
+    "schedule": {
+      "kind": "monthly",
+      "days": [
+        1,
+        2,
+        3,
+        4,
+        5
+      ],
+      "time": "09:00",
+      "until": "2027-06-30"
+    },
+    "status": "active",
+    "model": "sonnet",
+    "budgetUsd": 1,
+    "createdAt": "2026-12-01T01:00:00.000Z",
+    "updatedAt": "2026-12-01T01:00:00.000Z",
+    "nextRunAt": "2026-12-02T01:00:00.000Z",
+    "skips": []
+  }
+}

@@ -15,7 +15,7 @@ import { type EventLog, sharedEventLog } from "../events.ts";
 import { describeError, log } from "../log.ts";
 import { TASKS_FILE, newRunId } from "../runs.ts";
 import { readJson, writeJson } from "../store.ts";
-import { MISSED_RUN_MS, nextOccurrence, occurrencesBetween } from "./schedule.ts";
+import { MISSED_RUN_MS, nextOccurrence, notRunnableYet, occurrencesBetween } from "./schedule.ts";
 
 const HOUR_MS = 3_600_000;
 const ONCE_PASSED = "A one-time task's time has already passed; choose a later time.";
@@ -91,6 +91,8 @@ export class TaskStore {
 
   /** A new active task. Its first run is the first scheduled time after now. */
   create(input: TaskInput, origin: Task["origin"]): Task {
+    const refused = notRunnableYet(input.schedule);
+    if (refused) throw new InvalidTask(refused);
     const now = this.now();
     const nextRunAt = nextOccurrence(input.schedule, now);
     if (!nextRunAt) throw new InvalidTask(ONCE_PASSED);
@@ -125,6 +127,8 @@ export class TaskStore {
   update(id: string, changes: TaskChanges): Task | undefined {
     const current = this.get(id);
     if (!current) return undefined;
+    const refused = changes.schedule === undefined ? undefined : notRunnableYet(changes.schedule);
+    if (refused) throw new InvalidTask(refused);
     const now = this.now();
     const status = changes.status ?? current.status;
     const schedule = changes.schedule ?? current.schedule;

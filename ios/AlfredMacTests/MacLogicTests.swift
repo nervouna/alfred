@@ -67,18 +67,6 @@ final class ChatSelectionTests: XCTestCase {
     }
 }
 
-final class ComposerKeyTests: XCTestCase {
-    func testReturnSendsAndShiftReturnInsertsANewline() {
-        XCTAssertEqual(ComposerKey.action(shiftHeld: false), .send)
-        XCTAssertEqual(ComposerKey.action(shiftHeld: true), .newline)
-    }
-
-    func testBlankTextIsNotSent() {
-        XCTAssertFalse(ComposerKey.canSend(" \n\t"))
-        XCTAssertTrue(ComposerKey.canSend(" 你好 "))
-    }
-}
-
 final class ChatFollowingTests: XCTestCase {
     func testFollowsAtFirst() {
         XCTAssertTrue(ChatFollowing().follows)
