@@ -218,6 +218,30 @@ test("Alfred's prompt has none of the bot's delivery sentence, and its workspace
   assert.match(prompt, /Files the user sends are saved under inbox\/<date>\/; when a message lists attached files/);
 });
 
+const READER_IS_OWNER = /The person writing in this chat is the owner\b/;
+
+test("a bot's attended chat says its reader is the owner, after the instructions, which stay byte for byte", () => {
+  const odd = { ...BOT, instructions: "Say 主人 and $& literally.\nSecond line, with \\n kept." };
+  const prompt = systemPrompt(NOW, { bot: odd });
+  assert.match(prompt, READER_IS_OWNER);
+  assert.ok(prompt.includes(`<owner-instructions>\n${odd.instructions}\n</owner-instructions>`));
+  assert.ok(prompt.indexOf("</owner-instructions>") < prompt.search(READER_IS_OWNER));
+  assert.match(prompt, /they mean the one writing to you/);
+  assert.match(prompt, /address them directly, in the second person/);
+});
+
+test("the reader-is-owner statement is in no prompt but a bot's attended chat: not Alfred's, not an asked run's, not a task run's", () => {
+  assert.doesNotMatch(systemPrompt(NOW), READER_IS_OWNER);
+  assert.doesNotMatch(systemPrompt(NOW, { bot: BOT, unattended: true }), READER_IS_OWNER);
+  assert.doesNotMatch(String(agentOptions({ out: appOutbound(), model: "sonnet", ask }).systemPrompt), READER_IS_OWNER);
+  assert.match(String(botOptions([]).systemPrompt), READER_IS_OWNER);
+  for (const what of ["its task run", "its asked run"] as const) {
+    const options = what === "its task run" ? botOptions([], { ask: undefined, task: { budgetUsd: 1 } }) : botOptions([], { ask: undefined, asked: { budgetUsd: 1 } });
+    assert.doesNotMatch(String(options.systemPrompt), READER_IS_OWNER, what);
+    assert.match(String(options.systemPrompt), /<owner-instructions>\nAnswer only about tax/, what);
+  }
+});
+
 test("a bot's own ALFRED.md follows the root one in its prompt, cut at the same 8 KB; the memory index is the shared one", () => {
   prepareWorkspace();
   ensureBotHome(workspace, BOT.id);

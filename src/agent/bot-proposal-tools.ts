@@ -179,7 +179,7 @@ export function botProposalToolDefinitions(store: BotStore, ask: AskOwner, signa
       id: idSchema,
       name: z.string().optional().describe(`The bot's name, shown in the app, at most ${MAX_BOT_NAME_CHARS} characters`),
       description: z.string().optional().describe(`One line on what the bot is for, at most ${MAX_BOT_DESCRIPTION_CHARS} characters`),
-      instructions: z.string().optional().describe(`The bot's standing instructions, written for an agent that sees nothing of this conversation, at most ${MAX_BOT_INSTRUCTIONS_CHARS} characters`),
+      instructions: z.string().optional().describe(`The bot's standing instructions, written for an agent that sees nothing of this conversation, at most ${MAX_BOT_INSTRUCTIONS_CHARS} characters. The bot's reader is the owner, who writes to it in its chat: where you write about the owner, write of the person it talks to, never of someone a third party reports to`),
       model: z.string().optional().describe("sonnet, opus or haiku; haiku is cheapest"),
       runBudgetUsd: z.number().optional().describe(`Per-run spend cap in USD, above 0 and at most ${MAX_RUN_BUDGET_USD}. A run that reaches it is stopped, so give a realistic one`),
       tools: z
