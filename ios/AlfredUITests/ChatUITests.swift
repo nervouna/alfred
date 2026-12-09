@@ -19,15 +19,7 @@ final class ChatUITests: XCTestCase {
 
         let app = alfredApp()
         app.launch()
-        unpairIfPaired(app)
-
-        // The pairing goes in through the pasteboard, by the paste button that needs no paste prompt.
-        UIPasteboard.general.string = pairing
-        let paste = app.buttons["粘贴配对信息"]
-        XCTAssertTrue(paste.waitForExistence(timeout: patience), "the pairing screen has no paste button\n\(app.debugDescription)")
-        paste.tap()
-
-        XCTAssertTrue(app.tabBars.buttons["对话"].waitForExistence(timeout: patience), "the chat tab did not appear\n\(app.debugDescription)")
+        pairAlfred(app, pairing: pairing)
         XCTAssertTrue(composer(in: app).waitForExistence(timeout: patience))
 
         // The stream replays what an earlier run left on the stack, and the list renders only what is near the
