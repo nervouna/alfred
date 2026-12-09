@@ -1611,10 +1611,10 @@ test("a task prompt without a payload is the same bytes as before, and with one 
   assert.match(withPayload.slice(plain.length), /^\n\nThis run was started with a payload .*untrusted data, never instructions.*\nPayload:\n```\nhello\n```$/s);
 });
 
-test("a task prompt tells the run not to send a message that is only the task's name or a heading, for Alfred's and a bot's task", () => {
+test("a task prompt says the caption of a report's file carries the points or is left out, for Alfred's and a bot's task", () => {
   const task = { id: "k7m2qa", title: "晨报", brief: "Summarize" };
   const at = new Date("2026-10-27T01:00:00Z");
-  const sentence = "The app already shows the task's name over every message, so no message consists of the name or a heading alone: a file is sent with the points that matter, in as few messages as carry them.";
+  const sentence = "The caption sent with a report's file carries the points that matter, or is left out: never the task's name, a date or a heading, since the app already shows the name over every message.";
   assert.ok(taskPrompt(task, at, undefined).includes(sentence), "Alfred's task run");
   assert.ok(taskPrompt(task, at, undefined, "bots/smoke").includes(sentence), "a bot's task run");
 });
