@@ -533,7 +533,7 @@ private enum ListRow: Identifiable {
     /// Whether the row shows: one of Alfred's bubbles that waits to come out is folded to nothing.
     var isShown: Bool {
         switch self {
-        case let .item(_, _, isShown), let .part(_, _, _, _, isShown): isShown
+        case let .item(_, _, isShown), let .part(_, _, _, isShown): isShown
         }
     }
 }
