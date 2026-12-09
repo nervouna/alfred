@@ -160,7 +160,7 @@ final class ChatScrollUITests: XCTestCase {
 
         let seen = try await Outside.status(count: backlog, pairing: pairing, patience: patience)
 
-        let app = XCUIApplication()
+        let app = alfredApp()
         app.launch()
         unpairIfPaired(app)
 

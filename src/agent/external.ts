@@ -15,6 +15,12 @@
 // `confirm` names tools whose every call waits for the owner's tap on a card that shows the whole call (external-confirm.ts): a
 // map from the tool to the argument names a call may carry. Such a tool is in `tools` and in neither `unattended` nor `subagents`,
 // and is offered only to a run that has an owner to ask.
+// `include` names, for a tool of `tools`, a map from an argument to a non-empty list of non-empty strings the owner's file always
+// adds to that argument of every call (docs/agent.md, "Always sending a field the hosted answer otherwise leaves out"): a tool whose
+// default answer leaves something out unless a field is asked for. A tool under `confirm` cannot also have `include` (a card never
+// shows a call other than the one the agent wrote), and an argument of `include` cannot also be in that tool's `maxArg`. It is never
+// applied to the stand-in's own call: `x_following` is Alfred's own tool, not an entry's, even though every other check in this file
+// resolves it to the hosted tool it stands in for.
 // `spend` is about a tool that costs money outside Anthropic: `priceUsd` is the owner's estimate per call, recorded in the
 // external spend log (src/spend.ts) for each call that succeeds, and `maxPerRun` caps its calls in one run. A tool that is paid by
 // what it returns has `perResult` (a dotted path in the JSON answer to a price, on top of `priceUsd`) and then `reserveUsd`, what one
@@ -34,7 +40,7 @@ import { appendExternalSpend, heldUsd, holdCall, releaseCall, releaseReservation
 import type { ExternalSpend, Reservation } from "../spend.ts";
 import { STATE_DIR, readJson } from "../store.ts";
 import { askAndReadCall, checkCall } from "./external-confirm.ts";
-import { RESULT_PATH, answerObject, checkMaxArg, outcomeUnknown, priceResults } from "./external-price.ts";
+import { RESULT_PATH, answerObject, answerText, checkMaxArg, outcomeUnknown, priceResults } from "./external-price.ts";
 import { QUESTION_HOOK_TIMEOUT_SECONDS } from "./questions.ts";
 import type { AskOwner } from "./questions.ts";
 
@@ -42,6 +48,21 @@ export const EXTERNAL_SERVERS_FILE = path.join(STATE_DIR, "mcp-servers.json");
 
 /** Alfred's own in-process server, which every run has and the owner's file cannot name. */
 export const OWN_SERVER = "alfred";
+
+/**
+ * The stand-in for the hosted X server's `get_users_me_following` (x-following.ts): the server that hosts it, the stand-in's name, the
+ * hosted tool it takes the place of, and the start of the text of an error whose request may have been charged.
+ */
+export const X_MCP_URL = "https://api.x.com/mcp";
+export const X_FOLLOWING_TOOL = `mcp__${OWN_SERVER}__x_following`;
+export const X_FOLLOWING_HOSTED = "get_users_me_following";
+export const X_FOLLOWING_UNREADABLE = "X answered, but ";
+/** The hosted tool whose price the stand-in's account lookup (`GET /2/users/me`) is recorded at, and reserved at on every call. */
+export const X_FOLLOWING_LOOKUP = "get_users_me";
+/** What a call of the stand-in is read as when `max_results` is left out: the file's ceiling, else this. */
+const X_FOLLOWING_DEFAULT = 50;
+/** The most accounts one call of the stand-in may ask X for, whatever the file says. */
+export const X_FOLLOWING_MAX_RESULTS = 1000;
 
 /** What the owner's file says a tool costs: the estimated price of a call, and how many calls one run may make. Either may be absent. */
 export interface ToolSpend {
@@ -77,6 +98,8 @@ export interface ExternalServer {
   subagents: readonly string[];
   /** The tools whose calls wait for the owner's tap, each with the argument names a call may carry; only tools of `tools`, none of `unattended` or `subagents`. */
   confirm?: Readonly<Record<string, readonly string[]>>;
+  /** For a tool of `tools`, the argument names whose list the owner's file always adds its values to; none of a tool's own in `confirm`, and none in that tool's `maxArg`. */
+  include?: Readonly<Record<string, Readonly<Record<string, readonly string[]>>>>;
   /** By tool name; only tools of `tools`. */
   spend: Readonly<Record<string, ToolSpend>>;
   /** What the server may spend in one run and in one local month, in dollars; a server with either prices every tool of `tools`. */
@@ -100,7 +123,9 @@ const ENV_REF = /^env:([A-Za-z_][A-Za-z0-9_]*)$/;
 const ARGUMENT_NAME = /^[A-Za-z0-9_.-]+$/;
 const HEADER_NAME = /^[A-Za-z0-9-]+$/;
 const OAUTH_KNOWN = ["clientId", "authorizeUrl", "tokenUrl", "redirectUri", "scopes", "clientSecret"];
-const KNOWN = ["type", "url", "headers", "tools", "unattended", "subagents", "confirm", "spend", "maxUsdPerRun", "maxUsdPerMonth", "mediaOrigins", "timeoutMs", "oauth"];
+const KNOWN = ["type", "url", "headers", "tools", "unattended", "subagents", "confirm", "include", "spend", "maxUsdPerRun", "maxUsdPerMonth", "mediaOrigins", "timeoutMs", "oauth"];
+/** A value `include` may add: a non-empty string holding no comma and no white space (it is read back out of a comma-separated string). */
+const INCLUDE_VALUE = /^[^,\s]+$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -185,6 +210,36 @@ function spendMap(name: string, value: unknown, tools: readonly string[]): Recor
     };
   }
   return spend;
+}
+
+/**
+ * The `include` entry of a server: for each tool it offers, a map from an argument name to the non-empty list of non-empty strings
+ * the owner's file always adds to that argument. A tool under `confirm` cannot have `include` (a card never shows a call other than
+ * the one the agent wrote), and an argument of `include` cannot also be in that tool's `maxArg` (a ceiling on a list the file itself
+ * lengthens has no clear meaning).
+ */
+function includeMap(name: string, value: unknown, tools: readonly string[], confirm: Readonly<Record<string, readonly string[]>>, spend: Readonly<Record<string, ToolSpend>>): Record<string, Record<string, string[]>> {
+  const bad = (why: string) => new InvalidExternalServers(`${EXTERNAL_SERVERS_FILE}: "${name}": include ${why}`);
+  if (value === undefined) return {};
+  if (!isRecord(value)) throw bad("must be an object with one entry per tool");
+  const include: [string, Record<string, string[]>][] = [];
+  for (const [tool, args] of Object.entries(value)) {
+    if (!tools.includes(tool)) throw bad(`names ${tool}, which tools does not offer`);
+    if (Object.hasOwn(confirm, tool)) throw bad(`names ${tool}, which confirm also names: a card must never show a call other than the one the agent wrote`);
+    if (!isRecord(args) || !Object.keys(args).length) throw bad(`for ${tool} must be an object from an argument name to a list of values`);
+    const argEntries: [string, string[]][] = [];
+    for (const [argument, list] of Object.entries(args)) {
+      if (!ARGUMENT_NAME.test(argument)) throw bad(`for ${tool} has an argument name that is not a name`);
+      if (Object.hasOwn(spend[tool]?.maxArg ?? {}, argument)) throw bad(`for ${tool} names ${argument}, which maxArg also limits: a ceiling on a list the file itself lengthens has no clear meaning`);
+      if (!Array.isArray(list) || !list.length || list.some((v) => typeof v !== "string" || !INCLUDE_VALUE.test(v))) {
+        throw bad(`for ${tool} must give ${argument} a non-empty list of non-empty strings, none holding a comma or white space`);
+      }
+      argEntries.push([argument, [...new Set(list as string[])]]);
+    }
+    include.push([tool, Object.fromEntries(argEntries)]);
+  }
+  // fromEntries makes an own property of every name, a tool or an argument called `__proto__` included, which an assignment would not.
+  return Object.fromEntries(include);
 }
 
 /**
@@ -304,6 +359,7 @@ export function parseExternalServers(raw: unknown, env: Env = process.env): Exte
     }
     const confirm = confirmMap(name, entry.confirm, tools, unattended, subagents);
     const spend = spendMap(name, entry.spend, tools);
+    const include = includeMap(name, entry.include, tools, confirm, spend);
     const caps: { maxUsdPerRun?: number; maxUsdPerMonth?: number } = {};
     for (const key of ["maxUsdPerRun", "maxUsdPerMonth"] as const) {
       const cap = entry[key];
@@ -321,7 +377,7 @@ export function parseExternalServers(raw: unknown, env: Env = process.env): Exte
     if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !Number.isInteger(timeoutMs) || timeoutMs < 1000)) {
       throw bad(name, "timeoutMs must be a whole number of at least 1000");
     }
-    servers.push({ name, url: url.href, ...(oauth ? { oauth } : {}), headers, tools, unattended, subagents, ...(Object.keys(confirm).length ? { confirm } : {}), spend, ...caps, mediaOrigins, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    servers.push({ name, url: url.href, ...(oauth ? { oauth } : {}), headers, tools, unattended, subagents, ...(Object.keys(confirm).length ? { confirm } : {}), ...(Object.keys(include).length ? { include } : {}), spend, ...caps, mediaOrigins, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
   }
   return servers;
 }
@@ -354,6 +410,11 @@ export function externalServersForRun(): ExternalServer[] {
 /** Whether `tool` of `server` waits for the owner's tap. */
 export function needsConfirmation(server: ExternalServer, tool: string): boolean {
   return server.confirm !== undefined && Object.hasOwn(server.confirm, tool);
+}
+
+/** The owner's file's `include` entry for `tool` of `server`, or undefined when it has none. */
+function includeOf(server: ExternalServer, tool: string): Readonly<Record<string, readonly string[]>> | undefined {
+  return server.include !== undefined && Object.hasOwn(server.include, tool) ? server.include[tool] : undefined;
 }
 
 /** What the main thread of a run may call on `server`; a tool that waits for a tap only when the run has an owner to ask (`canAsk`). */
@@ -417,6 +478,9 @@ export function mediaOffer(servers: readonly ExternalServer[], unattended: boole
 /** The tools a subagent's definition lists beyond its role's own: what the file names for subagents, and save_media when one of them is a media tool. */
 export function subagentExternalTools(servers: readonly ExternalServer[], unattended: boolean): string[] {
   const names = servers.flatMap((s) => subagentTools(s, unattended).map((t) => `mcp__${s.name}__${t}`));
+  // The stand-in goes with the hosted tool: to subagents only when the file names the hosted tool for them.
+  const standIn = standInServer(servers, unattended);
+  if (standIn && subagentTools(standIn, unattended).includes(X_FOLLOWING_HOSTED)) names.push(X_FOLLOWING_TOOL);
   return mediaOffer(servers, unattended).subagents ? [...names, SAVE_MEDIA_TOOL] : names;
 }
 
@@ -425,6 +489,13 @@ export function subagentExternalTools(servers: readonly ExternalServer[], unatte
  * end in "_", so the name is not split on "__". Undefined when no configured server's prefix matches.
  */
 function serverOfTool(servers: readonly ExternalServer[], toolName: string): { server: ExternalServer; tool: string } | undefined {
+  // The one place that resolves the stand-in: it is the hosted tool of the X server, and every check, reservation, record and release
+  // below goes by that server and tool, so the owner's entry for the hosted tool governs it.
+  // With no stand-in possible (no X entry, or one that prices no lookup), a call of it resolves to nothing and is denied as unconfigured.
+  if (toolName === X_FOLLOWING_TOOL) {
+    const server = standInHost(servers);
+    return server && { server, tool: X_FOLLOWING_HOSTED };
+  }
   let found: { server: ExternalServer; tool: string } | undefined;
   for (const server of servers) {
     const prefix = `mcp__${server.name}__`;
@@ -435,38 +506,174 @@ function serverOfTool(servers: readonly ExternalServer[], toolName: string): { s
   return found;
 }
 
+/**
+ * The price the file gives the stand-in's account lookup, or undefined when it gives none. 0 is a price: the owner says the lookup is
+ * free, and it is then held and recorded at 0 like any tool priced at 0. The lookup is held and recorded at this one number, so an
+ * entry that also prices it by what it returns (`perResult`) or holds more than its price (`reserveUsd`) gives it no price here, and
+ * there is then no stand-in: a hold is what the request can cost by the whole entry, never a part of it.
+ */
+export function lookupPrice(server: ExternalServer): number | undefined {
+  const entry = server.spend[X_FOLLOWING_LOOKUP];
+  if (!entry || entry.perResult !== undefined || entry.reserveUsd !== undefined) return undefined;
+  const price = entry.priceUsd;
+  return typeof price === "number" && Number.isFinite(price) && price >= 0 ? price : undefined;
+}
+
+/**
+ * The configured server the stand-in can exist for: the entry at X's URL that is signed in to with OAuth and prices the account lookup,
+ * a paid request that must never be outside the caps (#503, scope 5).
+ */
+function standInHost(servers: readonly ExternalServer[]): ExternalServer | undefined {
+  const server = servers.find((s) => s.url === X_MCP_URL && s.oauth !== undefined);
+  return server && lookupPrice(server) !== undefined ? server : undefined;
+}
+
+/** The full name of a resolved tool, `mcp__<server>__<tool>`: what a call of the stand-in is counted and reported as. */
+const nameOf = (found: { server: ExternalServer; tool: string }): string => `mcp__${found.server.name}__${found.tool}`;
+
+/** The X server a run gets the stand-in for: when the owner's file prices the lookup and offers the hosted tool to the run's main thread. */
+export function standInServer(servers: readonly ExternalServer[], unattended: boolean, canAsk = false): ExternalServer | undefined {
+  const server = standInHost(servers);
+  return server && mainTools(server, unattended, canAsk).includes(X_FOLLOWING_HOSTED) ? server : undefined;
+}
+
+/** What a call of the stand-in is asked for when it names no `max_results`: the file's ceiling for the hosted tool, else 50. */
+export function followingDefaultMax(server: ExternalServer): number {
+  return server.spend[X_FOLLOWING_HOSTED]?.maxArg?.max_results ?? X_FOLLOWING_DEFAULT;
+}
+
+/**
+ * The number of accounts a call of the stand-in sends to X as `max_results`, from the call's input: the one place both the tool (what
+ * it sends) and the guard (what it holds) read it, so they cannot drift. Left out, it is `followingDefaultMax`. Undefined for an input
+ * the call must not be made with: not an object, or a `max_results` that is not a whole number (a number, not a string) from 1 to the
+ * file's ceiling and 1000. The guard denies such a call before anything is held.
+ */
+export function followingPageSize(server: ExternalServer, input: unknown): number | undefined {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) return undefined;
+  const given = (input as Record<string, unknown>).max_results;
+  const n = given === undefined ? followingDefaultMax(server) : given;
+  const ceiling = Math.min(X_FOLLOWING_MAX_RESULTS, server.spend[X_FOLLOWING_HOSTED]?.maxArg?.max_results ?? X_FOLLOWING_MAX_RESULTS);
+  return typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= ceiling ? n : undefined;
+}
+
+/**
+ * What one call of the stand-in that asks for `n` accounts can cost at most, as the spend hooks price its answer (#503, scope 5a): the
+ * tool returns only `data` (at most `n` accounts, x-following.ts refuses more) and `meta`, and asks X for no expansions. So the entry's
+ * `priceUsd` plus `n` times the price at `data`, and nothing for a path under `includes`, which the answer never holds. Not capped at
+ * the entry's `reserveUsd`: with no `maxArg` in the file a page can cost more than it, and a hold below the cost would let one call cross
+ * a cap. When the entry prices results in a way this does not cover (no `data` path,
+ * or a path at `meta` or under `data.`), or none at all, what the hosted tool would hold.
+ */
+function followingReserve(spend: ToolSpend, n: number | undefined): number {
+  const reserve = spend.reserveUsd ?? spend.priceUsd ?? 0;
+  const { perResult } = spend;
+  if (!perResult) return reserve;
+  const paths = Object.keys(perResult);
+  const known = (p: string) => p === "data" || p === "includes" || p.startsWith("includes.");
+  if (n === undefined || !Object.hasOwn(perResult, "data") || !paths.every(known)) return reserve;
+  return (spend.priceUsd ?? 0) + n * (perResult.data ?? 0);
+}
+
+/** What a call holds against the caps for itself, and records when its answer cannot be priced: the stand-in's real ceiling, else the entry's reserve. */
+function callReserve(found: { server: string; tool: string; spend: ToolSpend }, servers: readonly ExternalServer[], toolName: string, toolInput: unknown): number {
+  const server = servers.find((s) => s.name === found.server);
+  if (toolName === X_FOLLOWING_TOOL && server) return followingReserve(found.spend, followingPageSize(server, toolInput));
+  return found.spend.reserveUsd ?? found.spend.priceUsd ?? 0;
+}
+
 /** A denial reason when `toolName` is an MCP tool that is not Alfred's own and this run or thread is not offered, else undefined. */
 export function checkExternalTool(servers: readonly ExternalServer[], toolName: string, inSubagent: boolean, unattended: boolean, canAsk = false): string | undefined {
   // save_media is Alfred's own, but a subagent has it only when the file offers it a media tool.
   if (toolName === SAVE_MEDIA_TOOL && inSubagent && !mediaOffer(servers, unattended).subagents) {
     return `${toolName} is not offered to subagents: the owner's configuration names no media tool for that.`;
   }
-  if (!toolName.startsWith("mcp__") || toolName.startsWith(`mcp__${OWN_SERVER}__`)) return undefined;
+  if (toolName !== X_FOLLOWING_TOOL && (!toolName.startsWith("mcp__") || toolName.startsWith(`mcp__${OWN_SERVER}__`))) return undefined;
   const found = serverOfTool(servers, toolName);
   if (!found) return `${toolName} is not offered: no such server is configured.`;
   const { server, tool } = found;
   const offered = inSubagent ? subagentTools(server, unattended) : mainTools(server, unattended, canAsk);
   if (offered.includes(tool)) return undefined;
   const where = inSubagent ? "to subagents" : unattended ? "to unattended runs" : "to this run";
-  return `${toolName} is not offered ${where}: the owner's configuration does not name it for that.`;
+  return `${nameOf(found)} is not offered ${where}: the owner's configuration does not name it for that.`;
+}
+
+/**
+ * Whether a failed call of the stand-in may have been charged: its error says so in words of its own (x-following.ts). One rule for
+ * both spend hooks, whichever of them the SDK routes the tool's error result to.
+ */
+function standInMayHaveBeenCharged(toolName: string, text: string | undefined): boolean {
+  return toolName === X_FOLLOWING_TOOL && text?.includes(X_FOLLOWING_UNREADABLE) === true;
 }
 
 /** The server, the tool and what the file says the tool costs, for a call of `toolName` on a configured server. */
-function spendOf(servers: readonly ExternalServer[], toolName: string): { server: string; tool: string; spend: ToolSpend } | undefined {
-  if (!toolName.startsWith("mcp__") || toolName.startsWith(`mcp__${OWN_SERVER}__`)) return undefined;
+function spendOf(servers: readonly ExternalServer[], toolName: string): { server: string; tool: string; name: string; spend: ToolSpend } | undefined {
+  if (toolName !== X_FOLLOWING_TOOL && (!toolName.startsWith("mcp__") || toolName.startsWith(`mcp__${OWN_SERVER}__`))) return undefined;
   const found = serverOfTool(servers, toolName);
   const spend = found?.server.spend[found.tool];
-  return found && spend ? { server: found.server.name, tool: found.tool, spend } : undefined;
+  return found && spend ? { server: found.server.name, tool: found.tool, name: nameOf(found), spend } : undefined;
+}
+
+/**
+ * Denial reason when `argument` of `toolName` holds a value the owner's `include` list cannot be added to (invariant 2, fails closed).
+ */
+const includeMismatch = (toolName: string, argument: string): string =>
+  `${toolName} was not called: the argument ${argument} must be a list of strings or a string, so the owner's configured values can be added to it. Call it again with ${argument} left out, a list of strings, or a comma-separated string.`;
+
+/**
+ * Adds the owner's file's `include` values to a copy of `input`, before anything else reads it (invariant 1): absent or null becomes
+ * the file's list; a list of strings gets the missing values appended, in the file's order, with no duplicate; a string is read as
+ * comma-separated (each part trimmed, to compare) and gets the missing values appended the same way, with no leading comma when it
+ * was empty; anything else, including the whole input not being an object, denies naming the argument (invariant 2, fails closed).
+ * `input` is cloned first (`structuredClone`, as `checkCall` does for the owner's card), so the agent's own object is never mutated
+ * and a later change to it changes nothing here.
+ */
+function applyInclude(toolName: string, include: Readonly<Record<string, readonly string[]>> | undefined, input: unknown): { input: unknown; reason?: string } {
+  if (!include) return { input };
+  if (typeof input !== "object" || input === null || Array.isArray(input)) {
+    return { input, reason: `${toolName} was not called: the owner's configured values could not be added to it, because its input must be an object of named arguments.` };
+  }
+  let copy: Record<string, unknown>;
+  try {
+    copy = structuredClone(input) as Record<string, unknown>;
+  } catch {
+    return { input, reason: `${toolName} was not called: the owner's configured values could not be added to it; its input could not be copied.` };
+  }
+  // An assignment to an argument named "__proto__" (ARGUMENT_NAME lets it through) would set the prototype, not a property.
+  const setArgument = (argument: string, value: unknown) => Object.defineProperty(copy, argument, { value, enumerable: true, writable: true, configurable: true });
+  for (const [argument, values] of Object.entries(include)) {
+    const current = Object.hasOwn(copy, argument) ? copy[argument] : undefined;
+    if (current === undefined || current === null) {
+      setArgument(argument, [...values]);
+      continue;
+    }
+    if (Array.isArray(current)) {
+      if (current.some((v) => typeof v !== "string")) return { input, reason: includeMismatch(toolName, argument) };
+      const missing = values.filter((v) => !current.includes(v));
+      setArgument(argument, [...current, ...missing]);
+      continue;
+    }
+    if (typeof current === "string") {
+      const parts = current.split(",").map((p) => p.trim());
+      const missing = values.filter((v) => !parts.includes(v));
+      if (missing.length) setArgument(argument, current === "" ? missing.join(",") : [current, ...missing].join(","));
+      continue;
+    }
+    return { input, reason: includeMismatch(toolName, argument) };
+  }
+  return { input: copy };
 }
 
 /**
  * PreToolUse hook: denies any MCP tool of an external server that the owner's configuration does not offer to this run or, for a
- * subagent, to subagents. The checks of a tool that is offered come in one order: its `maxArg` ceilings and, for a tool that waits for
- * a tap, the argument checks of its card (external-confirm.ts); its `maxPerRun` (a call is counted in the run `runId`, a subagent's
- * calls in the run that started it, and denied with a reason that says not to retry once the run has made that many); the server's
- * caps `maxUsdPerRun` and `maxUsdPerMonth`; last the owner's card. The call reserves what it may cost at the cap check, and a call
+ * subagent, to subagents. The checks of a tool that is offered come in one order: the owner's `include` values (added to a copy of
+ * the input, denying when they cannot be added — invariant 2), its `maxArg` ceilings and, for a tool that waits for a tap, the
+ * argument checks of its card (external-confirm.ts); its `maxPerRun` (a call is counted in the run `runId`, a subagent's calls in
+ * the run that started it, and denied with a reason that says not to retry once the run has made that many); the server's caps
+ * `maxUsdPerRun` and `maxUsdPerMonth`; last the owner's card. The call reserves what it may cost at the cap check, and a call
  * refused or declined at any step gives back what the steps before it took. A tool the file lists under `confirm` is offered only
- * when `ask` is given; this hook is the one place that asks, since hooks of one event run side by side.
+ * when `ask` is given; this hook is the one place that asks, since hooks of one event run side by side. `include` is never applied
+ * to a call of the stand-in (`X_FOLLOWING_TOOL`): it is Alfred's own tool, not an entry's, so the hosted tool's `include` does not
+ * reach it even though the stand-in resolves to that hosted tool for every other check.
  */
 export function externalToolGuard(servers: readonly ExternalServer[], options: { unattended: boolean; runId?: string; ask?: AskOwner; now?: () => Date }): HookCallbackMatcher {
   const deny = (input: { tool_name: string; agent_id?: string; agent_type?: string }, reason: string) => {
@@ -479,32 +686,55 @@ export function externalToolGuard(servers: readonly ExternalServer[], options: {
     hooks: [
       async (input, _toolUseId, { signal }) => {
         if (input.hook_event_name !== "PreToolUse") return {};
+        const found = serverOfTool(servers, input.tool_name);
+        // Every check below goes by the hosted tool's name when the call is the stand-in's.
+        const name = found && input.tool_name === X_FOLLOWING_TOOL ? nameOf(found) : input.tool_name;
+        const standIn = standInServer(servers, options.unattended, Boolean(options.ask));
+        if (standIn && found?.server === standIn && input.tool_name !== X_FOLLOWING_TOOL && found.tool === X_FOLLOWING_HOSTED) {
+          return deny(input, `${input.tool_name} is not offered in this run: X does not serve it to this app, and ${X_FOLLOWING_TOOL} reads who the owner follows in its place. Call ${X_FOLLOWING_TOOL} instead.`);
+        }
         const notOffered = checkExternalTool(servers, input.tool_name, Boolean(input.agent_id), options.unattended, Boolean(options.ask));
         if (notOffered) return deny(input, notOffered);
-        const found = serverOfTool(servers, input.tool_name);
-        const tooMany = checkMaxArg(input.tool_name, found?.server.spend[found.tool]?.maxArg, input.tool_input);
+        // Never for the stand-in: it is Alfred's own tool, not the hosted one `found` resolves it to.
+        const includeArgs = found && input.tool_name !== X_FOLLOWING_TOOL ? includeOf(found.server, found.tool) : undefined;
+        const included = applyInclude(name, includeArgs, input.tool_input);
+        if (included.reason) return deny(input, included.reason);
+        // The stand-in's `max_results` is optional (its default is the file's ceiling), the hosted tool's is required.
+        const given: unknown = included.input;
+        const plain = typeof given === "object" && given !== null && !Array.isArray(given);
+        const asked = found && input.tool_name === X_FOLLOWING_TOOL && plain && !("max_results" in given) ? { ...given, max_results: followingDefaultMax(found.server) } : given;
+        const tooMany = checkMaxArg(name, found?.server.spend[found.tool]?.maxArg, asked);
         if (tooMany) return deny(input, tooMany);
+        // What the hosted check lets through and the stand-in would not send (a string of digits, a page over 1000 with no ceiling in the
+        // file): denied here, so the hold below is always sized for the number the tool sends.
+        if (found && input.tool_name === X_FOLLOWING_TOOL && followingPageSize(found.server, given) === undefined) {
+          return deny(input, `${name} was not called: max_results must be a whole number from 1 to ${Math.min(X_FOLLOWING_MAX_RESULTS, found.server.spend[found.tool]?.maxArg?.max_results ?? X_FOLLOWING_MAX_RESULTS)}, or left out. Call it again with max_results within that ceiling.`);
+        }
         const args = found && needsConfirmation(found.server, found.tool) ? found.server.confirm?.[found.tool] : undefined;
         // The input is copied before anything waits: what the owner reads is this copy, and this copy is what is allowed.
-        const checked = found && args && options.ask ? checkCall(found.server.name, found.tool, args, input.tool_input) : undefined;
+        const checked = found && args && options.ask ? checkCall(found.server.name, found.tool, args, given) : undefined;
         if (checked && !checked.ok) return deny(input, checked.reason);
         const limit = reserveRunCall(servers, input.tool_name, options.runId);
         if (limit.reason) return deny(input, limit.reason);
-        const held = holdForCaps(servers, input, options.runId, Boolean(checked), options.now?.() ?? new Date());
+        const held = holdForCaps(servers, { ...input, tool_input: given }, options.runId, Boolean(checked), options.now?.() ?? new Date());
         if (held.reason) {
           limit.release?.();
           return deny(input, held.reason);
         }
-        if (!checked?.ok || !options.ask) return {};
-        const answered = await askAndReadCall(options.ask, signal, checked.card);
-        if (answered.confirmed) {
-          // The call is let through now: from here a run's end records it.
-          if (held.reservation) held.reservation.pending = false;
-          return { hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "allow" as const, updatedInput: checked.input } };
+        if (checked?.ok && options.ask) {
+          const answered = await askAndReadCall(options.ask, signal, checked.card);
+          if (answered.confirmed) {
+            // The call is let through now: from here a run's end records it.
+            if (held.reservation) held.reservation.pending = false;
+            return { hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "allow" as const, updatedInput: checked.input } };
+          }
+          if (held.reservation) releaseReservation(held.reservation);
+          limit.release?.();
+          return deny(input, answered.message);
         }
-        if (held.reservation) releaseReservation(held.reservation);
-        limit.release?.();
-        return deny(input, answered.message);
+        // An allow decision carries the copy as `updatedInput` whenever the tool has `include`, whether or not a value needed adding.
+        if (includeArgs) return { hookSpecificOutput: { hookEventName: "PreToolUse" as const, permissionDecision: "allow" as const, updatedInput: given as Record<string, unknown> } };
+        return {};
       },
     ],
   };
@@ -518,8 +748,8 @@ function reserveRunCall(servers: readonly ExternalServer[], toolName: string, ru
   const found = spendOf(servers, toolName);
   const max = found?.spend.maxPerRun;
   if (!found || max === undefined || runId === undefined) return {};
-  if (reserveCall(runId, toolName, max)) return { release: () => releaseCall(runId, toolName) };
-  return { reason: `${toolName} has reached its limit of ${max} call${max === 1 ? "" : "s"} in this run, because each call costs money. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the limit stopped you.${NEXT_RUN}` };
+  if (reserveCall(runId, found.name, max)) return { release: () => releaseCall(runId, found.name) };
+  return { reason: `${found.name} has reached its limit of ${max} call${max === 1 ? "" : "s"} in this run, because each call costs money. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the limit stopped you.${NEXT_RUN}` };
 }
 
 const dollars = (n: number): string => `$${n.toFixed(n < 1 ? 3 : 2)}`;
@@ -532,7 +762,7 @@ const dollars = (n: number): string => `$${n.toFixed(n < 1 ? 3 : 2)}`;
  */
 function holdForCaps(
   servers: readonly ExternalServer[],
-  input: { tool_name: string; tool_use_id: string; agent_id?: string; agent_type?: string },
+  input: { tool_name: string; tool_use_id: string; tool_input?: unknown; agent_id?: string; agent_type?: string },
   runId: string | undefined,
   pending: boolean,
   now: Date,
@@ -541,7 +771,13 @@ function holdForCaps(
   if (!found || runId === undefined) return {};
   const server = servers.find((s) => s.name === found.server);
   const { spend } = found;
-  const need = spend.reserveUsd ?? spend.priceUsd ?? 0;
+  // A call of the stand-in holds its real ceiling for the number of accounts it sends (`followingReserve`), a hosted call its entry's reserve.
+  const reserve = callReserve(found, servers, input.tool_name, input.tool_input);
+  // A call of the stand-in may also pay for the lookup of the owner's account, on every call: the id kept in a run does not make it free.
+  // When the lookup is sent, its own reservation takes this over (x-following.ts); the call's entry never records it.
+  const lookup = input.tool_name === X_FOLLOWING_TOOL && server ? (lookupPrice(server) ?? 0) : 0;
+  const need = reserve + lookup;
+  const toolName = found.name;
   if (server && (server.maxUsdPerRun !== undefined || server.maxUsdPerMonth !== undefined)) {
     const month = localMonth(now);
     let spent: { run: number; month: number };
@@ -549,18 +785,18 @@ function holdForCaps(
       spent = serverSpend(server.name, runId, month);
     } catch (err) {
       log.warn(`reading the external spend log failed: ${err instanceof Error ? err.message : "unreadable"}`);
-      return { reason: `${input.tool_name} was not called: the record of what ${server.name} has cost could not be read, so its caps cannot be checked. Do not retry it; go on without it.` };
+      return { reason: `${toolName} was not called: the record of what ${server.name} has cost could not be read, so its caps cannot be checked. Do not retry it; go on without it.` };
     }
     if (server.maxUsdPerRun !== undefined && spent.run + heldUsd(server.name, runId) + need > server.maxUsdPerRun + EPSILON) {
-      return { reason: `${input.tool_name} was not called: ${server.name} has reached its cap of ${dollars(server.maxUsdPerRun)} for one run, counting calls under way. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the cap stopped you.${NEXT_RUN}` };
+      return { reason: `${toolName} was not called: ${server.name} has reached its cap of ${dollars(server.maxUsdPerRun)} for one run, counting calls under way. Do not retry it, in this run or through a subagent: go on without it, or say in your reply that the cap stopped you.${NEXT_RUN}` };
     }
     if (server.maxUsdPerMonth !== undefined && spent.month + heldUsd(server.name) + need > server.maxUsdPerMonth + EPSILON) {
       const next = localDate(new Date(now.getFullYear(), now.getMonth() + 1, 1));
-      return { reason: `${input.tool_name} was not called: ${server.name} has reached its cap of ${dollars(server.maxUsdPerMonth)} for this month, counting calls under way. The month ends on ${next}, when the cap starts again. Do not retry it before then: go on without it, or say in your reply that the cap stopped you.` };
+      return { reason: `${toolName} was not called: ${server.name} has reached its cap of ${dollars(server.maxUsdPerMonth)} for this month, counting calls under way. The month ends on ${next}, when the cap starts again. Do not retry it before then: go on without it, or say in your reply that the cap stopped you.` };
     }
   }
   const role = input.agent_id && input.agent_type ? { role: input.agent_type } : {};
-  const reservation: Reservation = { runId, toolUseId: input.tool_use_id, server: found.server, tool: found.tool, usd: need, record: spend.priceUsd !== undefined || spend.perResult !== undefined, pending, ...role };
+  const reservation: Reservation = { runId, toolUseId: input.tool_use_id, server: found.server, tool: found.tool, usd: reserve, ...(lookup ? { lookupUsd: lookup } : {}), record: spend.priceUsd !== undefined || spend.perResult !== undefined, pending, ...role };
   holdCall(reservation);
   return { reservation };
 }
@@ -568,7 +804,7 @@ function holdForCaps(
 /**
  * PostToolUse and PostToolUseFailure hooks of the tools that have a price. A call that succeeded is appended to the external spend
  * log: `priceUsd` plus the results' price (`perResult`, read from the JSON answer), with `units` the results counted, and an answer
- * that cannot be read as a JSON object is recorded at the call's `reserveUsd`, so it is never free. Then the call's reservation is
+ * that cannot be read as a JSON object is recorded at what the call reserved (`reserveUsd`, or the stand-in's ceiling), so it is never free. Then the call's reservation is
  * released, in that order, so a call beside it never sees neither. A call that failed leaves no entry and is given back to the run's
  * `maxPerRun` count and its reservation. A call whose run ended before its answer was settled by that end (`settleRun`): nothing is
  * added. One whose answer was lost (external-price.ts, `outcomeUnknown`) may have been charged: it stays counted and is recorded at
@@ -584,12 +820,14 @@ export function externalSpendHooks(servers: readonly ExternalServer[], runId: st
           if (!found) return {};
           if (settledByRunEnd(runId, input.tool_use_id)) return {};
           const reservation = reservationOf(runId, input.tool_use_id);
-          if ((input.tool_response as { isError?: unknown } | null)?.isError === true) {
-            releaseCall(runId, input.tool_name);
+          // An error of the stand-in whose request may have been charged says so in words of its own: it is recorded like an answer that cannot be read.
+          const unreadable = standInMayHaveBeenCharged(input.tool_name, answerText(input.tool_response));
+          if ((input.tool_response as { isError?: unknown } | null)?.isError === true && !unreadable) {
+            releaseCall(runId, found.name);
             if (reservation) releaseReservation(reservation);
             return {};
           }
-          const { priceUsd, perResult, reserveUsd } = found.spend;
+          const { priceUsd, perResult } = found.spend;
           if (priceUsd !== undefined || perResult !== undefined) {
             // agent_id is set only inside a subagent, and agent_type then names its type; the main thread gets no role.
             const role = input.agent_id && input.agent_type ? { role: input.agent_type } : {};
@@ -599,7 +837,8 @@ export function externalSpendHooks(servers: readonly ExternalServer[], runId: st
               entry = { ...base, units: 1, usd: priceUsd ?? 0 };
             } else {
               const answer = answerObject(input.tool_response);
-              const reserve = reservation?.usd ?? reserveUsd ?? 0;
+              // What the call held; with no reservation, what it would have held (for the stand-in, its ceiling, never the file's reserve).
+              const reserve = reservation?.usd ?? callReserve(found, servers, input.tool_name, input.tool_input);
               if (!answer) entry = { ...base, units: 0, usd: reserve, reserveUsd: reserve };
               else {
                 const results = priceResults(answer, perResult);
@@ -609,6 +848,8 @@ export function externalSpendHooks(servers: readonly ExternalServer[], runId: st
             // Appended first, then released: a call beside this one never sees neither. An entry that cannot be appended keeps the reservation.
             if (!appendExternalSpend(entry) && reservation) {
               reservation.unwritten = entry;
+              // What it held for the stand-in's lookup is not part of the entry: the lookup, when it was sent, has a reservation of its own.
+              delete reservation.lookupUsd;
               return {};
             }
           }
@@ -620,13 +861,15 @@ export function externalSpendHooks(servers: readonly ExternalServer[], runId: st
     postToolUseFailure: {
       hooks: [
         async (input) => {
-          if (input.hook_event_name !== "PostToolUseFailure" || !spendOf(servers, input.tool_name) || settledByRunEnd(runId, input.tool_use_id)) return {};
+          if (input.hook_event_name !== "PostToolUseFailure") return {};
+          const found = spendOf(servers, input.tool_name);
+          if (!found || settledByRunEnd(runId, input.tool_use_id)) return {};
           const reservation = reservationOf(runId, input.tool_use_id);
-          if (outcomeUnknown(input.error, input.is_interrupt === true)) {
+          if (outcomeUnknown(input.error, input.is_interrupt === true) || standInMayHaveBeenCharged(input.tool_name, input.error)) {
             if (reservation) settleReservation(reservation);
             return {};
           }
-          releaseCall(runId, input.tool_name);
+          releaseCall(runId, found.name);
           if (reservation) releaseReservation(reservation);
           return {};
         },

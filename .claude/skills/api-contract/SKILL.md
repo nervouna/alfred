@@ -11,7 +11,7 @@ description: Change the client API contract between Alfred and the iOS app — a
 
 Decide these before writing anything:
 
-- **The event log is replayed from event 0** on every cold launch of the app, and the server never rewrites it. An event type or field keeps its meaning for good: add a new type or an optional field instead of changing an old one, and keep decoding what the log already holds.
+- **The app folds the whole event log on every cold launch,** from its stored copy in Caches (since #525) or from event 0 when it has none or the copy belongs to another log, and the server never rewrites it. A stored event is decoded again by whatever build is installed, so it is as old as the log. An event type or field keeps its meaning for good: add a new type or an optional field instead of changing an old one, and keep decoding what the log already holds.
 - **Events and the objects they carry ignore unknown keys and types**, so a newer server can add them; clients skip an unknown event (`future/` fixtures). **Commands are strict**: the server rejects unknown types and keys. A new command or command key therefore needs the server deployed before an app that sends it, which `phone-install` checks.
 
 ## How the work splits

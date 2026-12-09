@@ -71,6 +71,7 @@ extension AppModel {
             pushEnvironment: PushToken.environment(),
             pushApp: .mac,
             fileCache: FileCache.standard(),
+            eventCache: EventCache.standard(),
             seenIdeas: SeenIdeas(defaults: .standard),
             seenChats: SeenChats(defaults: .standard)
         )
