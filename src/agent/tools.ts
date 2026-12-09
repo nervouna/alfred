@@ -93,7 +93,7 @@ export function alfredToolDefinitions(
     "Deliver a file from the workspace to the owner in the app. A delivered file becomes a document the owner can annotate in the app. Revise a delivered document in place, under the same path, since every version is kept: change the file and deliver it again, and do not write a copy under a new name. The app opens Markdown, PDF, images, video, text files and HTML reports; an HTML report opens in a sandbox where inline scripts and SVG charts work, with no network access.",
     {
       path: z.string().describe("File path, relative to the workspace or absolute inside it"),
-      caption: z.string().optional().describe("Short message sent just before the file"),
+      caption: z.string().optional().describe("Short message sent just before the file: what matters in it. Never only a title, a name or a date; leave it out rather than write one."),
     },
     async ({ path: p, caption }, extra) => {
       // Checked before anything is delivered: a delivery that has started goes on to the end.
