@@ -465,7 +465,7 @@ final class SettingsUITests: XCTestCase {
             let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
             let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.98))
             top.press(forDuration: 0.1, thenDragTo: bottom)
-            XCTAssertTrue(wait(timeout: patience) { !self.keyboardIsUp(in: app) }, "the keyboard stayed up\n\(app.debugDescription)")
+            XCTAssertTrue(wait(timeout: patience) { !keyboardIsUp(in: app) }, "the keyboard stayed up\n\(app.debugDescription)")
         }
         app.tabBars.buttons[name].tap()
     }
