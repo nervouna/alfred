@@ -890,7 +890,7 @@ export function agentOptions(params: {
     model: MODELS[unattended ? params.model : (bot?.model ?? params.model)],
     cwd: WORKSPACE_DIR,
     // A shadow run denies a call the classifier gave no verdict on, and goes on, instead of throwing auto_mode_unchecked.
-    env: decisions ? { ...agentEnv(), ...UNCHECKED_ACTIONS_ENV } : agentEnv(),
+    ...(decisions ? { env: { ...agentEnv(), ...UNCHECKED_ACTIONS_ENV } } : { env: agentEnv() }),
     settingSources: [],
     settings: decisions ? SHADOW_SETTINGS : AGENT_SETTINGS,
     systemPrompt: systemPrompt(new Date(), {
