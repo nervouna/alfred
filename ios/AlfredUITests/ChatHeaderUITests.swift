@@ -18,13 +18,13 @@ final class ChatHeaderUITests: XCTestCase {
     @MainActor
     func testTheHeaderHasItsButtonsAndTheAvatarHangsBelowTheBar() throws {
         let app = try launchPaired()
-        let leading = element("chat.header.leading", in: app)
+        let leading = element("chat.header.back", in: app)
         let menu = element("chat.header.menu", in: app)
         let avatar = element("chat.header.avatar", in: app)
-        XCTAssertTrue(leading.waitForExistence(timeout: patience), "no leading button\n\(app.debugDescription)")
+        XCTAssertTrue(leading.waitForExistence(timeout: patience), "no back button\n\(app.debugDescription)")
         XCTAssertTrue(menu.exists, "no menu button\n\(app.debugDescription)")
         XCTAssertTrue(avatar.exists, "no avatar\n\(app.debugDescription)")
-        XCTAssertEqual(leading.label, "占位")
+        XCTAssertEqual(leading.label, "返回")
         XCTAssertEqual(menu.label, "更多")
 
         // The buttons are 44 pt, the avatar 72 pt, centred between them.
@@ -43,11 +43,6 @@ final class ChatHeaderUITests: XCTestCase {
         // The header sits below the status bar and the Dynamic Island, and the avatar reaches well below the buttons.
         XCTAssertGreaterThan(leading.frame.minY, 44, "the header is in the status bar")
         XCTAssertGreaterThan(avatar.frame.maxY, leading.frame.maxY + 16, "the avatar does not hang below the bar")
-
-        // The leading button is a placeholder: it can be tapped and nothing happens.
-        leading.tap()
-        XCTAssertTrue(menu.exists && avatar.exists, "the header changed after a tap on the placeholder\n\(app.debugDescription)")
-        XCTAssertEqual(app.sheets.count + app.alerts.count, 0, "the placeholder opened something\n\(app.debugDescription)")
     }
 
     /// The bar is as tall as the system's inline navigation bar, holds the two buttons, and the avatar's lower third, 24 pt
@@ -61,7 +56,7 @@ final class ChatHeaderUITests: XCTestCase {
     func testTheBarIsAsTallAsTheSystemsInlineBarAndTheAvatarHangsBelowIt() throws {
         let app = try launchPaired()
         let bar = element("chat.header.bar", in: app)
-        let leading = element("chat.header.leading", in: app)
+        let leading = element("chat.header.back", in: app)
         let menu = element("chat.header.menu", in: app)
         let avatar = element("chat.header.avatar", in: app)
         XCTAssertTrue(bar.waitForExistence(timeout: patience), "no bar\n\(app.debugDescription)")
@@ -247,46 +242,10 @@ final class ChatHeaderUITests: XCTestCase {
         continueAfterFailure = false
         let app = alfredApp()
         app.launch()
-        unpairIfPaired(app)
-
-        UIPasteboard.general.string = pairing
-        let paste = app.buttons["粘贴配对信息"]
-        XCTAssertTrue(paste.waitForExistence(timeout: patience), "the pairing screen has no paste button\n\(app.debugDescription)")
-        paste.tap()
-
-        XCTAssertTrue(app.tabBars.buttons["对话"].waitForExistence(timeout: patience), "the chat tab did not appear\n\(app.debugDescription)")
+        pairAlfred(app, pairing: pairing)
         XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience))
         XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
         return app
-    }
-
-    /// Leaves the app on the pairing screen: a paired app unpairs through the menu, and one whose device the
-    /// server no longer knows (the stack was restarted) pairs again from the failure screen.
-    @MainActor
-    private func unpairIfPaired(_ app: XCUIApplication) {
-        let paste = app.buttons["粘贴配对信息"]
-        let tab = app.tabBars.buttons["对话"]
-        let repair = app.buttons["重新配对"]
-        let deadline = Date().addingTimeInterval(patience)
-        while Date() < deadline, !paste.exists, !tab.exists, !repair.exists {
-            usleep(100_000)
-        }
-        if repair.exists {
-            repair.tap()
-        } else if tab.exists {
-            let more = app.buttons["更多"]
-            XCTAssertTrue(more.waitForExistence(timeout: patience), "no menu button\n\(app.debugDescription)")
-            more.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-            let item = app.buttons["取消配对"]
-            XCTAssertTrue(item.waitForExistence(timeout: patience), "no 取消配对 in the menu\n\(app.debugDescription)")
-            item.tap()
-            // The confirmation is a sheet with a button of the same name. Wait for that one: a tap on the first
-            // button of that name can land on the menu item while it is still fading out.
-            let confirm = app.sheets.buttons["取消配对"]
-            XCTAssertTrue(confirm.waitForExistence(timeout: patience), "no confirmation sheet\n\(app.debugDescription)")
-            confirm.tap()
-        }
-        XCTAssertTrue(paste.waitForExistence(timeout: patience), "the app did not return to pairing\n\(app.debugDescription)")
     }
 
     @MainActor
