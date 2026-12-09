@@ -1974,7 +1974,7 @@ test("the unit prices a result sets are kept in the state file, so a restarted h
   assert.equal(readRunFile(runId)?.costEstimated, true);
 });
 
-test("a reply with two separators is three messages of the run in order, and the run footer is on the last one only", async () => {
+test("a reply with two separators is three messages of the run in order, and an app reply of a run that wrote a file has no footer", async () => {
   const t = setup({
     turn: async (_prompt, _signal, turn) => {
       await wrote(turn, "notes/split-reply.md", "# 记录\n");
@@ -1985,7 +1985,8 @@ test("a reply with two separators is three messages of the run in order, and the
   await until("the run to finish", () => t.finished());
 
   const out = t.messages().filter((m) => m.direction === "out");
-  assert.deepEqual(out.map((m) => m.text), ["一", "二", `三\n\n（运行 ${t.taskId()}）`]);
+  assert.deepEqual(out.map((m) => m.text), ["一", "二", "三"]);
+  assert.ok(out.every((m) => !/工作台：|（运行 /.test(m.text)), "no workbench link and no run id on an app reply");
   assert.ok(out.every((m) => m.runId === t.taskId()));
   assert.deepEqual(t.app.texts, out.map((m) => m.text));
 });

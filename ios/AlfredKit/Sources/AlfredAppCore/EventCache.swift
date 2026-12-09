@@ -16,6 +16,8 @@ import Synchronization
 /// an id above the line before it, and is cut back to them. A write that fails stops the writes of this launch, so a
 /// line is never missing between two others: the next launch keeps what was written and the stream brings the rest. A
 /// frame that cannot be a line (its text holds a line feed, or its JSON names another id) stops the writes the same way.
+/// A file that disappears while the app runs stops them too, when the write expects lines before it: it is never
+/// recreated from the later lines alone.
 @MainActor
 public final class EventCache {
     /// A line of the file: the frame, and its event when this build can decode it.
@@ -112,6 +114,8 @@ public final class EventCache {
             last = frame.id
         }
         guard last > lastId else { return }
+        // Lines before these are expected to be in the file: when it has gone, it must not be recreated from these alone.
+        let expectsLines = lastId > 0
         lastId = last
         let began = shared.state.withLock { $0.generation }
         let data = Data(text.utf8)
@@ -121,6 +125,9 @@ public final class EventCache {
             shared.state.withLock { current in
                 guard current.generation == began, !current.isBroken else { return }
                 do {
+                    if expectsLines, !FileManager.default.fileExists(atPath: file.path) {
+                        throw CocoaError(.fileNoSuchFile)
+                    }
                     try Self.write(data, to: file)
                 } catch {
                     current.isBroken = true

@@ -164,6 +164,7 @@ The variables are defaults. The app can override `ALFRED_MAX_BUDGET_USD`, `ALFRE
 | `ALFRED_MEMORY_SCAN_BUDGET_USD` | `0.1` | spend cap for one scan |
 | `ALFRED_IDEAS_AT` | `08:00` | time of the daily idea generation (`HH:MM`); empty turns it off |
 | `ALFRED_FRICTION_AT` | empty (off) | time of the daily reading of the conversation for friction (`HH:MM`); not an app setting ([docs/friction.md](docs/friction.md)) |
+| `ALFRED_MONTHLY_TASKS` | off | `1` or `true` lets new tasks and changes use a `monthly` schedule; turn it on only when the app on every device decodes it (build 315 fails its whole task list on one); not an app setting ([docs/tasks.md](docs/tasks.md)) |
 | `ALFRED_API_SOCKET` | `$STATE_DIR/api/alfred.sock` | the command API's socket; `off` disables the API |
 | `ALFRED_WORKBENCH` | off | `on` when a workbench is deployed: the agent is told HTML reports can be read there |
 | `ALFRED_WORKBENCH_URL` | none | the workbench's https origin: card links in replies (implies `ALFRED_WORKBENCH=on`) and the server in the pairing QR code; `http://` only on loopback |

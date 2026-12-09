@@ -131,12 +131,59 @@ struct TaskFormView: View {
         case .weekly:
             weekdays
             timeOfDay
+        case .monthly:
+            monthDays
+            timeOfDay
         case .interval:
             Stepper("每隔 \(form.hours) 小时", value: $form.hours, in: TaskForm.hoursRange)
                 .accessibilityIdentifier("task.form.hours")
         case .once:
             DatePicker("执行时间", selection: $form.onceAt, displayedComponents: [.date, .hourAndMinute])
                 .accessibilityIdentifier("task.form.at")
+        }
+        if form.kind != .once, form.kind != .now {
+            lastDay
+        }
+    }
+
+    /// The last day, on the owner's calendar: the picker works in UTC on a date that reads that day.
+    @ViewBuilder
+    private var lastDay: some View {
+        Toggle("截止日期", isOn: Binding(get: { form.until != nil }, set: { form.setLastDay(on: $0) }))
+            .accessibilityIdentifier("task.form.until.on")
+        if let until = form.until {
+            DatePicker(
+                "截止日期",
+                selection: Binding(
+                    get: { TaskForm.date(of: until) },
+                    set: { form.until = TaskForm.localDate(of: $0) }
+                ),
+                displayedComponents: .date
+            )
+            .labelsHidden()
+            .environment(\.timeZone, .gmt)
+            .accessibilityIdentifier("task.form.until")
+        }
+    }
+
+    private var monthDays: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 7), spacing: 6) {
+            ForEach(1...31, id: \.self) { day in
+                let isOn = form.monthDays.contains(day)
+                Button {
+                    if isOn { form.monthDays.remove(day) } else { form.monthDays.insert(day) }
+                } label: {
+                    Text("\(day)")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                        .foregroundStyle(isOn ? Color.white : Color.primary)
+                        .background(isOn ? Color.accentColor : Color(.tertiarySystemFill), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("\(day) 日")
+                .accessibilityAddTraits(isOn ? .isSelected : [])
+                .accessibilityIdentifier("task.form.monthday.\(day)")
+            }
         }
     }
 

@@ -35,7 +35,7 @@ import { log } from "../log.ts";
 import { type RunRecord, readRunLog } from "../runs.ts";
 import { STATE_DIR } from "../store.ts";
 import type { TaskStore } from "../tasks/store.ts";
-import { notRunnableYet } from "../tasks/schedule.ts";
+import { refusedSchedule } from "../tasks/schedule.ts";
 import type { IdeaDraft, IdeaStore } from "./store.ts";
 
 const DAY_MS = 86_400_000;
@@ -493,7 +493,7 @@ export function draftFrom(value: unknown): { ok: true; idea: GeneratedIdea } | {
     const checked = ScheduleSchema.safeParse(given);
     if (!checked.success) return { ok: false, reason: problem(checked.error, "schedule") };
     if (checked.data.kind === "once") return { ok: false, reason: "schedule is a once schedule" };
-    const refused = notRunnableYet(checked.data);
+    const refused = refusedSchedule(checked.data);
     if (refused) return { ok: false, reason: `schedule: ${refused}` };
     schedule = checked.data;
   }

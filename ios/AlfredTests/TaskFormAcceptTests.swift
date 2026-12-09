@@ -39,7 +39,7 @@ final class TaskFormAcceptTests: XCTestCase {
 
     func testNowIsAtTheHeadOfTheKindsAndTheOrdinaryKindsStayAvailable() throws {
         let form = TaskForm(accepting: try oneOff(), now: now)
-        XCTAssertEqual(form.kinds, [.now, .daily, .weekly, .interval, .once])
+        XCTAssertEqual(form.kinds, [.now, .daily, .weekly, .monthly, .interval, .once])
     }
 
     func testAOneOffIdeaCanStillBeScheduled() throws {
@@ -87,7 +87,7 @@ final class TaskFormAcceptTests: XCTestCase {
 
     func testARecurringIdeaDoesNotOfferNow() throws {
         let form = TaskForm(accepting: try recurring(["kind": "daily", "time": "08:00"]), now: now)
-        XCTAssertEqual(form.kinds, [.daily, .weekly, .interval, .once])
+        XCTAssertEqual(form.kinds, [.daily, .weekly, .monthly, .interval, .once])
     }
 
     func testARecurringIdeasScheduleCanBeChangedBeforeAccepting() throws {
@@ -155,10 +155,10 @@ final class TaskFormAcceptTests: XCTestCase {
     // MARK: The other modes
 
     func testTheOtherFormsDoNotOfferNow() throws {
-        XCTAssertEqual(TaskForm(now: now).kinds, [.daily, .weekly, .interval, .once])
+        XCTAssertEqual(TaskForm(now: now).kinds, [.daily, .weekly, .monthly, .interval, .once])
         XCTAssertFalse(TaskForm(now: now).isAccepting)
         let task = try TestData.task("tttttt")
-        XCTAssertEqual(TaskForm(editing: task).kinds, [.daily, .weekly, .interval, .once])
+        XCTAssertEqual(TaskForm(editing: task).kinds, [.daily, .weekly, .monthly, .interval, .once])
         XCTAssertFalse(TaskForm(editing: task).isAccepting)
     }
 

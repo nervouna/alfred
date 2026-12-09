@@ -40,8 +40,8 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate, @preconcurrency UNU
     ) async -> UNNotificationPresentationOptions {
         let target = NotificationTarget(userInfo: notification.request.content.userInfo)
         let chatId = Bot.chatId(of: target.botId)
-        // What the Mac shows decides, not the model's tab or its fallback for a list of no bots: the sidebar's selection
-        // (as the window resolves it) and whether the window is visible.
+        // What the Mac shows decides, not the model's tab: the sidebar's selection (as the window resolves it) and whether
+        // the window is visible.
         let chatIds = ChatSelection.chatIds(botIds: model.bots.map(\.id))
         let visible = MacNotifications.chatVisible(
             chatId: chatId,
