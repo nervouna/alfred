@@ -55,6 +55,7 @@ struct ChatView: View {
             // The header is drawn by hand. The title stays for the back button of the screens this one opens.
             .navigationTitle(isAlfred ? "对话" : (bot?.name ?? "对话"))
             .toolbar(.hidden, for: .navigationBar)
+            .edgeSwipeBack()
             .navigationDestination(isPresented: $showsProfile) {
                 ProfileView()
             }
