@@ -2130,6 +2130,29 @@ test("invariant 1 through the full handler: a bot's friction_add cannot find a s
   assert.match(invented, /quote is not in one of the owner's messages/);
 });
 
+test("a bot's friction_add tells the owner in the bot's own chat, with no run id, never in Alfred's", async () => {
+  const COMPLAINT = "这个报税流程太慢了。";
+  let botOptions: Options | undefined;
+  const t = botSetup({
+    friction: new FrictionStore({ file: path.join(fs.mkdtempSync(path.join(tmp, "friction-notice-")), "friction.json") }),
+    turn: async (_prompt, _signal, turn) => {
+      if (turn.options.maxBudgetUsd === 0.5) botOptions = turn.options; // the bot's run
+      return "好";
+    },
+  });
+  await t.sendBot(COMPLAINT);
+  await until("the bot's run", () => t.finished(1));
+  assert.ok(botOptions, "the bot's turn ran");
+
+  const result = await callTool(botOptions, "friction_add", { what: "报税流程太慢", quote: COMPLAINT, signal: "complained" });
+  assert.match(result, /the owner was told/);
+  const isNotice = (m: Message) => m.direction === "out" && m.text.includes("说错了就告诉我");
+  await until("the notice", () => t.messages().some(isNotice));
+  const notice = t.messages().find(isNotice);
+  assert.equal(notice?.botId, "tax", "the notice is in the bot's chat");
+  assert.equal(notice?.runId, undefined, "the notice carries no run id");
+});
+
 test("a bot's chat and Alfred's keep separate sessions under bot:<id> and owner, and every run's spend counts on the owner", async () => {
   const t = botSetup({ turn: async () => priced("好", 0.01) });
   await t.sendBot("报税的事");
