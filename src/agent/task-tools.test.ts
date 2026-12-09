@@ -24,7 +24,7 @@ Object.assign(process.env, {
 });
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
-const { TASK_TOOL_NAMES, taskToolDefinitions } = await import("./task-tools.ts");
+const { TASK_TOOL_NAMES, describeSchedule, taskToolDefinitions } = await import("./task-tools.ts");
 const { escapeMarkdown } = await import("./literal-text.ts");
 
 /** A card's text is escaped for the app's Markdown (literal-text.ts): what a test looks for in it is escaped the same way. */
@@ -585,4 +585,83 @@ test("neither task tool takes webhook: the owner marks a task webhook-triggerabl
   const result = await s.call("task_update", { taskId: task.id, webhook: true, status: "paused" });
   assert.equal(result.isError, undefined, "the rest of the call goes through");
   assert.equal(s.store.get(task.id)?.webhook, undefined, "the flag is not written");
+});
+
+/** Runs `body` with the monthly setting at `value` (unset when undefined), and puts it back. */
+async function withMonthly<T>(value: string | undefined, body: () => Promise<T> | T): Promise<T> {
+  const before = process.env.ALFRED_MONTHLY_TASKS;
+  if (value === undefined) delete process.env.ALFRED_MONTHLY_TASKS;
+  else process.env.ALFRED_MONTHLY_TASKS = value;
+  try {
+    return await body();
+  } finally {
+    if (before === undefined) delete process.env.ALFRED_MONTHLY_TASKS;
+    else process.env.ALFRED_MONTHLY_TASKS = before;
+  }
+}
+
+test("describeSchedule says the days of a month and the last day", () => {
+  assert.equal(describeSchedule({ kind: "monthly", days: [1, 2, 3], time: "09:00" }), "每月 1、2、3 日 09:00");
+  assert.equal(describeSchedule({ kind: "monthly", days: [1, 2, 3], time: "09:00", until: "2026-12-31" }), "每月 1、2、3 日 09:00，到 2026-12-31 为止");
+  assert.equal(describeSchedule({ kind: "daily", time: "08:00", until: "2026-12-31" }), "每天 08:00，到 2026-12-31 为止");
+  assert.equal(describeSchedule({ kind: "interval", hours: 1, until: "2026-12-31" }), "每小时，到 2026-12-31 为止");
+});
+
+test("task_create with a monthly schedule and a last day shows both on the card, and creates the task with the right first run", async () => {
+  await withMonthly("1", async () => {
+    const s = setup({ tap: "确认" });
+    const schedule = { kind: "monthly", days: [1, 2, 3, 4, 5], time: "09:00", until: "2027-03-31" };
+    const result = await s.call("task_create", { ...briefing, schedule });
+    assert.ok((s.asked[0]?.question ?? "").includes(shown("时间：每月 1、2、3、4、5 日 09:00，到 2027-03-31 为止（Asia/Taipei）")), s.asked[0]?.question);
+    const [task] = s.store.list();
+    assert.deepEqual(task?.schedule, schedule);
+    assert.equal(task?.nextRunAt, "2026-11-01T01:00:00.000Z", "the 1st, 09:00 in Taipei");
+    assert.ok(textOf(result).includes("2026-11-01 09:00"), textOf(result));
+  });
+});
+
+test("task_create refuses a monthly schedule while the setting is off, before asking the owner, and the tool says what it can offer", async () => {
+  await withMonthly(undefined, async () => {
+    const s = setup();
+    const create = s.tools.find((t) => t.name === "task_create");
+    const help = (create?.inputSchema as Record<string, z.ZodType>)["schedule"]?.description ?? "";
+    assert.ok(!help.includes("monthly"), "the agent is not told of a kind it cannot use");
+    assert.ok(help.includes("until"), "but it is told of a last day");
+    const result = await s.call("task_create", { ...briefing, schedule: { kind: "monthly", days: [1], time: "09:00" } });
+    assert.equal(result.isError, true);
+    assert.match(textOf(result), /No task was created: Monthly schedules are not turned on/);
+    assert.equal(s.asked.length, 0, "no card for a task that cannot be made");
+    assert.equal(s.store.list().length, 0);
+    const task = existing(s);
+    const changed = await s.call("task_update", { taskId: task.id, schedule: { kind: "monthly", days: [1], time: "09:00" } });
+    assert.equal(changed.isError, true);
+    assert.deepEqual(s.store.get(task.id)?.schedule, daily);
+    assert.equal(s.asked.length, 0);
+  });
+  await withMonthly("1", () => {
+    const create = setup().tools.find((t) => t.name === "task_create");
+    assert.match((create?.inputSchema as Record<string, z.ZodType>)["schedule"]?.description ?? "", /monthly/);
+  });
+});
+
+test("a last day on a one-time schedule, a malformed one and one that has passed are refused, and nothing is created", async () => {
+  const s = setup();
+  await assert.rejects(() => s.call("task_create", { ...briefing, schedule: { kind: "once", at: "2026-11-01T00:00:00.000Z", until: "2026-12-31" } }));
+  await assert.rejects(() => s.call("task_create", { ...briefing, schedule: { ...daily, until: "2026-02-30" } }));
+  assert.equal(s.asked.length, 0, "refused before the owner is asked");
+  const past = setup({ tap: "确认" });
+  const result = await past.call("task_create", { ...briefing, schedule: { ...daily, until: "2026-10-26" } });
+  assert.equal(result.isError, true, "the store refuses it after the tap");
+  assert.match(textOf(result), /No task was created: .*no run left/);
+  assert.equal(past.store.list().length, 0);
+});
+
+test("task_update shows a changed last day as old → new on the card, and a task_update that only moves the last day is a change", async () => {
+  const s = setup({ tap: "确认" });
+  const task = existing(s, { schedule: { ...daily, until: "2026-12-31" } });
+  const result = await s.call("task_update", { taskId: task.id, schedule: { ...daily, until: "2027-06-30" } });
+  const text = s.asked[0]?.question ?? "";
+  assert.ok(text.includes(shown("时间：每天 08:00，到 2026-12-31 为止 → 每天 08:00，到 2027-06-30 为止（Asia/Taipei）")), text);
+  assert.deepEqual(s.store.get(task.id)?.schedule, { ...daily, until: "2027-06-30" });
+  assert.equal(result.isError, undefined);
 });

@@ -15,10 +15,14 @@ import { type EventLog, sharedEventLog } from "../events.ts";
 import { describeError, log } from "../log.ts";
 import { TASKS_FILE, newRunId } from "../runs.ts";
 import { readJson, writeJson } from "../store.ts";
-import { MISSED_RUN_MS, nextOccurrence, notRunnableYet, occurrencesBetween } from "./schedule.ts";
+import { MISSED_RUN_MS, nextOccurrence, occurrencesBetween, refusedSchedule } from "./schedule.ts";
 
 const HOUR_MS = 3_600_000;
 const ONCE_PASSED = "A one-time task's time has already passed; choose a later time.";
+const NO_RUN_LEFT = "The schedule has no run left: its last day (until) has passed, or falls before the next run. Choose a later last day.";
+
+/** Why a schedule has no occurrence after now. */
+const noneLeft = (schedule: Schedule): string => (schedule.kind === "once" ? ONCE_PASSED : NO_RUN_LEFT);
 
 /** A change the schema allows but the moment does not, such as a one-time task whose time has passed. Its message is for the owner. */
 export class InvalidTask extends Error {}
@@ -91,11 +95,11 @@ export class TaskStore {
 
   /** A new active task. Its first run is the first scheduled time after now. */
   create(input: TaskInput, origin: Task["origin"]): Task {
-    const refused = notRunnableYet(input.schedule);
+    const refused = refusedSchedule(input.schedule);
     if (refused) throw new InvalidTask(refused);
     const now = this.now();
     const nextRunAt = nextOccurrence(input.schedule, now);
-    if (!nextRunAt) throw new InvalidTask(ONCE_PASSED);
+    if (!nextRunAt) throw new InvalidTask(noneLeft(input.schedule));
     const id = newRunId((candidate) => this.tasks.some((task) => task.id === candidate));
     const stamp = now.toISOString();
     return this.save(
@@ -127,19 +131,26 @@ export class TaskStore {
   update(id: string, changes: TaskChanges): Task | undefined {
     const current = this.get(id);
     if (!current) return undefined;
-    const refused = changes.schedule === undefined ? undefined : notRunnableYet(changes.schedule);
+    const refused = changes.schedule === undefined ? undefined : refusedSchedule(changes.schedule);
     if (refused) throw new InvalidTask(refused);
     const now = this.now();
     const status = changes.status ?? current.status;
     const schedule = changes.schedule ?? current.schedule;
+    // A new last day that has already passed is refused, paused or not.
+    if (changes.schedule !== undefined && "until" in schedule && schedule.until !== undefined && !nextOccurrence(schedule, now)) {
+      throw new InvalidTask(NO_RUN_LEFT);
+    }
     let nextRunAt: string | undefined;
+    let ended = false;
     if (status === "active") {
       if (current.status === "active" && changes.schedule === undefined) {
         nextRunAt = current.nextRunAt;
       } else {
         const at = nextOccurrence(schedule, now);
-        if (!at) throw new InvalidTask(ONCE_PASSED);
-        nextRunAt = at.toISOString();
+        // A recurring task resumed after its last day has nothing left to run: it is done, as when its last run was taken.
+        if (!at && schedule.kind === "once") throw new InvalidTask(ONCE_PASSED);
+        if (at) nextRunAt = at.toISOString();
+        else ended = true;
       }
     }
     const { nextRunAt: _previousRun, ...base } = current;
@@ -151,7 +162,7 @@ export class TaskStore {
       model: changes.model ?? current.model,
       budgetUsd: changes.budgetUsd ?? current.budgetUsd,
       ...(changes.webhook === undefined ? {} : { webhook: changes.webhook }),
-      status,
+      status: ended ? "done" : status,
       updatedAt: now.toISOString(),
       ...(nextRunAt ? { nextRunAt } : {}),
     });

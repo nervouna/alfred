@@ -1820,3 +1820,22 @@ test("a task run beside a chat that kept a booking is whole and leaves it alone,
   assert.ok(Math.abs((chat?.costUsd ?? 0) - 0.00045) < 1e-12);
   assert.equal(t.state().sessionBooked, undefined);
 });
+
+test("a recurring task that reaches its last day is done when its last run is taken, and that run still goes ahead like a one-time task's; a done task's older queued runs are not special", async () => {
+  const s = stack();
+  const hold = held();
+  const blocker = oneTime(s, "挡路的", {}, 830);
+  const last = s.store.create({ title: "最后一次", brief: "Brief of 最后一次", schedule: { kind: "daily", time: "23:00", until: "2026-10-27" } }, "manual");
+  clock = new Date("2026-10-27T15:30:00Z"); // 23:30 in Taipei: both fell due, the daily one at 23:00 on its last day
+  const t = start(s, { turn: hold.turn });
+  await until("the first task run to start", () => hold.waiting === 1 && t.agent.taskQueries.length === 1);
+  assert.equal(s.store.get(last.id)?.status, "done", "taken, so the store has ended it at its last day");
+  assert.equal("nextRunAt" in (s.store.get(last.id) ?? {}), false);
+  hold.release("好");
+  await until("the last run to start", () => t.agent.taskQueries.length === 2 && hold.waiting === 1);
+  assert.match(t.agent.taskQueries[1]?.prompts[0] ?? "", /Brief of 最后一次/, "the run on the last day was not dropped for being done");
+  hold.release("好");
+  await until("the last run to end", () => t.finished(last.id));
+  assert.ok(t.finished(blocker.id));
+  assert.equal(s.store.get(last.id)?.status, "done");
+});
