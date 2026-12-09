@@ -362,7 +362,6 @@ function setup(options: { turn?: TurnFn; interruptMs?: number; stateFile?: strin
   return { handler, app, events, agent, live, messages, runs, questions, answered, finished, send, taskId, subagentIds, statusOf, state };
 }
 
-const STEERED = "收到，会在当前步骤结束后转给 Alfred。";
 const QUEUED = "收到，排在当前运行之后处理。发 /stop 可以停止当前运行。";
 
 test("a run replies on the app channel, and the reply is a message event of the run", async () => {
@@ -461,7 +460,7 @@ test("an empty second turn of a run whose first turn used a tool says 完成。,
   hold.release("第一轮");
   await until("the run to finish", () => h.finished());
 
-  assert.deepEqual(h.app.texts, [STEERED, "第一轮", "完成。"]);
+  assert.deepEqual(h.app.texts, ["第一轮", "完成。"]);
   assert.equal(h.agent.prompts.length, 2, "one run, two turns");
   assert.equal(warned.length, 1, warned.join("\n"));
   assert.match(warned[0] ?? "", /tools=1 output_tokens=0$/);
@@ -502,21 +501,69 @@ test("/status gives this month's external spend on a line of its own, apart from
   fs.rmSync(EXTERNAL_SPEND_LOG, { force: true });
 });
 
-test("a message during a run steers it: it is acknowledged, and the same run answers it", async () => {
+test("a message during a run steers it: no text is sent for it, and the same run answers it", async () => {
   const hold = held();
   const t = setup({ turn: hold.turn });
   await t.send("查 VPS 价格");
   await until("the run to start", () => hold.waiting === 1);
   await t.send("只看便宜的", { clientId: "c-2" });
 
-  assert.deepEqual(t.app.texts, [STEERED]);
+  assert.deepEqual(t.app.texts, [], "nothing is said about the steered message");
+  assert.equal(t.messages().find((m) => m.text === "只看便宜的")?.runId, t.taskId(), "recorded with the run's id");
   hold.release("第一轮");
   await until("the second turn", () => hold.waiting === 1);
   hold.release("第二轮");
   await until("the run to finish", () => t.finished());
 
-  assert.deepEqual(t.app.texts, [STEERED, "第一轮", "第二轮"]);
+  assert.deepEqual(t.app.texts, ["第一轮", "第二轮"]);
   assert.deepEqual(t.agent.prompts, ["查 VPS 价格", "只看便宜的"], "one run, two messages");
+});
+
+test("two messages in a row during a run get no text until the run's own reply", async () => {
+  const hold = held();
+  const t = setup({ turn: hold.turn });
+  await t.send("查 VPS 价格");
+  await until("the run to start", () => hold.waiting === 1);
+  await t.send("只看便宜的", { clientId: "c-2" });
+  await t.send("再看看美国的", { clientId: "c-3" });
+  assert.deepEqual(t.app.texts, [], "nothing is said while the messages are taken into the run");
+
+  hold.release("第一轮");
+  await until("the second turn", () => hold.waiting === 1);
+  assert.deepEqual(t.app.texts, ["第一轮"]);
+  hold.release("第二轮");
+  await until("the third turn", () => hold.waiting === 1);
+  hold.release("第三轮");
+  await until("the run to finish", () => t.finished());
+  assert.deepEqual(t.app.texts, ["第一轮", "第二轮", "第三轮"]);
+});
+
+test("a message that arrives once the run has stopped taking input is queued and answered by the next run, not lost", async (ctx) => {
+  let release = (): void => {};
+  const finishing = new Promise<void>((resolve) => (release = resolve));
+  ctx.after(() => release());
+  const t = setup({
+    interruptMs: 20,
+    // Ignores the interrupt and the abort: the run has closed its input when the late message comes, and is still live.
+    turn: async (prompt) => {
+      if (prompt !== "长任务") return `echo: ${prompt}`;
+      await finishing;
+      return "长任务完成";
+    },
+  });
+  await t.send("长任务");
+  await until("the turn to start", () => t.agent.prompts.length === 1);
+  const runId = t.taskId();
+
+  assert.equal(await t.handler.stopRun(runId), true);
+  await until("the abort", () => t.agent.signals[0]?.aborted === true);
+  await t.send("晚到的消息", { clientId: "c-late" });
+  assert.deepEqual(t.app.texts, ["已停止当前运行。", QUEUED], "the late message is queued, with its reply");
+
+  release();
+  await until("the next task to finish", () => t.finished(2));
+  assert.match(t.agent.prompts.at(-1) ?? "", /晚到的消息/);
+  assert.match(t.app.texts.at(-1) ?? "", /晚到的消息/);
 });
 
 test("every message is recorded with its files, client id and run", async () => {
@@ -544,7 +591,6 @@ test("every message is recorded with its files, client id and run", async () => 
     ["app", "out", t.app.texts[0], [], undefined, undefined],
     ["app", "in", "看看这张图", [], "c-3", runId],
     ["app", "in", "再补一句", [], "c-4", runId],
-    ["app", "out", STEERED, [], undefined, undefined],
     ["app", "out", "看到了", [], undefined, runId],
     ["app", "out", "补充收到", [], undefined, runId],
   ]);
@@ -620,7 +666,7 @@ test("messages are taken in arrival order: the first starts the run, the others 
     [runId, runId, runId, runId],
     "the first started the run, the others steered it",
   );
-  assert.deepEqual(t.app.texts, [STEERED, STEERED, STEERED]);
+  assert.deepEqual(t.app.texts, [], "no text for the steered messages");
   await until("the run to start", () => hold.waiting === 1);
   hold.release("1");
   await until("the next turn", () => hold.waiting === 1);
@@ -1029,7 +1075,7 @@ test("a stop keeps the messages already handed to the run: the next turn answers
   await t.send("第一条");
   await until("the first turn", () => hold.waiting === 1);
   await t.send("补充一条", { clientId: "c-9" });
-  assert.deepEqual(t.app.texts, [STEERED]);
+  assert.deepEqual(t.app.texts, []);
   const runId = t.taskId();
 
   assert.equal(await t.handler.stopRun(runId), true);
@@ -1038,7 +1084,7 @@ test("a stop keeps the messages already handed to the run: the next turn answers
   await until("the run to finish", () => t.finished());
 
   assert.deepEqual(t.agent.prompts, ["第一条", "补充一条"]);
-  assert.deepEqual(t.app.texts, [STEERED, "已停止当前运行。", "补充的答复"]);
+  assert.deepEqual(t.app.texts, ["已停止当前运行。", "补充的答复"]);
   assert.equal(t.statusOf(runId), "done", "the interrupted turn was not its last");
   assert.equal(t.agent.signals[0]?.aborted, false);
 });
@@ -1927,7 +1973,7 @@ test("a run with an earlier result and an aborted turn after it records the resu
   await t.send("第一句");
   await until("the first turn to start", () => t.agent.prompts.length === 1);
   await t.send("第二句");
-  await until("the follow-up to be taken into the run", () => t.app.texts.includes(STEERED));
+  await until("the follow-up to be taken into the run", () => t.messages().some((m) => m.text === "第二句" && m.runId !== undefined));
   finishFirst();
   await stall.taken;
   await t.send("/stop");
@@ -2345,7 +2391,7 @@ async function twoResultRun(stateFile: string, totals: [Priced, Priced]) {
   await t.send("第一句");
   await until("the first turn to start", () => t.agent.prompts.length === 1);
   await t.send("第二句");
-  await until("the follow-up to be taken into the run", () => t.app.texts.includes(STEERED));
+  await until("the follow-up to be taken into the run", () => t.messages().some((m) => m.text === "第二句" && m.runId !== undefined));
   release();
   await until("the run to finish", () => t.finished());
   return t;
@@ -2473,7 +2519,7 @@ test("a run whose first result could not say its tokens takes none from the resp
   await t.send("第一句");
   await until("the first turn to start", () => t.agent.prompts.length === 1);
   await t.send("第二句");
-  await until("the follow-up to be taken into the run", () => t.app.texts.includes(STEERED));
+  await until("the follow-up to be taken into the run", () => t.messages().some((m) => m.text === "第二句" && m.runId !== undefined));
   finishFirst();
   await stall.taken;
   await t.send("/stop");
@@ -2742,7 +2788,7 @@ test("a session whose tokens were unknown, cut short after a result: no tokens a
   await t.send("一");
   await until("the first turn to start", () => t.agent.prompts.length === 1);
   await t.send("二");
-  await until("the follow-up to be taken into the run", () => t.app.texts.includes(STEERED));
+  await until("the follow-up to be taken into the run", () => t.messages().some((m) => m.text === "二" && m.runId !== undefined));
   finishFirst();
   await stall.taken;
   await t.send("/stop");
