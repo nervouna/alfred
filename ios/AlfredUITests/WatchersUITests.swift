@@ -117,56 +117,17 @@ final class WatchersUITests: XCTestCase {
         continueAfterFailure = false
         let app = alfredApp()
         app.launch()
-        unpairIfPaired(app)
-        UIPasteboard.general.string = pairing
-        let paste = app.buttons["粘贴配对信息"]
-        XCTAssertTrue(paste.waitForExistence(timeout: patience), "the pairing screen has no paste button\n\(app.debugDescription)")
-        paste.tap()
-        XCTAssertTrue(app.tabBars.buttons["对话"].waitForExistence(timeout: patience), "the chat tab did not appear\n\(app.debugDescription)")
+        pairAlfred(app, pairing: pairing, opening: false)
         showTheList(app)
         return app
     }
 
-    /// Alfred's chat is on screen first; when the bots load, the tab shows the list with that chat pushed on it, and back
-    /// goes to the list. Waits for the list or for that pushed chat and goes back to the list.
+    /// Waits for the list of chats, the 对话 tab's root, and goes back to it from a chat that is pushed on it.
     @MainActor
     private func showTheList(_ app: XCUIApplication) {
         let row = element("chats.row.alfred", in: app)
         let back = element("chat.header.back", in: app)
-        let deadline = Date().addingTimeInterval(patience)
-        while Date() < deadline, !row.exists, !back.exists {
-            usleep(100_000)
-        }
-        if back.exists { back.tap() }
+        if !row.waitForExistence(timeout: patience), back.exists { back.tap() }
         XCTAssertTrue(row.waitForExistence(timeout: patience), "no list of chats\n\(app.debugDescription)")
-    }
-
-    /// Leaves the app on the pairing screen. A paired app that shows the list opens Alfred's chat first, whose menu has the
-    /// 取消配对 item.
-    @MainActor
-    private func unpairIfPaired(_ app: XCUIApplication) {
-        let paste = app.buttons["粘贴配对信息"]
-        let tab = app.tabBars.buttons["对话"]
-        let repair = app.buttons["重新配对"]
-        let deadline = Date().addingTimeInterval(patience)
-        while Date() < deadline, !paste.exists, !tab.exists, !repair.exists {
-            usleep(100_000)
-        }
-        if repair.exists {
-            repair.tap()
-        } else if tab.exists {
-            let row = element("chats.row.alfred", in: app)
-            if row.waitForExistence(timeout: 3) { row.tap() }
-            let more = app.buttons["更多"]
-            XCTAssertTrue(more.waitForExistence(timeout: patience), "no menu button\n\(app.debugDescription)")
-            more.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-            let item = app.buttons["取消配对"]
-            XCTAssertTrue(item.waitForExistence(timeout: patience), "no 取消配对 in the menu\n\(app.debugDescription)")
-            item.tap()
-            let confirm = app.sheets.buttons["取消配对"]
-            XCTAssertTrue(confirm.waitForExistence(timeout: patience), "no confirmation sheet\n\(app.debugDescription)")
-            confirm.tap()
-        }
-        XCTAssertTrue(paste.waitForExistence(timeout: patience), "the app did not return to pairing\n\(app.debugDescription)")
     }
 }
