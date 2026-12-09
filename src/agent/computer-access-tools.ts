@@ -24,6 +24,14 @@ export const COMPUTER_ACCESS_TOOL_NAMES = ["mcp__alfred__computer_access_list", 
 /** The card's fixed extra line for `operate`. */
 export const OPERATE_LINE = "注意：operate 可以改动这台电脑";
 
+/**
+ * The auto mode group a grant's card counts in (auto-mode.ts): an `observe` grant is the `computer` group; any other profile
+ * (`operate`, or a withdrawal) is `other-profile`, logged and never counted toward moving the card to the classifier.
+ */
+export function shadowGroupOfGrant(profile: unknown): "computer" | "other-profile" {
+  return profile === "observe" ? "computer" : "other-profile";
+}
+
 /** What Alfred is called on a card: it has no record in the bot store. */
 const ALFRED_NAME = "Alfred";
 

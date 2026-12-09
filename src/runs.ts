@@ -80,6 +80,12 @@ export interface RunRecord {
   modelCostUsd?: Record<string, number>;
   /** The tokens the run used, by model id; absent on a record that does not know them (older ones, and a run whose first result could not tell them). */
   modelTokens?: Record<string, ModelTokens>;
+  /**
+   * Set only on a chat run in auto mode's shadow (src/agent/auto-mode.ts): the part of `modelCostUsd` (and of `modelTokens`, when
+   * known) that the local fallback classifier is taken to have used, booked under the role `classifier` and out of the main
+   * thread's. It stays inside `costUsd`, which the caps count.
+   */
+  classifier?: { modelCostUsd: Record<string, number>; modelTokens?: Record<string, ModelTokens> };
   toolCalls: number;
   files: RunFileChange[];
   /** Set only on a run that ended quietly: its one-line note for the owner. */
@@ -496,7 +502,7 @@ export class RunRecorder {
     else this.wrote(toRel, "move_file");
   }
 
-  update(patch: Partial<Pick<RunRecord, "title" | "model" | "role" | "sessionId" | "costUsd" | "modelCostUsd" | "modelTokens" | "agentId" | "costEstimated">>): void {
+  update(patch: Partial<Pick<RunRecord, "title" | "model" | "role" | "sessionId" | "costUsd" | "modelCostUsd" | "modelTokens" | "classifier" | "agentId" | "costEstimated">>): void {
     Object.assign(this.file, patch);
     this.schedule();
   }

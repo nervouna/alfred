@@ -112,6 +112,8 @@ import {
   MAX_LIVE_RUNS,
   MAX_TURNS,
   MODELS,
+  SHADOW_SETTINGS,
+  UNCHECKED_ACTIONS_ENV,
   WORKBENCH_ON,
   WORKBENCH_URL,
   agentEnv,
@@ -147,6 +149,7 @@ import { EXTRACT_MODEL, MEMORY_LOCK_FILE, MEMORY_SCAN_LOCK_FILE, MemoryScanSched
 import type { ScanReport } from "./memory-scan.ts";
 import { type Locked, MemoryLock, capIndex, loadMemories, syncMemoryIndex } from "./memory.ts";
 import { QUESTION_TOOL, answersFromReply, denyPermissionPrompts, questionHook } from "./questions.ts";
+import { SHADOW_TOOL_NAMES, ShadowDecisions, autoMode, checkAutoMode } from "./auto-mode.ts";
 import type { AskOwner, QuestionOutcome } from "./questions.ts";
 import { revisionMessage, revisionPrompt, revisionSettings, revisionsSection } from "./revision.ts";
 import { RULES_FILE, type RulesWatch, RulesTracker, rulesDisclosure, seedRules, watchRules } from "./rules.ts";
@@ -226,6 +229,12 @@ function help(): string {
 interface Run {
   /** Everything the run says to the owner goes through this: recorded, with the run's id. */
   out: Outbound;
+  /** Alfred's chat run: the auto mode decisions of the run (auto-mode.ts), whether or not its query runs in shadow. */
+  decisions?: ShadowDecisions;
+  /** Set when the run's query runs in auto mode's shadow: the same as `decisions`. */
+  shadow?: ShadowDecisions;
+  /** In a shadow run: the models the run's assistant messages came from, its subagents' too; any other model is the fallback classifier's. */
+  spokenModels?: Set<string>;
   abort: AbortController;
   /** Live input of the task's query: the prompt and follow-ups sent while it runs. */
   input: TaskInput;
@@ -797,6 +806,11 @@ export function agentOptions(params: {
   bot?: Bot;
   /** Gets the names in the bot's `tools` that match no tool; by default they are logged. */
   onIgnoredTools?: (names: string[]) => void;
+  /**
+   * Records the auto mode decisions of the run when it runs in shadow (auto-mode.ts): only Alfred's own attended chat, and only with
+   * ALFRED_AUTO_MODE=shadow. Without it such a run records under its run id with no notice.
+   */
+  decisions?: ShadowDecisions;
 }): Options {
   const memory = capIndex(syncMemoryIndex(WORKSPACE_DIR));
   if (memory.lines.length < memory.total) {
@@ -821,20 +835,26 @@ export function agentOptions(params: {
   const unattended = params.task ?? params.revision ?? params.asked;
   const replying = Boolean(params.revision && params.documents && params.run);
   const admission = unattended ? unattendedAdmission : params.admission;
+  // Calls of priced external tools count in the run they belong to; a run with no record of its own (a bare query) gets a fresh id.
+  const runId = params.run?.id ?? crypto.randomUUID();
+  // Auto mode in shadow (auto-mode.ts): Alfred's own attended chat only, never a bot's chat or an unattended run. The cards of the
+  // five tools it takes off allowedTools are asked through `cardAsk`, which keeps the owner's tap for the decisions log.
+  const decisions = autoMode() === "shadow" && params.ask && !unattended && !bot ? (params.decisions ?? new ShadowDecisions(runId)) : undefined;
+  const cardAsk = params.ask && decisions ? decisions.wrapAsk(params.ask) : params.ask;
   // The task tools confirm with the owner through `ask`, and only the chat has an owner to ask: an unattended run never gets them.
   // The bot store lets a task be made for one of the owner's bots (task-tools.ts); without it only Alfred's tasks.
-  const taskTools = params.tasks && params.ask && !unattended && !bot ? taskToolDefinitions(params.tasks, params.ask, params.abortController?.signal, params.bots) : undefined;
+  const taskTools = params.tasks && cardAsk && !unattended && !bot ? taskToolDefinitions(params.tasks, cardAsk, params.abortController?.signal, params.bots) : undefined;
   // Alfred's chat gets both; a bot's chat gets what the owner named in its `tools`, on the same terms (an owner to ask, a bot store, never an unattended run).
   const botProposals = offered ? offered.botProposals : "propose";
-  const botTools = params.bots && params.ask && !unattended && botProposals !== "none" ? botProposalToolDefinitions(params.bots, params.ask, params.abortController?.signal, botProposals, !bot) : undefined;
+  const botTools = params.bots && cardAsk && !unattended && botProposals !== "none" ? botProposalToolDefinitions(params.bots, cardAsk, params.abortController?.signal, botProposals, !bot) : undefined;
   // The watcher tools: Alfred's chat always, a bot's chat when it names watcher_propose; the run's own bot owns what is proposed.
   const watcherTools = params.watchers && params.ask && !unattended && (offered ? offered.watchers : true) ? watcherToolDefinitions(params.watchers, params.ask, bot?.id, params.abortController?.signal, fetchJson, params.tasks) : undefined;
   // The friction tools: any attended main thread, with the ledger (friction-tools.ts). Alfred's chat gets both; a bot's gets friction_add alone. Never a task, a revision or a bot's asked run.
   const frictionTools = params.friction && params.ask && !unattended ? frictionToolDefinitions({ store: params.friction.store, ask: params.ask, quotable: params.friction.quotable, tell: params.friction.tell, signal: params.abortController?.signal, botId: bot?.id }) : undefined;
   // bot_ask: Alfred's attended main thread, and a bot's when it names the tool, with an owner to ask (bot-ask-tool.ts). Never an unattended run, an asked run included.
-  const botAskTools = params.botAsk && params.ask && !unattended && (offered ? offered.botAsk : true) ? botAskToolDefinitions(params.botAsk, params.ask, params.abortController?.signal) : undefined;
+  const botAskTools = params.botAsk && cardAsk && !unattended && (offered ? offered.botAsk : true) ? botAskToolDefinitions(params.botAsk, cardAsk, params.abortController?.signal) : undefined;
   // The computer access tools: Alfred's own attended chat only, never a bot's chat (a bot may not propose its own grant).
-  const computerTools = params.computerAccess && params.ask && !unattended && !bot ? computerAccessToolDefinitions(params.computerAccess.access, params.computerAccess.hub, params.bots, params.ask, params.abortController?.signal) : undefined;
+  const computerTools = params.computerAccess && cardAsk && !unattended && !bot ? computerAccessToolDefinitions(params.computerAccess.access, params.computerAccess.hub, params.bots, cardAsk, params.abortController?.signal) : undefined;
   // The computer tools come with a grant: a run whose bot (Alfred is the bot "alfred") has one is offered them, with no entry in `tools`. An unattended run is offered them too, under `observe` only (computer-exec-tools.ts).
   const grantee = bot?.id ?? DEFAULT_BOT_ID;
   const execTools =
@@ -854,8 +874,6 @@ export function agentOptions(params: {
   const media = mediaOffer(external, Boolean(unattended), Boolean(params.ask));
   const alfredTools = (offered ? offered.alfred : ALFRED_TOOL_NAMES).filter((name) => !media.externalImage || name !== "mcp__alfred__generate_image");
   const generateImage = !media.externalImage && (offered ? offered.generateImage : true);
-  // Calls of priced external tools count in the run they belong to; a run with no record of its own (a bare query) gets a fresh id.
-  const runId = params.run?.id ?? crypto.randomUUID();
   const spend = externalSpendHooks(external, runId);
   // x_following stands in for the hosted X server's following list when the file offers that tool (x-following.ts).
   const xFollowing = xFollowingForRun(external, { unattended: Boolean(unattended), canAsk: Boolean(params.ask), runId, signal: params.abortController?.signal });
@@ -865,13 +883,16 @@ export function agentOptions(params: {
   const spendQuery = offered ? offered.spend : Boolean(params.ask) && !unattended;
   // end_quietly is the main agent of a task run's: not a chat's, a revision's or an ideas run's, and a subagent's call is denied (subagents.ts).
   const quiet = Boolean(params.task && !params.revision && params.run);
+  const allowed = [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(frictionTools ? (bot ? FRICTION_ADD_TOOL_NAMES : FRICTION_TOOL_NAMES) : []), ...(watcherTools ? WATCHER_TOOL_NAMES : []), ...(botAskTools ? BOT_ASK_TOOL_NAMES : []), ...(computerTools ? COMPUTER_ACCESS_TOOL_NAMES : []), ...(execTools ? COMPUTER_EXEC_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES.filter((n) => botProposals === "propose" || n.endsWith("bot_list")) : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...(quiet ? QUIET_TOOL_NAMES : []), ...(searching ? [SEARCH_TOOL] : []), ...xFollowing.allowed(offer.allowedTools)];
+  const asking = [...(taskTools ?? []), ...(frictionTools ?? []), ...(watcherTools ?? []), ...(computerTools ?? []), ...(execTools ?? []), ...(botTools ?? []), ...(botAskTools ?? []), ...xFollowing.tools];
   return {
     // A bot's chat has the bot's model; its task or revision run has the task's or the revision's, which `params.model` already is.
     model: MODELS[unattended ? params.model : (bot?.model ?? params.model)],
     cwd: WORKSPACE_DIR,
-    env: agentEnv(),
+    // A shadow run denies a call the classifier gave no verdict on, and goes on, instead of throwing auto_mode_unchecked.
+    ...(decisions ? { env: { ...agentEnv(), ...UNCHECKED_ACTIONS_ENV } } : { env: agentEnv() }),
     settingSources: [],
-    settings: AGENT_SETTINGS,
+    settings: decisions ? SHADOW_SETTINGS : AGENT_SETTINGS,
     systemPrompt: systemPrompt(new Date(), {
       rootRules: rules.loadRoot(),
       memory,
@@ -892,16 +913,17 @@ export function agentOptions(params: {
       ...(bot ? { bot: { id: bot.id, name: bot.name, description: bot.description, instructions: bot.instructions }, botRules: rules.loadHome(botHome(bot.id)), unattended: Boolean(unattended) } : {}),
     }),
     tools,
-    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(frictionTools ? (bot ? FRICTION_ADD_TOOL_NAMES : FRICTION_TOOL_NAMES) : []), ...(watcherTools ? WATCHER_TOOL_NAMES : []), ...(botAskTools ? BOT_ASK_TOOL_NAMES : []), ...(computerTools ? COMPUTER_ACCESS_TOOL_NAMES : []), ...(execTools ? COMPUTER_EXEC_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES.filter((n) => botProposals === "propose" || n.endsWith("bot_list")) : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...(quiet ? QUIET_TOOL_NAMES : []), ...(searching ? [SEARCH_TOOL] : []), ...xFollowing.allowed(offer.allowedTools)],
+    // In a shadow run the five tools are not listed, so the classifier decides whether a call reaches the tool; its card then decides.
+    allowedTools: decisions ? allowed.filter((name) => !SHADOW_TOOL_NAMES.includes(name)) : allowed,
     plugins: skillPlugins(),
     skills: "all",
     agents: subagents ? subagentDefinitions({ external: subagentExternalTools(external, Boolean(unattended)), generateImage, unattended: Boolean(unattended) }) : undefined,
-    permissionMode: "dontAsk",
+    permissionMode: decisions ? "auto" : "dontAsk",
     // Second line behind CLAUDE_CODE_FORK_SUBAGENT=0 in agentEnv: the fork type is denied even if the switch is ignored.
     disallowedTools: ["Agent(fork)"],
     // Not a way to grant anything: the CLI enables AskUserQuestion only when a canUseTool is set (see questions.ts).
     canUseTool: params.ask ? denyPermissionPrompts : undefined,
-    mcpServers: { alfred: createAlfredTools(params.out, params.abortController?.signal, params.run, [...(taskTools ?? []), ...(frictionTools ?? []), ...(watcherTools ?? []), ...(computerTools ?? []), ...(execTools ?? []), ...(botTools ?? []), ...(botAskTools ?? []), ...xFollowing.tools], params.documents, replying, spendQuery, { mediaOrigins: media.main ? media.origins : [], generateImage }, quiet, deferring ? new Set(DEFERRED_TOOL_NAMES) : undefined), ...offer.mcpServers },
+    mcpServers: { alfred: createAlfredTools(params.out, params.abortController?.signal, params.run, decisions ? asking.map((def) => decisions.wrapTool(def)) : asking, params.documents, replying, spendQuery, { mediaOrigins: media.main ? media.origins : [], generateImage }, quiet, deferring ? new Set(DEFERRED_TOOL_NAMES) : undefined), ...offer.mcpServers },
     // A server's headers travel in the initialize request, never on the command line.
     mcpServersDelivery: "initialize",
     hooks: {
@@ -1000,6 +1022,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
   const runQuery = opts.runQuery ?? query;
   const interruptMs = opts.interruptMs ?? INTERRUPT_GRACE_MS;
   agentEnv(); // Fail at startup, not on the first message, if the API key is missing.
+  checkAutoMode();
   checkSessionIdleHours();
   checkCompactTokens();
   checkMemoryScanSettings();
@@ -1290,7 +1313,11 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     const unattended = run.task ?? run.revision ?? run.ask;
     let sessionId: string | undefined;
     let results = 0;
+    // Alfred's own chat run records the auto mode decisions when its query runs in shadow; a denial is told to the owner in one line.
+    // The line is Alfred's code's message, no run's words: sent without the run's id, as the friction gap list is, so the readers skip it.
+    const decisions = unattended || run.bot ? undefined : (run.decisions ??= new ShadowDecisions(run.recorder.id, (text) => void outbound().text(text).catch((err) => log.warn(`auto mode notice failed run=${run.recorder.id}: ${describeError(err)}`)), (id) => Boolean(bots?.get(id))));
     const options = agentOptions({
+      decisions,
       out: run.out,
       model: unattended?.model ?? run.bot?.model ?? user.model,
       resume,
@@ -1320,12 +1347,21 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       },
     });
     run.budgetUsd = options.maxBudgetUsd;
+    run.shadow = options.permissionMode === "auto" ? decisions : undefined;
+    if (run.shadow) {
+      run.spokenModels ??= new Set();
+      log.info(`agent run ${run.recorder.id} in auto mode (shadow)`);
+    }
     const q = runQuery({ prompt: run.input, options });
     run.query = q;
     try {
       for await (const m of q) {
         if (run.stopped) break;
         run.subagents.observe(m);
+        if (run.shadow) {
+          run.shadow.observe(m);
+          if (m.type === "assistant" && m.message.model) run.spokenModels?.add(m.message.model);
+        }
         if (m.type === "system" && m.subtype === "init") {
           startTurn(run);
           // Every turn of a streaming query starts with an init message, so compare with the stored session.
@@ -1601,6 +1637,9 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     const modelTokens = new Map<string, ModelTokens>();
     // False once a result could not say which of its tokens are new: the run then records none (see accountModels).
     let tokensKnown = true;
+    // In a shadow run: what the run booked as the local fallback classifier, by model (see onResult).
+    const classifierCosts = new Map<string, number>();
+    const classifierTokens = new Map<string, ModelTokens>();
     const tokensOnRecord = () => (tokensKnown ? { modelTokens: Object.fromEntries(modelTokens) } : { modelTokens: undefined });
     const onResult = async (result: SDKResultMessage, notification: boolean): Promise<void> => {
       // total_cost_usd and modelUsage are cumulative across the turns of this query, so each result is accounted on its own.
@@ -1614,6 +1653,18 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       else tokensKnown = false;
       cost += deltaUsd;
       recorder.update({ costUsd: cost, modelCostUsd: Object.fromEntries(modelCosts), ...tokensOnRecord() });
+      if (run.shadow) {
+        // The local fallback classifier shows only as a model in modelUsage that no message of the run came from. A model the run
+        // never spoke with is booked as the classifier, even when it may be another of the CLI's own calls: in doubt, as the fallback.
+        for (const model of new Set([...Object.keys(models.deltaUsd), ...Object.keys(models.tokensKnown ? models.deltaTokens : {})])) {
+          if (model === recorder.record.model || run.spokenModels?.has(model)) continue;
+          classifierCosts.set(model, (classifierCosts.get(model) ?? 0) + (models.deltaUsd[model] ?? 0));
+          const tokens = models.tokensKnown ? models.deltaTokens[model] : undefined;
+          if (tokens) addTokens(classifierTokens, { [model]: tokens });
+        }
+        if (classifierCosts.size) recorder.update({ classifier: { modelCostUsd: Object.fromEntries(classifierCosts), ...(tokensKnown ? { modelTokens: Object.fromEntries(classifierTokens) } : {}) } });
+        run.shadow.result(result, classifierCosts.size > 0);
+      }
       const interrupted = interruptedTurn(result);
       log.info(
         `agent turn done run=${recorder.id} subtype=${result.subtype} turns=${result.num_turns} cost=${usd(deltaUsd)}` +
@@ -1696,7 +1747,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       }
       log.info(
         `agent run done run=${recorder.id} replies=${replies} cost=${usd(cost)} ` +
-          `time=${humanAge(Date.now() - run.startedAt)} tools=[${toolSummary(run.toolCounts)}] models=[${modelSummary(modelCosts)}]`,
+          `time=${humanAge(Date.now() - run.startedAt)} tools=[${toolSummary(run.toolCounts)}] models=[${modelSummary(modelCosts)}]` +
+          (run.shadow ? ` auto=shadow classifier=[${modelSummary(classifierCosts)}]` : ""),
       );
     } catch (err) {
       // Close before the first await, so a message arriving while the error reply goes out is queued for the next task.
@@ -1719,6 +1771,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       if (!run.shutdown) await endAsksOf(run);
       // A question still open when the run ends can never be answered: it is cancelled before the run is recorded as ended.
       cancelQuestions(rt);
+      // The decisions the run holds are written; a card cancelled just now is written when its call returns.
+      run.decisions?.close();
       clearTimeout(run.interruptTimer);
       run.interruptTimer = undefined;
       // Stopped and failed tasks count as activity too, so the idle clock restarts after every task.

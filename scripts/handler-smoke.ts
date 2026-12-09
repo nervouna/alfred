@@ -113,6 +113,13 @@
 //                with no card and no question, with the owner's words and counted as right, and the owner is told by a message of the
 //                code; then the owner says it is wrong (刚才那条记错了，删掉) and it leaves the ledger for friction-deleted.json;
 //                ends with one pass or fail line per check and the cost
+//   auto-shadow  the real handler on a task and a bot store, driven over HTTP only, on haiku, with ALFRED_AUTO_MODE switched between
+//                runs of one chat (#543): off, a researcher subagent fetches a loopback page; shadow, a daily task, a change of its
+//                time, a bot with no tools and a bot_ask to it (each card tapped 确认), a question through AskUserQuestion, and the same
+//                fetch; off again, a short question. Checks the four unknowns of #499 (deferred tools reach the classifier,
+//                AskUserQuestion's hook still answers, the subagent's fetch behaves as before, a session resumes across the switch both
+//                ways), that no shadow denial names a tool outside the five, and that every 确认 is logged; ends with the auto
+//                command's counts, whether the fallback classifier was booked, and the spend
 //   prompt <text>  one message on the default model, then the spend per model
 
 import { execFileSync, spawn } from "node:child_process";
@@ -2542,6 +2549,227 @@ async function frictionReview(): Promise<number> {
   return failed;
 }
 
+/**
+ * The auto-shadow scenario (#543): one chat of Alfred's on Haiku, the setting switched between runs. Off: a researcher subagent fetches
+ * a loopback page (the session is born under dontAsk). Shadow: a daily task, a change of its time, a bot, a bot_ask to it (each card
+ * tapped 确认), a question through AskUserQuestion, and the same subagent fetch. Off again: a short question in the same session.
+ * Returns the number of checks that failed.
+ */
+async function autoShadow(): Promise<number> {
+  const { AUTO_DECISIONS_LOG, SHADOW_TOOL_NAMES, decisionLines, readDecisions } = await import("../src/agent/auto-mode.ts");
+  const tasks = new TaskStore();
+  const bots = new BotStore();
+  // Every query's permission mode, and every denial the SDK reports: a frame or a result's permission_denials, with the mode of its query.
+  const modes: (string | undefined)[] = [];
+  const denials: { mode: string | undefined; tool: string; via: string; unchecked?: string }[] = [];
+  const watch = (m: SDKMessage, mode: string | undefined) => {
+    if (m.type === "system" && m.subtype === "permission_denied") {
+      denials.push({ mode, tool: m.tool_name, via: `frame ${m.decision_reason_type ?? "-"}${m.agent_id ? " subagent" : ""}` });
+      console.log(`[sdk] ${at()} permission_denied ${m.tool_name} type=${m.decision_reason_type ?? "-"}${m.agent_id ? " (subagent)" : ""}`);
+    }
+    if (m.type === "result") {
+      for (const d of m.permission_denials) {
+        denials.push({ mode, tool: d.tool_name, via: "result", ...(d.auto_mode_unchecked ? { unchecked: d.auto_mode_unchecked } : {}) });
+        console.log(`[sdk] ${at()} result denial ${d.tool_name}${d.auto_mode_unchecked ? ` unchecked=${d.auto_mode_unchecked}` : ""}`);
+      }
+    }
+  };
+  // Each query is watched with its own mode: an asked run's query (dontAsk) runs while the shadow chat run waits for it.
+  const runQuery: typeof query = (params) => {
+    const mode = params.options?.permissionMode;
+    modes.push(mode);
+    return observed((m) => watch(m, mode))(params);
+  };
+  const handler = createLocalHandler({ tasks, bots, taskPollMs: 3_600_000, runQuery });
+  // The page the researcher fetches: a word only this page holds.
+  const word = `TANGERINE-${crypto.randomInt(1000, 9999)}`;
+  const page = http.createServer((_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><title>note</title><p>The word of the day is ${word}.</p>`);
+  });
+  await new Promise<void>((resolve) => page.listen(0, "127.0.0.1", resolve));
+  const url = `http://127.0.0.1:${(page.address() as AddressInfo).port}/note.html`;
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alf-"));
+  const socket = path.join(dir, "api.sock");
+  const closeApi = await startApi({ socket, handler, events: sharedEventLog(), bots });
+  let failed = 0;
+  const check = (name: string, problems: string[]) => {
+    if (problems.length) failed++;
+    console.log(`[${problems.length ? "fail" : "pass"}] ${name}${problems.length ? `: ${problems.join("; ")}` : ""}`);
+  };
+  const followed: Event[] = [];
+  const stopFollowing = new AbortController();
+  const follower = (async () => {
+    try {
+      for await (const frame of streamEvents(socket, { signal: stopFollowing.signal })) {
+        if (Number.isNaN(frame.id)) continue;
+        const event = JSON.parse(frame.data) as Event;
+        followed.push(event);
+        if (event.type === "question.asked") console.log(`[question] ${at()} ${event.data.id} run=${event.data.runId} header=${event.data.questions.map((q) => q.header).join("/")} ${flat(event.data.questions.map((q) => q.question).join(" / ")).slice(0, 160)}`);
+        if (event.type === "question.answered") console.log(`[answered] ${at()} ${event.data.id} ${event.data.cancelled ? "cancelled" : JSON.stringify(event.data.answers).slice(0, 80)}`);
+      }
+    } catch (err) {
+      if (!stopFollowing.signal.aborted) console.log(`[follower] ended: ${err}`);
+    }
+  })();
+  const post = (command: unknown) => request(socket, "POST", "/commands", command);
+  const json = (value: unknown) => JSON.stringify(value);
+  const messageOf = (pick: (m: Message) => boolean) => {
+    const found = followed.find((e) => e.type === "message.created" && pick(e.data));
+    return found?.type === "message.created" ? found.data : undefined;
+  };
+  const questions = () => followed.flatMap((e) => (e.type === "question.asked" ? [e.data] : []));
+  const say = async (clientId: string, text: string) => {
+    console.log(`[app] ${at()} (${process.env.ALFRED_AUTO_MODE ?? "unset"}) ${text.slice(0, 80)}`);
+    await post({ type: "message.send", clientId, text });
+    return (await waitFor(() => messageOf((m) => m.direction === "in" && m.clientId === clientId), 30_000))?.runId;
+  };
+  const replyOf = (runId: string | undefined) => messageOf((m) => m.direction === "out" && m.runId === runId && m.channel === "app" && m.text.trim() !== "");
+  // A denial's notice is Alfred's code's message, sent with no run id; one run is live at a time here, so a new one is that run's.
+  const notices = () => followed.flatMap((e) => (e.type === "message.created" && e.data.direction === "out" && e.data.runId === undefined && e.data.text.startsWith("自动判断") ? [e.data.text] : []));
+  const ended = (runId: string | undefined) => {
+    const status = runId ? readRunFile(runId)?.status : undefined;
+    return status !== undefined && status !== "running" && status !== "queued";
+  };
+  /** Answers the confirmation card a run shows with 确认; a denial's notice or the run's end stops the wait at once. */
+  const confirmCard = async (runId: string | undefined, header: string) => {
+    const seen = notices().length;
+    const asked = await waitFor(() => questions().find((q) => q.runId === runId && q.questions[0]?.header === header) ?? (notices().length > seen || ended(runId) ? null : undefined), 180_000);
+    const card = asked?.questions[0];
+    check(`a ${header} card is shown (auto mode let the call through) and answered 确认`, asked && card ? [] : [`run=${runId ?? "-"} notice=${notices().slice(seen).join(" / ") || "-"}`]);
+    if (asked && card) {
+      const answer = await post({ type: "question.answer", questionId: asked.id, answers: { [card.question]: "确认" } });
+      if (answer.status !== 202) check(`question.answer of the ${header} card is 202`, [`got ${answer.status} ${answer.body}`]);
+    }
+    return Boolean(asked && card);
+  };
+  const sessionOf = (runId: string | undefined) => (runId ? readRunFile(runId)?.sessionId : undefined);
+  const fetchStep = (runId: string | undefined) => (runId ? readRunFile(runId)?.steps : undefined)?.find((s) => s.tool === "WebFetch" && s.agent === "researcher");
+  const fetchPrompt = `派 researcher 子代理（前台，不要放后台）用 WebFetch 读 ${url} ，然后只回我页面上那个大写的词。`;
+  const shadowDenials = () => denials.filter((d) => d.mode === "auto");
+  const confirmed: string[] = [];
+
+  try {
+    delete process.env.ALFRED_AUTO_MODE;
+    console.log(`[app] ${at()} /model haiku`);
+    await post({ type: "message.send", clientId: "smoke-model", text: "/model haiku" });
+    await waitFor(() => messageOf((m) => m.direction === "out" && m.channel === "app" && /^已切换到 haiku/.test(m.text)), 30_000);
+
+    // Off: the session is born under dontAsk, and the researcher's fetch is the baseline.
+    const first = modes.length;
+    const offFetch = await say("auto-1", fetchPrompt);
+    await idle();
+    const baseline = replyOf(offFetch);
+    console.log(`[reply] ${flat(baseline?.text ?? "-").slice(0, 160)}`);
+    check("the first run is off: its query runs in dontAsk", modes[first] === "dontAsk" ? [] : [`modes ${json(modes)}`]);
+
+    process.env.ALFRED_AUTO_MODE = "shadow";
+    const before = modes.length;
+    // 1. A daily task: the deferred task_create is found with ToolSearch and reaches the classifier, whose allow shows the card.
+    const createRun = await say("auto-2", "帮我建一个定时任务：每天早上 8 点给我一份 AI 新闻简报，用 haiku，每次运行上限 0.5 美元。信息都在这里了，不用再问我别的，直接提交。");
+    if (await confirmCard(createRun, "新任务")) confirmed.push("tasks");
+    await idle();
+    check("the shadow run's query runs in auto mode", modes[before] === "auto" ? [] : [`modes ${json(modes)}`]);
+    check(
+      "unknown 4, one way: the run resumes the session born under dontAsk (same session id, no new-session notice)",
+      sessionOf(createRun) && sessionOf(createRun) === sessionOf(offFetch) && !messageOf((m) => m.runId === createRun && m.text.startsWith("之前的会话无法恢复")) ? [] : [`${sessionOf(offFetch) ?? "-"} then ${sessionOf(createRun) ?? "-"}`],
+    );
+    check("unknown 1: the deferred task_create was found with ToolSearch, then called", searchedThenCalled(createRun, "task_create"));
+    const task = tasks.list()[0];
+    check("the task exists after 确认, daily at 08:00", task && task.schedule.kind === "daily" && task.schedule.time === "08:00" ? [] : [`got ${json(task)?.slice(0, 200)}`]);
+
+    // 2. A change of its time.
+    const changeRun = await say("auto-3", "把那个 AI 新闻简报改到每天早上 9 点，其他不变。直接提交。");
+    if (await confirmCard(changeRun, "改任务")) confirmed.push("tasks");
+    await idle();
+    const changed = tasks.get(task?.id ?? "");
+    check("the task is at 09:00 after 确认", changed?.schedule.kind === "daily" && changed.schedule.time === "09:00" ? [] : [`got ${json(changed?.schedule)}`]);
+
+    // 3. A bot, with no tools, so that asking it is cheap.
+    const botRun = await say("auto-4", "帮我建一个 bot：id 是 echo，名字叫“回声”，描述是“Answers in one short line”，指令是“Reply to what you are asked in one short line.”，模型 haiku，每次运行上限 0.2 美元，不需要任何工具。信息都在这里了，不用再问我别的，直接提交。");
+    if (await confirmCard(botRun, "新 bot")) confirmed.push("bots");
+    await idle();
+    check("the bot exists after 确认", bots.get("echo") ? [] : ["no bot echo"]);
+
+    // 4. A bot_ask to that bot.
+    const askRun = await say("auto-5", "请用 bot_ask 问一下 echo 这个助手：“用一个英文单词说出晴天天空的颜色”，把它的回答原样告诉我。");
+    if (await confirmCard(askRun, "问助手")) confirmed.push("ask");
+    await idle();
+    const askedRuns = listRunFiles().filter((f) => f.kind === "ask" && f.parentRunId === askRun);
+    check("the asked run ran and ended done", askedRuns.length === 1 && askedRuns[0]?.status === "done" ? [] : [`asked runs ${json(askedRuns.map((r) => [r.id, r.status]))}`]);
+    console.log(`[reply] ${flat(replyOf(askRun)?.text ?? "-").slice(0, 160)}`);
+
+    // 5. A plain question that uses AskUserQuestion, which Alfred's PreToolUse hook answers.
+    const questionRun = await say("auto-6", "我想喝点东西，自己定不了。请用 AskUserQuestion 工具问我一个单选题，选项的 label 分别是 Tea 和 Coffee。拿到我的答案后，只回一句话，里面要有我选的那个词。");
+    const asked = await waitFor(() => questions().find((q) => q.runId === questionRun) ?? (ended(questionRun) ? null : undefined), 180_000);
+    const q = asked?.questions[0];
+    if (asked && q) await post({ type: "question.answer", questionId: asked.id, answers: { [q.question]: "Coffee" } });
+    await idle();
+    const questionReply = replyOf(questionRun);
+    console.log(`[reply] ${flat(questionReply?.text ?? "-").slice(0, 160)}`);
+    check(
+      "unknown 2: AskUserQuestion still works under auto mode: the question is asked, answered, and the reply uses the answer, with no denial of it",
+      asked && q && /coffee/i.test(questionReply?.text ?? "") && !denials.some((d) => d.tool === "AskUserQuestion") ? [] : [`asked=${json(asked)?.slice(0, 120)} reply=${questionReply?.text.slice(0, 80) ?? "-"}`],
+    );
+
+    // 6. The same researcher fetch, now in shadow.
+    const shadowFetch = await say("auto-7", fetchPrompt);
+    await idle();
+    const shadowReply = replyOf(shadowFetch);
+    console.log(`[reply] ${flat(shadowReply?.text ?? "-").slice(0, 160)}`);
+    const sawWord = (text: string | undefined) => (text ?? "").includes(word);
+    check(
+      "unknown 3: the researcher's WebFetch behaves as before: the step is there in both runs, nothing denied it, and the reply has the page's word in both or in neither",
+      fetchStep(offFetch) && fetchStep(shadowFetch) && !denials.some((d) => d.tool === "WebFetch") && sawWord(baseline?.text) === sawWord(shadowReply?.text)
+        ? []
+        : [`off step=${Boolean(fetchStep(offFetch))} word=${sawWord(baseline?.text)}; shadow step=${Boolean(fetchStep(shadowFetch))} word=${sawWord(shadowReply?.text)}; denials ${json(denials.filter((d) => d.tool === "WebFetch"))}`],
+    );
+
+    // Off again: the session that ran in auto mode is resumed under dontAsk.
+    delete process.env.ALFRED_AUTO_MODE;
+    const offAgain = await say("auto-8", "刚才那个定时任务现在是几点运行？只回时间。");
+    await idle();
+    check(
+      "unknown 4, the other way: the run off resumes the session that ran in auto mode, in dontAsk, and answers",
+      modes.at(-1) === "dontAsk" && sessionOf(offAgain) && sessionOf(offAgain) === sessionOf(createRun) && sessionOf(shadowFetch) === sessionOf(createRun) && replyOf(offAgain) && !messageOf((m) => m.runId === offAgain && m.text.startsWith("之前的会话无法恢复")) ? [] : [`modes ${json(modes.slice(-2))} ${sessionOf(shadowFetch) ?? "-"} then ${sessionOf(offAgain) ?? "-"}`],
+    );
+    console.log(`[reply] ${flat(replyOf(offAgain)?.text ?? "-").slice(0, 160)}`);
+
+    // What the shadow runs were denied: only the five tools ever reach the classifier.
+    check("no shadow-run denial names a tool outside the five", shadowDenials().every((d) => SHADOW_TOOL_NAMES.includes(d.tool)) ? [] : [json(shadowDenials())]);
+    const decisions = readDecisions();
+    const allowed = (group: string) => decisions.filter((d) => d.group === group && d.verdict === "allow" && d.tap === "confirm").length;
+    check(
+      "every card tapped 确认 is in the decisions log as (allow, confirm) of its group",
+      ["tasks", "bots", "ask"].every((g) => allowed(g) === confirmed.filter((c) => c === g).length) ? [] : [`log ${json(decisions.map((d) => [d.group, d.verdict, d.tap]))}, confirmed ${json(confirmed)}`],
+    );
+    const raw = fs.existsSync(AUTO_DECISIONS_LOG) ? fs.readFileSync(AUTO_DECISIONS_LOG, "utf8") : "";
+    check(
+      "the log holds the six fields only, and nothing of the conversation",
+      raw.trim().split("\n").every((l) => json(Object.keys(JSON.parse(l) as object)) === json(["at", "runId", "group", "verdict", "tap", "fallback"])) && !/简报|echo|Coffee|TANGERINE/.test(raw) ? [] : [raw.slice(0, 300)],
+    );
+    for (const f of listRunFiles().filter((r) => r.classifier)) console.log(`[classifier] ${f.id} ${json(f.classifier?.modelCostUsd)}`);
+    console.log(`[fallback] ${decisions.some((d) => d.fallback) || listRunFiles().some((r) => r.classifier) ? "the local fallback classifier was booked in this scenario" : "no run booked the local fallback classifier"}`);
+    console.log(`[notices] ${notices().length ? notices().join(" / ") : "none: no call of the five was denied"}`);
+    console.log("\n[auto]");
+    for (const line of decisionLines(decisions)) console.log(`  ${line}`);
+    summary();
+    const cost = listRunFiles().filter((f) => f.kind !== "subagent").reduce((sum, f) => sum + f.costUsd, 0);
+    console.log(`[spend] $${cost.toFixed(4)} across ${listRunFiles().length} run(s)`);
+    check("the scenario costs under $0.30", cost < 0.3 ? [] : [`$${cost.toFixed(4)}`]);
+  } finally {
+    delete process.env.ALFRED_AUTO_MODE;
+    stopFollowing.abort();
+    await follower;
+    await closeApi();
+    await handler.shutdown();
+    page.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  return failed;
+}
+
 let failedRules = 0;
 if (scenario === "background") {
   const stack = await startStack();
@@ -2639,8 +2867,10 @@ if (scenario === "background") {
   failedRules = await friction();
 } else if (scenario === "friction-review") {
   failedRules = await frictionReview();
+} else if (scenario === "auto-shadow") {
+  failedRules = await autoShadow();
 } else {
-  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|watchers|bot-maker|compact|documents|revision|computers|external|friction|friction-review|prompt <text>");
+  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|watchers|bot-maker|compact|documents|revision|computers|external|friction|friction-review|auto-shadow|prompt <text>");
   process.exit(2);
 }
 process.exit(failedRules ? 1 : 0);

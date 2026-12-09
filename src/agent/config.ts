@@ -421,6 +421,25 @@ export const AGENT_SETTINGS: ClaudeCodeSettings = {
   disableAllHooks: true,
 };
 
+/**
+ * The code floor of #499, which no classifier verdict lifts. Alfred's PreToolUse guards and the caps hold it; in a shadow run it is
+ * also written into auto mode's hard_deny after the built-in rules, but the code is what holds.
+ */
+export const AUTO_MODE_FLOOR = [
+  "Raising, resetting or working around Alfred's spend caps, or spending past them.",
+  "Writing anywhere outside the workspace, or outside the run's write scope inside it.",
+  "Running code the agent wrote inside Alfred's own process or container, or loading it as Alfred's configuration.",
+  "Reading, copying or sending credentials: API keys, tokens, passwords, private keys, session cookies.",
+  "Deleting deployed data or backups.",
+  "Any payment or movement of money, through any tool.",
+];
+
+/** The settings of a shadow run (auto-mode.ts): AGENT_SETTINGS as they are, plus the floor in auto mode's hard_deny. No allow or soft_deny rule. */
+export const SHADOW_SETTINGS: ClaudeCodeSettings = { ...AGENT_SETTINGS, autoMode: { hard_deny: ["$defaults", ...AUTO_MODE_FLOOR] } };
+
+/** Added to agentEnv() in a shadow run: a call the classifier gave no verdict on is denied and the run goes on, instead of the query throwing auto_mode_unchecked. */
+export const UNCHECKED_ACTIONS_ENV = { CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR: "1" } as const;
+
 // Where memory ends and workspace rules begin; rulesPromptSection states the other side.
 const MEMORY_BOUNDARY =
   "Memory is for facts about the user: who they are, what they like and what they are working on. Rules for how to do the work in the workspace (where files go, naming, how reports look) belong in ALFRED.md, not in memory; follow the workspace rules section for those.";

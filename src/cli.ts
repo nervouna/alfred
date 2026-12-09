@@ -37,6 +37,7 @@ import { IdeaStore } from "./ideas/store.ts";
 import { describeError, log, logToFile } from "./log.ts";
 import { BROWSERS_PATH, renderPdf } from "./pdf.ts";
 import { replyLines, sinceOf } from "./replies.ts";
+import { decisionLines, readDecisions } from "./agent/auto-mode.ts";
 import { LOG_FILE, readRunLog, startHeartbeat } from "./runs.ts";
 import { settingsCommands } from "./settings/commands.ts";
 import { SettingsStore } from "./settings/store.ts";
@@ -73,6 +74,7 @@ const USAGE = `usage: node src/cli.ts <command>
                              list the gaps marked right with their text (for a run on the host; the output goes in no issue, PR, commit or log)
   replies [--since <YYYY-MM-DD>]
                              count the replies in Alfred's chat and in its scheduled tasks by length and shape (never their text); the last 14 days unless --since; works while Alfred runs
+  auto                       count auto mode's shadow decisions per card group (never arguments or text), and whether each group qualifies to move to the classifier; works while Alfred runs
   workbench [--dev]          serve the read-only workbench (--dev: no Access check, loopback only)
   apns-test [text]           send a test notification to every device with a push registration
   pair [--name <name>] [--json]
@@ -560,6 +562,10 @@ try {
       break;
     case "replies":
       cmdReplies(args);
+      break;
+    case "auto":
+      // Reads only the decisions log, so it works while Alfred runs.
+      for (const line of decisionLines(readDecisions())) console.log(line);
       break;
     case "workbench":
       await cmdWorkbench(args);

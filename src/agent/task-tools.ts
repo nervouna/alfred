@@ -144,15 +144,24 @@ function needsTap(changes: TaskChanges): boolean {
 /** How the owner answered a confirmation: they confirmed, or `message` says what happened and the agent is told it. `failed` marks a cancelled question, which the agent sees as an error. */
 export type ConfirmReading = { confirmed: true } | { confirmed: false; message: string; failed: boolean };
 
+/**
+ * How the owner answered a confirmation card: a tap on 确认 or 不要, or anything else (a typed answer, a typed 确认 too, or a
+ * cancelled card). Only a tap confirms or declines: a typed message that reads 确认 may be meant for the conversation, and the card
+ * is the one place the owner sees what will be written. readConfirmation and the auto mode decisions log (auto-mode.ts) both read it.
+ */
+export function confirmationTap(outcome: QuestionOutcome, question: Question): "confirm" | "decline" | "other" {
+  if ("cancelled" in outcome || outcome.via !== "tap") return "other";
+  const answer = outcome.answers[question.question];
+  return answer === CONFIRM ? "confirm" : answer === DECLINE ? "decline" : "other";
+}
+
 /** Reads the outcome of a confirmation card; `unchanged` says what did not happen when it was not confirmed. */
 export function readConfirmation(outcome: QuestionOutcome, question: Question, unchanged: string): ConfirmReading {
   if ("cancelled" in outcome) return { confirmed: false, failed: true, message: `The question was cancelled (the run was stopped or ended), so ${unchanged}.` };
   const answer = outcome.answers[question.question];
-  // Only a tap confirms or declines: a typed message that reads 确认 may be meant for the conversation, and the card is the one place the owner sees what will be written.
-  if (outcome.via === "tap") {
-    if (answer === CONFIRM) return { confirmed: true };
-    if (answer === DECLINE) return { confirmed: false, failed: false, message: `The owner declined (${DECLINE}), so ${unchanged}.` };
-  }
+  const tap = confirmationTap(outcome, question);
+  if (tap === "confirm") return { confirmed: true };
+  if (tap === "decline") return { confirmed: false, failed: false, message: `The owner declined (${DECLINE}), so ${unchanged}.` };
   return { confirmed: false, failed: false, message: `The owner did not tap ${CONFIRM}, so ${unchanged}. They wrote this instead: ${JSON.stringify(answer ?? "")}` };
 }
 
