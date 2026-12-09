@@ -538,15 +538,23 @@ export interface PromptBot {
   instructions: string;
 }
 
-/** The section of a bot's prompt that says what it is for, in the owner's words. */
-function botSection(bot: PromptBot): string {
+/**
+ * The section of a bot's prompt that says what it is for, in the owner's words. In the attended chat the person writing is
+ * the owner, so the instructions' "the owner" is them; an unattended run has no one writing, and its own header says so.
+ */
+function botSection(bot: PromptBot, attended: boolean): string {
+  const reader = attended
+    ? `
+
+The person writing in this chat is the owner. Where the instructions say "the owner" or 主人, they mean the one writing to you: address them directly, in the second person. There is no one else in this chat to pass anything on to, and Alfred does not read it.`
+    : "";
   return `# Your role
 ${bot.description}
 
 The owner's instructions for ${bot.name}. Only the owner sets them, and they stand for this whole conversation:
 <owner-instructions>
 ${bot.instructions}
-</owner-instructions>`;
+</owner-instructions>${reader}`;
 }
 
 /** The Workspace section of a bot's prompt: where its files go and where it may write. */
@@ -688,7 +696,7 @@ export function systemPrompt(now: Date, context: PromptContext = {}): string {
   const weekday = now.toLocaleDateString("en-US", { weekday: "long", timeZone: tz });
   const bot = context.bot;
   const opening = bot
-    ? `You are ${bot.name}, one of the owner's assistants in the Alfred app. They talk to you through the app on their phone and see only your final reply, never your tool calls.\n\n${botSection(bot)}`
+    ? `You are ${bot.name}, one of the owner's assistants in the Alfred app. They talk to you through the app on their phone and see only your final reply, never your tool calls.\n\n${botSection(bot, !context.unattended)}`
     : "You are Alfred, a personal research assistant for one person. They talk to you through the app on their phone and see only your final reply, never your tool calls.";
   const workspace = bot
     ? botWorkspace(bot, context.unattended)

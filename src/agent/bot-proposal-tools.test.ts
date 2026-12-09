@@ -83,6 +83,15 @@ const reader = {
   tools: ["WebSearch", "WebFetch"],
 } as const;
 
+test("bot_propose's instructions say the bot's reader is the owner, spoken of as the one it talks to", () => {
+  const s = setup();
+  const propose = s.tools.find((t) => t.name === "bot_propose");
+  assert.ok(propose);
+  const described = String((propose.inputSchema as { instructions?: { description?: string } }).instructions?.description);
+  assert.match(described, /the owner, who writes to it in its chat/);
+  assert.match(described, /never of someone a third party reports to/);
+});
+
 test("the name list says which tools there are, as the agent's server names them", () => {
   const s = setup();
   assert.deepEqual(BOT_PROPOSAL_TOOL_NAMES, ["mcp__alfred__bot_list", "mcp__alfred__bot_propose"]);
