@@ -128,6 +128,11 @@ function realChanges(current: Bot, given: BotChanges): BotChanges {
   return changes as BotChanges;
 }
 
+/** A bot's line in bot_list: its settings and the first line of its instructions. */
+function botLine(b: Bot): string {
+  return `- ${b.id} ${JSON.stringify(b.name)}: model ${b.model}, cap ${money(b.runBudgetUsd)} per run, tools ${b.tools.length ? b.tools.join(", ") : "none"}. Description: ${b.description}. Instructions: ${firstLine(b.instructions, LIST_INSTRUCTIONS_CHARS)}`;
+}
+
 /** A bot as the agent is told it now is. */
 function describeBot(bot: Bot): string {
   return `${bot.id} ${JSON.stringify(bot.name)}: model ${bot.model}, cap ${money(bot.runBudgetUsd)} per run, tools ${bot.tools.length ? bot.tools.join(", ") : "none beyond the defaults"}. Description: ${bot.description}`;
@@ -140,24 +145,32 @@ const idSchema = z.string().describe(`The bot's id, fixed once created: lowercas
 /**
  * The bot tools, over the owner's bot store. `ask` holds a question for the owner (the handler's askOwner) and `signal`
  * is the run's: a stop or the run's end cancels a question that is open, and the tool then changes nothing. With
- * `offer` "list" only bot_list is made (a bot the owner gave the list alone).
+ * `offer` "list" only bot_list is made (a bot the owner gave the list alone). With `fullInstructions` (Alfred's own
+ * attended chat, never a bot's) bot_list takes an `id` and returns that bot's instructions whole: owner-confirmed text.
  */
-export function botProposalToolDefinitions(store: BotStore, ask: AskOwner, signal?: AbortSignal, offer: "list" | "propose" = "propose") {
-  const botList = tool(
-    "bot_list",
-    "List the owner's bots: id, name, model, per-run cap, tools, description and the first line of the instructions. Alfred itself is not in the list.",
-    {},
-    async () => {
-      const bots = store.list();
-      const header = bots.length ? `${bots.length} bot${bots.length === 1 ? "" : "s"}:` : "No bots.";
-      const lines = bots.map(
-        (b) =>
-          `- ${b.id} ${JSON.stringify(b.name)}: model ${b.model}, cap ${money(b.runBudgetUsd)} per run, tools ${b.tools.length ? b.tools.join(", ") : "none"}. Description: ${b.description}. Instructions: ${firstLine(b.instructions, LIST_INSTRUCTIONS_CHARS)}`,
-      );
-      return ok([header, ...lines].join("\n"));
-    },
-    { searchHint: "list the owner's bots assistants" },
-  );
+export function botProposalToolDefinitions(store: BotStore, ask: AskOwner, signal?: AbortSignal, offer: "list" | "propose" = "propose", fullInstructions = false) {
+  const LIST_DESCRIPTION = "List the owner's bots: id, name, model, per-run cap, tools, description and the first line of the instructions. Alfred itself is not in the list.";
+  const listLines = () => {
+    const bots = store.list();
+    const header = bots.length ? `${bots.length} bot${bots.length === 1 ? "" : "s"}:` : "No bots.";
+    const lines = bots.map((b) => botLine(b));
+    return [header, ...lines].join("\n");
+  };
+  // Only Alfred's own attended chat reads one bot's instructions whole (`fullInstructions`); a bot's chat keeps the first line, whatever it passes.
+  const botList = fullInstructions
+    ? tool(
+        "bot_list",
+        `${LIST_DESCRIPTION} Give a bot's id to get that bot's instructions in full: read them this way before proposing a change to them, so the change keeps what the owner already agreed to.`,
+        { id: z.string().optional().describe("A bot's id: the answer is that bot's line followed by its instructions in full") },
+        async ({ id }) => {
+          if (id === undefined) return ok(listLines());
+          const bot = store.get(id);
+          if (!bot) return fail(`No bot ${id} exists. bot_list without an id shows the bots.`);
+          return ok(`${botLine(bot)}\nFull instructions:\n${bot.instructions}`);
+        },
+        { searchHint: "list the owner's bots assistants read a bot's full instructions" },
+      )
+    : tool("bot_list", LIST_DESCRIPTION, {}, async () => ok(listLines()), { searchHint: "list the owner's bots assistants" });
 
   const botPropose = tool(
     "bot_propose",

@@ -603,7 +603,7 @@ const FIND_LINE = "Find them with ToolSearch when the owner's request needs them
 const TASKS_LINE = `# Tasks
 task_list, task_create and task_update manage the owner's scheduled tasks, yours and the bots'. ${FIND_LINE}`;
 const BOTS_LINE = `# Bots
-bot_list and bot_propose list the owner's bots and propose a new bot or a change to one. ${FIND_LINE}`;
+bot_list and bot_propose list the owner's bots and propose a bot or a change; before a change, read the bot's full instructions with bot_list's id. ${FIND_LINE}`;
 const WATCHERS_LINE = `# Watchers
 watcher_list and watcher_propose manage watchers: code that polls a public JSON URL and posts a message in this chat when its value changes. ${FIND_LINE}`;
 const COMPUTERS_LINE = `# Computer access
