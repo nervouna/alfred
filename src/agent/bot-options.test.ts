@@ -344,7 +344,9 @@ test("every bot's attended chat has friction_add, never friction_review, with th
 test("a subagent's call to friction_add is denied in a bot's chat that has it, as it is in Alfred's", async () => {
   const { FrictionStore } = await import("../friction/store.ts");
   const { checkSubagentTool, subagentGuard } = await import("./subagents.ts");
-  assert.match(checkSubagentTool("mcp__alfred__friction_add") ?? "", /Subagents may not use the friction ledger/);
+  const denial = checkSubagentTool("mcp__alfred__friction_add") ?? "";
+  assert.match(denial, /Subagents may not use the friction ledger: only the main agent of the chat does/);
+  assert.doesNotMatch(denial, /Alfred's main agent/);
   const friction = { store: new FrictionStore({ file: path.join(fs.mkdtempSync(path.join(tmp, "friction-subagent-")), "friction.json") }), quotable: () => [] };
   const options = botOptions(["Agent"], { friction });
   assert.ok(options.allowedTools?.includes("mcp__alfred__friction_add"), "the run itself has the tool, so the denial is not vacuous");

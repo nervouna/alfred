@@ -111,7 +111,7 @@ export function checkSubagentTool(toolName: string): string | undefined {
     return "Subagents may not manage the owner's tasks: only Alfred does, and only when the owner asks. Do not try again; leave it out of your work.";
   }
   if (FRICTION_TOOL_NAMES.includes(toolName)) {
-    return "Subagents may not use the friction ledger: only Alfred's main agent does, and only when the owner asks. Do not try again; leave it out of your work.";
+    return "Subagents may not use the friction ledger: only the main agent of the chat does, and only when the owner asks. Do not try again; leave it out of your work.";
   }
   if (BOT_ASK_TOOL_NAMES.includes(toolName)) {
     return "Subagents may not ask other assistants: only a main agent that has bot_ask does, and the answer would not reach the owner through you. Do not try again; leave it out of your work, and say in your final message what you would have asked.";
