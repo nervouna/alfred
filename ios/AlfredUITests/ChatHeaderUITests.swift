@@ -18,13 +18,13 @@ final class ChatHeaderUITests: XCTestCase {
     @MainActor
     func testTheHeaderHasItsButtonsAndTheAvatarHangsBelowTheBar() throws {
         let app = try launchPaired()
-        let leading = element("chat.header.leading", in: app)
+        let leading = element("chat.header.back", in: app)
         let menu = element("chat.header.menu", in: app)
         let avatar = element("chat.header.avatar", in: app)
-        XCTAssertTrue(leading.waitForExistence(timeout: patience), "no leading button\n\(app.debugDescription)")
+        XCTAssertTrue(leading.waitForExistence(timeout: patience), "no back button\n\(app.debugDescription)")
         XCTAssertTrue(menu.exists, "no menu button\n\(app.debugDescription)")
         XCTAssertTrue(avatar.exists, "no avatar\n\(app.debugDescription)")
-        XCTAssertEqual(leading.label, "占位")
+        XCTAssertEqual(leading.label, "返回")
         XCTAssertEqual(menu.label, "更多")
 
         // The buttons are 44 pt, the avatar 72 pt, centred between them.
@@ -43,11 +43,6 @@ final class ChatHeaderUITests: XCTestCase {
         // The header sits below the status bar and the Dynamic Island, and the avatar reaches well below the buttons.
         XCTAssertGreaterThan(leading.frame.minY, 44, "the header is in the status bar")
         XCTAssertGreaterThan(avatar.frame.maxY, leading.frame.maxY + 16, "the avatar does not hang below the bar")
-
-        // The leading button is a placeholder: it can be tapped and nothing happens.
-        leading.tap()
-        XCTAssertTrue(menu.exists && avatar.exists, "the header changed after a tap on the placeholder\n\(app.debugDescription)")
-        XCTAssertEqual(app.sheets.count + app.alerts.count, 0, "the placeholder opened something\n\(app.debugDescription)")
     }
 
     /// The bar is as tall as the system's inline navigation bar, holds the two buttons, and the avatar's lower third, 24 pt
@@ -61,7 +56,7 @@ final class ChatHeaderUITests: XCTestCase {
     func testTheBarIsAsTallAsTheSystemsInlineBarAndTheAvatarHangsBelowIt() throws {
         let app = try launchPaired()
         let bar = element("chat.header.bar", in: app)
-        let leading = element("chat.header.leading", in: app)
+        let leading = element("chat.header.back", in: app)
         let menu = element("chat.header.menu", in: app)
         let avatar = element("chat.header.avatar", in: app)
         XCTAssertTrue(bar.waitForExistence(timeout: patience), "no bar\n\(app.debugDescription)")
