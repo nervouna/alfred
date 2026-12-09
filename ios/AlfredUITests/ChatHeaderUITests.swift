@@ -124,6 +124,52 @@ final class ChatHeaderUITests: XCTestCase {
         XCTAssertTrue(newReply(known, in: app).waitForExistence(timeout: patience), "no /status reply\n\(app.debugDescription)")
     }
 
+    /// The system's edge swipe from the left goes back from the chat to the list (the chat hides the system bar, which
+    /// switches UIKit's pop gesture off), also from the profile page, one level at a time. A swipe that starts away from
+    /// the edge goes nowhere, and the list, the root of the stack, still opens the chat afterwards.
+    @MainActor
+    func testTheEdgeSwipeGoesBackToTheList() throws {
+        let app = try launchPaired()
+        let composer = element("composer", in: app)
+        let row = element("chats.row.alfred", in: app)
+
+        // A horizontal swipe from the middle of the screen stays in the chat.
+        let middle = app.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5))
+        middle.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)), withVelocity: .slow, thenHoldForDuration: 0.2)
+        XCTAssertTrue(composer.exists && !row.exists, "a swipe from the middle left the chat\n\(app.debugDescription)")
+
+        // From the left edge it returns to the list.
+        edgeSwipe(app)
+        XCTAssertTrue(row.waitForExistence(timeout: patience), "the edge swipe did not return to the list\n\(app.debugDescription)")
+        XCTAssertTrue(composer.waitForNonExistence(timeout: patience), "the chat stayed\n\(app.debugDescription)")
+
+        // On the list the swipe does nothing, and the stack still works.
+        edgeSwipe(app)
+        XCTAssertTrue(row.exists, "the list went away\n\(app.debugDescription)")
+        row.tap()
+        XCTAssertTrue(composer.waitForExistence(timeout: patience), "the chat did not open again\n\(app.debugDescription)")
+
+        // The profile page goes back to the chat, and the chat to the list: no level is skipped.
+        let avatar = element("chat.header.avatar", in: app)
+        XCTAssertTrue(avatar.waitForExistence(timeout: patience), "no avatar\n\(app.debugDescription)")
+        avatar.tap()
+        let profile = element("profile.page", in: app)
+        XCTAssertTrue(profile.waitForExistence(timeout: patience), "the avatar did not open the profile\n\(app.debugDescription)")
+        edgeSwipe(app)
+        XCTAssertTrue(profile.waitForNonExistence(timeout: patience), "the profile stayed\n\(app.debugDescription)")
+        XCTAssertTrue(composer.waitForExistence(timeout: patience), "the swipe did not return to the chat\n\(app.debugDescription)")
+        XCTAssertFalse(row.exists, "the swipe from the profile skipped the chat\n\(app.debugDescription)")
+        edgeSwipe(app)
+        XCTAssertTrue(row.waitForExistence(timeout: patience), "the edge swipe did not return to the list\n\(app.debugDescription)")
+    }
+
+    /// A drag from a point inside the left edge across the screen.
+    @MainActor
+    private func edgeSwipe(_ app: XCUIApplication) {
+        let start = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 2, dy: app.frame.height / 2))
+        start.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.5)), withVelocity: .slow, thenHoldForDuration: 0.2)
+    }
+
     /// With enough messages that the list scrolls, the first one, at the top of the list, is below the avatar and can be
     /// tapped: the list starts under the avatar's lower edge.
     @MainActor
