@@ -145,6 +145,21 @@ export function countDecisions(decisions: readonly AutoDecision[]): GroupCounts[
   });
 }
 
+/** The `auto` command's output: counts only, one row per group, and whether it qualifies. */
+export function decisionLines(decisions: readonly AutoDecision[]): string[] {
+  const fallback = decisions.filter((d) => d.fallback).length;
+  const head = `auto mode decisions: ${decisions.length}${fallback ? ` (${fallback} written in runs that used the local fallback classifier)` : ""}`;
+  const cols = ["group", "allow+confirm", "allow+decline", "allow+other", "allow+none", "deny", "unchecked", "qualifies"];
+  const rows = countDecisions(decisions).map((c) => {
+    const pairs = c.allowConfirm + c.allowDecline;
+    const qualifies = c.group === "other-profile" ? "never counted" : c.qualifies ? "yes" : c.allowDecline ? "no (an allow was declined)" : `no (${pairs} of ${QUALIFYING_PAIRS})`;
+    return [c.group, c.allowConfirm, c.allowDecline, c.allowOther, c.allowNone, c.deny, c.unchecked, qualifies].map(String);
+  });
+  const widths = cols.map((col, i) => Math.max(col.length, ...rows.map((r) => (r[i] ?? "").length)));
+  const line = (cells: string[]) => cells.map((cell, i) => cell.padEnd(widths[i] ?? 0)).join("  ").trimEnd();
+  return [head, line(cols), ...rows.map(line)];
+}
+
 /** What one call of a group's tool learned while it ran: the tap of its card, if it showed one. */
 interface CallState {
   tap?: Tap;

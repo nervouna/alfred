@@ -336,6 +336,8 @@ export interface MonthlyCap {
 
 const CHAT = "chat";
 const MAIN = "(main thread)";
+/** The role of what a shadow run booked as auto mode's local fallback classifier (RunRecord.classifier). */
+export const CLASSIFIER_ROLE = "classifier";
 const NONE = "(none)";
 const UNKNOWN_RUN = "(unknown run)";
 /** The `run` grouping lists this many runs, the most expensive first, and one row that sums the rest. */
@@ -375,6 +377,13 @@ function costsOf(r: RunRecord): Record<string, number> {
 function partOf(r: RunRecord): Part {
   const tokens = knownTokens(r);
   return { tokens: tokens ? new Map(Object.entries(tokens)) : undefined, costs: costsOf(r), usd: r.costUsd };
+}
+
+/** What a shadow run booked as the fallback classifier, as a part of its record that the main thread's leaves out; undefined for any other run. */
+function classifierPart(r: RunRecord): Part | undefined {
+  if (!r.classifier) return undefined;
+  const { modelCostUsd, modelTokens } = r.classifier;
+  return { tokens: modelTokens ? new Map(Object.entries(modelTokens)) : undefined, costs: modelCostUsd, usd: Object.values(modelCostUsd).reduce((sum, usd) => sum + usd, 0) };
 }
 
 /** The part of a record that belongs to one model. Its tokens are unknown when the record has none for that model. */
@@ -557,8 +566,12 @@ export function querySpend(
       }
       case "role": {
         const subagents = runs.filter((s) => s.kind === "subagent" && s.parentRunId === r.id);
-        add(rows, MAIN, Math.max(0, r.costUsd - subagents.reduce((sum, s) => sum + s.costUsd, 0)), withoutSubagents(part, subagents.map(partOf)));
+        // The fallback classifier of a shadow run is inside the run's cost like a subagent's, and is listed under its own role.
+        const classifier = classifierPart(r);
+        const inside = [...subagents.map(partOf), ...(classifier ? [classifier] : [])];
+        add(rows, MAIN, Math.max(0, r.costUsd - inside.reduce((sum, s) => sum + s.usd, 0)), withoutSubagents(part, inside));
         for (const s of subagents) add(rows, s.role ?? "(unknown role)", s.costUsd, partOf(s));
+        if (classifier) add(rows, CLASSIFIER_ROLE, classifier.usd, classifier);
         break;
       }
       case "server":

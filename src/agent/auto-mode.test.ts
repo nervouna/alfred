@@ -2,10 +2,12 @@
 // and the counts. No model is called; the tools are called through the options' own server, as the agent's calls would be.
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { after, afterEach, test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 
 import type { Options, SDKMessage, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
 
@@ -25,7 +27,7 @@ afterEach(() => {
 
 const { agentOptions, prepareWorkspace } = await import("./handler.ts");
 const { AGENT_SETTINGS, AUTO_MODE_FLOOR, SHADOW_SETTINGS, agentEnv } = await import("./config.ts");
-const { ShadowDecisions, SHADOW_TOOL_NAMES, appendDecisions, countDecisions, denialNotice, readDecisions } = await import("./auto-mode.ts");
+const { ShadowDecisions, SHADOW_TOOL_NAMES, appendDecisions, countDecisions, decisionLines, denialNotice, readDecisions } = await import("./auto-mode.ts");
 const { denyPermissionPrompts } = await import("./questions.ts");
 const { ideasOptions } = await import("../ideas/generate.ts");
 const { TaskStore } = await import("../tasks/store.ts");
@@ -88,6 +90,11 @@ function normalized(options: Options): Record<string, unknown> {
       if (typeof value === "function") return "[function]";
       // The setting itself is in the process's environment, which the agent's inherits; it is the only key that differs there.
       if (key === "abortController" || key === "ALFRED_AUTO_MODE") return undefined;
+      // The environment by its names and a digest of its values, so a failure never prints what the machine holds.
+      if (key === "env" && value && typeof value === "object") {
+        const { ALFRED_AUTO_MODE: _mode, ...env } = value as Record<string, string>;
+        return { names: Object.keys(env).sort(), digest: crypto.createHash("sha256").update(JSON.stringify(Object.entries(env).sort())).digest("hex") };
+      }
       const server = value as { type?: string; name?: string; instance?: { _registeredTools: Record<string, { description?: string; _meta?: unknown }> } } | null;
       if (server && typeof server === "object" && server.type === "sdk" && server.instance) {
         return { type: "sdk", name: server.name, tools: Object.entries(server.instance._registeredTools).map(([name, t]) => ({ name, description: t.description, meta: t._meta ?? null })) };
@@ -134,7 +141,8 @@ test("Invariant 1: with the setting off, every kind of run has today's options: 
     if (kind === "ideas") continue;
     assert.equal(options.permissionMode, "dontAsk", kind);
     assert.equal(options.settings, AGENT_SETTINGS, `${kind}: the settings are AGENT_SETTINGS itself`);
-    assert.deepEqual(options.env, agentEnv(), kind);
+    // Compared without printing: the environment holds whatever the machine has.
+    assert.ok(isDeepStrictEqual(options.env, agentEnv()), `${kind}: the environment is not agentEnv()`);
     assert.ok(!(UNCHECKED_VAR in (options.env ?? {})), kind);
     // Subagent definitions are part of the options compared above; none of them names a tool of the five.
     for (const [role, agent] of Object.entries(options.agents ?? {})) assert.ok(!agent.tools?.some((t) => FIVE.includes(t)), `${kind} ${role}`);
@@ -155,7 +163,8 @@ test("Invariant 2: with the setting on, only Alfred's attended chat changes, and
   assert.deepEqual(chat.allowedTools, off.chat.allowedTools?.filter((name) => !FIVE.includes(name)));
   assert.deepEqual([...SHADOW_TOOL_NAMES].sort(), [...FIVE].sort());
   assert.deepEqual(chat.settings, { ...AGENT_SETTINGS, autoMode: { hard_deny: ["$defaults", ...AUTO_MODE_FLOOR] } });
-  assert.deepEqual(chat.env, { ...agentEnv(), [UNCHECKED_VAR]: "1" });
+  const { ALFRED_AUTO_MODE: _mode, ...env } = chat.env ?? {};
+  assert.ok(isDeepStrictEqual(env, { ...agentEnv(), [UNCHECKED_VAR]: "1" }), "the environment is agentEnv() and the variable");
   // Everything else is as it was: with those four put back, the two are equal.
   const back = { ...normalized(chat), permissionMode: off.chat.permissionMode, allowedTools: off.chat.allowedTools, settings: normalized(off.chat).settings, env: normalized(off.chat).env };
   assert.deepEqual(back, normalized(off.chat));
@@ -332,4 +341,8 @@ test("the auto command's counts: per group the allow pairs by tap, the denials a
   assert.equal(by.computer?.unchecked, 1);
   assert.equal(by["other-profile"]?.qualifies, false);
   assert.deepEqual(countDecisions([]).map((c) => c.group), ["tasks", "bots", "ask", "computer"]);
+  const printed = decisionLines([...many(10, "tasks", "allow", "confirm"), line("ask", "allow", "decline")]);
+  assert.match(printed[0] ?? "", /^auto mode decisions: 11$/);
+  assert.match(printed.find((l) => l.startsWith("tasks")) ?? "", /^tasks +10 +0 +0 +0 +0 +0 +yes$/);
+  assert.match(printed.find((l) => l.startsWith("ask")) ?? "", /no \(an allow was declined\)$/);
 });
