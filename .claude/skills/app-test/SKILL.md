@@ -57,7 +57,7 @@ env -u CLAUDE_CODE_ENTRYPOINT ALFRED_STATE_DIR="$S/state" ALFRED_WORKSPACE="$S/w
 
 ## The groups
 
-Each class's header names the stack it needs (the `app-dev.ts` flags), what it spends and what it leaves changed. One plain stack can serve `ChatUITests`, `RunsUITests`, `QuestionsUITests`, `TasksUITests`, `ChatHeaderUITests`, `ChatScrollUITests`, `SettingsUITests`, `ProfileUITests`, `PushUITests` and `ShareUITests`, since each test starts from the pairing screen, and one `--seed-documents` stack `DocumentsUITests` and `AnnotationsUITests`. Every other class needs a new stack every run: `ChatSearchUITests`, `CollapsedMessageUITests` and `ChatScrollCollapsedUITests` need a log with no other message, and `MemoryUITests`, `IdeasUITests` and `WatchersUITests` use up what they seed.
+Each class's header names the stack it needs (the `app-dev.ts` flags), what it spends and what it leaves changed. One plain stack can serve `ChatUITests`, `RunsUITests`, `QuestionsUITests`, `TasksUITests`, `ChatHeaderUITests`, `ChatScrollUITests`, `SettingsUITests`, `ProfileUITests`, `PushUITests` and `ShareUITests`, since each test starts from the pairing screen, and one `--seed-documents` stack `DocumentsUITests` and `AnnotationsUITests`. Every other class needs a new stack every run: `ChatSearchUITests`, `WholeMessageUITests` (`--seed-long-message`) and `ChatScrollLongChatUITests` (`--seed-long-chat`) need a log with no other message, and `MemoryUITests`, `IdeasUITests` and `WatchersUITests` use up what they seed.
 
 When each group gets its own stack, the app may still be paired with the last one, which is gone: `ChatScrollUITests` then fails on `no menu button` with 这台设备已被撤销或未配对 on screen. Uninstall the app before that group (`xcrun simctl uninstall "$UDID" com.example.alfred`, inside `simq run`). `ChatHeaderUITests.testTheFirstMessageIsNotCoveredByTheAvatar` gives up after 120 s of swiping back, so run it against a short history (it sorts first in the plain group).
 
@@ -91,7 +91,6 @@ TEST_RUNNER_ALFRED_PAIRING="$PAIRING" simq run --device "$UDID" -- \
 - Known first-run flakes: rerun once on the same simulator before blaming a change. They are the share tests and `SettingsUITests.test1TheTabIsTheFifthAndShowsEveryRow` on a new simulator, and `ChatUITests.testPairThenChat` as the first test against a fresh `app-dev`.
 - `BUILD INTERRUPTED` or exit 143 while another session's `xcodebuild` runs is not your failure: leave the other run alone and rerun on your own simulator.
 - When a test fails while the `app-dev` log shows the answer was sent, find which side lacks it with a probe (`ios/AlfredUITests/CLAUDE.md`).
-- `ChatScrollUITests.testSendingFromTheComposerGoesToTheEnd` failing on `no reply to the message sent` against a stack that has run for an hour or more: `/status` has grown past fifteen lines and collapsed into a Button, and the test looks for a staticText. Rerun on a fresh stack.
 
 ## Screenshots
 

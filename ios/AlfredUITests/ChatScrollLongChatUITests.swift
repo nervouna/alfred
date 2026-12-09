@@ -1,17 +1,17 @@
 import XCTest
 
-/// Pairs the app with a running `scripts/app-dev.ts --seed-long-chat` (100 messages, every fifth reply of Alfred's long and so
-/// collapsed) and scrolls up through them: the list stays where the owner scrolled to and does not go back to the end by
-/// itself, which it did when a collapsing bubble changed the height of the content after it was laid out. It runs no model.
+/// Pairs the app with a running `scripts/app-dev.ts --seed-long-chat` (100 messages, every fifth reply of Alfred's long, shown in
+/// full) and scrolls up through them: the list stays where the owner scrolled to and does not go back to the end by
+/// itself, which it did when a bubble changed the height of the content after it was laid out. It runs no model.
 /// The pairing comes from the environment variable `ALFRED_PAIRING` (pass `TEST_RUNNER_ALFRED_PAIRING` to xcodebuild);
 /// without it the test skips itself.
-final class ChatScrollCollapsedUITests: XCTestCase {
+final class ChatScrollLongChatUITests: XCTestCase {
     private let patience: TimeInterval = 30
-    /// The newest message of the seed, a collapsed one.
+    /// The newest message of the seed, a long one.
     private let newest = "message.out.seed-100"
 
     @MainActor
-    func testScrollingUpPastCollapsedMessagesStaysWhereTheOwnerScrolledTo() throws {
+    func testScrollingUpPastLongMessagesStaysWhereTheOwnerScrolledTo() throws {
         let app = try launchPaired()
         let latest = element("chat.latest", in: app)
         let list = app.scrollViews.firstMatch

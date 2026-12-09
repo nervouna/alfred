@@ -149,9 +149,9 @@ private struct MessageList: View {
                         VStack(spacing: 0) {
                             switch row {
                             case let .item(.message(message), _, _):
-                                MessageRow(message: message, kind: content.kinds.kind(of: message), taskTitle: model.taskLabel(for: message))
+                                MessageRow(message: message, taskTitle: model.taskLabel(for: message))
                             case let .item(.question(record), _, _): QuestionCard(model: model, record: record)
-                            case let .part(text, _, index, kind, _): PartRow(text: text, index: index, kind: kind)
+                            case let .part(text, _, index, _): PartRow(text: text, index: index)
                             }
                         }
                         // Behind the row and past its edges, so that it changes nothing of the row's size or place.
@@ -290,10 +290,8 @@ private struct MessageList: View {
         var hidden = false
         var paced = 0
         // Each draft's parts after the run's stored messages, with those the draft no longer holds (a stored message took
-        // it away) until their own messages land. They are known before the rows are, for the kind of a stored message
-        // whose run still has parts to come.
+        // it away) until their own messages land.
         var drafts: [(reply: AppModel.LiveReply, offset: Int, texts: [String])] = []
-        var draftParts: [String: Int] = [:]
         for reply in liveReplies {
             let offset = replies.counts[reply.runId] ?? 0
             var texts: [String] = []
@@ -303,7 +301,6 @@ private struct MessageList: View {
                 texts.append(text)
             }
             drafts.append((reply, offset, texts))
-            draftParts[reply.runId] = texts.count { !$0.isEmpty }
         }
         var rows: [ListRow] = timeline.items.map { item in
             guard case let .message(message) = item, let key = replies.keys[message.id] else {
@@ -313,15 +310,13 @@ private struct MessageList: View {
             if isShown { paced += 1 } else { hidden = true }
             return .item(item, id: key.rowId, isShown: isShown)
         }
-        let kinds = BubbleKinds(messages: timeline.messages, draftParts: draftParts)
         // The draft parts, and the prefix of them that shows.
         for (reply, offset, texts) in drafts {
-            let kind = kinds.kind(ofDraftPartOf: reply.runId, isWhole: reply.isWhole)
             for (index, text) in texts.enumerated() {
                 let key = ReplyPacing.Key(runId: reply.runId, index: offset + index)
                 let isShown = pacing.shows(key, at: time)
                 if isShown { paced += 1 } else { hidden = true }
-                rows.append(.part(text, id: key.rowId, index: index, kind: kind, isShown: isShown))
+                rows.append(.part(text, id: key.rowId, index: index, isShown: isShown))
             }
         }
         // Alfred types until every bubble of the reply has shown: the bubble stays between them, so the list does not jump
@@ -335,8 +330,7 @@ private struct MessageList: View {
             isTyping: isTyping,
             typingSteps: steps.isEmpty ? heldSteps : steps,
             pending: timeline.pending.count,
-            pacedRows: paced,
-            kinds: kinds
+            pacedRows: paced
         )
     }
 
@@ -508,8 +502,6 @@ private struct ListContent {
     let pending: Int
     /// How many rows are bubbles of Alfred's replies, which come out paced.
     let pacedRows: Int
-    /// The kind of each of Alfred's stored messages, which says whether its bubble is cut (`BubbleCut`).
-    let kinds: BubbleKinds
 
     /// What changes the list's height at its end: a row that shows (a draft part and the stored message that replaces
     /// it are one row), a pending message, a step line, the typing bubble and its step line.
@@ -530,18 +522,18 @@ private struct ListContent {
 private enum ListRow: Identifiable {
     case item(TimelineItem, id: String, isShown: Bool)
     /// The text of a draft part, its id, its place among the draft's parts, and whether it shows.
-    case part(String, id: String, index: Int, kind: BubbleKind, isShown: Bool)
+    case part(String, id: String, index: Int, isShown: Bool)
 
     var id: String {
         switch self {
-        case let .item(_, id, _), let .part(_, id, _, _, _): id
+        case let .item(_, id, _), let .part(_, id, _, _): id
         }
     }
 
     /// Whether the row shows: one of Alfred's bubbles that waits to come out is folded to nothing.
     var isShown: Bool {
         switch self {
-        case let .item(_, _, isShown), let .part(_, _, _, _, isShown): isShown
+        case let .item(_, _, isShown), let .part(_, _, _, isShown): isShown
         }
     }
 }
@@ -595,119 +587,30 @@ private extension ScrollPhase {
     var isOwners: Bool { self == .interacting || self == .decelerating }
 }
 
-/// How a bubble of Alfred's is cut off when its text is long: it shows `BubbleCut.shownLines` lines, once its whole text is
-/// taller than the lines its kind allows (`BubbleCut.isCut`).
-enum BubbleCollapse {
-    /// The height of the fade at the cut.
-    static let fadeHeight: CGFloat = 40
-
-    /// The height of a line of body text at the current text size.
-    static var lineHeight: CGFloat { UIFont.preferredFont(forTextStyle: .body).lineHeight }
-
-    /// The height of the lines a cut bubble shows.
-    static var maxHeight: CGFloat { lineHeight * CGFloat(BubbleCut.shownLines) }
-
-    /// Whether a bubble of `kind` whose whole text is `fullHeight` tall is cut.
-    static func isCut(fullHeight: CGFloat, kind: BubbleKind) -> Bool {
-        BubbleCut.isCut(fullHeight: Double(fullHeight), lineHeight: Double(lineHeight), kind: kind)
-    }
-}
-
-/// Proposes its one subview its ideal height, and is itself as high as that or, when `kind` says the bubble is cut, the
-/// height of the lines a cut bubble shows, with the subview at the top: whatever is below is cut off by the mask. Decided
-/// here, from the ideal height, in the pass that lays the text out: no bubble is taller, or shorter, for a frame than it
-/// ends up. A nil kind never cuts.
-private struct CollapsingLayout: Layout {
-    let kind: BubbleKind?
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let subview = subviews.first else { return .zero }
-        let ideal = subview.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
-        let isCut = kind.map { BubbleCollapse.isCut(fullHeight: ideal.height, kind: $0) } ?? false
-        return CGSize(width: ideal.width, height: isCut ? BubbleCollapse.maxHeight : ideal.height)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard let subview = subviews.first else { return }
-        let ideal = subview.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
-        subview.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(width: bounds.width, height: ideal.height))
-    }
-}
-
 private struct Bubble: View {
     let text: String
     let isOwner: Bool
-    /// What the bubble of Alfred's is, for where it is cut. Unused for the owner's.
-    var kind: BubbleKind = .longForm
     let identifier: String
-    /// The height the text would take without the cut, measured from the laid-out text.
-    @State private var fullHeight: CGFloat = 0
-    @State private var showsReader = false
-    /// Read so that the cut follows a change of the text size.
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         // Parsed on every pass, so a draft that grows is laid out again as it is.
         let blocks = MessageText.blocks(text)
         let palette = isOwner ? MessagePalette.owner : .alfred
-        let _ = dynamicTypeSize
-        let limit = BubbleCollapse.maxHeight
-        // Alfred's bubbles collapse, the owner's never do.
-        let isCollapsed = !isOwner && BubbleCollapse.isCut(fullHeight: fullHeight, kind: kind)
         HStack(spacing: 0) {
             if isOwner { Spacer(minLength: 48) }
-            // The layout gives the bubble its height, the text's own or the limit, in the same pass as the text is laid
-            // out: a bubble the list creates while the owner scrolls is never taller for a moment than it ends up.
-            CollapsingLayout(kind: isOwner ? nil : kind) {
-                MessageMarkdown(blocks: blocks, palette: palette)
-                    // Measured for the mask and the tap only: nothing is sized from it.
-                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { fullHeight = $0 }
-            }
-                .mask { fade(isCollapsed: isCollapsed, limit: limit) }
+            MessageMarkdown(blocks: blocks, palette: palette)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .foregroundStyle(palette.text)
                 .background(isOwner ? Color.accentColor : Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 16))
                 .contentShape(RoundedRectangle(cornerRadius: 16))
-                .onTapGesture {
-                    if isCollapsed { showsReader = true }
-                }
                 .contextMenu {
                     Button("复制", systemImage: "doc.on.doc") {
                         UIPasteboard.general.string = MessageText.plainText(blocks)
                     }
                 }
                 .modifier(BubbleAccessibility(isSingleText: MessageMarkdown.singleText(blocks) != nil, identifier: identifier))
-                .modifier(CollapsedAccessibility(isCollapsed: isCollapsed))
-                .fullScreenCover(isPresented: $showsReader) {
-                    MessageReader(blocks: blocks)
-                }
             if !isOwner { Spacer(minLength: 48) }
-        }
-    }
-
-    /// Opaque, and at the cut fading out over its last `fadeHeight`.
-    private func fade(isCollapsed: Bool, limit: CGFloat) -> some View {
-        let start = isCollapsed ? max(0, 1 - BubbleCollapse.fadeHeight / limit) : 1
-        return LinearGradient(
-            stops: [.init(color: .black, location: start), .init(color: isCollapsed ? .clear : .black, location: 1)],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-    }
-}
-
-/// A collapsed bubble says it opens: its text stays whole for VoiceOver.
-private struct CollapsedAccessibility: ViewModifier {
-    let isCollapsed: Bool
-
-    func body(content: Content) -> some View {
-        if isCollapsed {
-            content
-                .accessibilityAddTraits(.isButton)
-                .accessibilityHint("打开全文")
-        } else {
-            content
         }
     }
 }
@@ -731,8 +634,6 @@ private struct BubbleAccessibility: ViewModifier {
 
 private struct MessageRow: View {
     let message: Message
-    /// What the message's bubble is, for where it is cut.
-    let kind: BubbleKind
     /// The title of the task whose run delivered the message, when the app knows the task.
     let taskTitle: String?
 
@@ -744,7 +645,7 @@ private struct MessageRow: View {
                 TaskLabel(title: taskTitle, identifier: "message.task." + message.id)
             }
             if !message.text.isEmpty {
-                Bubble(text: message.text, isOwner: isOwner, kind: kind, identifier: (isOwner ? "message.in." : "message.out.") + message.id)
+                Bubble(text: message.text, isOwner: isOwner, identifier: (isOwner ? "message.in." : "message.out.") + message.id)
             }
             ForEach(message.files, id: \.path) { file in
                 FileChip(file: file, message: message)
@@ -881,11 +782,9 @@ private struct PartRow: View {
     let text: String
     /// Its place among the parts the draft shows.
     let index: Int
-    /// What the part's bubble is, for where it is cut.
-    let kind: BubbleKind
 
     var body: some View {
-        Bubble(text: text, isOwner: false, kind: kind, identifier: index == 0 ? "message.draft" : "message.draft.\(index)")
+        Bubble(text: text, isOwner: false, identifier: index == 0 ? "message.draft" : "message.draft.\(index)")
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
