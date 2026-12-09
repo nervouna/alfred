@@ -1367,7 +1367,7 @@ test("a task run its owner paused keeps an estimate of the response it had no re
   assert.ok(Math.abs((t.state().spendDayUsd as number) - (0.001 + 0.00035)) < 1e-9, "the day's spend counts it");
 });
 
-test("a task run's reply is split at the separator, with the run footer on the last message only", async () => {
+test("a task run's reply is split at the separator, with no footer on the app channel", async () => {
   const s = stack();
   const task = oneTime(s, "分条");
   clock = minutesAfterStart(2);
@@ -1392,7 +1392,7 @@ test("a task run's reply is split at the separator, with the run footer on the l
 
   const [run] = t.taskRuns(task.id);
   assert.ok(run);
-  assert.deepEqual(t.messages().filter((m) => m.direction === "out").map((m) => m.text), ["早。", `今天三件事。\n\n（运行 ${run.id}）`]);
+  assert.deepEqual(t.messages().filter((m) => m.direction === "out").map((m) => m.text), ["早。", "今天三件事。"]);
 });
 
 test("over the monthly cap a scheduled run does not start: it is skipped as monthly-cap, and no message says so", async () => {

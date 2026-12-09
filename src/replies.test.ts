@@ -13,11 +13,11 @@ process.env.ALFRED_WORKSPACE = path.join(tmp, "workspace");
 process.env.ALFRED_ANTHROPIC_API_KEY = "sk-test";
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
-const { backgroundFooter, runFooter } = await import("./agent/handler.ts");
+const { backgroundFooter } = await import("./agent/handler.ts");
 const { replyLines, sinceOf, withoutFooter } = await import("./replies.ts");
 type ReplyMessage = Parameters<typeof replyLines>[0]["messages"][number];
 type ReplyRun = Parameters<typeof replyLines>[0]["runs"][number];
-type RunRecorderLike = Parameters<typeof runFooter>[0];
+type RunRecorderLike = Parameters<typeof backgroundFooter>[0][number];
 
 const NOW = new Date("2026-12-06T04:00:00Z");
 const SINCE = "2026-11-23";
@@ -37,8 +37,9 @@ test("a reply of three messages is one reply of three messages", () => {
 
 test("a run's footer is taken off its last message, in both forms and with the background lines; a footer-like text in the middle is kept", () => {
   const body = "报告好了，结论见下。";
-  const footers = [runFooter({ id: "abc123", wroteFiles: true } as unknown as RunRecorderLike), backgroundFooter([{ id: "bg1", record: { role: "researcher", title: "调研" } } as unknown as RunRecorderLike], [{ id: "bg2" } as unknown as RunRecorderLike])];
-  assert.ok(footers[0]?.includes("（运行 abc123）") && footers[1]?.includes("后台运行 bg1") && footers[1]?.includes("来自运行 bg2"), "the footers are the real ones");
+  // The run footer of replies sent before #475 (kept in the ledger), and the background footer that is still appended.
+  const footers = ["\n\n（运行 abc123）", backgroundFooter([{ id: "bg1", record: { role: "researcher", title: "调研" } } as unknown as RunRecorderLike], [{ id: "bg2" } as unknown as RunRecorderLike])];
+  assert.ok(footers[1]?.includes("后台运行 bg1") && footers[1]?.includes("来自运行 bg2"), "the background footer is the real one");
   const runs = [chat("f1", DAY), chat("f2", DAY), chat("f3", DAY)];
   const messages = [...outs("f1", body + footers[0]), ...outs("f2", body + footers[1]), ...outs("f3", body + footers[0] + footers[1])];
   assert.match(totalOf(replyLines({ messages, runs, since: SINCE })), /characters a reply median 10, p90 10, max 10;/, "the footers add no characters");
