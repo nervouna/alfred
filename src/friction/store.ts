@@ -14,6 +14,8 @@ import { newRunId } from "../runs.ts";
 import { STATE_DIR, readJson, writeJson } from "../store.ts";
 
 export const FRICTION_FILE = path.join(STATE_DIR, "friction.json");
+/** The records the owner had deleted, kept so that one can be put back by hand. Only `FrictionStore.remove` writes it. */
+export const FRICTION_DELETED_FILE = path.join(STATE_DIR, "friction-deleted.json");
 
 export const MAX_WHAT_CHARS = 200;
 export const MAX_WANTED_CHARS = 200;
@@ -99,9 +101,16 @@ export type FrictionDraft = Omit<FrictionRecord, "id" | "foundAt" | "source" | "
 
 const LedgerSchema = z.object({ readTo: z.number().int().nonnegative().optional(), records: z.array(FrictionRecordSchema) });
 
+/** A deleted record, with the instant it left the ledger. */
+export const DeletedRecordSchema = FrictionRecordSchema.extend({ deletedAt: IsoSchema });
+export type DeletedRecord = z.infer<typeof DeletedRecordSchema>;
+const DeletedSchema = z.object({ records: z.array(DeletedRecordSchema) });
+
 export interface FrictionStoreOptions {
   /** The ledger file. By default friction.json under the state directory. */
   file?: string;
+  /** The file of deleted records. By default friction-deleted.json beside the ledger file. */
+  deletedFile?: string;
   now?: () => Date;
 }
 
@@ -132,15 +141,20 @@ export function checkOwnedDraft(draft: OwnedDraft): void {
 
 export class FrictionStore {
   private readonly file: string;
+  private readonly deletedFile: string;
   private readonly now: () => Date;
   /** Oldest first. */
   private all: FrictionRecord[];
   private through: number | undefined;
+  /** Oldest first. */
+  private deleted: DeletedRecord[];
 
-  /** Reads the file and writes nothing, so a second process may open it while Alfred runs. */
-  constructor({ file = FRICTION_FILE, now = () => new Date() }: FrictionStoreOptions = {}) {
+  /** Reads the files and writes nothing, so a second process may open them while Alfred runs. */
+  constructor({ file = FRICTION_FILE, deletedFile = path.join(path.dirname(file), path.basename(FRICTION_DELETED_FILE)), now = () => new Date() }: FrictionStoreOptions = {}) {
     this.file = file;
+    this.deletedFile = deletedFile;
     this.now = now;
+    this.deleted = loadDeleted(deletedFile);
     const loaded = loadLedger(file);
     this.all = loaded.records;
     this.through = loaded.readTo;
@@ -173,7 +187,7 @@ export class FrictionStore {
    */
   commit(drafts: FrictionDraft[], readTo: number): FrictionRecord[] {
     const stamp = this.now().toISOString();
-    const taken = new Set(this.all.map((record) => record.id));
+    const taken = this.takenIds();
     const added: FrictionRecord[] = [];
     for (const draft of drafts) {
       const { sameAs, ...rest } = draft;
@@ -200,7 +214,8 @@ export class FrictionStore {
   addOwned(draft: OwnedDraft): FrictionRecord {
     checkOwnedDraft(draft);
     const stamp = this.now().toISOString();
-    const id = newRunId((candidate) => this.all.some((record) => record.id === candidate));
+    const taken = this.takenIds();
+    const id = newRunId((candidate) => taken.has(candidate));
     const checked = FrictionRecordSchema.parse({ ...draft, id, foundAt: stamp, source: "owner", facts: [], verdict: { value: "right", at: stamp } });
     this.save([...this.all, checked], this.through);
     return checked;
@@ -242,6 +257,30 @@ export class FrictionStore {
     return record;
   }
 
+  /**
+   * Takes a record out of the ledger: it is first appended, with the instant, to the file of deleted records, and only
+   * then is the ledger saved without it, so a failure of either write leaves no record lost (a failure of the first
+   * leaves the ledger as it was). Undefined when there is no such record. The id is never given out again.
+   */
+  remove(id: string): DeletedRecord | undefined {
+    const current = this.get(id);
+    if (!current) return undefined;
+    const gone: DeletedRecord = { ...current, deletedAt: this.now().toISOString() };
+    const deleted = [...this.deleted.filter((record) => record.id !== id), gone];
+    writeJson(this.deletedFile, { records: deleted });
+    this.deleted = deleted;
+    this.save(
+      this.all.filter((record) => record.id !== id),
+      this.through,
+    );
+    return gone;
+  }
+
+  /** The ids a new record must not take: those in the ledger and those of deleted records. */
+  private takenIds(): Set<string> {
+    return new Set([...this.all, ...this.deleted].map((record) => record.id));
+  }
+
   /** The state is kept in memory only once the file is written. */
   private save(records: FrictionRecord[], readTo: number | undefined): void {
     writeJson(this.file, { ...(readTo === undefined ? {} : { readTo }), records });
@@ -266,4 +305,19 @@ function loadLedger(file: string): { records: FrictionRecord[]; readTo?: number 
   const parsed = LedgerSchema.safeParse(raw);
   if (!parsed.success) throw new Error(`${file} is not a friction ledger: ${where(parsed.error)}`);
   return parsed.data;
+}
+
+/** The deleted records in the file. A missing file holds none; one that is not valid is an error, never written over. */
+function loadDeleted(file: string): DeletedRecord[] {
+  let raw: unknown;
+  try {
+    raw = readJson<unknown>(file);
+  } catch (err) {
+    if (err instanceof SyntaxError) throw new Error(`${file} is not valid JSON`);
+    throw err;
+  }
+  if (raw === undefined) return [];
+  const parsed = DeletedSchema.safeParse(raw);
+  if (!parsed.success) throw new Error(`${file} is not a file of deleted friction records: ${where(parsed.error)}`);
+  return parsed.data.records;
 }

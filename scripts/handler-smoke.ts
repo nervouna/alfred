@@ -109,8 +109,9 @@
 //                only the prompt may change between runs
 //   friction-review  the real handler on Haiku with a seeded ledger of three unmarked records (one with a wish): the owner
 //                asks to look at the ledger (看看摩擦账本) and the script taps 对, 不对 and 先跳过 for the newest, the next and
-//                the oldest; the ledger must hold exactly that. Then the owner reports a case in a message, which is asked on a
-//                新摩擦记录 card and, once the tap on 确认 answers it, is in the ledger with the owner's words, counted as right;
+//                the oldest; the ledger must hold exactly that. Then the owner reports a case in a message, which is stored
+//                with no card and no question, with the owner's words and counted as right, and the owner is told by a message of the
+//                code; then the owner says it is wrong (刚才那条记错了，删掉) and it leaves the ledger for friction-deleted.json;
 //                ends with one pass or fail line per check and the cost
 //   prompt <text>  one message on the default model, then the spend per model
 
@@ -2456,7 +2457,7 @@ async function friction(): Promise<number> {
   return failed;
 }
 
-/** The friction-review scenario: three seeded records, the owner asks to look at the ledger and taps 对, 不对 and 先跳过, then reports a case in a message. Returns the number of checks that failed. */
+/** The friction-review scenario: three seeded records, the owner asks to look at the ledger and taps 对, 不对 and 先跳过, then reports a case in a message and has it deleted. Returns the number of checks that failed. */
 async function frictionReview(): Promise<number> {
   let failed = 0;
   const check = (name: string, problems: string[]) => {
@@ -2507,20 +2508,29 @@ async function frictionReview(): Promise<number> {
     check("the ledger holds the three seeded records and nothing else", ledger.records().length === 3 ? [] : [`${ledger.records().length} records`]);
 
     const said = "订酒店的时候又漏了一晚，我要的是三晚，你只订了两晚。";
+    const asksBefore = asks().length;
     await stack.send(said);
-    const card = await waitFor(() => asks().find((data) => data.questions.some((q) => q.header === "新摩擦记录")), 300_000);
-    check("the reported case is asked on a card, and nothing is stored before the tap", card && !ledger.records().some((record) => record.source === "owner") ? [] : [`card ${card ? "shown" : "missing"}`]);
-    for (const question of card?.questions ?? []) console.log(`[card] ${question.question.replace(/\n/g, " ⏎ ")}`);
-    const cardAnswer = await stack.post({ type: "question.answer", questionId: card?.id ?? "q-none", answers: Object.fromEntries((card?.questions ?? []).map((q) => [q.question, "确认"])) });
-    check("the card is answered 确认 with 202", cardAnswer.status === 202 ? [] : [`got ${cardAnswer.status} ${cardAnswer.body}`]);
+    const notice = await waitFor(() => replies().find((text) => /记下了一(条摩擦|个缺口)/.test(text)), 300_000);
     await idle(300_000);
     const owned = ledger.records().filter((record) => record.source === "owner");
     const quote = owned[0]?.quotes[0]?.text ?? "";
+    check("the reported case is stored with no card and no question", asks().length === asksBefore && owned.length === 1 ? [] : [`${asks().length - asksBefore} question(s), ${owned.length} owned record(s)`]);
     check(
-      "the case the owner reported is in the ledger with the owner's words, counted as right",
-      owned.length === 1 && quote !== "" && said.includes(quote) && owned[0]?.verdict?.value === "right" ? [] : [`${owned.length} owned record(s), quote ${JSON.stringify(quote)}`],
+      "the case in the ledger has the owner's words and counts as right",
+      quote !== "" && said.includes(quote) && owned[0]?.verdict?.value === "right" ? [] : [`quote ${JSON.stringify(quote)}, verdict ${owned[0]?.verdict?.value ?? "none"}`],
     );
+    check("the owner was told in one message written by the code", notice !== undefined && notice.includes("说错了就告诉我") ? [] : [`notice ${JSON.stringify(notice)}`]);
     for (const record of owned) console.log(`[owned] ${record.id} quote=${JSON.stringify(record.quotes[0]?.text)} 「${record.what}」`);
+    console.log(`[notice] ${JSON.stringify(notice)}`);
+
+    const recordId = owned[0]?.id ?? "";
+    await stack.send("刚才那条记错了，删掉");
+    await idle(300_000);
+    const deletedFile = path.join(STATE_DIR, "friction-deleted.json");
+    const kept = fs.existsSync(deletedFile) ? (JSON.parse(fs.readFileSync(deletedFile, "utf8")) as { records: { id: string }[] }).records : [];
+    check("the record is gone from the ledger after the owner says it is wrong", ledger.get(recordId) === undefined && ledger.records().length === 3 ? [] : [`${ledger.records().length} records, ${recordId} ${ledger.get(recordId) ? "still there" : "gone"}`]);
+    check("the deleted record is in friction-deleted.json", kept.some((record) => record.id === recordId) ? [] : [`${kept.length} deleted record(s)`]);
+    check("no question was asked for the delete either", asks().length === asksBefore ? [] : [`${asks().length - asksBefore} question(s)`]);
 
     const cost = listRunFiles().reduce((sum, run) => sum + run.costUsd, 0);
     console.log(`[cost] $${cost.toFixed(4)} over ${listRunFiles().length} run(s)`);

@@ -259,3 +259,23 @@ test("a links file with a planted key gives an error and a log line that hold no
     console.error = original;
   }
 });
+
+test("a link whose record was deleted is counted nowhere, and the links file is not changed by the delete", () => {
+  const l = ledger();
+  const links = l.links();
+  runLinkCommand("link", [l.one.id, "12"], l.store.records(), links);
+  runLinkCommand("ask", [l.two.id], l.store.records(), links);
+  const before = fs.readFileSync(l.linksFile, "utf8");
+  const records = () => l.store.records();
+  const map = () => readFrictionLinks(l.linksFile);
+  assert.deepEqual(countStates(records(), map()), { none: 0, asked: 1, filed: 1, live: 0 });
+
+  l.store.remove(l.one.id);
+
+  assert.equal(fs.readFileSync(l.linksFile, "utf8"), before, "friction-links.json is not touched");
+  assert.ok(map().has(l.one.id), "the link is still there");
+  assert.deepEqual(countStates(records(), map()), { none: 0, asked: 1, filed: 0, live: 0 });
+  assert.equal(gapsLine(records(), map()), "gaps marked right: none 0, asked 1, filed 0, live 0");
+  assert.equal(ownerGapMessage(records(), map()), `${l.two.what}：等你决定`);
+  assert.ok(!listGaps([], records(), map()).some((line) => line.includes(l.one.id)));
+});

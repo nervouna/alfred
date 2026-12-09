@@ -321,7 +321,7 @@ test("every bot's attended chat has friction_add, never friction_review, with th
   const named = bot([]);
 
   const chat = agentOptions({ out: appOutbound(), model: "opus", ask, bot: named, friction });
-  assert.deepEqual(botAlfredTools(chat).filter((n) => n.startsWith("friction_")), ["friction_add"]);
+  assert.deepEqual(botAlfredTools(chat).filter((n) => n.startsWith("friction_")), ["friction_add", "friction_delete"]);
   assert.ok(chat.allowedTools?.includes("mcp__alfred__friction_add"));
   assert.ok(!chat.allowedTools?.includes("mcp__alfred__friction_review"));
   assert.match(String(chat.systemPrompt), /^# Friction ledger\nfriction_add records a case the owner names, where something went wrong for them\. Use it when the owner says that something went wrong and should be noted\.$/m);

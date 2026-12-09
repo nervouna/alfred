@@ -609,7 +609,7 @@ watcher_list and watcher_propose manage watchers: code that polls a public JSON 
 const COMPUTERS_LINE = `# Computer access
 computer_access_list and computer_access_propose manage which bot may use which of the owner's computers. ${FIND_LINE}`;
 const FRICTION_LINE = `# Friction ledger
-friction_review and friction_add review the ledger of what went wrong for the owner and add a case they name. ${FIND_LINE}`;
+friction_review, friction_add and friction_delete review the ledger of what went wrong for the owner, add a case they complain about, and delete one. ${FIND_LINE}`;
 
 /** The friction tool's rule, for a bot's chat (it has friction_add alone, never deferred): the same sentence Alfred's tool description gives on when to use it. */
 const FRICTION_BOT_SECTION = `# Friction ledger

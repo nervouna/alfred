@@ -1302,7 +1302,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       ask: unattended ? undefined : (questions, signal) => askOwner(userId, run, questions, signal),
       // The gap list is Alfred's code's message, no run's words: sent without the run's id, so the readers skip it (docs/friction.md).
       // quotableMessages takes this run's own chat: undefined for Alfred's, the bot's id for a bot's, so one chat is never searched for another's quote.
-      friction: unattended || !friction ? undefined : { store: friction, quotable: () => quotableMessages(events, run.bot?.id), tell: (text) => outbound().text(text) },
+      friction: unattended || !friction ? undefined : { store: friction, quotable: () => quotableMessages(events, run.bot?.id), tell: (text) => outbound(undefined, undefined, run.bot?.id).text(text) },
       tasks,
       bots,
       watchers,
