@@ -604,14 +604,8 @@ public final class AppModel {
 
     /// Changes the chats, then tells the views.
     private func changeChats(_ change: (inout Chats) -> Void) {
-        let hadBots = !storedChats.bots.isEmpty
         change(&storedChats)
         chatsVersion += 1
-        // The first bot arrives while Alfred's chat is what the owner reads: the tab turns into the list with that chat
-        // pushed on it, so the screen does not change.
-        if !hadBots, !storedChats.bots.isEmpty, selectedTab == .chat, visibleChat == Bot.alfredId, chatPath.isEmpty {
-            chatPath = [.alfred]
-        }
         if let pending = pendingTarget, let botId = pending.botId, storedChats.bots.contains(where: { $0.id == botId }) {
             openChat(for: pending)
         }
@@ -690,12 +684,12 @@ public final class AppModel {
         }
     }
 
-    /// Whether a chat is what the owner is looking at: the app is active, paired and showing the chat tab, and, once there
-    /// are bots, that chat (a bot's, or Alfred's for nil) is the one on screen rather than the list or another chat. A
-    /// notification of that chat that arrives then is not shown, because the chat already has the message.
+    /// Whether a chat is what the owner is looking at: the app is active, paired and showing the chat tab, and that chat (a
+    /// bot's, or Alfred's for nil) is the one on screen rather than the list or another chat. A notification of that chat
+    /// that arrives then is not shown, because the chat already has the message.
     public func isChatVisible(botId: String?) -> Bool {
         isForeground && isPaired && streamFailure == nil && selectedTab == .chat
-            && (Bot.isAlfred(botId) ? bots.isEmpty || visibleChat == Bot.alfredId : visibleChat == Bot.chatId(of: botId))
+            && visibleChat == Bot.chatId(of: botId)
     }
 
     /// The owner tapped a notification: show its chat, scrolled to the message or question it was about when the timeline
@@ -750,10 +744,10 @@ public final class AppModel {
         revealRequest = RevealRequest(chatId: item.chatId, itemId: item.itemId, number: revealCount)
     }
 
-    /// Whether the owner is in this chat: the chat tab shows it, pushed on the list, or as Alfred's chat with no bots.
+    /// Whether the owner is in this chat: the chat tab shows it, pushed on the list.
     private func isChatPushed(_ chatId: String) -> Bool {
         guard selectedTab == .chat else { return false }
-        return (chatPath.last?.chatId ?? (bots.isEmpty ? Bot.alfredId : nil)) == chatId
+        return chatPath.last?.chatId == chatId
     }
 
     /// The chat has shown a request's row (or given up on it): the request is done. A newer request stays.
@@ -986,11 +980,10 @@ public final class AppModel {
         showAlfredsChat()
     }
 
-    /// Shows Alfred's chat: the chat tab, with Alfred's chat pushed on the list when there is one, whatever chat or list
-    /// was on screen before.
+    /// Shows Alfred's chat: the chat tab, with Alfred's chat pushed on the list, whatever chat was on screen before.
     private func showAlfredsChat() {
         selectedTab = .chat
-        chatPath = bots.isEmpty ? [] : [.alfred]
+        chatPath = [.alfred]
     }
 
     // MARK: Settings

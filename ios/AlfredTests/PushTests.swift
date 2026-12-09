@@ -213,6 +213,8 @@ final class PushTests: XCTestCase {
         XCTAssertFalse(model.isChatVisible(botId: nil), "the app is not active yet")
 
         model.foreground()
+        XCTAssertFalse(model.isChatVisible(botId: nil), "the list is on screen")
+        model.chatAppeared(nil)
         XCTAssertTrue(model.isChatVisible(botId: nil))
         XCTAssertEqual(NotificationPresentation.options(chatVisible: model.isChatVisible(botId: nil)), [])
 
