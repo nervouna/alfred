@@ -489,11 +489,11 @@ final class IdeasUITests: XCTestCase {
     /// Opens a tab. The composer keeps the keyboard after a send, and the keyboard covers the tab bar, so it goes first.
     @MainActor
     private func openTab(_ name: String, in app: XCUIApplication) {
-        if app.keyboards.count > 0 {
+        if keyboardIsUp(in: app) {
             let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
             let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.98))
             top.press(forDuration: 0.1, thenDragTo: bottom)
-            XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: patience), "the keyboard stayed up")
+            XCTAssertTrue(wait(timeout: patience) { !keyboardIsUp(in: app) }, "the keyboard stayed up")
         }
         app.tabBars.buttons[name].tap()
     }
