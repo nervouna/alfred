@@ -139,6 +139,11 @@ export interface Reservation {
   tool: string;
   /** What the call is assumed to cost at most. */
   usd: number;
+  /**
+   * What the call also holds for a lookup it may pay for first (the stand-in's account lookup): counted by the caps while the call is
+   * under way, never recorded as the call's own entry. When the lookup is sent, its own reservation takes this over (`holdLookup`).
+   */
+  lookupUsd?: number;
   /** Whether the call is recorded when it ends without an answer: the tool has a price. */
   record: boolean;
   /** Whether the call still waits for the owner's card: it was not let through, and a run's end leaves nothing for it. */
@@ -164,6 +169,27 @@ export function reservationOf(runId: string, toolUseId: string): Reservation | u
   return reservations.get(callKey(runId, toolUseId))?.[0];
 }
 
+/**
+ * Holds `r`, the reservation of a lookup that is about to be sent (x-following.ts), taking over in the same step what one call of the run
+ * under way on the same server holds for it (`lookupUsd`): what the caps admitted for that call now holds the lookup, until the lookup is
+ * recorded or refused. With no such call, `r` is held on its own. Only reservations with `lookupUsd` change.
+ */
+export function holdLookup(r: Reservation): void {
+  for (const list of reservations.values()) {
+    const call = list.find((c) => c.runId === r.runId && c.server === r.server && c.lookupUsd);
+    if (call) {
+      delete call.lookupUsd;
+      break;
+    }
+  }
+  holdCall(r);
+}
+
+/** Whether `r` is still held: neither released nor settled by its run's end. */
+export function isHeld(r: Reservation): boolean {
+  return reservations.get(callKey(r.runId, r.toolUseId))?.includes(r) === true;
+}
+
 export function releaseReservation(r: Reservation): void {
   const key = callKey(r.runId, r.toolUseId);
   const rest = (reservations.get(key) ?? []).filter((x) => x !== r);
@@ -179,7 +205,7 @@ export function settledByRunEnd(runId: string, toolUseId: string): boolean {
 /** What the calls under way on `server` have reserved: those of one run, or of every run. */
 export function heldUsd(server: string, runId?: string): number {
   let sum = 0;
-  for (const list of reservations.values()) for (const r of list) if (r.server === server && (runId === undefined || r.runId === runId)) sum += r.usd;
+  for (const list of reservations.values()) for (const r of list) if (r.server === server && (runId === undefined || r.runId === runId)) sum += r.usd + (r.lookupUsd ?? 0);
   return sum;
 }
 
@@ -192,6 +218,8 @@ export function settleReservation(r: Reservation, file = EXTERNAL_SPEND_LOG): vo
     const entry = r.unwritten ?? { at: new Date().toISOString(), runId: r.runId, server: r.server, tool: r.tool, units: 1, usd: r.usd, estimated: true as const, reserveUsd: r.usd, ...(r.role ? { role: r.role } : {}) };
     if (!appendExternalSpend(entry, file)) {
       r.unwritten = entry;
+      // What it held for a lookup is not part of the entry: the lookup, when it was sent, has a reservation of its own.
+      delete r.lookupUsd;
       return;
     }
   }

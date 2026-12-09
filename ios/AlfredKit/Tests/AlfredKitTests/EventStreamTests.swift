@@ -91,15 +91,27 @@ final class UpdateLog: Sendable {
     }
 }
 
-/// One frame as the server writes it: an id line for a stored event, none for a live one.
-func frame(_ path: String) throws -> Data {
+/// The data line of a fixture's frame, its JSON on one line, and the fixture's id when it is a stored event.
+private func frameData(_ path: String) throws -> (id: Int?, line: String) {
     let json = try JSONSerialization.jsonObject(with: fixture(path))
     let line = String(decoding: try JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]), as: UTF8.self)
+    return ((json as? [String: Any])?["id"] as? Int, line)
+}
+
+/// One frame as the server writes it: an id line for a stored event, none for a live one.
+func frame(_ path: String) throws -> Data {
+    let (id, line) = try frameData(path)
     var text = ""
-    if let object = json as? [String: Any], let id = object["id"] as? Int {
+    if let id {
         text += "id: \(id)\n"
     }
     return Data((text + "data: \(line)\n\n").utf8)
+}
+
+/// The stored frame the stream hands over for a fixture's frame.
+func storedFrame(_ path: String) throws -> StoredFrame {
+    let (id, line) = try frameData(path)
+    return StoredFrame(id: Int64(try XCTUnwrap(id)), text: line)
 }
 
 /// The frame that ends a stream's backlog: an event name, no id.
@@ -175,12 +187,12 @@ final class EventStreamTests: XCTestCase {
             .backlog([
                 try streamEvent("events/message-created-app-in.json"),
                 try streamEvent("events/run-updated-running.json"),
-            ]),
+            ], stored: [try storedFrame("events/message-created-app-in.json"), try storedFrame("events/run-updated-running.json")]),
             .received(try streamEvent("live/message-delta.json")),
             .disconnected,
             .connected,
             .backlog([]),
-            .received(try streamEvent("events/message-created-app-out.json")),
+            .received(try streamEvent("events/message-created-app-out.json"), stored: try storedFrame("events/message-created-app-out.json")),
         ])
         let first = try XCTUnwrap(log.entries.first)
         let second = try XCTUnwrap(log.entries.dropFirst().first)
@@ -247,7 +259,7 @@ final class EventStreamTests: XCTestCase {
             .connected,
             .disconnected,
             .connected,
-            .backlog([try streamEvent("events/message-created-app-in.json")]),
+            .backlog([try streamEvent("events/message-created-app-in.json")], stored: [try storedFrame("events/message-created-app-in.json")]),
         ])
         let reconnect = try XCTUnwrap(log.entries.dropFirst().first)
         XCTAssertEqual(reconnect.request.value(forHTTPHeaderField: "Last-Event-ID"), "0")
@@ -277,8 +289,8 @@ final class EventStreamTests: XCTestCase {
             .backlog([
                 try streamEvent("events/message-created-app-in.json"),
                 try streamEvent("events/run-updated-running.json"),
-            ]),
-            .received(try streamEvent("events/message-created-app-out.json")),
+            ], stored: [try storedFrame("events/message-created-app-in.json"), try storedFrame("events/run-updated-running.json")]),
+            .received(try streamEvent("events/message-created-app-out.json"), stored: try storedFrame("events/message-created-app-out.json")),
             .received(try streamEvent("live/message-delta.json")),
         ])
     }
@@ -315,8 +327,8 @@ final class EventStreamTests: XCTestCase {
 
         XCTAssertEqual(Array(updates.all.prefix(6)), [
             .connected,
-            .backlog([try streamEvent("events/message-created-app-in.json")]),
-            .received(try streamEvent("events/run-updated-running.json")),
+            .backlog([try streamEvent("events/message-created-app-in.json")], stored: [try storedFrame("events/message-created-app-in.json")]),
+            .received(try streamEvent("events/run-updated-running.json"), stored: try storedFrame("events/run-updated-running.json")),
             .disconnected,
             .connected,
             .backlog([]),
@@ -348,11 +360,11 @@ final class EventStreamTests: XCTestCase {
                 try streamEvent("events/message-created-app-in.json"),
                 try streamEvent("events/run-updated-running.json"),
                 try streamEvent("live/message-delta.json"),
-            ]),
+            ], stored: [try storedFrame("events/message-created-app-in.json"), try storedFrame("events/run-updated-running.json")], caughtUp: false),
             .disconnected,
             .connected,
             .backlog([]),
-            .received(try streamEvent("events/message-created-app-out.json")),
+            .received(try streamEvent("events/message-created-app-out.json"), stored: try storedFrame("events/message-created-app-out.json")),
             .disconnected,
         ])
         let reconnect = try XCTUnwrap(log.entries.dropFirst().first)
@@ -381,7 +393,7 @@ final class EventStreamTests: XCTestCase {
         await task.value
         XCTAssertEqual(Array(updates.all.prefix(4)), [
             .connected,
-            .backlog([try streamEvent("events/message-created-app-in.json")]),
+            .backlog([try streamEvent("events/message-created-app-in.json")], stored: [try storedFrame("events/message-created-app-in.json")], caughtUp: false),
             .disconnected,
             .connected,
         ])
@@ -419,7 +431,7 @@ final class EventStreamTests: XCTestCase {
         }
     }
 
-    func testAFrameThatDoesNotDecodeIsSkippedAndItsIDIsStillResumedPast() async throws {
+    func testAFrameThatDoesNotDecodeIsHandedOverAsTextOnlyAndItsIDIsStillResumedPast() async throws {
         let sleep = FakeSleep()
         let log = RequestLog()
         let stream = try makeStream([
@@ -427,23 +439,45 @@ final class EventStreamTests: XCTestCase {
                 try frame("events/message-created-app-in.json"),
                 Data("id: 2\ndata: {not json\n\n".utf8),
                 caughtUp,
+                Data("id: 3\ndata: {\"id\":3,\"type\":\"message.created\"}\n\n".utf8),
             ]),
             StubReply(status: 500),
         ], sleep: sleep, log: log)
         let updates = UpdateLog()
         let task = consume(stream, into: updates)
-        await eventually { updates.all.count >= 4 }
+        await eventually { updates.all.count >= 5 }
         task.cancel()
         await task.value
         // The reconnect is refused with a 500, so it reports a failed connection and never connects.
-        XCTAssertEqual(Array(updates.all.prefix(4)), [
+        XCTAssertEqual(Array(updates.all.prefix(5)), [
             .connected,
-            .backlog([try streamEvent("events/message-created-app-in.json")]),
+            .backlog([try streamEvent("events/message-created-app-in.json")], stored: [
+                try storedFrame("events/message-created-app-in.json"),
+                StoredFrame(id: 2, text: "{not json"),
+            ]),
+            .skipped(StoredFrame(id: 3, text: #"{"id":3,"type":"message.created"}"#)),
             .disconnected,
             .disconnected,
         ])
         let reconnect = try XCTUnwrap(log.entries.dropFirst().first)
-        XCTAssertEqual(reconnect.request.value(forHTTPHeaderField: "Last-Event-ID"), "2")
+        XCTAssertEqual(reconnect.request.value(forHTTPHeaderField: "Last-Event-ID"), "3")
+    }
+
+    func testADropBeforeTheMarkerWithOnlyAFrameThatDoesNotDecodeHandsOverItsText() async throws {
+        let stream = try makeStream([
+            StubReply(chunks: [Data("id: 4\ndata: {not json\n\n".utf8)]),
+            StubReply(status: 500),
+        ], sleep: FakeSleep(), log: RequestLog())
+        let updates = UpdateLog()
+        let task = consume(stream, into: updates)
+        await eventually { updates.all.count >= 3 }
+        task.cancel()
+        await task.value
+        XCTAssertEqual(Array(updates.all.prefix(3)), [
+            .connected,
+            .backlog([], stored: [StoredFrame(id: 4, text: "{not json")], caughtUp: false),
+            .disconnected,
+        ])
     }
 
     func testCancellingTheConsumerStopsTheStream() async throws {

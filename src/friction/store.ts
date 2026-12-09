@@ -111,8 +111,8 @@ function where(error: z.ZodError): string {
   return `${issue?.path.map(String).join(".") ?? ""} ${issue?.code ?? "invalid"}`.trim();
 }
 
-/** A case the owner named, before the store gives it its id, time, source and verdict. The signal is required: nothing fills in one that was not given. */
-export type OwnedDraft = Pick<FrictionRecord, "what" | "wanted" | "quotes" | "signal">;
+/** A case the owner named, before the store gives it its id, time, source and verdict. The signal is required: nothing fills in one that was not given. The bot is the chat it was named in; left out for Alfred's, as a record of the reading is. */
+export type OwnedDraft = Pick<FrictionRecord, "what" | "wanted" | "quotes" | "signal" | "botId">;
 
 /**
  * Whether a case the owner named would be stored: the draft is checked against the schema as `addOwned` will store it,
@@ -193,9 +193,9 @@ export class FrictionStore {
   }
 
   /**
-   * Adds a case the owner named, from the owner's own words: source `owner`, the draft's signal, counted as right, with no
-   * facts. It moves nothing, `readTo` included. Throws, with where the draft is wrong and never its text, when it does
-   * not fit the schema; nothing is written then.
+   * Adds a case the owner named, from the owner's own words: source `owner`, the draft's signal and bot, counted as
+   * right, with no facts. It moves nothing, `readTo` included. Throws, with where the draft is wrong and never its text,
+   * when it does not fit the schema; nothing is written then.
    */
   addOwned(draft: OwnedDraft): FrictionRecord {
     checkOwnedDraft(draft);

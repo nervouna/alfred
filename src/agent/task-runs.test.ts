@@ -1367,7 +1367,7 @@ test("a task run its owner paused keeps an estimate of the response it had no re
   assert.ok(Math.abs((t.state().spendDayUsd as number) - (0.001 + 0.00035)) < 1e-9, "the day's spend counts it");
 });
 
-test("a task run's reply is split at the separator, with the run footer on the last message only", async () => {
+test("a task run's reply is split at the separator, with no footer on the app channel", async () => {
   const s = stack();
   const task = oneTime(s, "分条");
   clock = minutesAfterStart(2);
@@ -1392,7 +1392,7 @@ test("a task run's reply is split at the separator, with the run footer on the l
 
   const [run] = t.taskRuns(task.id);
   assert.ok(run);
-  assert.deepEqual(t.messages().filter((m) => m.direction === "out").map((m) => m.text), ["早。", `今天三件事。\n\n（运行 ${run.id}）`]);
+  assert.deepEqual(t.messages().filter((m) => m.direction === "out").map((m) => m.text), ["早。", "今天三件事。"]);
 });
 
 test("over the monthly cap a scheduled run does not start: it is skipped as monthly-cap, and no message says so", async () => {
@@ -1819,4 +1819,23 @@ test("a task run beside a chat that kept a booking is whole and leaves it alone,
   assert.deepEqual(chat?.modelTokens, { [SONNET]: tokens(300, 30) }, "the chat's own, the booked part off");
   assert.ok(Math.abs((chat?.costUsd ?? 0) - 0.00045) < 1e-12);
   assert.equal(t.state().sessionBooked, undefined);
+});
+
+test("a recurring task that reaches its last day is done when its last run is taken, and that run still goes ahead like a one-time task's; a done task's older queued runs are not special", async () => {
+  const s = stack();
+  const hold = held();
+  const blocker = oneTime(s, "挡路的", {}, 830);
+  const last = s.store.create({ title: "最后一次", brief: "Brief of 最后一次", schedule: { kind: "daily", time: "23:00", until: "2026-10-27" } }, "manual");
+  clock = new Date("2026-10-27T15:30:00Z"); // 23:30 in Taipei: both fell due, the daily one at 23:00 on its last day
+  const t = start(s, { turn: hold.turn });
+  await until("the first task run to start", () => hold.waiting === 1 && t.agent.taskQueries.length === 1);
+  assert.equal(s.store.get(last.id)?.status, "done", "taken, so the store has ended it at its last day");
+  assert.equal("nextRunAt" in (s.store.get(last.id) ?? {}), false);
+  hold.release("好");
+  await until("the last run to start", () => t.agent.taskQueries.length === 2 && hold.waiting === 1);
+  assert.match(t.agent.taskQueries[1]?.prompts[0] ?? "", /Brief of 最后一次/, "the run on the last day was not dropped for being done");
+  hold.release("好");
+  await until("the last run to end", () => t.finished(last.id));
+  assert.ok(t.finished(blocker.id));
+  assert.equal(s.store.get(last.id)?.status, "done");
 });

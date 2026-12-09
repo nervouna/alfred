@@ -54,6 +54,10 @@ public final class AppModel {
         /// Whether the chat shows Alfred typing: the run runs, has not answered since the owner's last message or has
         /// started writing again, and is not waiting on the owner's answer to a question.
         public let isTyping: Bool
+        /// Whether the stream's backlog has confirmed this state: false for a run known only from the cached events of a
+        /// cold launch, which keeps its typing bubble but may have ended while the app was closed. Only a run the chat sees
+        /// typing once confirmed has its bubbles paced; the stored replies the backlog brings for any other show at once.
+        public let isConfirmed: Bool
         public let stepText: String?
 
         public var id: String { runId }
@@ -159,6 +163,14 @@ public final class AppModel {
     public let annotationDrafts: DraftStore
     /// The workspace files kept on disk, `nil` for a model made without one. Unpairing removes them.
     public let fileCache: FileCache?
+    /// The stored events kept on disk, `nil` for a model made without one: a launch applies them before the first frame
+    /// and the stream resumes after them. Unpairing removes them.
+    @ObservationIgnored private let eventCache: EventCache?
+    /// The cache's last line, until the stream has shown that the server holds the same event at its id: the stream
+    /// resumes one event early to check it, and a server without it, or with another text, is another log.
+    @ObservationIgnored private var cacheCheck: StoredFrame?
+    /// The id of the last stored frame taken, from the cache or the stream, decoded or not.
+    @ObservationIgnored private var lastStoredId: Int64 = 0
     /// Whether the event stream is connected right now.
     public private(set) var isConnected = false
     /// The access error that stopped the stream, until the owner pairs again or retries.
@@ -242,6 +254,9 @@ public final class AppModel {
     /// Whether the stream has delivered its backlog since the pairing: a chat first listed before that would count the
     /// replay of its old history as unread.
     @ObservationIgnored private var hasBacklog = false
+    /// Whether a connection has delivered its whole backlog since the pairing or a rebuild: until then a run known only
+    /// from the cached events is not confirmed (`LiveReply.isConfirmed`).
+    @ObservationIgnored private var hasCaughtUp = false
 
     public init(
         store: any CredentialStore,
@@ -251,6 +266,7 @@ public final class AppModel {
         pushApp: PushApp? = nil,
         draftFile: DraftFile? = nil,
         fileCache: FileCache? = nil,
+        eventCache: EventCache? = nil,
         seenIdeas: SeenIdeas = SeenIdeas(),
         seenChats: SeenChats = SeenChats(),
         settingsCoalescing: Duration = .milliseconds(500),
@@ -271,7 +287,27 @@ public final class AppModel {
         self.pushApp = pushApp
         self.makeClientId = makeClientId
         self.openStream = openStream
+        self.eventCache = eventCache
         credentials = try? store.load()
+        applyCache()
+    }
+
+    /// Applies the cached events in one piece, before any view reads the model: the chats, the catalogs and the items a
+    /// notification can name, with no request and without counting as the stream's backlog for what is unread. A cache
+    /// without a pairing belongs to none and is removed.
+    private func applyCache() {
+        guard let eventCache else { return }
+        guard credentials != nil else {
+            eventCache.clear()
+            return
+        }
+        let lines = eventCache.load()
+        guard let last = lines.last else { return }
+        for line in lines {
+            if let event = line.event { apply(event, replaying: true) }
+        }
+        lastStoredId = last.frame.id
+        cacheCheck = last.frame
     }
 
     nonisolated public static func openEventStream(_ client: AlfredClient, after lastEventId: Int64) -> AsyncStream<EventStreamUpdate> {
@@ -358,6 +394,10 @@ public final class AppModel {
         seenIdeas.clear()
         seenChats.clear()
         hasBacklog = false
+        hasCaughtUp = false
+        eventCache?.clear()
+        cacheCheck = nil
+        lastStoredId = 0
         visibleChat = nil
         chatPath = []
         composerText = ""
@@ -423,7 +463,8 @@ public final class AppModel {
 
     private func startStreamIfNeeded() {
         guard isForeground, streamTask == nil, streamFailure == nil, let client else { return }
-        let after = chats.lastEventId
+        // Until the cache is checked, the stream starts at its last event, to compare it.
+        let after = cacheCheck.map { $0.id - 1 } ?? max(chats.lastEventId, lastStoredId)
         let open = openStream
         streamGeneration += 1
         let generation = streamGeneration
@@ -456,16 +497,26 @@ public final class AppModel {
             Task { await refreshTasks() }
             Task { await refreshWatchers() }
             Task { await refreshIdeas() }
-        case let .received(event):
-            apply(event)
+        case let .received(event, stored):
+            if let stored, !checkCache(against: [stored]) { return }
+            let applied = appliedId
+            if isNew(event, after: applied) { apply(event) }
+            take(stored.map { [$0] } ?? [])
             noteIdeasSeen()
             noteChatsSeen()
             forgetClosedQuestions()
-        case let .backlog(events):
+        case let .skipped(stored):
+            guard checkCache(against: [stored]) else { return }
+            take([stored])
+        case let .backlog(events, stored, caughtUp):
+            guard checkCache(against: stored) else { return }
             // One pass with no suspension, so the views see the list go from what it was to the whole backlog in one
             // update, not grow by an event at a time.
-            for event in events { apply(event) }
+            let applied = appliedId
+            for event in events where isNew(event, after: applied) { apply(event) }
+            take(stored)
             hasBacklog = true
+            if caughtUp { hasCaughtUp = true }
             noteIdeasSeen()
             noteChatsSeen()
             forgetClosedQuestions()
@@ -477,8 +528,63 @@ public final class AppModel {
         }
     }
 
-    /// What one stream event changes. The work that only needs doing once per update is left to `handle`.
-    private func apply(_ event: StreamEvent) {
+    /// The id of the last stored event applied or skipped: where the stream would resume.
+    private var appliedId: Int64 {
+        max(storedChats.lastEventId, lastStoredId)
+    }
+
+    /// Whether an event is not applied yet: a live one, or a stored one after `applied`. The stream of a launch over a
+    /// cache starts with the cache's last event, which is applied already.
+    private func isNew(_ event: StreamEvent, after applied: Int64) -> Bool {
+        guard case let .event(stored) = event else { return true }
+        return stored.id > applied
+    }
+
+    /// Takes the stream's stored frames into the cache.
+    private func take(_ frames: [StoredFrame]) {
+        guard let last = frames.last else { return }
+        lastStoredId = max(lastStoredId, last.id)
+        eventCache?.append(frames)
+    }
+
+    /// Checks the cache's last line against the first stored frame of the stream that resumed one event before it, once.
+    /// When the server has no event at that id, or another text, its log is not the one the cache was built from: the
+    /// cache and everything folded from the events go, and the stream starts again from event 0. The pairing, the seen
+    /// positions, the drafts and the file cache stay. Returns whether the update may be applied.
+    private func checkCache(against frames: [StoredFrame]) -> Bool {
+        guard let check = cacheCheck else { return true }
+        if let first = frames.first, first.id == check.id, first.text == check.text {
+            cacheCheck = nil
+            return true
+        }
+        rebuildFromStart()
+        return false
+    }
+
+    private func rebuildFromStart() {
+        stopStream()
+        eventCache?.clear()
+        cacheCheck = nil
+        lastStoredId = 0
+        changeChats { $0 = Chats() }
+        taskCatalog = TaskCatalog()
+        watcherCatalog = WatcherCatalog()
+        documentCatalog = DocumentCatalog()
+        ideaCatalog = IdeaCatalog()
+        settingsCatalog = SettingsCatalog()
+        hasBacklog = false
+        hasCaughtUp = false
+        itemsByEvent = [:]
+        search = ChatSearch()
+        startStreamIfNeeded()
+        // The stream's connect reads the tasks, watchers and ideas again; the rest is read here.
+        Task { await refreshDocuments() }
+        Task { await refreshSettings() }
+    }
+
+    /// What one stream event changes. The work that only needs doing once per update is left to `handle`. A cached event
+    /// (`replaying`) asks the server for nothing.
+    private func apply(_ event: StreamEvent, replaying: Bool = false) {
         changeChats { $0.apply(event) }
         taskCatalog.apply(event)
         watcherCatalog.apply(event)
@@ -486,7 +592,7 @@ public final class AppModel {
         ideaCatalog.apply(event)
         settingsCatalog.apply(event)
         // How a generation went is in the list, not in its run: read it again now that the run has ended.
-        if IdeaCatalog.endsGeneration(event) { refreshIdeasAfterGeneration() }
+        if !replaying, IdeaCatalog.endsGeneration(event) { refreshIdeasAfterGeneration() }
         trackItem(of: event)
         if case let .event(stored) = event, case let .messageCreated(message) = stored.payload, let clientId = message.clientId {
             failedClientIds.remove(clientId)
@@ -498,14 +604,8 @@ public final class AppModel {
 
     /// Changes the chats, then tells the views.
     private func changeChats(_ change: (inout Chats) -> Void) {
-        let hadBots = !storedChats.bots.isEmpty
         change(&storedChats)
         chatsVersion += 1
-        // The first bot arrives while Alfred's chat is what the owner reads: the tab turns into the list with that chat
-        // pushed on it, so the screen does not change.
-        if !hadBots, !storedChats.bots.isEmpty, selectedTab == .chat, visibleChat == Bot.alfredId, chatPath.isEmpty {
-            chatPath = [.alfred]
-        }
         if let pending = pendingTarget, let botId = pending.botId, storedChats.bots.contains(where: { $0.id == botId }) {
             openChat(for: pending)
         }
@@ -584,12 +684,12 @@ public final class AppModel {
         }
     }
 
-    /// Whether a chat is what the owner is looking at: the app is active, paired and showing the chat tab, and, once there
-    /// are bots, that chat (a bot's, or Alfred's for nil) is the one on screen rather than the list or another chat. A
-    /// notification of that chat that arrives then is not shown, because the chat already has the message.
+    /// Whether a chat is what the owner is looking at: the app is active, paired and showing the chat tab, and that chat (a
+    /// bot's, or Alfred's for nil) is the one on screen rather than the list or another chat. A notification of that chat
+    /// that arrives then is not shown, because the chat already has the message.
     public func isChatVisible(botId: String?) -> Bool {
         isForeground && isPaired && streamFailure == nil && selectedTab == .chat
-            && (Bot.isAlfred(botId) ? bots.isEmpty || visibleChat == Bot.alfredId : visibleChat == Bot.chatId(of: botId))
+            && visibleChat == Bot.chatId(of: botId)
     }
 
     /// The owner tapped a notification: show its chat, scrolled to the message or question it was about when the timeline
@@ -644,10 +744,10 @@ public final class AppModel {
         revealRequest = RevealRequest(chatId: item.chatId, itemId: item.itemId, number: revealCount)
     }
 
-    /// Whether the owner is in this chat: the chat tab shows it, pushed on the list, or as Alfred's chat with no bots.
+    /// Whether the owner is in this chat: the chat tab shows it, pushed on the list.
     private func isChatPushed(_ chatId: String) -> Bool {
         guard selectedTab == .chat else { return false }
-        return (chatPath.last?.chatId ?? (bots.isEmpty ? Bot.alfredId : nil)) == chatId
+        return chatPath.last?.chatId == chatId
     }
 
     /// The chat has shown a request's row (or given up on it): the request is done. A newer request stays.
@@ -880,11 +980,10 @@ public final class AppModel {
         showAlfredsChat()
     }
 
-    /// Shows Alfred's chat: the chat tab, with Alfred's chat pushed on the list when there is one, whatever chat or list
-    /// was on screen before.
+    /// Shows Alfred's chat: the chat tab, with Alfred's chat pushed on the list, whatever chat was on screen before.
     private func showAlfredsChat() {
         selectedTab = .chat
-        chatPath = bots.isEmpty ? [] : [.alfred]
+        chatPath = [.alfred]
     }
 
     // MARK: Settings
@@ -1503,7 +1602,7 @@ public final class AppModel {
                 guard isRunning || !parts.isEmpty else { return nil }
                 let started = timeline.runs[runId]?.startedAt ?? .distantPast
                 let isTyping = isRunning && (draft != nil || !hasAnswered(runId, in: timeline)) && !asksTheOwner(runId, in: timeline)
-                return (started, LiveReply(runId: runId, parts: parts, isWhole: !isRunning, isTyping: isTyping, stepText: stepText(of: runId, in: timeline)))
+                return (started, LiveReply(runId: runId, parts: parts, isWhole: !isRunning, isTyping: isTyping, isConfirmed: hasCaughtUp, stepText: stepText(of: runId, in: timeline)))
             }
             .sorted { ($0.0, $0.1.runId) < ($1.0, $1.1.runId) }
             .map(\.1)

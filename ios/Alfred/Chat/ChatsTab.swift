@@ -2,21 +2,14 @@ import AlfredAppCore
 import AlfredKit
 import SwiftUI
 
-/// The 对话 tab. With no bot it is Alfred's chat; once a bot exists it is a navigation stack whose root lists the chats
-/// and which pushes the one the owner taps. The stack's path is the model's (`chatPath`), so that the first bot arriving
-/// and a tapped notification can push Alfred's chat.
+/// The 对话 tab: a navigation stack whose root lists the chats, Alfred's first, bots or not, and which pushes the one the
+/// owner taps. The stack's path is the model's (`chatPath`), so that a tapped notification can push a chat.
 struct ChatsTab: View {
     @Bindable var model: AppModel
 
     var body: some View {
         NavigationStack(path: $model.chatPath) {
-            Group {
-                if model.bots.isEmpty {
-                    ChatView(model: model)
-                } else {
-                    ChatList(model: model)
-                }
-            }
+            ChatList(model: model)
             .navigationDestination(for: ChatRoute.self) { route in
                 ChatView(model: model, botId: route.botId, canGoBack: true)
             }

@@ -499,16 +499,9 @@ final class ProfileUITests: XCTestCase {
             throw XCTSkip("ALFRED_PAIRING is not set: start scripts/app-dev.ts and pass its pairing to run this test")
         }
         continueAfterFailure = false
-        let app = XCUIApplication()
+        let app = alfredApp()
         app.launch()
-        unpairIfPaired(app)
-
-        UIPasteboard.general.string = pairing
-        let paste = app.buttons["粘贴配对信息"]
-        XCTAssertTrue(paste.waitForExistence(timeout: patience), "the pairing screen has no paste button\n\(app.debugDescription)")
-        paste.tap()
-
-        XCTAssertTrue(app.tabBars.buttons["对话"].waitForExistence(timeout: patience), "the chat tab did not appear\n\(app.debugDescription)")
+        pairAlfred(app, pairing: pairing)
         XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience))
         XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
         answerNotificationPrompt()
@@ -524,35 +517,6 @@ final class ProfileUITests: XCTestCase {
         let allow = alert.buttons.matching(NSPredicate(format: "label IN %@", ["Allow", "允许"])).firstMatch
         (allow.exists ? allow : alert.buttons.firstMatch).tap()
         XCTAssertTrue(alert.waitForNonExistence(timeout: patience), "the notification prompt stayed")
-    }
-
-    /// Leaves the app on the pairing screen: a paired app unpairs through the menu, and one whose device the
-    /// server no longer knows (the stack was restarted) pairs again from the failure screen.
-    @MainActor
-    private func unpairIfPaired(_ app: XCUIApplication) {
-        let paste = app.buttons["粘贴配对信息"]
-        let tab = app.tabBars.buttons["对话"]
-        let repair = app.buttons["重新配对"]
-        let deadline = Date().addingTimeInterval(patience)
-        while Date() < deadline, !paste.exists, !tab.exists, !repair.exists {
-            usleep(100_000)
-        }
-        if repair.exists {
-            repair.tap()
-        } else if tab.exists {
-            let more = app.buttons["更多"]
-            XCTAssertTrue(more.waitForExistence(timeout: patience), "no menu button\n\(app.debugDescription)")
-            more.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-            let item = app.buttons["取消配对"]
-            XCTAssertTrue(item.waitForExistence(timeout: patience), "no 取消配对 in the menu\n\(app.debugDescription)")
-            item.tap()
-            // The confirmation is a sheet with a button of the same name. Wait for that one: a tap on the first
-            // button of that name can land on the menu item while it is still fading out.
-            let confirm = app.sheets.buttons["取消配对"]
-            XCTAssertTrue(confirm.waitForExistence(timeout: patience), "no confirmation sheet\n\(app.debugDescription)")
-            confirm.tap()
-        }
-        XCTAssertTrue(paste.waitForExistence(timeout: patience), "the app did not return to pairing\n\(app.debugDescription)")
     }
 
     // MARK: Waiting

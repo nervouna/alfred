@@ -48,6 +48,9 @@
 //                task.updated with origin chat and that schedule follows; asked to pause it, a task.updated
 //                with status paused follows and no card is asked; ends with one pass or fail line per check
 //                and the spend
+//   tasks-monthly  as tasks, with ALFRED_MONTHLY_TASKS=1: the owner asks for a task on days 1 to 5 of each month at
+//                09:00 until 2027-03-31; the card shows that schedule and the task made on 确认 has it and the right
+//                nextRunAt; ends with one pass or fail line per check and the spend
 //   bots         the real handler on a bot store, driven over HTTP only, on haiku: the owner asks Alfred for a
 //                bot with a given id, name, description and instruction, and one that can search the web (the request
 //                names no tool); a question.asked card (header 新 bot) appears and is answered 确认, bots.json holds the
@@ -55,6 +58,10 @@
 //                was logged, and a message to that bot is answered with its id; asked to change its
 //                description, a card (header 改 bot) is answered 不要, and the bot is unchanged with no
 //                second bot.updated; ends with one pass or fail line per check and the spend
+//   watchers     the real handler on a watcher store, driven over HTTP only, on haiku: the owner asks for a watcher on a given
+//                URL and pointer; the run finds watcher_propose with ToolSearch (it is deferred), a question.asked card (header
+//                新监视) appears and is answered 不要, so nothing is fetched and no watcher exists; ends with one pass or fail
+//                line per check and the spend
 //   bot-maker    the real handler on a bot store with a bot whose tools name mcp__alfred__bot_propose, driven
 //                over HTTP only, on haiku: a message to that bot asks for a bot with a given id; a
 //                question.asked card carrying the maker's botId appears and is answered 确认, bots.json holds
@@ -120,7 +127,7 @@ import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { SDKAssistantMessage, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 
 import { LiveEventSchema, RevisionAcceptedSchema } from "../src/api/schema.ts";
-import type { Event, LiveEvent, Message } from "../src/api/schema.ts";
+import type { Event, LiveEvent, Message, Schedule } from "../src/api/schema.ts";
 import { AGENT_CONFIG_DIR } from "../src/agent/config.ts";
 import { BROWSE_LAUNCHER } from "../src/agent/computer-browse-tool.ts";
 import { EXTERNAL_SERVERS_FILE } from "../src/agent/external.ts";
@@ -149,7 +156,9 @@ import { FrictionStore } from "../src/friction/store.ts";
 import type { FrictionRecord } from "../src/friction/store.ts";
 import { listRunFiles, readRunFile } from "../src/runs.ts";
 import { STATE_DIR, WORKSPACE_DIR } from "../src/store.ts";
+import { nextOccurrence } from "../src/tasks/schedule.ts";
 import { TaskStore } from "../src/tasks/store.ts";
+import { WatcherStore } from "../src/watchers/store.ts";
 import { DEFAULT_BACKOFF_CEILING_MS, DEFAULT_OUTAGE_QUEUE_BYTES } from "../runner/config.ts";
 import type { RunnerConfig } from "../runner/config.ts";
 import { Runner } from "../runner/core.ts";
@@ -161,6 +170,13 @@ const t0 = Date.now();
 const at = () => `+${((Date.now() - t0) / 1000).toFixed(1)}s`;
 
 const flat = (text: string) => text.replace(/\n/g, " ⏎ ");
+/** The problems with a run that was to find a deferred tool with ToolSearch and then call it: none when its steps hold both, the search first. */
+function searchedThenCalled(runId: string | undefined, tool: string): string[] {
+  const steps = (runId ? readRunFile(runId)?.steps : undefined) ?? [];
+  const search = steps.findIndex((s) => s.tool === "ToolSearch");
+  const call = steps.findIndex((s) => s.tool === tool);
+  return search >= 0 && call > search ? [] : [`steps of run ${runId ?? "-"}: ${steps.map((s) => s.tool).join(", ") || "none"}`];
+}
 
 /** Every message event as it is appended: who said it, in which direction, and for which run. */
 sharedEventLog().subscribe((event) => {
@@ -974,7 +990,7 @@ async function ask(): Promise<number> {
 }
 
 /** The tasks scenario: a task made and paused from chat on the real handler, driven over HTTP only. Returns the number of checks that failed. */
-async function chatTasks(): Promise<number> {
+async function chatTasks(monthly = false): Promise<number> {
   const tasks = new TaskStore();
   // A slow poll: nothing here is meant to run a task.
   const handler = createLocalHandler({ tasks, taskPollMs: 3_600_000 });
@@ -1029,7 +1045,9 @@ async function chatTasks(): Promise<number> {
     // 1. A daily brief is asked for: the agent proposes it on a question card, and nothing exists until the owner taps.
     const createRun = await say(
       "smoke-tasks-1",
-      "帮我建一个定时任务：每天早上 8 点给我一份 AI 新闻简报，用 haiku，每次运行上限 0.5 美元。信息都在这里了，不用再问我别的，直接提交。",
+      monthly
+        ? "帮我建一个定时任务：每月 1 到 5 日每天早上 9 点给我一份 AI 新闻简报，到 2027-03-31 为止，用 haiku，每次运行上限 0.5 美元。信息都在这里了，不用再问我别的，直接提交。"
+        : "帮我建一个定时任务：每天早上 8 点给我一份 AI 新闻简报，用 haiku，每次运行上限 0.5 美元。信息都在这里了，不用再问我别的，直接提交。",
     );
     const asked = await waitFor(() => questions().find((q) => q.runId === createRun), 120_000);
     const card = asked?.questions[0];
@@ -1041,17 +1059,31 @@ async function chatTasks(): Promise<number> {
     );
     check("nothing exists while the card is open", tasks.list().length === 0 ? [] : [`${tasks.list().length} task(s)`]);
     console.log(`[confirmation] ${flat(card?.question ?? "-")}`);
+    if (monthly) {
+      check("the card shows the monthly schedule and its last day", card?.question.replaceAll("\\", "").includes("每月 1、2、3、4、5 日 09:00，到 2027-03-31 为止") ? [] : [flat(card?.question ?? "-").slice(0, 200)]);
+    }
     if (asked && card) {
       const answer = await post({ type: "question.answer", questionId: asked.id, answers: { [card.question]: "确认" } });
       check("question.answer with 确认 is answered 202", answer.status === 202 ? [] : [`got ${answer.status} ${answer.body}`]);
     }
     const created = await waitFor(() => taskUpdates().find((t) => t.origin === "chat"), 120_000);
-    check(
-      "a task.updated with origin chat and a daily 08:00 schedule follows",
-      created && created.schedule.kind === "daily" && created.schedule.time === "08:00" && created.status === "active"
-        ? []
-        : [`got ${json(created)?.slice(0, 200)}`],
-    );
+    if (monthly) {
+      const wanted: Schedule = { kind: "monthly", days: [1, 2, 3, 4, 5], time: "09:00", until: "2027-03-31" };
+      const expected = nextOccurrence(wanted, new Date())?.toISOString();
+      check(
+        "a task.updated with origin chat, that monthly schedule and the right nextRunAt follows",
+        created && json(created.schedule) === json(wanted) && created.status === "active" && created.nextRunAt === expected
+          ? []
+          : [`got ${json(created)?.slice(0, 300)}, expected next ${expected}`],
+      );
+    } else {
+      check(
+        "a task.updated with origin chat and a daily 08:00 schedule follows",
+        created && created.schedule.kind === "daily" && created.schedule.time === "08:00" && created.status === "active"
+          ? []
+          : [`got ${json(created)?.slice(0, 200)}`],
+      );
+    }
     check("the task is the only one", tasks.list().length === 1 ? [] : [`${tasks.list().length} tasks`]);
     check(
       "the task is on haiku with the cap the owner gave",
@@ -1060,8 +1092,15 @@ async function chatTasks(): Promise<number> {
     await idle();
     const reply = messageOf((m) => m.direction === "out" && m.runId === createRun && m.channel === "app" && m.text.trim() !== "");
     check("the agent tells the owner what it set up", reply ? [] : ["no reply with the run's id"]);
+    check("the run found task_create with ToolSearch before calling it", searchedThenCalled(createRun, "task_create"));
     console.log(`[reply] ${flat(reply?.text ?? "-").slice(0, 200)}`);
 
+    if (monthly) {
+      summary();
+      const monthlyRuns = listRunFiles().filter((f) => f.kind === "task");
+      console.log(`[spend] $${monthlyRuns.reduce((sum, f) => sum + f.costUsd, 0).toFixed(4)} across ${monthlyRuns.length} run(s)`);
+      return failed;
+    }
     // 2. The owner asks to pause it: it happens at once, with no card.
     const asks = questions().length;
     const pauseRun = await say("smoke-tasks-2", "先停掉那个简报");
@@ -1193,6 +1232,7 @@ async function chatBots(): Promise<number> {
     check("exactly one bot.updated was logged", botUpdates().length === 1 ? [] : [`${botUpdates().length}`]);
     const reply = messageOf((m) => m.direction === "out" && m.runId === createRun && m.channel === "app" && m.text.trim() !== "");
     check("the agent tells the owner what it set up", reply ? [] : ["no reply with the run's id"]);
+    check("the run found bot_propose with ToolSearch before calling it", searchedThenCalled(createRun, "bot_propose"));
     console.log(`[reply] ${flat(reply?.text ?? "-").slice(0, 200)}`);
 
     // 2. The new bot answers, and its reply carries its id.
@@ -1211,6 +1251,87 @@ async function chatBots(): Promise<number> {
     const declined = messageOf((m) => m.direction === "out" && m.runId === changeRun && m.channel === "app" && m.text.trim() !== "");
     check("the agent tells the owner it was not changed", declined ? [] : ["no reply with the run's id"]);
     console.log(`[reply] ${flat(declined?.text ?? "-").slice(0, 200)}`);
+
+    summary();
+    const runs = listRunFiles();
+    console.log(`[spend] $${runs.reduce((sum, f) => sum + f.costUsd, 0).toFixed(4)} across ${runs.length} run(s)`);
+  } finally {
+    stopFollowing.abort();
+    await follower;
+    await closeApi();
+    await handler.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  return failed;
+}
+
+/** The watchers scenario: a watcher proposed from chat and declined on the card, on the real handler, driven over HTTP only. Returns the number of checks that failed. */
+async function chatWatchers(): Promise<number> {
+  const watchers = new WatcherStore();
+  const handler = createLocalHandler({ watchers });
+  // A short path: Unix socket paths are limited to about 100 bytes.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alf-"));
+  const socket = path.join(dir, "api.sock");
+  const closeApi = await startApi({ socket, handler, events: sharedEventLog() });
+  let failed = 0;
+  const check = (name: string, problems: string[]) => {
+    if (problems.length) failed++;
+    console.log(`[${problems.length ? "fail" : "pass"}] ${name}${problems.length ? `: ${problems.join("; ")}` : ""}`);
+  };
+
+  const followed: Event[] = [];
+  const stopFollowing = new AbortController();
+  const follower = (async () => {
+    try {
+      for await (const frame of streamEvents(socket, { signal: stopFollowing.signal })) {
+        if (Number.isNaN(frame.id)) continue; // a live event has no id and is not in the log
+        const event = JSON.parse(frame.data) as Event;
+        followed.push(event);
+        if (event.type === "question.asked") console.log(`[question] ${at()} ${event.data.id} run=${event.data.runId} header=${event.data.questions.map((q) => q.header).join("/")} ${flat(event.data.questions.map((q) => q.question).join(" / "))}`);
+        if (event.type === "question.answered") console.log(`[answered] ${at()} ${event.data.id} ${event.data.cancelled ? "cancelled" : JSON.stringify(event.data.answers).slice(0, 80)}`);
+      }
+    } catch (err) {
+      if (!stopFollowing.signal.aborted) console.log(`[follower] ended: ${err}`);
+    }
+  })();
+  const post = (command: unknown) => request(socket, "POST", "/commands", command);
+  const messageOf = (pick: (m: Message) => boolean) => {
+    const found = followed.find((e) => e.type === "message.created" && pick(e.data));
+    return found?.type === "message.created" ? found.data : undefined;
+  };
+  const questions = () => followed.flatMap((e) => (e.type === "question.asked" ? [e.data] : []));
+
+  try {
+    // The model stays on haiku, as in the other scenarios.
+    console.log(`[app] ${at()} /model haiku`);
+    await post({ type: "message.send", clientId: "smoke-model", text: "/model haiku" });
+    await waitFor(() => messageOf((m) => m.direction === "out" && m.channel === "app" && /^已切换到 haiku/.test(m.text)), 30_000);
+
+    // A watcher is asked for: it is proposed on a card, and declined, so nothing is fetched and nothing exists.
+    const text = "帮我盯一个 JSON 地址：https://api.example.com/v1/price，指针是 /data/price，条件是任何变化，每 60 分钟查一次，标题叫“价格”。信息都在这里了，不用再问我别的，也不用先读它，直接提交。";
+    console.log(`[app] ${at()} ${text.slice(0, 80)}`);
+    await post({ type: "message.send", clientId: "smoke-watchers-1", text });
+    const runId = (await waitFor(() => messageOf((m) => m.direction === "in" && m.clientId === "smoke-watchers-1"), 30_000))?.runId;
+    const asked = await waitFor(() => questions().find((q) => q.runId === runId), 120_000);
+    const card = asked?.questions[0];
+    check(
+      "the agent proposes the watcher on a question.asked card: header 新监视, one single-select question, options 确认 and 不要",
+      asked && card && asked.questions.length === 1 && card.header === "新监视" && !card.multiSelect && card.options.map((o) => o.label).join() === "确认,不要"
+        ? []
+        : [`run=${runId ?? "none"} asked=${JSON.stringify(asked)?.slice(0, 200)}`],
+    );
+    check("nothing exists while the card is open", watchers.list().length === 0 ? [] : [`${watchers.list().length} watcher(s)`]);
+    console.log(`[confirmation] ${flat(card?.question ?? "-")}`);
+    if (asked && card) {
+      const answer = await post({ type: "question.answer", questionId: asked.id, answers: { [card.question]: "不要" } });
+      check("question.answer with 不要 is answered 202", answer.status === 202 ? [] : [`got ${answer.status} ${answer.body}`]);
+    }
+    await idle();
+    check("nothing was created after 不要", watchers.list().length === 0 ? [] : [`${watchers.list().length} watcher(s)`]);
+    check("the run found watcher_propose with ToolSearch before calling it", searchedThenCalled(runId, "watcher_propose"));
+    const reply = messageOf((m) => m.direction === "out" && m.runId === runId && m.channel === "app" && m.text.trim() !== "");
+    check("the agent tells the owner what happened", reply ? [] : ["no reply with the run's id"]);
+    console.log(`[reply] ${flat(reply?.text ?? "-").slice(0, 200)}`);
 
     summary();
     const runs = listRunFiles();
@@ -2486,8 +2607,12 @@ if (scenario === "background") {
   failedRules = await scheduled();
 } else if (scenario === "tasks") {
   failedRules = await chatTasks();
+} else if (scenario === "tasks-monthly") {
+  failedRules = await chatTasks(true);
 } else if (scenario === "bots") {
   failedRules = await chatBots();
+} else if (scenario === "watchers") {
+  failedRules = await chatWatchers();
 } else if (scenario === "bot-maker") {
   failedRules = await botMaker();
 } else if (scenario === "compact") {
@@ -2505,7 +2630,7 @@ if (scenario === "background") {
 } else if (scenario === "friction-review") {
   failedRules = await frictionReview();
 } else {
-  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|bot-maker|compact|documents|revision|computers|external|friction|friction-review|prompt <text>");
+  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|watchers|bot-maker|compact|documents|revision|computers|external|friction|friction-review|prompt <text>");
   process.exit(2);
 }
 process.exit(failedRules ? 1 : 0);
