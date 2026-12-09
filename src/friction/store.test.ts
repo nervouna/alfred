@@ -1,11 +1,13 @@
 // The friction ledger's store, in a state directory of its own: no model, no event log.
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { after, afterEach, mock, test } from "node:test";
+import { z } from "zod";
 
 // store.ts reads this at import time (through runs.ts), so set it before loading the module under test.
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "alfred-friction-store-")));
@@ -14,7 +16,7 @@ process.env.ALFRED_WORKSPACE = path.join(tmp, "workspace");
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 afterEach(() => mock.restoreAll());
 
-const { FRICTION_FILE, FrictionStore } = await import("./store.ts");
+const { FRICTION_FILE, FrictionRecordSchema, FrictionStore } = await import("./store.ts");
 const { STATE_DIR, WORKSPACE_DIR } = await import("../store.ts");
 type Draft = Parameters<InstanceType<typeof FrictionStore>["commit"]>[0][number];
 
@@ -279,4 +281,100 @@ test("a ledger without any gap summarizes as before, with gap just before other 
   const { file } = earlyLedger();
   const line = summarize(new FrictionStore({ file }).records())[1];
   assert.equal(line, "by signal: corrected 1, repeated 0, stopped 0, failed 0, declined 0, cancelled 0, rejected 0, cannot 0, checked 0, broken-off 0, complained 0, gap 0, other 4");
+});
+
+const owned = { signal: "other" as const, what: "要删的记录。", quotes: [{ messageId: "m1", text: "原话" }] };
+
+test("remove writes the record to friction-deleted.json (mode 600) before the ledger loses it, and the ledger keeps its format", () => {
+  const file = fileOf();
+  const deletedFile = path.join(path.dirname(file), "friction-deleted.json");
+  const store = new FrictionStore({ file, now: () => new Date("2026-12-03T01:00:00.000Z") });
+  const keep = store.addOwned(owned);
+  const gone = store.addOwned(owned);
+  const writes: string[] = [];
+  const realWrite = fs.writeFileSync;
+  mock.method(fs, "writeFileSync", ((target: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+    writes.push(String(target));
+    return (realWrite as (...args: unknown[]) => void)(target, ...rest);
+  }) as typeof fs.writeFileSync);
+
+  const removed = store.remove(gone.id);
+  mock.restoreAll();
+
+  assert.equal(removed?.id, gone.id);
+  assert.deepEqual(writes.map((w) => path.basename(w).replace(/\.\d+\.tmp$/, "")), ["friction-deleted.json", "friction.json"], "the deleted file first");
+  assert.equal(fs.statSync(deletedFile).mode & 0o777, 0o600);
+  const kept = JSON.parse(fs.readFileSync(deletedFile, "utf8")) as { records: Record<string, unknown>[] };
+  assert.deepEqual(kept.records, [{ ...gone, deletedAt: "2026-12-03T01:00:00.000Z" }]);
+  assert.deepEqual(new FrictionStore({ file }).records(), [keep]);
+  assert.equal(store.remove(gone.id), undefined, "nothing to remove the second time");
+});
+
+test("invariant 4: when the deleted file cannot be written the ledger is unchanged, in memory and in the file", () => {
+  const file = fileOf();
+  const store = new FrictionStore({ file, deletedFile: path.join(path.dirname(file), "blocked", "friction-deleted.json") });
+  const record = store.addOwned(owned);
+  const before = fs.readFileSync(file, "utf8");
+  fs.writeFileSync(path.join(path.dirname(file), "blocked"), "a file where the folder should be");
+
+  assert.throws(() => store.remove(record.id));
+
+  assert.deepEqual(store.records(), [record]);
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+});
+
+test("invariant 4: a new record never takes the id of a deleted record, by addOwned or by commit", () => {
+  const file = fileOf();
+  const store = new FrictionStore({ file });
+  const gone = store.addOwned(owned);
+  store.remove(gone.id);
+  // The id source gives the deleted id first and then a fresh one, whichever method asks.
+  const fresh = ["aaaaa2", "aaaaa3"];
+  for (const method of ["addOwned", "commit"] as const) {
+    const calls: string[] = [];
+    mock.method(crypto, "randomBytes", ((length: number) => {
+      const id = calls.length % 2 === 0 ? gone.id : (fresh[calls.length >> 1] ?? "aaaaa4");
+      calls.push(id);
+      return Buffer.from(Array.from(id, (ch) => "23456789abcdefghjkmnpqrstuvwxyz".indexOf(ch) + 31 * 3).slice(0, length));
+    }) as typeof crypto.randomBytes);
+    const added = method === "addOwned" ? store.addOwned(owned) : store.commit([draft()], 1)[0];
+    mock.restoreAll();
+    assert.ok(added);
+    assert.notEqual(added.id, gone.id, method);
+    assert.ok(calls.length >= 2, `${method} asked for another id`);
+  }
+});
+
+test("invariant 4: the store of a later start still avoids the deleted ids, and a bad deleted file stops it rather than being written over", () => {
+  const file = fileOf();
+  const store = new FrictionStore({ file });
+  const gone = store.addOwned(owned);
+  store.remove(gone.id);
+  const again = new FrictionStore({ file });
+  assert.deepEqual(again.records(), []);
+  const deletedFile = path.join(path.dirname(file), "friction-deleted.json");
+  assert.equal(JSON.parse(fs.readFileSync(deletedFile, "utf8")).records[0].id, gone.id);
+
+  fs.writeFileSync(deletedFile, '{"records": "PLANTED-坏文件"');
+  assert.throws(() => new FrictionStore({ file }), /not valid JSON/);
+  fs.writeFileSync(deletedFile, '{"records": "PLANTED-坏文件"}');
+  assert.throws(
+    () => new FrictionStore({ file }),
+    (err: Error) => /not a file of deleted friction records/.test(err.message) && !err.message.includes("PLANTED"),
+  );
+});
+
+test("invariant 5: friction.json after a delete parses with the ledger schema of main, and has no key besides readTo and records", () => {
+  const file = fileOf();
+  const store = new FrictionStore({ file });
+  store.commit([draft()], 7);
+  const gone = store.addOwned(owned);
+  store.addOwned(owned);
+  store.remove(gone.id);
+
+  const onMain = z.strictObject({ readTo: z.number().int().nonnegative().optional(), records: z.array(FrictionRecordSchema.strict()) });
+  const parsed = onMain.parse(JSON.parse(fs.readFileSync(file, "utf8")));
+  assert.equal(parsed.readTo, 7);
+  assert.equal(parsed.records.length, 2);
+  assert.ok(!parsed.records.some((record) => record.id === gone.id));
 });

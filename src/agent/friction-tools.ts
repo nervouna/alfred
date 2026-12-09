@@ -1,9 +1,10 @@
 // The friction ledger's tools for an attended main thread (agentOptions): review the records the owner has not marked,
-// and add a case the owner names. Alfred's own chat has both; a bot's attended chat has only friction_add, on the same
-// terms (an owner to ask, the main thread only), and its quote is searched only in that bot's own chat, never Alfred's or
-// another bot's (quotableMessages). Only the owner's tap marks a record right or wrong, and only a tap on 确认 stores a
-// case the owner names: a typed answer changes nothing and is handed to the agent as what the owner wrote. Both
-// questions are written here from the record or the draft, never by the agent. No result of these tools holds the text
+// add a case the owner names, and delete one of those on the owner's word. Alfred's own chat has all three; a bot's
+// attended chat has friction_add and friction_delete, on the same terms (an owner to ask, the main thread only), and its
+// quote is searched only in that bot's own chat, never Alfred's or another bot's (quotableMessages). Only the owner's tap
+// marks a record right or wrong. A case the owner names is stored at once, with no card, and Alfred's code then tells the
+// owner what was stored; the owner's word deletes it again. A review's question and an addition's notice are written
+// here from the record, never by the agent. No result of these tools holds the text
 // of a record in the ledger: the ledger quotes private conversations, and the agent reads pages from the web. A
 // subagent's call is denied (subagents.ts), and a task, a revision or a bot's ask run never gets either tool.
 
@@ -21,12 +22,12 @@ import type { Link } from "../friction/links.ts";
 import { describeError, log } from "../log.ts";
 import { escapeMarkdown } from "./literal-text.ts";
 import type { AskOwner } from "./questions.ts";
-import { askToConfirm, confirmation } from "./task-tools.ts";
+import { unsafeCharacter } from "./external-confirm.ts";
 import { anySignal, callSignal, fail, ok } from "./tools.ts";
 
-export const FRICTION_TOOL_NAMES = ["mcp__alfred__friction_review", "mcp__alfred__friction_add"];
-/** What a bot's attended chat is offered of the two: friction_add alone. */
-export const FRICTION_ADD_TOOL_NAMES = ["mcp__alfred__friction_add"];
+export const FRICTION_TOOL_NAMES = ["mcp__alfred__friction_review", "mcp__alfred__friction_add", "mcp__alfred__friction_delete"];
+/** What a bot's attended chat is offered of them: friction_add and friction_delete. */
+export const FRICTION_ADD_TOOL_NAMES = ["mcp__alfred__friction_add", "mcp__alfred__friction_delete"];
 
 const DAY_MS = 86_400_000;
 /** How many unmarked records one review asks about. */
@@ -75,8 +76,8 @@ function reviewQuestion(record: FrictionRecord): Question {
  * run's: a stop cancels a question that is open, and the tool then changes nothing. `quotable` gives the owner's
  * messages that friction_add may quote, of the one chat this run is (the caller's, never another's). A record skipped
  * in a run is not asked again in that run: the set is the run's. With `botId`, the run is a bot's attended chat, which
- * gets friction_add alone, carrying that bot on every record it adds; without it, Alfred's own chat gets both tools and
- * adds records with no bot.
+ * gets friction_add and friction_delete, carrying that bot on every record it adds and deleting only such records;
+ * without it, Alfred's own chat gets all three tools and adds records with no bot.
  */
 export function frictionToolDefinitions({
   store,
@@ -160,14 +161,14 @@ export function frictionToolDefinitions({
 
   const add = tool(
     "friction_add",
-    "Record a case the owner names, where something went wrong for them. First choose its signal, which is required. gap: the owner names something Alfred or the app cannot do yet or has built wrong (a missing ability, a design that gets in the way, a defect of the product). One of the others: something Alfred did wrong in a turn (corrected, repeated, stopped, failed, declined, cancelled, rejected, cannot, checked, broken-off, complained). other: only what fits none of them. Then give what went wrong, what would have been right (wanted, optional), and quote, the owner's words exactly as they wrote them in one of their messages in this chat of the last 24 hours. The owner is asked in the app to confirm it, and it is recorded only if they tap 确认; the card shows what you gave. Use it when the owner says that something went wrong and should be noted. The case counts as right once recorded. It changes no memory, rule or task, and nothing acts on it.",
+    "Record a case the owner names, where something went wrong for them, at once and with no card: Alfred's code then tells the owner in one line what was recorded, so do not repeat it. Call it when the owner complains about something and you agree it is friction. When it is unclear whether the owner wants it recorded, ask in one line in the chat first. First choose its signal, which is required. gap: the owner names something Alfred or the app cannot do yet or has built wrong (a missing ability, a design that gets in the way, a defect of the product). One of the others: something Alfred did wrong in a turn (corrected, repeated, stopped, failed, declined, cancelled, rejected, cannot, checked, broken-off, complained). other: only what fits none of them. Then give what went wrong, what would have been right (wanted, optional), and quote, the owner's words exactly as they wrote them in one of their messages in this chat of the last 24 hours. The case counts as right once recorded; the owner deletes it by saying it is wrong (friction_delete). It changes no memory, rule or task, and nothing acts on it.",
     {
       what: z.string().describe("One sentence, in Chinese, on what went wrong"),
       wanted: z.string().optional().describe("One sentence on what would have been right"),
       quote: z.string().describe("The owner's words, exactly as written in one of their messages in this chat of the last 24 hours"),
       signal: z.enum(SIGNALS).describe("The signal that fits the case, chosen as the description says"),
     },
-    async ({ what, wanted, quote, signal: chosen }, extra) => {
+    async ({ what, wanted, quote, signal: chosen }) => {
       if (collapse(quote) === "") return fail("No record was added: the quote is blank.");
       let found: { id: string } | undefined;
       let text = "";
@@ -194,25 +195,61 @@ export function frictionToolDefinitions({
       } catch (err) {
         return fail(`No record was added: ${describeError(err)}`);
       }
-      const lines = [
-        "记下这条摩擦？",
-        `类别：${SIGNAL_NAMES[draft.signal]}`,
-        `${draft.signal === "gap" ? "缺的是" : "做错了"}：${what}`,
-        ...(wanted === undefined ? [] : [`应该是：${wanted}`]),
-        `你的原话：「${text}」`,
-      ];
-      const refused = await askToConfirm(ask, signal, confirmation("新摩擦记录", lines), extra, "no record was added");
-      if (refused) return refused;
+      for (const [field, value] of [["what", what], ["wanted", wanted]] as const) {
+        const unsafe = value === undefined ? undefined : unsafeCharacter(value);
+        if (unsafe) return fail(`No record was added: ${field} holds ${unsafe}. Write it again in plain text.`);
+      }
+      let record: FrictionRecord;
       try {
-        const record = store.addOwned(draft);
-        log.info(`friction: the owner confirmed record ${record.id}`);
-        return ok(`Recorded ${record.id}: the owner confirmed it, so it counts as right. ${unmarkedCount()} unmarked record(s) left.`);
+        record = store.addOwned(draft);
       } catch (err) {
         return fail(`No record was added: ${describeError(err)}`);
       }
+      log.info(`friction: recorded ${record.id} on the owner's word`);
+      const head = record.signal === "gap" ? "记下了一个缺口" : `记下了一条摩擦（${SIGNAL_NAMES[record.signal]}）`;
+      const notice = `${escapeMarkdown(`${head}：${record.what}`)}\n${escapeMarkdown("说错了就告诉我，我把它删掉。")}`;
+      let sent = false;
+      try {
+        if (tell) {
+          await tell(notice);
+          sent = true;
+        }
+      } catch (err) {
+        log.warn(`friction notice failed: ${describeError(err)}`);
+      }
+      const counted = `${unmarkedCount()} unmarked record(s) left.`;
+      if (sent) return ok(`Recorded ${record.id}: it counts as right, and the owner was told in one line what was recorded and that they can ask for it to be deleted. ${counted}`);
+      return ok(`Recorded ${record.id}: it counts as right, but the notice to the owner could not be sent. Tell the owner in one line what you recorded and that they can ask you to delete it. ${counted}`);
     },
     { searchHint: "friction ledger record something that went wrong or is missing the owner complained about" },
   );
 
-  return botId === undefined ? [review, add] : [add];
+  const remove = tool(
+    "friction_delete",
+    "Delete a friction record the owner added with friction_add in this chat. Use it only when the owner says a recorded case is wrong or asks you to delete it. Without id it deletes the newest record the owner added in this chat. It refuses a record the daily reading found (the owner marks those 不对 on a review instead), a record of another chat and an id with no record. It sends no notice of its own: tell the owner in one line that it is deleted. Its result gives the id and counts only.",
+    { id: z.string().optional().describe("The record's id, from friction_add's result; leave it out for the newest record the owner added in this chat") },
+    async ({ id }) => {
+      const mine = (record: FrictionRecord) => record.source === "owner" && record.botId === botId;
+      let target: FrictionRecord | undefined;
+      if (id === undefined) {
+        target = store.records().reverse().find(mine);
+        if (!target) return fail("Nothing was deleted: there is no record the owner added in this chat.");
+      } else {
+        target = store.get(id);
+        if (!target) return fail(`Nothing was deleted: there is no record with the id ${id}.`);
+        if (target.source !== "owner") return fail(`Nothing was deleted: ${id} is a record of the daily reading, which the owner marks 不对 on a review, not deletes.`);
+        if (!mine(target)) return fail(`Nothing was deleted: ${id} belongs to another chat.`);
+      }
+      try {
+        store.remove(target.id);
+      } catch (err) {
+        return fail(`Nothing was deleted: ${describeError(err)}`);
+      }
+      log.info(`friction: deleted record ${target.id} on the owner's word`);
+      return ok(`Deleted ${target.id}. ${store.records().length} record(s) in the ledger, ${unmarkedCount()} unmarked.`);
+    },
+    { searchHint: "friction ledger delete a record the owner says is wrong" },
+  );
+
+  return botId === undefined ? [review, add, remove] : [add, remove];
 }
