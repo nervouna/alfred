@@ -2625,17 +2625,19 @@ async function autoShadow(): Promise<number> {
     await post({ type: "message.send", clientId, text });
     return (await waitFor(() => messageOf((m) => m.direction === "in" && m.clientId === clientId), 30_000))?.runId;
   };
-  const replyOf = (runId: string | undefined) => messageOf((m) => m.direction === "out" && m.runId === runId && m.channel === "app" && m.text.trim() !== "" && !m.text.startsWith("自动判断"));
-  const noticeOf = (runId: string | undefined) => messageOf((m) => m.direction === "out" && m.runId === runId && m.text.startsWith("自动判断"));
+  const replyOf = (runId: string | undefined) => messageOf((m) => m.direction === "out" && m.runId === runId && m.channel === "app" && m.text.trim() !== "");
+  // A denial's notice is Alfred's code's message, sent with no run id; one run is live at a time here, so a new one is that run's.
+  const notices = () => followed.flatMap((e) => (e.type === "message.created" && e.data.direction === "out" && e.data.runId === undefined && e.data.text.startsWith("自动判断") ? [e.data.text] : []));
   const ended = (runId: string | undefined) => {
     const status = runId ? readRunFile(runId)?.status : undefined;
     return status !== undefined && status !== "running" && status !== "queued";
   };
   /** Answers the confirmation card a run shows with 确认; a denial's notice or the run's end stops the wait at once. */
   const confirmCard = async (runId: string | undefined, header: string) => {
-    const asked = await waitFor(() => questions().find((q) => q.runId === runId && q.questions[0]?.header === header) ?? (noticeOf(runId) || ended(runId) ? null : undefined), 180_000);
+    const seen = notices().length;
+    const asked = await waitFor(() => questions().find((q) => q.runId === runId && q.questions[0]?.header === header) ?? (notices().length > seen || ended(runId) ? null : undefined), 180_000);
     const card = asked?.questions[0];
-    check(`a ${header} card is shown (auto mode let the call through) and answered 确认`, asked && card ? [] : [`run=${runId ?? "-"} notice=${noticeOf(runId)?.text ?? "-"}`]);
+    check(`a ${header} card is shown (auto mode let the call through) and answered 确认`, asked && card ? [] : [`run=${runId ?? "-"} notice=${notices().slice(seen).join(" / ") || "-"}`]);
     if (asked && card) {
       const answer = await post({ type: "question.answer", questionId: asked.id, answers: { [card.question]: "确认" } });
       if (answer.status !== 202) check(`question.answer of the ${header} card is 202`, [`got ${answer.status} ${answer.body}`]);
@@ -2749,6 +2751,7 @@ async function autoShadow(): Promise<number> {
     );
     for (const f of listRunFiles().filter((r) => r.classifier)) console.log(`[classifier] ${f.id} ${json(f.classifier?.modelCostUsd)}`);
     console.log(`[fallback] ${decisions.some((d) => d.fallback) || listRunFiles().some((r) => r.classifier) ? "the local fallback classifier was booked in this scenario" : "no run booked the local fallback classifier"}`);
+    console.log(`[notices] ${notices().length ? notices().join(" / ") : "none: no call of the five was denied"}`);
     console.log("\n[auto]");
     for (const line of decisionLines(decisions)) console.log(`  ${line}`);
     summary();

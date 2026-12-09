@@ -1314,7 +1314,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     let sessionId: string | undefined;
     let results = 0;
     // Alfred's own chat run records the auto mode decisions when its query runs in shadow; a denial is told to the owner in one line.
-    const decisions = unattended || run.bot ? undefined : (run.decisions ??= new ShadowDecisions(run.recorder.id, (text) => void run.out.text(text).catch((err) => log.warn(`auto mode notice failed run=${run.recorder.id}: ${describeError(err)}`)), (id) => Boolean(bots?.get(id))));
+    // The line is Alfred's code's message, no run's words: sent without the run's id, as the friction gap list is, so the readers skip it.
+    const decisions = unattended || run.bot ? undefined : (run.decisions ??= new ShadowDecisions(run.recorder.id, (text) => void outbound().text(text).catch((err) => log.warn(`auto mode notice failed run=${run.recorder.id}: ${describeError(err)}`)), (id) => Boolean(bots?.get(id))));
     const options = agentOptions({
       decisions,
       out: run.out,

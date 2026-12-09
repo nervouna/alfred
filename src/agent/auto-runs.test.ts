@@ -121,7 +121,8 @@ function start(turn: Turn) {
     const status = readRunFile(id)?.status;
     return status !== undefined && status !== "running" && status !== "queued";
   };
-  return { handler, agent, texts, runIds, ended };
+  const notices = () => events.readSince(0).flatMap((e) => (e.type === "message.created" && e.data.text.startsWith("自动判断") ? [e.data] : []));
+  return { handler, agent, texts, runIds, ended, notices };
 }
 
 const toolUse = (id: string, name: string, input: Record<string, unknown> = {}, model: string = MODELS.sonnet, parent: string | null = null) => ({
@@ -158,6 +159,8 @@ test("Invariant 8: on the real handler, a denied call and an unchecked one each 
     t.texts.filter((text) => text.startsWith("自动判断")),
     [denialNotice("新任务"), denialNotice("问助手")],
   );
+  // Alfred's code's message, not the run's reply: no run id, so the reply counts and the friction reading skip it.
+  assert.deepEqual(t.notices().map((m) => [m.direction, m.runId]), [["out", undefined], ["out", undefined]]);
   const lines = readDecisions().slice(before);
   assert.deepEqual(
     lines.map((d) => [d.runId, d.group, d.verdict, d.tap]),
@@ -166,6 +169,25 @@ test("Invariant 8: on the real handler, a denied call and an unchecked one each 
       [runId, "ask", "unchecked", "none"],
     ],
   );
+});
+
+test("Invariant 8: a turn the SDK ends with is_error because of an unchecked call still sends one notice and one line, and the run ends done", async () => {
+  process.env.ALFRED_AUTO_MODE = "shadow";
+  const before = readDecisions().length;
+  // The shape sdk.d.ts gives such a turn: subtype success, is_error true, the final assistant text in `result`.
+  const t = start(() => ({
+    messages: [toolUse("toolu_u", "mcp__alfred__task_update", { taskId: "abc123" })],
+    results: [{ is_error: true, result: "没能改成。", permission_denials: [{ tool_name: "mcp__alfred__task_update", tool_use_id: "toolu_u", tool_input: {}, auto_mode_unchecked: "no_verdict" }] }],
+  }));
+  await t.handler.submit({ text: "把任务改到九点", files: [] });
+  const [runId] = t.runIds();
+  assert.ok(runId);
+  await until("the run to end", () => t.ended(runId));
+  assert.equal(readRunFile(runId)?.status, "done");
+  assert.deepEqual(t.texts.filter((text) => text.startsWith("自动判断")), [denialNotice("改任务")]);
+  // Today such a turn's text reaches the owner as an error reply (resultReply): recorded here, reported on the PR.
+  assert.ok(t.texts.includes("出错了：没能改成。"), JSON.stringify(t.texts));
+  assert.deepEqual(readDecisions().slice(before).map((d) => [d.group, d.verdict]), [["tasks", "unchecked"]]);
 });
 
 test("Invariant 8: with the setting off nothing is noticed or logged, whatever the results say", async () => {
