@@ -217,11 +217,22 @@ final class ChatUITests: XCTestCase {
     /// Puts the keyboard away: the message list dismisses it when it is dragged down into it.
     @MainActor
     private func dismissKeyboard(in app: XCUIApplication) {
-        guard app.keyboards.count > 0 else { return }
+        guard keyboardIsUp(in: app) else { return }
         let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
         let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.98))
         top.press(forDuration: 0.1, thenDragTo: bottom)
-        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: patience), "the keyboard stayed up")
+        XCTAssertTrue(wait(timeout: patience) { !keyboardIsUp(in: app) }, "the keyboard stayed up")
+    }
+
+    /// Polls `condition` until it holds or `timeout` passes.
+    @MainActor
+    private func wait(timeout: TimeInterval, until condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            usleep(250_000)
+        }
+        return condition()
     }
 
     /// Saves a screenshot of the screen when `ALFRED_SHOTS` names a directory.

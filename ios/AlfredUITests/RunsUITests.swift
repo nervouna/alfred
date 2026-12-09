@@ -90,11 +90,11 @@ final class RunsUITests: XCTestCase {
     @MainActor
     private func openTab(_ name: String, in app: XCUIApplication) {
         // The message list dismisses the keyboard when it is dragged down into it.
-        if app.keyboards.count > 0 {
+        if keyboardIsUp(in: app) {
             let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
             let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.98))
             top.press(forDuration: 0.1, thenDragTo: bottom)
-            XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: patience), "the keyboard stayed up")
+            XCTAssertTrue(wait(timeout: patience) { !keyboardIsUp(in: app) }, "the keyboard stayed up")
         }
         app.tabBars.buttons[name].tap()
     }

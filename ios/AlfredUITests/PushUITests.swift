@@ -271,13 +271,13 @@ final class PushUITests: XCTestCase {
 
     private func dismissKeyboard(in app: XCUIApplication) {
         // The first drag on a new simulator can miss, so it is tried again.
-        for _ in 0..<3 where app.keyboards.count > 0 {
+        for _ in 0..<3 where keyboardIsUp(in: app) {
             let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
             let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.98))
             top.press(forDuration: 0.1, thenDragTo: bottom)
-            if app.keyboards.firstMatch.waitForNonExistence(timeout: 5) { return }
+            if wait(timeout: 5, until: { !keyboardIsUp(in: app) }) { return }
         }
-        XCTAssertEqual(app.keyboards.count, 0, "the keyboard stayed up")
+        XCTAssertFalse(keyboardIsUp(in: app), "the keyboard stayed up")
     }
 
     private func send(_ text: String, in app: XCUIApplication) {

@@ -14,6 +14,15 @@ private func alfredElement(_ identifier: String, in app: XCUIApplication) -> XCU
     app.descendants(matching: .any).matching(identifier: identifier).firstMatch
 }
 
+/// Whether the keyboard is on the screen. On the iPhone 18 Pro a keyboard dragged away stays in the accessibility
+/// tree, parked below the screen with the composer still focused, so `app.keyboards` is not empty; it is up only
+/// while its frame overlaps the window.
+@MainActor
+func keyboardIsUp(in app: XCUIApplication) -> Bool {
+    let keyboard = app.keyboards.firstMatch
+    return keyboard.exists && keyboard.frame.intersects(app.windows.firstMatch.frame)
+}
+
 /// Pairs the launched app with the stack (`pairing` is the JSON `app-dev` prints) and, unless `opening` is false, opens
 /// Alfred's chat from the list, which is the 对话 tab's root with or without bots. It returns once the chat's composer is
 /// there, or once the list shows Alfred's row when the test works from the list. An app that is paired already is
