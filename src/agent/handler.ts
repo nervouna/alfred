@@ -826,7 +826,7 @@ export function agentOptions(params: {
   const taskTools = params.tasks && params.ask && !unattended && !bot ? taskToolDefinitions(params.tasks, params.ask, params.abortController?.signal, params.bots) : undefined;
   // Alfred's chat gets both; a bot's chat gets what the owner named in its `tools`, on the same terms (an owner to ask, a bot store, never an unattended run).
   const botProposals = offered ? offered.botProposals : "propose";
-  const botTools = params.bots && params.ask && !unattended && botProposals !== "none" ? botProposalToolDefinitions(params.bots, params.ask, params.abortController?.signal, botProposals) : undefined;
+  const botTools = params.bots && params.ask && !unattended && botProposals !== "none" ? botProposalToolDefinitions(params.bots, params.ask, params.abortController?.signal, botProposals, !bot) : undefined;
   // The watcher tools: Alfred's chat always, a bot's chat when it names watcher_propose; the run's own bot owns what is proposed.
   const watcherTools = params.watchers && params.ask && !unattended && (offered ? offered.watchers : true) ? watcherToolDefinitions(params.watchers, params.ask, bot?.id, params.abortController?.signal, fetchJson, params.tasks) : undefined;
   // The friction tools: any attended main thread, with the ledger (friction-tools.ts). Alfred's chat gets both; a bot's gets friction_add alone. Never a task, a revision or a bot's asked run.
