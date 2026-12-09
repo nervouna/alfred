@@ -267,7 +267,8 @@ test("messages sent to a waiting chat join its run as follow-ups", async () => {
   await until("the run to be queued", () => t.chatRun("L1")?.status === "queued");
   await t.send("L1 second", { botId: "law" });
   assert.equal(t.lastRuns().filter((r) => r.botId === "law").length, 1, "no second run");
-  assert.match(t.said("law").join("\n"), /收到，会在当前步骤结束后转给 法务助手/);
+  assert.deepEqual(t.said("law"), [], "the steered message gets no reply");
+  assert.equal(t.messages().find((m) => m.text === "L1 second")?.runId, t.chatRun("L1")?.id, "recorded with the run's id");
   live.a.release();
   await until("both messages to be answered", () => (t.started("L1")?.prompts.length ?? 0) === 2);
   const [first, second] = t.started("L1")?.prompts ?? [];

@@ -2987,7 +2987,6 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     const userId = chatKey(bot?.id);
     const rt = runtime(userId);
     const out = outbound(undefined, undefined, bot?.id);
-    const who = bot?.name ?? "Alfred";
     if (inbound.botId && !bot) {
       // The API answers 404 before a message for an unknown bot gets here; this keeps such a message out of Alfred's chat all the same.
       await outbound().text(`没有这个助手：${inbound.botId}。`);
@@ -3047,7 +3046,6 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     if (live?.input.push(prompt)) {
       record(live.recorder.id);
       await sendNote();
-      await out.text(`收到，会在当前步骤结束后转给 ${who}。`);
       return;
     }
     if (rt.busy) {
