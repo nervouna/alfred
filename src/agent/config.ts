@@ -566,7 +566,7 @@ export interface PromptContext {
    * any of them): the prompt then names each group in one line, and the rules for using a tool are in its description. Default false.
    */
   deferred?: boolean;
-  /** Whether the friction tools are offered; the prompt names them only in a deferring run. Default false. */
+  /** Whether a friction tool is offered: a line in a deferring run (Alfred's chat), the full sentence in a bot's chat. Default false. */
   friction?: boolean;
   /** Whether spend_query is offered; the prompt names it only in a deferring run. Default false. */
   spend?: boolean;
@@ -610,6 +610,10 @@ const COMPUTERS_LINE = `# Computer access
 computer_access_list and computer_access_propose manage which bot may use which of the owner's computers. ${FIND_LINE}`;
 const FRICTION_LINE = `# Friction ledger
 friction_review and friction_add review the ledger of what went wrong for the owner and add a case they name. ${FIND_LINE}`;
+
+/** The friction tool's rule, for a bot's chat (it has friction_add alone, never deferred): the same sentence Alfred's tool description gives on when to use it. */
+const FRICTION_BOT_SECTION = `# Friction ledger
+friction_add records a case the owner names, where something went wrong for them. Use it when the owner says that something went wrong and should be noted.`;
 const SPEND_LINE = `# Spend
 spend_query answers questions about what Alfred and its bots spent. ${FIND_LINE}`;
 
@@ -719,6 +723,7 @@ ${workspace}
   if (context.botAsk) sections.push(BOT_ASK_SECTION);
   if (context.computers) sections.push(COMPUTERS_LINE);
   if (loaded && context.friction) sections.push(FRICTION_LINE);
+  else if (context.friction && bot) sections.push(FRICTION_BOT_SECTION);
   if (loaded && context.spend) sections.push(SPEND_LINE);
   if (context.computerExec) sections.push(COMPUTER_EXEC_SECTION);
   if (context.media) sections.push(MEDIA_SECTION);

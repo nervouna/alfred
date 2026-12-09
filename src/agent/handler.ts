@@ -160,7 +160,7 @@ import { SubagentTracker, agentFailureHook, subagentGuard, subagentRulesHook, un
 import type { AgentAdmission, LiveSubagent } from "./subagents.ts";
 import { DEFERRED_TOOL_NAMES } from "./deferred.ts";
 import { TASK_TOOL_NAMES, readConfirmation, taskToolDefinitions } from "./task-tools.ts";
-import { FRICTION_TOOL_NAMES, frictionToolDefinitions, quotableMessages } from "./friction-tools.ts";
+import { FRICTION_ADD_TOOL_NAMES, FRICTION_TOOL_NAMES, frictionToolDefinitions, quotableMessages } from "./friction-tools.ts";
 import type { QuotableMessage } from "./friction-tools.ts";
 import { BOT_PROPOSAL_TOOL_NAMES, botProposalToolDefinitions } from "./bot-proposal-tools.ts";
 import { WATCHER_TOOL_NAMES, watcherToolDefinitions } from "./watcher-tools.ts";
@@ -751,8 +751,9 @@ export function agentOptions(params: {
   /** Holds the main agent's AskUserQuestion calls for the owner; without it the tool is not offered. */
   ask?: AskOwner;
   /**
-   * The friction ledger and the owner's messages the tools may quote: with `ask`, Alfred's attended chat is offered the
-   * friction tools (friction-tools.ts). Never a bot's chat, a task or a revision run.
+   * The friction ledger and the owner's messages the tools may quote, of this run's own chat: with `ask`, any attended
+   * main thread is offered the friction tools (friction-tools.ts), Alfred's chat both and a bot's chat friction_add
+   * alone. Never a task, a revision or a bot's asked run.
    */
   friction?: { store: FrictionStore; quotable: () => QuotableMessage[]; tell?: (text: string) => Promise<void> };
   /**
@@ -835,8 +836,8 @@ export function agentOptions(params: {
   const botTools = params.bots && params.ask && !unattended && botProposals !== "none" ? botProposalToolDefinitions(params.bots, params.ask, params.abortController?.signal, botProposals) : undefined;
   // The watcher tools: Alfred's chat always, a bot's chat when it names watcher_propose; the run's own bot owns what is proposed.
   const watcherTools = params.watchers && params.ask && !unattended && (offered ? offered.watchers : true) ? watcherToolDefinitions(params.watchers, params.ask, bot?.id, params.abortController?.signal, fetchJson, params.tasks) : undefined;
-  // The friction tools: Alfred's attended main thread only, with the ledger (friction-tools.ts). Never a bot's chat, a task or a revision run.
-  const frictionTools = params.friction && params.ask && !unattended && !bot ? frictionToolDefinitions({ store: params.friction.store, ask: params.ask, quotable: params.friction.quotable, tell: params.friction.tell, signal: params.abortController?.signal }) : undefined;
+  // The friction tools: any attended main thread, with the ledger (friction-tools.ts). Alfred's chat gets both; a bot's gets friction_add alone. Never a task, a revision or a bot's asked run.
+  const frictionTools = params.friction && params.ask && !unattended ? frictionToolDefinitions({ store: params.friction.store, ask: params.ask, quotable: params.friction.quotable, tell: params.friction.tell, signal: params.abortController?.signal, botId: bot?.id }) : undefined;
   // bot_ask: Alfred's attended main thread, and a bot's when it names the tool, with an owner to ask (bot-ask-tool.ts). Never an unattended run, an asked run included.
   const botAskTools = params.botAsk && params.ask && !unattended && (offered ? offered.botAsk : true) ? botAskToolDefinitions(params.botAsk, params.ask, params.abortController?.signal) : undefined;
   // The computer access tools: Alfred's own attended chat only, never a bot's chat (a bot may not propose its own grant).
@@ -898,7 +899,7 @@ export function agentOptions(params: {
       ...(bot ? { bot: { id: bot.id, name: bot.name, description: bot.description, instructions: bot.instructions }, botRules: rules.loadHome(botHome(bot.id)), unattended: Boolean(unattended) } : {}),
     }),
     tools,
-    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(frictionTools ? FRICTION_TOOL_NAMES : []), ...(watcherTools ? WATCHER_TOOL_NAMES : []), ...(botAskTools ? BOT_ASK_TOOL_NAMES : []), ...(computerTools ? COMPUTER_ACCESS_TOOL_NAMES : []), ...(execTools ? COMPUTER_EXEC_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES.filter((n) => botProposals === "propose" || n.endsWith("bot_list")) : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...(quiet ? QUIET_TOOL_NAMES : []), ...(searching ? [SEARCH_TOOL] : []), ...xFollowing.allowed(offer.allowedTools)],
+    allowedTools: [...builtin, ...alfredTools, ...(media.main ? MEDIA_TOOL_NAMES : []), ...(replying ? REVISION_TOOL_NAMES : []), ...(taskTools ? TASK_TOOL_NAMES : []), ...(frictionTools ? (bot ? FRICTION_ADD_TOOL_NAMES : FRICTION_TOOL_NAMES) : []), ...(watcherTools ? WATCHER_TOOL_NAMES : []), ...(botAskTools ? BOT_ASK_TOOL_NAMES : []), ...(computerTools ? COMPUTER_ACCESS_TOOL_NAMES : []), ...(execTools ? COMPUTER_EXEC_TOOL_NAMES : []), ...(botTools ? BOT_PROPOSAL_TOOL_NAMES.filter((n) => botProposals === "propose" || n.endsWith("bot_list")) : []), ...(spendQuery ? SPEND_TOOL_NAMES : []), ...(quiet ? QUIET_TOOL_NAMES : []), ...(searching ? [SEARCH_TOOL] : []), ...xFollowing.allowed(offer.allowedTools)],
     plugins: skillPlugins(),
     skills: "all",
     agents: subagents ? subagentDefinitions({ external: subagentExternalTools(external, Boolean(unattended)), generateImage, unattended: Boolean(unattended) }) : undefined,
@@ -1307,7 +1308,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       subagentRunId: (toolUseId) => run.background.runIdFor(toolUseId),
       ask: unattended ? undefined : (questions, signal) => askOwner(userId, run, questions, signal),
       // The gap list is Alfred's code's message, no run's words: sent without the run's id, so the readers skip it (docs/friction.md).
-      friction: unattended || !friction ? undefined : { store: friction, quotable: () => quotableMessages(events), tell: (text) => outbound().text(text) },
+      // quotableMessages takes this run's own chat: undefined for Alfred's, the bot's id for a bot's, so one chat is never searched for another's quote.
+      friction: unattended || !friction ? undefined : { store: friction, quotable: () => quotableMessages(events, run.bot?.id), tell: (text) => outbound().text(text) },
       tasks,
       bots,
       watchers,

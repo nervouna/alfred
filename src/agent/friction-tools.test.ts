@@ -24,7 +24,7 @@ process.env.ALFRED_WORKBENCH = "";
 process.env.ALFRED_WORKBENCH_URL = "";
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
-const { FRICTION_TOOL_NAMES, frictionToolDefinitions, quotableMessages } = await import("./friction-tools.ts");
+const { FRICTION_ADD_TOOL_NAMES, FRICTION_TOOL_NAMES, frictionToolDefinitions, quotableMessages } = await import("./friction-tools.ts");
 const { FrictionStore, SIGNALS } = await import("../friction/store.ts");
 const { checkSubagentTool } = await import("./subagents.ts");
 const { agentOptions, prepareWorkspace } = await import("./handler.ts");
@@ -47,7 +47,7 @@ let clock = T0;
 let stacks = 0;
 
 /** A ledger in a directory of its own, the owner's messages the tools can quote, and the tools with an owner who answers in `answers`, in order. */
-function stack(answers: Answer[] = [], extra: { tell?: (text: string) => Promise<void>; links?: () => Map<string, Link> } = {}) {
+function stack(answers: Answer[] = [], extra: { tell?: (text: string) => Promise<void>; links?: () => Map<string, Link>; botId?: string } = {}) {
   clock = T0;
   const dir = path.join(tmp, `stack-${stacks++}`);
   const store = new FrictionStore({ file: path.join(dir, "friction.json"), now: () => clock });
@@ -93,6 +93,11 @@ function ownerMessage(s: ReturnType<typeof stack>, id: string, text: string, hou
 test("the two tools have the names the agent's server gives them", () => {
   assert.deepEqual(FRICTION_TOOL_NAMES, ["mcp__alfred__friction_review", "mcp__alfred__friction_add"]);
   assert.deepEqual(stack().tools.map((t) => t.name), ["friction_review", "friction_add"]);
+});
+
+test("with a botId, frictionToolDefinitions gives friction_add alone (a bot's chat never has friction_review)", () => {
+  assert.deepEqual(FRICTION_ADD_TOOL_NAMES, ["mcp__alfred__friction_add"]);
+  assert.deepEqual(stack([], { botId: "tax" }).tools.map((t) => t.name), ["friction_add"]);
 });
 
 test("the review asks about the four newest unmarked records, newest first, and each question is written from its record", async () => {
@@ -283,24 +288,124 @@ test("no result of either tool holds the text of a record already in the ledger"
   }
 });
 
-test("quotableMessages gives the owner's messages of the last 24 hours in Alfred's own chat, and none of a bot's chat", () => {
+test("quotableMessages gives the owner's messages of the last 24 hours in the chat asked for, and none of another chat's", () => {
   const at = (hours: number) => new Date(T0.getTime() - hours * HOUR).toISOString();
   const message = (id: string, direction: "in" | "out", hours: number, botId?: string) =>
     ({ id: 1, at: at(hours), type: "message.created", data: { id, channel: "app", direction, text: `t-${id}`, files: [], at: at(hours), ...(botId ? { botId } : {}) } }) as unknown as Event;
-  const events = [message("old", "in", 25), message("mine", "in", 2), message("alfred", "out", 1), message("bot", "in", 3, "tax"), message("later", "in", 1)];
+  const events = [
+    message("old", "in", 25),
+    message("mine", "in", 2),
+    message("alfred", "out", 1),
+    message("bot-a", "in", 3, "a"),
+    message("bot-b", "in", 2, "b"),
+    message("later", "in", 1),
+  ];
   const fake = { readSince: () => events };
 
-  const found = quotableMessages(fake, T0);
+  const alfred = quotableMessages(fake, undefined, T0);
+  assert.deepEqual(alfred.map((m) => m.id), ["mine", "later"]);
+  assert.equal(alfred[0]?.text, "t-mine");
 
-  assert.deepEqual(found.map((m) => m.id), ["mine", "later"]);
-  assert.equal(found[0]?.text, "t-mine");
+  const botA = quotableMessages(fake, "a", T0);
+  assert.deepEqual(botA.map((m) => m.id), ["bot-a"]);
+
+  const botB = quotableMessages(fake, "b", T0);
+  assert.deepEqual(botB.map((m) => m.id), ["bot-b"]);
+});
+
+/** A chat's friction_add built on the real quotableMessages, over `events` (a fake event log), scripted like `stack`'s owner. */
+function chatOf(dir: string, events: Event[], botId: string | undefined, answers: Answer[] = []) {
+  const store = new FrictionStore({ file: path.join(dir, `${botId ?? "alfred"}.json`), now: () => clock });
+  const script = [...answers];
+  const asked: Question[][] = [];
+  const tools = frictionToolDefinitions({
+    store,
+    ask: async (questions) => {
+      asked.push(questions);
+      const answer = script.shift() ?? "cancel";
+      if (answer === "cancel") return { cancelled: true as const };
+      if ("write" in answer) return { answers: Object.fromEntries(questions.map((q) => [q.question, answer.write])), via: "typed" as const };
+      const pairs = questions.map((q, i) => [q.question, answer.taps[i]] as const).filter((pair): pair is readonly [string, string] => pair[1] !== undefined);
+      return { answers: Object.fromEntries(pairs), via: "tap" as const };
+    },
+    quotable: () => quotableMessages({ readSince: () => events }, botId, T0),
+    botId,
+  });
+  const add = tools.find((t) => t.name === "friction_add");
+  assert.ok(add);
+  const call = async (quote: string): Promise<Result> => (await add.handler(z.object(add.inputSchema).parse({ what: "一件事。", quote, signal: "other" }) as never, {})) as Result;
+  return { store, call, asked };
+}
+
+test("invariant 1: a quote is searched only in that same chat's owner messages, in both quotableMessages and friction_add, across three interleaved chats", async () => {
+  const at = (hours: number) => new Date(T0.getTime() - hours * HOUR).toISOString();
+  const message = (id: string, text: string, botId?: string) =>
+    ({ id: 1, at: at(1), type: "message.created", data: { id, channel: "app", direction: "in", text, files: [], at: at(1), ...(botId ? { botId } : {}) } }) as unknown as Event;
+  const SENT_ALFRED = "只在 Alfred 的聊天里说过这句话。";
+  const SENT_A = "只在 A 助手的聊天里说过这句话。";
+  const SENT_B = "只在 B 助手的聊天里说过这句话。";
+  const events = [message("m-alfred", SENT_ALFRED), message("m-a", SENT_A, "a"), message("m-b", SENT_B, "b")];
+  const dir = path.join(tmp, "invariant-1");
+
+  const alfred = chatOf(dir, events, undefined, [{ taps: ["确认"] }]);
+  const botA = chatOf(dir, events, "a", [{ taps: ["确认"] }]);
+  const botB = chatOf(dir, events, "b", [{ taps: ["确认"] }]);
+
+  const invented = await alfred.call("一句谁都没有在任何聊天里说过的话");
+  assert.equal(invented.isError, true);
+
+  // Each chat finds only its own sentence.
+  assert.equal((await chatOf(dir, events, undefined, [{ taps: ["确认"] }]).call(SENT_ALFRED)).isError, undefined);
+  assert.equal((await chatOf(dir, events, "a", [{ taps: ["确认"] }]).call(SENT_A)).isError, undefined);
+  assert.equal((await chatOf(dir, events, "b", [{ taps: ["确认"] }]).call(SENT_B)).isError, undefined);
+
+  // Alfred's chat does not find A's or B's sentence, and the refusal is word for word the refusal for an invented one.
+  assert.deepEqual(await alfred.call(SENT_A), invented);
+  assert.deepEqual(await alfred.call(SENT_B), invented);
+  // A's chat does not find Alfred's or B's sentence.
+  assert.deepEqual(await botA.call(SENT_ALFRED), invented);
+  assert.deepEqual(await botA.call(SENT_B), invented);
+  // B's chat does not find Alfred's or A's sentence.
+  assert.deepEqual(await botB.call(SENT_ALFRED), invented);
+  assert.deepEqual(await botB.call(SENT_A), invented);
+
+  assert.equal(alfred.store.records().length, 0);
+  assert.equal(botA.store.records().length, 0);
+  assert.equal(botB.store.records().length, 0);
+  // No card was shown for any of the refused calls: the quote is checked before any ask.
+  assert.equal(alfred.asked.length, 0);
+  assert.equal(botA.asked.length, 0);
+  assert.equal(botB.asked.length, 0);
+});
+
+test("invariant 2: a record added in a bot's chat carries that bot's botId; one added in Alfred's chat carries none", async () => {
+  const at = (hours: number) => new Date(T0.getTime() - hours * HOUR).toISOString();
+  const message = (id: string, text: string, botId?: string) =>
+    ({ id: 1, at: at(1), type: "message.created", data: { id, channel: "app", direction: "in", text, files: [], at: at(1), ...(botId ? { botId } : {}) } }) as unknown as Event;
+  const events = [message("m-alfred", "Alfred 的记录。"), message("m-a", "A 助手的记录。", "a")];
+  const dir = path.join(tmp, "invariant-2");
+
+  const alfred = chatOf(dir, events, undefined, [{ taps: ["确认"] }]);
+  const botA = chatOf(dir, events, "a", [{ taps: ["确认"] }]);
+
+  const alfredResult = await alfred.call("Alfred 的记录。");
+  assert.equal(alfredResult.isError, undefined);
+  const [alfredRecord] = alfred.store.records();
+  assert.ok(alfredRecord);
+  assert.equal(alfredRecord.botId, undefined);
+
+  const botAResult = await botA.call("A 助手的记录。");
+  assert.equal(botAResult.isError, undefined);
+  const [botARecord] = botA.store.records();
+  assert.ok(botARecord);
+  assert.equal(botARecord.botId, "a");
 });
 
 test("a subagent's call to a friction tool is denied with a reason", () => {
   for (const name of FRICTION_TOOL_NAMES) assert.equal(typeof checkSubagentTool(name), "string", name);
 });
 
-test("the friction tools are offered only to Alfred's attended main thread with a ledger", () => {
+test("friction_review is Alfred's attended chat alone; friction_add is also a bot's attended chat's; neither reaches a task, a revision, an asked run or a run with no owner to ask", () => {
   prepareWorkspace();
   const bot: Bot = {
     id: "tax",
@@ -329,12 +434,17 @@ test("the friction tools are offered only to Alfred's attended main thread with 
   assert.deepEqual(chat.allowed, FRICTION_TOOL_NAMES);
   assert.deepEqual(chat.registered, ["friction_review", "friction_add"]);
 
+  const botChat = offered(agentOptions({ out: appOutbound(), model: "opus", ask, bot, friction: { store, quotable } }));
+  assert.deepEqual(botChat.allowed, FRICTION_ADD_TOOL_NAMES);
+  assert.deepEqual(botChat.registered, ["friction_add"]);
+
   const refused: [string, ReturnType<typeof agentOptions>][] = [
     ["no ledger", agentOptions({ out: appOutbound(), model: "opus", ask })],
     ["no owner to ask", agentOptions({ out: appOutbound(), model: "opus", friction: { store, quotable } })],
-    ["a bot's chat", agentOptions({ out: appOutbound(), model: "opus", ask, bot, friction: { store, quotable } })],
+    ["a bot's chat with no owner to ask", agentOptions({ out: appOutbound(), model: "opus", bot, friction: { store, quotable } })],
     ["a task run", agentOptions({ out: appOutbound(), model: "opus", ask, task: { budgetUsd: 0.5 }, friction: { store, quotable } })],
     ["a revision run", agentOptions({ out: appOutbound(), model: "opus", ask, revision: { budgetUsd: 1 }, friction: { store, quotable } })],
+    ["a bot's asked run", agentOptions({ out: appOutbound(), model: "opus", ask, bot, asked: { budgetUsd: 0.5 }, friction: { store, quotable } })],
   ];
   for (const [what, options] of refused) {
     assert.deepEqual(offered(options), { allowed: [], registered: [] }, what);

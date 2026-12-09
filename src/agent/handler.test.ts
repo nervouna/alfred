@@ -37,6 +37,7 @@ const { DocumentStore, readDocumentFile } = await import("../documents/store.ts"
 const { TRASH_STATE_FILE } = await import("../documents/purge.ts");
 const { Versions } = await import("../documents/versions.ts");
 const { BotStore } = await import("../bots/store.ts");
+const { FrictionStore } = await import("../friction/store.ts");
 
 const cleanups: (() => Promise<void>)[] = [];
 after(async () => {
@@ -327,7 +328,7 @@ let states = 0;
 let logs = 0;
 
 /** A handler on a fake channel, a log of its own and a state file of its own (or the given one). */
-function setup(options: { turn?: TurnFn; interruptMs?: number; stateFile?: string; documents?: Documents; bots?: InstanceType<typeof BotStore> } = {}) {
+function setup(options: { turn?: TurnFn; interruptMs?: number; stateFile?: string; documents?: Documents; bots?: InstanceType<typeof BotStore>; friction?: InstanceType<typeof FrictionStore> } = {}) {
   const app = fakeApp();
   const stateFile = options.stateFile ?? path.join(tmp, `state-${states++}`, "agent-state.json");
   const events = new EventLog(path.join(tmp, `events-${logs++}`, "events.jsonl"));
@@ -340,6 +341,7 @@ function setup(options: { turn?: TurnFn; interruptMs?: number; stateFile?: strin
     interruptMs: options.interruptMs,
     documents: options.documents,
     bots: options.bots,
+    friction: options.friction,
   });
   cleanups.push(() => handler.shutdown());
   const live: LiveEvent[] = [];
@@ -2039,11 +2041,11 @@ const TAX = {
 let botFiles = 0;
 
 /** A handler that serves the bot `tax` beside Alfred. */
-function botSetup(options: { turn?: TurnFn; interruptMs?: number; stateFile?: string; bot?: Partial<Omit<typeof TAX, "tools">> & { tools?: string[] } } = {}) {
+function botSetup(options: { turn?: TurnFn; interruptMs?: number; stateFile?: string; bot?: Partial<Omit<typeof TAX, "tools">> & { tools?: string[] }; friction?: InstanceType<typeof FrictionStore> } = {}) {
   const n = botFiles++;
   const bots = new BotStore({ file: path.join(tmp, `bots-${n}`, "bots.json"), events: new EventLog(path.join(tmp, `bots-${n}`, "events.jsonl")) });
   const bot = bots.create({ ...TAX, tools: [...TAX.tools], ...options.bot });
-  const t = setup({ turn: options.turn, interruptMs: options.interruptMs, stateFile: options.stateFile, bots });
+  const t = setup({ turn: options.turn, interruptMs: options.interruptMs, stateFile: options.stateFile, bots, friction: options.friction });
   return { ...t, bots, bot, sendBot: (text: string, more: Partial<Inbound> = {}) => t.send(text, { botId: bot.id, ...more }) };
 }
 
@@ -2058,6 +2060,28 @@ async function denial(turn: Turn, toolName: string, input: Record<string, unknow
   }
   return undefined;
 }
+
+test("invariant 1 through the full handler: a bot's friction_add cannot find a sentence the owner wrote only to Alfred, and the refusal equals an invented sentence's, word for word", async () => {
+  const ALFRED_SENTENCE = "只在 Alfred 的聊天里说过这句话。";
+  let botOptions: Options | undefined;
+  const t = botSetup({
+    friction: new FrictionStore({ file: path.join(fs.mkdtempSync(path.join(tmp, "friction-invariant1-")), "friction.json") }),
+    turn: async (_prompt, _signal, turn) => {
+      if (turn.options.maxBudgetUsd === 0.5) botOptions = turn.options; // the bot's run
+      return "好";
+    },
+  });
+  await t.send(ALFRED_SENTENCE);
+  await until("Alfred's run", () => t.finished(1));
+  await t.sendBot("记一下");
+  await until("the bot's run", () => t.finished(2));
+  assert.ok(botOptions, "the bot's turn ran");
+
+  const onAlfred = await callTool(botOptions, "friction_add", { what: "x", quote: ALFRED_SENTENCE, signal: "other" });
+  const invented = await callTool(botOptions, "friction_add", { what: "x", quote: "一句谁都没说过的话", signal: "other" });
+  assert.equal(onAlfred, invented);
+  assert.match(invented, /quote is not in one of the owner's messages/);
+});
 
 test("a bot's chat and Alfred's keep separate sessions under bot:<id> and owner, and every run's spend counts on the owner", async () => {
   const t = botSetup({ turn: async () => priced("好", 0.01) });

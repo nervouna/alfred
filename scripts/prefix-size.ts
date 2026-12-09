@@ -284,7 +284,7 @@ try {
     {
       name: "a bot's attended chat",
       record: () => new RunRecorder({ kind: "task", title: "prefix-size bot chat", model: MODELS[BOT.model], botId: BOT.id }),
-      options: () => ({ out, model: BOT.model, ask, tasks, bots, watchers, computerAccess, botAsk, bot: BOT }),
+      options: () => ({ out, model: BOT.model, ask, friction: { store: friction, quotable: () => [] }, tasks, bots, watchers, computerAccess, botAsk, bot: BOT }),
     },
     {
       name: "a task's run",
