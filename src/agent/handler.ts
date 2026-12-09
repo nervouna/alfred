@@ -681,7 +681,7 @@ export function taskPrompt(task: Pick<Task, "id" | "title" | "brief">, scheduled
   const due = `${scheduledAt.toLocaleDateString("en-US", { weekday: "long" })} ${localStamp(scheduledAt)} (${zone})`;
   return [
     `[Alfred] This is a scheduled run of the task ${JSON.stringify(task.title)} (task id ${task.id}), due ${due}. The owner is not watching: ask no questions, make reasonable assumptions and state them in your report. You may read memory/, skills/ and the ALFRED.md rules files but not change them${home ? ` (you write only ${home}/ and .trash/)` : ""}, and background subagents are not available.`,
-    `Write the report under ${home ? `${home}/` : ""}reports/tasks/${task.id}/ (one file per run, named by its date), deliver it to the owner with the deliver tool, and end with a short summary as your final reply. When nothing is new or worth the owner's attention you may instead call end_quietly with a short note and deliver nothing, but a report the brief asks for is always delivered. ${previous ? `The previous report is ${previous}.` : "There is no previous report."}`,
+    `Write the report under ${home ? `${home}/` : ""}reports/tasks/${task.id}/ (one file per run, named by its date), deliver it to the owner with the deliver tool, and end with a short summary as your final reply. When nothing is new or worth the owner's attention you may instead call end_quietly with a short note and deliver nothing, but a report the brief asks for is always delivered. ${previous ? `The previous report is ${previous}.` : "There is no previous report."} The caption sent with a report's file carries the points that matter, or is left out: never the task's name, a date or a heading, since the app already shows the name over every message.`,
     `Task brief:\n${task.brief}`,
     ...(payload === undefined ? [] : [payloadSection(payload, source)]),
   ].join("\n\n");
@@ -826,7 +826,7 @@ export function agentOptions(params: {
   const taskTools = params.tasks && params.ask && !unattended && !bot ? taskToolDefinitions(params.tasks, params.ask, params.abortController?.signal, params.bots) : undefined;
   // Alfred's chat gets both; a bot's chat gets what the owner named in its `tools`, on the same terms (an owner to ask, a bot store, never an unattended run).
   const botProposals = offered ? offered.botProposals : "propose";
-  const botTools = params.bots && params.ask && !unattended && botProposals !== "none" ? botProposalToolDefinitions(params.bots, params.ask, params.abortController?.signal, botProposals) : undefined;
+  const botTools = params.bots && params.ask && !unattended && botProposals !== "none" ? botProposalToolDefinitions(params.bots, params.ask, params.abortController?.signal, botProposals, !bot) : undefined;
   // The watcher tools: Alfred's chat always, a bot's chat when it names watcher_propose; the run's own bot owns what is proposed.
   const watcherTools = params.watchers && params.ask && !unattended && (offered ? offered.watchers : true) ? watcherToolDefinitions(params.watchers, params.ask, bot?.id, params.abortController?.signal, fetchJson, params.tasks) : undefined;
   // The friction tools: any attended main thread, with the ledger (friction-tools.ts). Alfred's chat gets both; a bot's gets friction_add alone. Never a task, a revision or a bot's asked run.

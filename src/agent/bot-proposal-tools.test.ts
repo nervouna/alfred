@@ -43,7 +43,7 @@ interface Result {
 type Answer = { tap: string } | { write: string } | "cancel";
 
 /** A temp store, a log, and the bot tools with an owner who answers the questions in `answers`, in order. */
-function setup(answers: Answer[] = [], whileAsking?: (store: InstanceType<typeof BotStore>) => void) {
+function setup(answers: Answer[] = [], whileAsking?: (store: InstanceType<typeof BotStore>) => void, offer: "list" | "propose" = "propose", full = false) {
   clock = new Date("2026-11-29T01:00:00Z");
   const dir = path.join(tmp, `stack-${stacks++}`);
   const events = new EventLog(path.join(dir, "events.jsonl"));
@@ -60,7 +60,7 @@ function setup(answers: Answer[] = [], whileAsking?: (store: InstanceType<typeof
     whileAsking?.(store);
     if (answer === "cancel") return { cancelled: true };
     return { answers: { [question.question]: "tap" in answer ? answer.tap : answer.write }, via: "tap" in answer ? "tap" : "typed" };
-  });
+  }, undefined, offer, full);
   const call = async (name: string, input: Record<string, unknown>, extra: unknown = {}) => {
     const def = tools.find((t) => t.name === name);
     assert.ok(def, name);
@@ -311,6 +311,71 @@ test("bot_list lists every bot with its fields and the first line of its instruc
   assert.ok(!text.includes("Line two"));
   assert.equal(s.updates().length, before);
   assert.equal(s.asked.length, 0);
+});
+
+const LONG = Array.from({ length: 100 }, (_, i) => `Rule ${String(i).padStart(2, "0")}: keep what the owner agreed to.`.padEnd(80, ".")).join("\n").slice(0, 8000);
+
+test("bot_list in Alfred's chat takes an id and answers that bot's line and its instructions whole, line breaks kept", async () => {
+  const s = setup([], undefined, "propose", true);
+  assert.equal(LONG.length, 8000);
+  s.store.create({ ...reader, tools: [...reader.tools], instructions: LONG });
+  s.store.create({ ...reader, id: "second", name: "第二个", tools: [] });
+  const text = textOf(await s.call("bot_list", { id: "reader" }));
+  assert.ok(text.endsWith(`\n${LONG}`));
+  assert.ok(text.startsWith('- reader "读书助手": model haiku, cap $0.30 per run, tools WebSearch, WebFetch. Description: '));
+  assert.ok(!text.includes("第二个"));
+  const def = s.tools.find((t) => t.name === "bot_list");
+  assert.deepEqual(Object.keys(def?.inputSchema ?? {}), ["id"]);
+  assert.match(def?.description ?? "", /before proposing a change/);
+});
+
+test("bot_list in Alfred's chat without an id answers byte for byte what a bot's chat gets, for the same store", async () => {
+  const full = setup([], undefined, "propose", true);
+  const plain = setup();
+  for (const s of [full, plain]) {
+    s.store.create({ ...reader, tools: [...reader.tools] });
+    s.store.create({ ...reader, id: "second", name: "第二个", tools: [], instructions: "x".repeat(300) });
+  }
+  const expected = [
+    "2 bots:",
+    '- reader "读书助手": model haiku, cap $0.30 per run, tools WebSearch, WebFetch. Description: Summarizes the books the owner is reading. Instructions: Line one of the instructions.',
+    `- second "第二个": model haiku, cap $0.30 per run, tools none. Description: Summarizes the books the owner is reading. Instructions: ${"x".repeat(99)}…`,
+  ].join("\n");
+  assert.equal(textOf(await full.call("bot_list", {})), expected);
+  assert.equal(textOf(await plain.call("bot_list", {})), expected);
+});
+
+test("bot_list with an unknown id fails and names bot_list without an id", async () => {
+  const s = setup([], undefined, "propose", true);
+  const result = await s.call("bot_list", { id: "nope" });
+  assert.equal(result.isError, true);
+  assert.match(textOf(result), /No bot nope.*bot_list without an id/);
+});
+
+test("a bot's chat, either offer, has no id in bot_list and a call with one gets the first line only", async () => {
+  for (const offer of ["propose", "list"] as const) {
+    const s = setup([], undefined, offer);
+    s.store.create({ ...reader, tools: [...reader.tools], instructions: LONG });
+    const def = s.tools.find((t) => t.name === "bot_list");
+    assert.deepEqual(Object.keys(def?.inputSchema ?? {}), [], offer);
+    assert.ok(!(def?.description ?? "").includes("in full"), offer);
+    const text = textOf((await def?.handler({ id: "reader" } as never, {})) as Result);
+    assert.ok(!text.includes("Rule 01"), offer);
+    assert.ok(text.includes("Rule 00"), offer);
+  }
+});
+
+test("agentOptions gives bot_list an id in Alfred's chat only", () => {
+  prepareWorkspace();
+  const bots = setup().store;
+  const ask = async () => ({ cancelled: true as const });
+  const maker = bots.create({ ...reader, id: "maker", tools: ["mcp__alfred__bot_propose"] });
+  const idOf = (options: ReturnType<typeof agentOptions>) => {
+    const server = options.mcpServers?.alfred as unknown as { instance: { _registeredTools: Record<string, { inputSchema?: { shape?: object } }> } };
+    return "id" in (server.instance._registeredTools.bot_list?.inputSchema?.shape ?? {});
+  };
+  assert.equal(idOf(agentOptions({ out: appOutbound(), model: "sonnet", ask, bots })), true);
+  assert.equal(idOf(agentOptions({ out: appOutbound(), model: "sonnet", ask, bots, bot: maker })), false);
 });
 
 test("checkSubagentTool denies both tools, with a reason", () => {
