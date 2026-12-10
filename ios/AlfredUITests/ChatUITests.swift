@@ -54,6 +54,45 @@ final class ChatUITests: XCTestCase {
         XCTAssertTrue(missed.waitForExistence(timeout: patience), "the reply to the message sent in the background is missing")
     }
 
+    /// The parts of a reply Alfred wrote before the chat opened show at once when it opens again, while Alfred still
+    /// writes: only what comes after is paced. Runs the model (a short reply in five parts, then a long one).
+    @MainActor
+    func testPartsWrittenBeforeTheChatOpensShowAtOnce() throws {
+        guard let pairing = ProcessInfo.processInfo.environment["ALFRED_PAIRING"], !pairing.isEmpty else {
+            throw XCTSkip("ALFRED_PAIRING is not set: start scripts/app-dev.ts and pass its pairing to run this test")
+        }
+        continueAfterFailure = false
+
+        let app = alfredApp()
+        app.launch()
+        pairAlfred(app, pairing: pairing)
+        XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
+        waitUntilStable { messageIds(in: app).count }
+
+        send(
+            "按我说的格式回复，不要调用工具。分七条消息，每两条之间单独一行 <!-- split -->。第一到第五条依次只写一个字：一、二、三、四、五。第六条写一篇两千字左右的关于秋天的散文。第七条只写：完。",
+            in: app
+        )
+        // Alfred has shown the five short parts and is writing the long one.
+        let fifth = app.descendants(matching: .any).matching(identifier: "message.draft.4").firstMatch
+        XCTAssertTrue(fifth.waitForExistence(timeout: modelPatience), "the fifth part did not show\n\(app.debugDescription)")
+        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "chat.typing").firstMatch.exists, "Alfred stopped writing")
+
+        let back = app.descendants(matching: .any).matching(identifier: "chat.header.back").firstMatch
+        back.tap()
+        let row = app.descendants(matching: .any).matching(identifier: "chats.row.alfred").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: patience), "the list did not come back")
+        row.tap()
+        XCTAssertTrue(composer(in: app).waitForExistence(timeout: patience), "the chat did not open again")
+        // At once: `exists`, not a wait. Each part is a draft part while Alfred writes, or a stored message once he is done.
+        let missing = ["一", "二", "三", "四", "五"].filter { text in
+            !app.descendants(matching: .any)
+                .matching(NSPredicate(format: "(identifier BEGINSWITH 'message.draft' OR identifier BEGINSWITH 'message.out.') AND label BEGINSWITH %@", text))
+                .firstMatch.exists
+        }
+        XCTAssertTrue(missing.isEmpty, "parts written before the chat opened did not show at once: \(missing)\n\(app.debugDescription)")
+    }
+
     /// The attach button offers photos and files, and is the way to the pickers.
     @MainActor
     func testTheAttachMenuOffersPhotosAndFiles() throws {

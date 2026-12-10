@@ -71,18 +71,19 @@ final class WholeMessageUITests: XCTestCase {
     func testLoadedRepliesShowAtOnceWhenTheChatOpens() throws {
         let app = try launchPaired(opening: false)
         let row = element("chats.row.alfred", in: app)
-        // The row's preview is the seed's last message: the chat's messages are loaded.
-        let loaded = NSPredicate(format: "label CONTAINS %@", "这是一个没有运行记录的答案")
+        // The row previews the chat's last message once the stream's backlog, which brings them all at once, is in.
+        let last = element("chats.last.alfred", in: app)
         let deadline = Date().addingTimeInterval(patience)
-        while !(row.exists && loaded.evaluate(with: row)), Date() < deadline { usleep(200_000) }
-        XCTAssertTrue(loaded.evaluate(with: row), "the chat's messages did not load\n\(app.debugDescription)")
+        func isLoaded() -> Bool { last.exists && !last.label.trimmingCharacters(in: .whitespaces).isEmpty }
+        while !isLoaded(), Date() < deadline { usleep(200_000) }
+        XCTAssertTrue(isLoaded(), "the chat's messages did not load\n\(app.debugDescription)")
 
         for open in ["first", "second"] {
             row.tap()
             XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience), "the chat did not open (\(open))")
             // At once: `exists`, not a wait, so a bubble that unfolds or waits on a typing pause is caught.
-            let bubbles = ["seed-long-5", "seed-long-6", "seed-long-7", "seed-long-9"].map { element("message.out." + $0, in: app) }
-            let missing = bubbles.filter { !$0.exists }.map(\.identifier)
+            let ids = ["seed-long-5", "seed-long-6", "seed-long-7", "seed-long-9"].map { "message.out." + $0 }
+            let missing = ids.filter { !element($0, in: app).exists }
             XCTAssertTrue(missing.isEmpty, "not shown at once on the \(open) open: \(missing)\n\(app.debugDescription)")
             XCTAssertFalse(element("chat.typing", in: app).exists, "Alfred types on the \(open) open\n\(app.debugDescription)")
             element("chat.header.back", in: app).tap()
