@@ -58,10 +58,6 @@
 //                was logged, and a message to that bot is answered with its id; asked to change its
 //                description, a card (header 改 bot) is answered 不要, and the bot is unchanged with no
 //                second bot.updated; ends with one pass or fail line per check and the spend
-//   watchers     the real handler on a watcher store, driven over HTTP only, on haiku: the owner asks for a watcher on a given
-//                URL and pointer; the run finds watcher_propose with ToolSearch (it is deferred), a question.asked card (header
-//                新监视) appears and is answered 不要, so nothing is fetched and no watcher exists; ends with one pass or fail
-//                line per check and the spend
 //   bot-maker    the real handler on a bot store with a bot whose tools name mcp__alfred__bot_propose, driven
 //                over HTTP only, on haiku: a message to that bot asks for a bot with a given id; a
 //                question.asked card carrying the maker's botId appears and is answered 确认, bots.json holds
@@ -166,7 +162,6 @@ import { listRunFiles, readRunFile } from "../src/runs.ts";
 import { STATE_DIR, WORKSPACE_DIR } from "../src/store.ts";
 import { nextOccurrence } from "../src/tasks/schedule.ts";
 import { TaskStore } from "../src/tasks/store.ts";
-import { WatcherStore } from "../src/watchers/store.ts";
 import { DEFAULT_BACKOFF_CEILING_MS, DEFAULT_OUTAGE_QUEUE_BYTES } from "../runner/config.ts";
 import type { RunnerConfig } from "../runner/config.ts";
 import { Runner } from "../runner/core.ts";
@@ -1259,87 +1254,6 @@ async function chatBots(): Promise<number> {
     const declined = messageOf((m) => m.direction === "out" && m.runId === changeRun && m.channel === "app" && m.text.trim() !== "");
     check("the agent tells the owner it was not changed", declined ? [] : ["no reply with the run's id"]);
     console.log(`[reply] ${flat(declined?.text ?? "-").slice(0, 200)}`);
-
-    summary();
-    const runs = listRunFiles();
-    console.log(`[spend] $${runs.reduce((sum, f) => sum + f.costUsd, 0).toFixed(4)} across ${runs.length} run(s)`);
-  } finally {
-    stopFollowing.abort();
-    await follower;
-    await closeApi();
-    await handler.shutdown();
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
-  return failed;
-}
-
-/** The watchers scenario: a watcher proposed from chat and declined on the card, on the real handler, driven over HTTP only. Returns the number of checks that failed. */
-async function chatWatchers(): Promise<number> {
-  const watchers = new WatcherStore();
-  const handler = createLocalHandler({ watchers });
-  // A short path: Unix socket paths are limited to about 100 bytes.
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alf-"));
-  const socket = path.join(dir, "api.sock");
-  const closeApi = await startApi({ socket, handler, events: sharedEventLog() });
-  let failed = 0;
-  const check = (name: string, problems: string[]) => {
-    if (problems.length) failed++;
-    console.log(`[${problems.length ? "fail" : "pass"}] ${name}${problems.length ? `: ${problems.join("; ")}` : ""}`);
-  };
-
-  const followed: Event[] = [];
-  const stopFollowing = new AbortController();
-  const follower = (async () => {
-    try {
-      for await (const frame of streamEvents(socket, { signal: stopFollowing.signal })) {
-        if (Number.isNaN(frame.id)) continue; // a live event has no id and is not in the log
-        const event = JSON.parse(frame.data) as Event;
-        followed.push(event);
-        if (event.type === "question.asked") console.log(`[question] ${at()} ${event.data.id} run=${event.data.runId} header=${event.data.questions.map((q) => q.header).join("/")} ${flat(event.data.questions.map((q) => q.question).join(" / "))}`);
-        if (event.type === "question.answered") console.log(`[answered] ${at()} ${event.data.id} ${event.data.cancelled ? "cancelled" : JSON.stringify(event.data.answers).slice(0, 80)}`);
-      }
-    } catch (err) {
-      if (!stopFollowing.signal.aborted) console.log(`[follower] ended: ${err}`);
-    }
-  })();
-  const post = (command: unknown) => request(socket, "POST", "/commands", command);
-  const messageOf = (pick: (m: Message) => boolean) => {
-    const found = followed.find((e) => e.type === "message.created" && pick(e.data));
-    return found?.type === "message.created" ? found.data : undefined;
-  };
-  const questions = () => followed.flatMap((e) => (e.type === "question.asked" ? [e.data] : []));
-
-  try {
-    // The model stays on haiku, as in the other scenarios.
-    console.log(`[app] ${at()} /model haiku`);
-    await post({ type: "message.send", clientId: "smoke-model", text: "/model haiku" });
-    await waitFor(() => messageOf((m) => m.direction === "out" && m.channel === "app" && /^已切换到 haiku/.test(m.text)), 30_000);
-
-    // A watcher is asked for: it is proposed on a card, and declined, so nothing is fetched and nothing exists.
-    const text = "帮我盯一个 JSON 地址：https://api.example.com/v1/price，指针是 /data/price，条件是任何变化，每 60 分钟查一次，标题叫“价格”。信息都在这里了，不用再问我别的，也不用先读它，直接提交。";
-    console.log(`[app] ${at()} ${text.slice(0, 80)}`);
-    await post({ type: "message.send", clientId: "smoke-watchers-1", text });
-    const runId = (await waitFor(() => messageOf((m) => m.direction === "in" && m.clientId === "smoke-watchers-1"), 30_000))?.runId;
-    const asked = await waitFor(() => questions().find((q) => q.runId === runId), 120_000);
-    const card = asked?.questions[0];
-    check(
-      "the agent proposes the watcher on a question.asked card: header 新监视, one single-select question, options 确认 and 不要",
-      asked && card && asked.questions.length === 1 && card.header === "新监视" && !card.multiSelect && card.options.map((o) => o.label).join() === "确认,不要"
-        ? []
-        : [`run=${runId ?? "none"} asked=${JSON.stringify(asked)?.slice(0, 200)}`],
-    );
-    check("nothing exists while the card is open", watchers.list().length === 0 ? [] : [`${watchers.list().length} watcher(s)`]);
-    console.log(`[confirmation] ${flat(card?.question ?? "-")}`);
-    if (asked && card) {
-      const answer = await post({ type: "question.answer", questionId: asked.id, answers: { [card.question]: "不要" } });
-      check("question.answer with 不要 is answered 202", answer.status === 202 ? [] : [`got ${answer.status} ${answer.body}`]);
-    }
-    await idle();
-    check("nothing was created after 不要", watchers.list().length === 0 ? [] : [`${watchers.list().length} watcher(s)`]);
-    check("the run found watcher_propose with ToolSearch before calling it", searchedThenCalled(runId, "watcher_propose"));
-    const reply = messageOf((m) => m.direction === "out" && m.runId === runId && m.channel === "app" && m.text.trim() !== "");
-    check("the agent tells the owner what happened", reply ? [] : ["no reply with the run's id"]);
-    console.log(`[reply] ${flat(reply?.text ?? "-").slice(0, 200)}`);
 
     summary();
     const runs = listRunFiles();
@@ -2849,8 +2763,6 @@ if (scenario === "background") {
   failedRules = await chatTasks(true);
 } else if (scenario === "bots") {
   failedRules = await chatBots();
-} else if (scenario === "watchers") {
-  failedRules = await chatWatchers();
 } else if (scenario === "bot-maker") {
   failedRules = await botMaker();
 } else if (scenario === "compact") {
@@ -2870,7 +2782,7 @@ if (scenario === "background") {
 } else if (scenario === "auto-shadow") {
   failedRules = await autoShadow();
 } else {
-  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|watchers|bot-maker|compact|documents|revision|computers|external|friction|friction-review|auto-shadow|prompt <text>");
+  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|bot-maker|compact|documents|revision|computers|external|friction|friction-review|auto-shadow|prompt <text>");
   process.exit(2);
 }
 process.exit(failedRules ? 1 : 0);

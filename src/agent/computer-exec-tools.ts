@@ -6,7 +6,7 @@
 // next call before it reaches the runner.
 //
 // The profile a job is sent under is the grant's, lowered to `observe` in every unattended run (jobProfile): a scheduled
-// task, a watcher's or a webhook's run (all runs of a task) and a revision run never get `operate`, whatever the grant says.
+// task, a webhook's run (all runs of a task) and a revision run never get `operate`, whatever the grant says.
 // The runner refuses a profile it cannot enforce (runner/jobs.ts), so a call does nothing on a real machine until an
 // enforcing executor exists.
 //

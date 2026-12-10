@@ -1,6 +1,6 @@
 // What one reading for friction is given (collectFriction): the owner's words and the facts in the event log, never a tool
-// call, a tool result, a fetched page or a file, and never a message of Alfred's code that is no run's (a watcher's hit
-// carries fetched text; a notice or a slash command's reply is not conversation). The events after `readTo` are new; the
+// call, a tool result, a fetched page or a file, and never a message of Alfred's code that is no run's (a notice or a
+// slash command's reply is not conversation). The events after `readTo` are new; the
 // 24 hours before them are context, already read, so the model can tell what a new message reacts to. Only the owner's words
 // in the new part and the facts in the new part can start a record (see keepRecords in generate.ts). Everything here is
 // text of the owner's private conversations: it goes to the prompt and nowhere else, and the counts alone go to the log.
@@ -125,7 +125,7 @@ function collect(events: Event[], inWindow: (event: Event) => Part | undefined):
           const cut = Array.from(message.text.replace(/\s+/g, " ").trim()).length > MAX_OWNER_CHARS;
           if (text !== "") entries.push({ ...base, kind: "owner", id: message.id, text, ...(cut ? { cut: true as const } : {}) });
         } else if (message.runId) {
-          // An outbound message without a run id is not a run's words: a notice, or a watcher's hit carrying fetched text.
+          // An outbound message without a run id is not a run's words: a notice.
           const text = oneLine(message.text, MAX_ALFRED_CHARS);
           if (text !== "") entries.push({ ...base, kind: "alfred", id: message.id, runId: message.runId, text });
         }

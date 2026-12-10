@@ -93,7 +93,6 @@ const { JobHub } = await import("../src/computers/hub.ts");
 const { FrictionStore } = await import("../src/friction/store.ts");
 const { RunRecorder } = await import("../src/runs.ts");
 const { TaskStore } = await import("../src/tasks/store.ts");
-const { WatcherStore } = await import("../src/watchers/store.ts");
 const { writeJson } = await import("../src/store.ts");
 const { DEFAULT_BOT_ID } = await import("../src/api/schema.ts");
 type Bot = import("../src/api/schema.ts").Bot;
@@ -266,7 +265,6 @@ try {
   if (seed) seedState();
   const tasks = new TaskStore();
   const bots = new BotStore();
-  const watchers = new WatcherStore();
   const friction = new FrictionStore();
   const computerAccess = { access: new ComputerAccess(), hub: new JobHub() };
   const unavailable = () => Promise.reject(new Error("nothing is sent by this script"));
@@ -279,17 +277,17 @@ try {
     {
       name: "Alfred's attended chat",
       record: () => new RunRecorder({ kind: "task", title: "prefix-size chat", model: MODELS.opus }),
-      options: () => ({ out, model: "opus", ask, friction: { store: friction, quotable: () => [] }, tasks, bots, watchers, computerAccess, botAsk }),
+      options: () => ({ out, model: "opus", ask, friction: { store: friction, quotable: () => [] }, tasks, bots, computerAccess, botAsk }),
     },
     {
       name: "a bot's attended chat",
       record: () => new RunRecorder({ kind: "task", title: "prefix-size bot chat", model: MODELS[BOT.model], botId: BOT.id }),
-      options: () => ({ out, model: BOT.model, ask, friction: { store: friction, quotable: () => [] }, tasks, bots, watchers, computerAccess, botAsk, bot: BOT }),
+      options: () => ({ out, model: BOT.model, ask, friction: { store: friction, quotable: () => [] }, tasks, bots, computerAccess, botAsk, bot: BOT }),
     },
     {
       name: "a task's run",
       record: () => new RunRecorder({ kind: "task", title: "prefix-size task", model: MODELS.sonnet, taskId: "pfxsiz" }),
-      options: () => ({ out, model: "sonnet", tasks, bots, watchers, computerAccess, task: { budgetUsd: 1 } }),
+      options: () => ({ out, model: "sonnet", tasks, bots, computerAccess, task: { budgetUsd: 1 } }),
     },
   ];
 
