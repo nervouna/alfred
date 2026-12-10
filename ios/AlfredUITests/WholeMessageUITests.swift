@@ -1,7 +1,8 @@
 import XCTest
 
 /// Pairs the app with a running `scripts/app-dev.ts --seed-long-message` and looks at the long messages of Alfred's: the chat
-/// shows each whole, with no cut, no fade and no Button in place of its text, and scrolling reaches the end of it. It runs no
+/// shows each whole, with no cut, no fade and no Button in place of its text, and scrolling reaches the end of it, and a chat
+/// opened from the list on these loaded messages shows them at once. It runs no
 /// model. The pairing comes from the environment variable `ALFRED_PAIRING` (pass `TEST_RUNNER_ALFRED_PAIRING` to xcodebuild);
 /// without it the test skips itself.
 ///
