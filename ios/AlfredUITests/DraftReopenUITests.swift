@@ -4,7 +4,8 @@ import XCTest
 /// writing a reply of many parts: the parts written before the chat opened show at once, and only what comes after is
 /// paced. The seed holds a chat run that never ends and publishes a part of its reply every second, so the test runs no
 /// model; it spends nothing and changes nothing. Use a stack of its own: its run stays running, which other chat tests do
-/// not expect. The pairing comes from the environment variable `ALFRED_PAIRING` (pass `TEST_RUNNER_ALFRED_PAIRING` to
+/// not expect, and uninstall the app before each run: an app paired with this stack unpairs through the chat's menu, and
+/// the parts arriving every second dismissed its confirmation sheet. The pairing comes from the environment variable `ALFRED_PAIRING` (pass `TEST_RUNNER_ALFRED_PAIRING` to
 /// xcodebuild); without it the test skips itself.
 final class DraftReopenUITests: XCTestCase {
     private let patience: TimeInterval = 30
