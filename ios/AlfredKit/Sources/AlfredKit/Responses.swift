@@ -75,11 +75,6 @@ public struct IdeaGenerationAccepted: Decodable, Hashable, Sendable {
     public let runId: String
 }
 
-/// The body of `GET /api/watchers`: the watchers, oldest created first.
-public struct WatcherList: Decodable, Hashable, Sendable {
-    public let watchers: [Watcher]
-}
-
 /// The body of `GET /api/bots`: the bots, oldest created first. Alfred is not in the list.
 public struct BotList: Decodable, Hashable, Sendable {
     public let bots: [Bot]
