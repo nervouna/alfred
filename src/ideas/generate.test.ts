@@ -77,7 +77,7 @@ function say(s: Stack, direction: "in" | "out", text: string, at: Date, extra: {
   });
 }
 
-test("an outbound message without a run id, a watcher's hit carrying fetched text, is not read as something Alfred said", () => {
+test("an outbound message without a run id, a notice, is not read as something Alfred said", () => {
   const s = open();
   say(s, "in", "帮我盯一下价格", ago(1));
   say(s, "out", "好的，我来盯。", ago(1, 1000));

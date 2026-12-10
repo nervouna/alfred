@@ -123,22 +123,6 @@ An ask run is a run of kind `ask` that another bot's run started by asking this 
 
 The fixtures tell one story around the bot `x` ("X"): `commands/message-send-bot.json` is the owner's message to it, `events/message-created-bot-in.json` its stored message (same `clientId`), `events/run-updated-bot.json` and `live/message-delta-bot.json` its run, `events/question-asked-bot.json` a question that run asks, `commands/task-create-bot.json` and `events/task-updated-bot.json` a task for it, and `events/bot-updated.json` and `responses/bot-list.json` the bot itself. `responses/bot-list-empty.json` is the list before any bot exists.
 
-## Watchers
-
-A watcher is a declarative rule Alfred's code polls: an `https` URL, a JSON pointer into its response, a condition on the value, and an interval. It is not an agent run, and nothing here creates one: the owner's tap on a proposal card creates a watcher, so there is no `watcher.create`.
-
-- A watcher id is six characters of the run id's alphabet. `botId` is optional: missing or `alfred` is Alfred's, as for a task.
-- `url` is an absolute `https:` URL of at most 2048 characters. Whether its host is a public address is the server's check, not the schema's.
-- `pointer` is an RFC 6901 JSON pointer: empty, or starting with `/`, with `~` only as `~0` or `~1`. At most 256 characters.
-- `condition` is `{"kind":"changes"}`, or `{"kind":"equals","value":…}` or `{"kind":"contains","value":…}`, where `value` is 1 to 200 characters.
-- `intervalMinutes` is an integer from 5 to 10080. `failures` is an integer from 0 to 5, the failures in a row. `taskId` is the task a hit wakes, when the watcher names one.
-- `status` is `active` or `paused`. `pausedBy` is `owner` or `failures`, and is present exactly when the watcher is paused.
-- `lastValue` (the extracted value as compact JSON text, at most 500 characters), `lastCheckedAt`, `lastHitAt` and `lastError` (at most 300 characters) are absent until there is one. `createdAt` and `updatedAt` are always present.
-- `watcher.update` takes `watcherId` and `status` (`active` or `paused`). Resuming a watcher paused by failures restarts it, and the server resets `failures`. `watcher.delete` takes `watcherId`. Both are strict. `watcher.update` answers 200 `{"watcher": <Watcher>}` and `watcher.delete` answers 200 `{"deleted": "<id>"}`; an unknown id is 404 `{"error": "There is no such watcher."}`. Without a watcher store wired in, both are answered 503 `{"error": "watchers are not available"}`.
-- `watcher.updated` carries the whole `Watcher`. `watcher.removed` carries `{id, botId?}`. `GET /api/watchers` is a `WatcherList`: `{watchers}`.
-
-The fixtures tell one story around `t4vq8n` and `h9rw2c`. `responses/watcher-list.json` is the list before the owner acts: `t4vq8n` is active and watches a price for changes, and `h9rw2c` is paused by five failures. `commands/watcher-update-pause.json` pauses `t4vq8n`, and `events/watcher-updated-changes.json` is the watcher as that pause leaves it (`pausedBy: owner`). `commands/watcher-update-resume.json` resumes `h9rw2c`, as `events/watcher-updated-paused-failures.json` shows it before. `commands/watcher-delete.json` deletes `t4vq8n`, and `events/watcher-removed.json` is the event. `events/watcher-updated-contains-bot.json` is a bot's watcher (`x`) that wakes the task `p3r8vx` on a hit, and `responses/watcher-list-empty.json` is the list before any watcher exists. The list holds Alfred's watchers only.
-
 ## Computer access
 
 `computer.access` records the owner's decision, made by tapping a confirmation card, about a bot's access to a computer. There is no command: nothing but the tap writes it. `data` is `{botId, computerId, computerName, profile}`: `botId` is a bot's id or `alfred`; `computerId` is the computer's device id (1-64 letters, digits, `_`, `-`); `computerName` is 1 to 64 characters, as it was when the owner decided; `profile` is `observe`, `operate` or `none`, which withdraws the grant. The app decodes the event and ignores it.

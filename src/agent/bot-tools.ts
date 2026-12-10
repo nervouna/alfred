@@ -11,10 +11,9 @@ const IMAGE_TOOL = `mcp__${OWN_SERVER}__generate_image`;
 const BOT_LIST_TOOL = `mcp__${OWN_SERVER}__bot_list`;
 const BOT_PROPOSE_TOOL = `mcp__${OWN_SERVER}__bot_propose`;
 const BOT_ASK_TOOL = `mcp__${OWN_SERVER}__bot_ask`;
-const WATCHER_PROPOSE_TOOL = `mcp__${OWN_SERVER}__watcher_propose`;
 const SPEND_TOOL = `mcp__${OWN_SERVER}__spend_query`;
 /** The names a bot's `tools` may name that are Alfred's own or built in: the ones botToolOffer takes, never an external tool. */
-export const BOT_BUILTIN_TOOLS: readonly string[] = [...WEB_TOOLS, "Agent", IMAGE_TOOL, BOT_LIST_TOOL, BOT_PROPOSE_TOOL, BOT_ASK_TOOL, WATCHER_PROPOSE_TOOL, SPEND_TOOL];
+export const BOT_BUILTIN_TOOLS: readonly string[] = [...WEB_TOOLS, "Agent", IMAGE_TOOL, BOT_LIST_TOOL, BOT_PROPOSE_TOOL, BOT_ASK_TOOL, SPEND_TOOL];
 /** The tools Alfred's own server gives every bot's run. */
 const BOT_ALFRED_TOOLS = ["mcp__alfred__deliver", "mcp__alfred__move_file", "mcp__alfred__render_pdf"];
 
@@ -31,8 +30,6 @@ export interface BotToolOffer {
   botProposals: "none" | "list" | "propose";
   /** Whether the bot names bot_ask: offered by agentOptions in its attended chat only, on Alfred's terms (an owner to ask and a way to ask). */
   botAsk: boolean;
-  /** Whether the bot names watcher_propose, which brings watcher_list with it: offered by agentOptions on the task tools' terms. Naming watcher_list alone is ignored. */
-  watchers: boolean;
   /** Whether the bot names spend_query: it has it in its chat and in its own task and revision runs, and it reads the spend of every bot. */
   spend: boolean;
   /** The configured servers, narrowed to the tools the bot names: a server it names nothing of keeps none. */
@@ -82,7 +79,6 @@ export function botToolOffer(bot: Pick<Bot, "tools">, configured: readonly Exter
     agent,
     botProposals: named.has(BOT_PROPOSE_TOOL) ? "propose" : named.has(BOT_LIST_TOOL) || named.has(BOT_ASK_TOOL) ? "list" : "none",
     botAsk: named.has(BOT_ASK_TOOL),
-    watchers: named.has(WATCHER_PROPOSE_TOOL),
     spend: named.has(SPEND_TOOL),
     servers: configured
       .filter((server) => server.name !== OWN_SERVER)

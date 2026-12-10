@@ -157,7 +157,7 @@ function recentConversation(events: Pick<EventLog, "readSince">, now: Date): Con
   for (const event of events.readSince(0, Number.POSITIVE_INFINITY)) {
     if (event.type !== "message.created") continue;
     const message = event.data;
-    // An outbound message without a run id is not a run's words: a notice, or a watcher's hit carrying fetched text.
+    // An outbound message without a run id is not a run's words: a notice.
     if (message.direction === "out" && !message.runId) continue;
     const at = Date.parse(message.at);
     const text = oneLine(message.text, MAX_MESSAGE_CHARS);

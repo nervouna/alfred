@@ -47,9 +47,6 @@ import type {
   TaskCreate,
   TaskUpdate,
   UploadResult,
-  Watcher,
-  WatcherDelete,
-  WatcherUpdate,
 } from "./schema.ts";
 
 /** How often an event stream gets a `: ping` comment. */
@@ -150,16 +147,6 @@ export interface SettingsCommands {
   update(command: SettingsUpdate): SettingsReply | Promise<SettingsReply>;
 }
 
-/** A watcher command's answer: the body to send, or the status and the reason it was refused. */
-export type WatcherReply<T> = { ok: true; body: T } | { ok: false; status: 404; error: string };
-
-export interface WatcherCommands {
-  /** Pauses or resumes a watcher, or refuses it. */
-  update(command: WatcherUpdate): WatcherReply<{ watcher: Watcher }> | Promise<WatcherReply<{ watcher: Watcher }>>;
-  /** Deletes a watcher, or refuses it. */
-  delete(command: WatcherDelete): WatcherReply<{ deleted: string }> | Promise<WatcherReply<{ deleted: string }>>;
-}
-
 export interface ApiOptions {
   /** Path of the Unix socket. */
   socket: string;
@@ -180,8 +167,6 @@ export interface ApiOptions {
   memory?: MemoryCommands;
   /** Where settings commands go, once the settings store is wired in; without it every settings command answers 503. */
   settings?: SettingsCommands;
-  /** Where watcher commands go, once the watcher store is wired in; without it every watcher command answers 503. */
-  watchers?: WatcherCommands;
   /** The computer channel's job hub; without it the runner routes answer 503. */
   computers?: Pick<JobHub, "attach" | "receive">;
   /** Interval between pings on an event stream; 30 s by default. */
@@ -336,7 +321,7 @@ function receiveUpload(req: http.IncomingMessage, file: string): Promise<number 
 
 /** Start the API; resolves to a function that closes it. */
 export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
-  const { socket, handler, events, bots, tasks, documents, ideas, rules, memory, settings, watchers, computers } = opts;
+  const { socket, handler, events, bots, tasks, documents, ideas, rules, memory, settings, computers } = opts;
   const heartbeatMs = opts.heartbeatMs ?? HEARTBEAT_MS;
   const pageSize = opts.pageSize ?? BACKLOG_PAGE;
 
@@ -472,13 +457,6 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
       const reply = await settings.update(command);
       if (!reply.ok) return sendJson(res, reply.status, { error: reply.error });
       return sendJson(res, 200, { settings: reply.settings });
-    }
-    // A watcher command never reaches the message path either. Without a watcher store it is refused with 503.
-    if (command.type === "watcher.update" || command.type === "watcher.delete") {
-      if (!watchers) return sendJson(res, 503, { error: "watchers are not available" });
-      const reply = command.type === "watcher.update" ? await watchers.update(command) : await watchers.delete(command);
-      if (!reply.ok) return sendJson(res, reply.status, { error: reply.error });
-      return sendJson(res, 200, reply.body);
     }
     // A message's files are checked before anything is submitted: one that is not in the inbox refuses the message.
     const files = command.files ?? [];

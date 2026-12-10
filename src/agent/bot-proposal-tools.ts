@@ -60,7 +60,6 @@ export const BUILTIN_TOOL_LABELS: ReadonlyMap<string, string> = new Map([
   ["mcp__alfred__bot_list", "查看 bot 列表"],
   ["mcp__alfred__bot_propose", "提议创建或修改 bot"],
   ["mcp__alfred__bot_ask", "向其他 bot 提问（每次由你确认，可查看 bot 列表）"],
-  ["mcp__alfred__watcher_propose", "提议新监视"],
   ["mcp__alfred__spend_query", "查询花费"],
 ]);
 
@@ -216,7 +215,7 @@ export function botProposalToolDefinitions(store: BotStore, ask: AskOwner, signa
         const { ignored } = botToolOffer({ tools }, servers);
         if (ignored.length) {
           return fail(
-            `No ${current ? "change" : "bot"} was proposed: these tools match nothing a bot can be given: ${ignored.join(", ")}. Use names from WebSearch, WebFetch, Agent, mcp__alfred__generate_image, mcp__alfred__bot_list, mcp__alfred__bot_propose, mcp__alfred__bot_ask (every ask needs the owner's tap), mcp__alfred__watcher_propose, mcp__alfred__spend_query and the configured external tools.`,
+            `No ${current ? "change" : "bot"} was proposed: these tools match nothing a bot can be given: ${ignored.join(", ")}. Use names from WebSearch, WebFetch, Agent, mcp__alfred__generate_image, mcp__alfred__bot_list, mcp__alfred__bot_propose, mcp__alfred__bot_ask (every ask needs the owner's tap), mcp__alfred__spend_query and the configured external tools.`,
           );
         }
       }

@@ -16,7 +16,7 @@ enum Fixtures {
             includingPropertiesForKeys: nil
         )
         return urls
-            .filter { $0.pathExtension == "json" && !RetiredFixtures.contains($0) }
+            .filter { $0.pathExtension == "json" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 }

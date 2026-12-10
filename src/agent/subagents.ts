@@ -19,7 +19,6 @@ import { BOT_PROPOSAL_TOOL_NAMES } from "./bot-proposal-tools.ts";
 import { BOT_ASK_TOOL_NAMES } from "./bot-ask-tool.ts";
 import { FRICTION_TOOL_NAMES } from "./friction-tools.ts";
 import { TASK_TOOL_NAMES } from "./task-tools.ts";
-import { WATCHER_TOOL_NAMES } from "./watcher-tools.ts";
 import { COMPUTER_ACCESS_TOOL_NAMES } from "./computer-access-tools.ts";
 import { COMPUTER_EXEC_TOOL_NAMES } from "./computer-exec-tools.ts";
 import { QUIET_TOOL_NAMES, SPEND_TOOL_NAMES } from "./tools.ts";
@@ -100,7 +99,7 @@ function deny(reason: string) {
 }
 
 /**
- * Returns a denial reason when a subagent calls deliver, end_quietly, reply_annotation, spend_query, a task tool, a friction tool, bot_ask, a bot tool or a watcher tool: only Alfred talks to the user,
+ * Returns a denial reason when a subagent calls deliver, end_quietly, reply_annotation, spend_query, a task tool, a friction tool, bot_ask or a bot tool: only Alfred talks to the user,
  * only Alfred answers the owner's annotations, only a main agent that has the tool answers questions about spend, and only Alfred manages the owner's tasks, with the owner's tap. A role's
  * tool list already leaves them out, but built-in agent types and forked skills get every tool the main thread has.
  */
@@ -118,9 +117,6 @@ export function checkSubagentTool(toolName: string): string | undefined {
   }
   if (BOT_PROPOSAL_TOOL_NAMES.includes(toolName)) {
     return "Subagents may not propose bots: only a main agent the owner gave the bot tools proposes bots, with the owner's tap, and only when the owner asks. Do not try again; leave it out of your work.";
-  }
-  if (WATCHER_TOOL_NAMES.includes(toolName)) {
-    return "Subagents may not propose watchers: only a main agent the owner gave the watcher tools proposes them, with the owner's tap, and only when the owner asks. Do not try again; leave it out of your work.";
   }
   if (COMPUTER_ACCESS_TOOL_NAMES.includes(toolName)) {
     return "Subagents may not propose computer access: only Alfred's own main agent does, with the owner's tap, and only when the owner asks. Do not try again; leave it out of your work.";

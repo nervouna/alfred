@@ -8,7 +8,6 @@ import type { HookInput, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 
 import { SUBAGENT_RULES, subagentDefinitions } from "./config.ts";
 import { TASK_TOOL_NAMES } from "./task-tools.ts";
-import { WATCHER_TOOL_NAMES } from "./watcher-tools.ts";
 import { SPEND_TOOL_NAMES } from "./tools.ts";
 import { SubagentTracker, checkAgentCall, checkSubagentTool, checkSubagentWrite, subagentGuard, subagentRulesHook } from "./subagents.ts";
 
@@ -120,18 +119,6 @@ test("subagentGuard denies the task tools to every subagent, with a reason, and 
     }
   }
   for (const [tool, input] of Object.entries(inputs)) assert.equal(await decide(preToolUse(tool, input)), undefined, `the main thread calls ${tool}`);
-});
-
-test("subagentGuard denies the watcher tools to every subagent, with a reason, and lets the main thread call them", async () => {
-  for (const name of WATCHER_TOOL_NAMES) assert.match(checkSubagentTool(name) ?? "", /Subagents may not propose watchers/, name);
-  for (const type of ["researcher", "general-purpose", "alfred:scout"]) {
-    for (const tool of WATCHER_TOOL_NAMES) {
-      const out = await decide(preToolUse(tool, {}, { id: "agent-1", type }));
-      assert.equal(out && "permissionDecision" in out ? out.permissionDecision : undefined, "deny", `${type} ${tool}`);
-      assert.match(out && "permissionDecisionReason" in out ? (out.permissionDecisionReason ?? "") : "", /Subagents may not propose watchers/, `${type} ${tool}`);
-    }
-  }
-  for (const tool of WATCHER_TOOL_NAMES) assert.equal(await decide(preToolUse(tool, {})), undefined, `the main thread calls ${tool}`);
 });
 
 test("subagentGuard denies spend_query to every subagent, with a reason, and lets the main thread call it", async () => {

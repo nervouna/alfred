@@ -44,10 +44,6 @@ import { SettingsStore } from "./settings/store.ts";
 import { STATE_DIR, WORKSPACE_DIR } from "./store.ts";
 import { taskCommands } from "./tasks/commands.ts";
 import { TaskStore } from "./tasks/store.ts";
-import { watcherCommands } from "./watchers/commands.ts";
-import { fetchJson } from "./watchers/fetch.ts";
-import { startWatchers } from "./watchers/poller.ts";
-import { WatcherStore } from "./watchers/store.ts";
 import { AccessVerifier } from "./workbench/access.ts";
 import { ApnsClient, apnsSettings } from "./workbench/apns.ts";
 import { alfredStatus } from "./workbench/data.ts";
@@ -140,15 +136,13 @@ async function cmdRun(args: string[]): Promise<void> {
   friction.relabelEarlyAdditions();
   // The only bot store: it is the only writer of bots.json, and the handler and the API both read it.
   const bots = new BotStore();
-  // The only watcher store: it is the only writer of watchers.json, and the watcher commands and the poller use it.
-  const watchers = new WatcherStore();
   // The only job hub: the computers' streams end here. The computer access tools read which computers are connected.
   const computers = new JobHub();
   // The only grant store: it folds the owner's computer.access events, and only the handler's tools write them.
   const computerAccess = new ComputerAccess();
   // A grant the owner withdraws or lowers stops that bot's long jobs on that computer at once: they outlive their runs.
   cancelJobsOnReducedAccess(computerAccess, computers);
-  const agent = createAgentHandler({ out: appOutbound(), tasks, documents, ideas, friction, settings, bots, watchers, computerAccess: { access: computerAccess, hub: computers } });
+  const agent = createAgentHandler({ out: appOutbound(), tasks, documents, ideas, friction, settings, bots, computerAccess: { access: computerAccess, hub: computers } });
   let closeApi: () => Promise<void>;
   try {
     // Without documents the API answers every document command 503, and a saved ALFRED.md or an edited memory is not committed to the history.
@@ -161,7 +155,6 @@ async function cmdRun(args: string[]): Promise<void> {
       settings: settingsCommands(settings, agent),
       tasks: taskCommands(tasks, agent),
       ideas: ideaCommands(ideas, tasks, { generate: (trigger) => agent.generateIdeas(trigger) }),
-      watchers: watcherCommands(watchers),
       rules: rulesCommands({ workspace: WORKSPACE_DIR, versions: documents?.versions }),
       // The memory commands hold the handler's memory lock: a second lock in this process would not share it.
       memory: memoryCommands(agent, { workspace: WORKSPACE_DIR, versions: documents?.versions }),
@@ -180,18 +173,6 @@ async function cmdRun(args: string[]): Promise<void> {
   const stopDailyIdeas = startDailyIdeas({ at: () => settings.get().ideasAt, ideas, generate: (trigger) => agent.generateIdeas(trigger) });
   log.info(frictionAt() ? `daily friction reading at ${frictionAt()}` : "the daily friction reading is off");
   const stopDailyFriction = startDailyFriction({ at: () => frictionAt(), read: () => agent.readFriction() });
-  // No model is called by the poll: a watcher is fetched and checked by code, and a hit or a pause is a message written here.
-  // A hit may wake the watcher's task: the one task store and the handler's run queue.
-  const stopWatchers = startWatchers({
-    store: watchers,
-    bots,
-    fetch: (url) => fetchJson(url),
-    events: sharedEventLog(),
-    workspace: WORKSPACE_DIR,
-    tasks,
-    wake: (taskId, payload) => agent.runTask(taskId, payload, "watcher"),
-    busy: (taskId) => agent.taskBusy(taskId),
-  });
   log.info(`Alfred running: workspace=${WORKSPACE_DIR} api=${socket}`);
 
   await untilSignal();
@@ -203,7 +184,6 @@ async function cmdRun(args: string[]): Promise<void> {
   } finally {
     // Beside the rest: a refresh under way may take its whole timeout, and the container is killed 30 s after the signal.
     const refreshEnded = oauthRefresh.stop();
-    await stopWatchers();
     stopDailyIdeas();
     stopDailyFriction();
     stopArchiving();
