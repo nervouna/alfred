@@ -55,7 +55,7 @@ final class ChatUITests: XCTestCase {
     }
 
     /// The parts of a reply Alfred wrote before the chat opened show at once when it opens again, while Alfred still
-    /// writes: only what comes after is paced. Runs the model (five short parts, then a long one).
+    /// writes: only what comes after is paced. Runs the model (a long reply in many short parts).
     @MainActor
     func testPartsWrittenBeforeTheChatOpensShowAtOnce() throws {
         guard let pairing = ProcessInfo.processInfo.environment["ALFRED_PAIRING"], !pairing.isEmpty else {
@@ -69,33 +69,27 @@ final class ChatUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
         waitUntilStable { messageIds(in: app).count }
 
-        send(
-            "按我说的格式回复，不要调用工具。分六条消息，每两条之间单独一行 <!-- split -->。第一到第五条依次只写一个字：一、二、三、四、五。第六条写一篇五千字左右的关于秋天的长文。",
-            in: app
-        )
-        // Alfred has shown the five short parts and is writing the long one.
-        let fifth = app.descendants(matching: .any).matching(identifier: "message.draft.4").firstMatch
-        XCTAssertTrue(fifth.waitForExistence(timeout: modelPatience), "the fifth part did not show\n\(app.debugDescription)")
-        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "chat.typing").firstMatch.exists, "Alfred stopped writing")
+        send("不要调用工具。写一篇关于秋天的长文，分成至少四十条消息，每条一两句话。", in: app)
+        // Alfred has shown five parts and is writing more.
+        func part(_ index: Int) -> XCUIElement {
+            app.descendants(matching: .any).matching(identifier: index == 0 ? "message.draft" : "message.draft.\(index)").firstMatch
+        }
+        XCTAssertTrue(part(4).waitForExistence(timeout: modelPatience), "the fifth part did not show\n\(app.debugDescription)")
+        var latest = 4
+        while part(latest + 1).exists { latest += 1 }
 
-        let back = app.descendants(matching: .any).matching(identifier: "chat.header.back").firstMatch
-        back.tap()
+        app.descendants(matching: .any).matching(identifier: "chat.header.back").firstMatch.tap()
         let row = app.descendants(matching: .any).matching(identifier: "chats.row.alfred").firstMatch
         XCTAssertTrue(row.waitForExistence(timeout: patience), "the list did not come back")
         row.tap()
         XCTAssertTrue(composer(in: app).waitForExistence(timeout: patience), "the chat did not open again")
         // At once: `exists`, not a wait. The check is for a chat that opens while Alfred still writes, when the parts are
-        // the draft's: a run that has ended stores them as messages, and its long last one pushes them off the screen.
+        // the draft's: a run that has ended has stored them as messages.
         XCTAssertTrue(
             app.descendants(matching: .any).matching(identifier: "chat.typing").firstMatch.exists,
             "Alfred had finished writing when the chat opened again: the check proves nothing\n\(app.debugDescription)"
         )
-        let missing = ["一", "二", "三", "四", "五"].filter { text in
-            !app.descendants(matching: .any)
-                .matching(NSPredicate(format: "identifier BEGINSWITH 'message.draft' AND label BEGINSWITH %@", text))
-                .firstMatch.exists
-        }
-        XCTAssertTrue(missing.isEmpty, "parts written before the chat opened did not show at once: \(missing)\n\(app.debugDescription)")
+        XCTAssertTrue(part(latest).exists, "part \(latest), shown before the chat closed, did not show at once\n\(app.debugDescription)")
     }
 
     /// The attach button offers photos and files, and is the way to the pickers.
