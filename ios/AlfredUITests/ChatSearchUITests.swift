@@ -8,6 +8,9 @@ import XCTest
 /// has none. No model is called. The pairing comes from `ALFRED_PAIRING` (pass `TEST_RUNNER_ALFRED_PAIRING` to
 /// xcodebuild); without it the test skips itself.
 ///
+/// Alfred's #50 is taller than three screens (`--seed-chat` gives it 150 paragraphs): the test that opens it from the
+/// results looks for the highlight the reveal puts on a row, and for the row's top on screen.
+///
 /// When `ALFRED_SHOTS` names a directory (pass `TEST_RUNNER_ALFRED_SHOTS`), the test saves screenshots of the results and of
 /// the chat just after a tap there.
 final class ChatSearchUITests: XCTestCase {
@@ -42,6 +45,29 @@ final class ChatSearchUITests: XCTestCase {
         XCTAssertTrue(owner.waitForExistence(timeout: patience), "no result for #151\n\(app.debugDescription)")
         owner.tap()
         assertOnScreen("message.in.seed-151", in: app)
+    }
+
+    @MainActor
+    func testAMessageTallerThanTheChatIsRevealedAtItsTopAndHighlighted() throws {
+        let app = try launchPaired()
+
+        search("#50 Alfred", in: app)
+        let result = element("chats.result.alfred.m-seed-50", in: app)
+        XCTAssertTrue(result.waitForExistence(timeout: patience), "no result for #50\n\(app.debugDescription)")
+        result.tap()
+
+        // The reveal tints the row for about a second and a half once it has shown it: a row it never shows is never tinted.
+        let highlight = element("message.highlight", in: app)
+        XCTAssertTrue(highlight.waitForExistence(timeout: patience), "the tall message was not revealed\n\(app.debugDescription)")
+
+        let row = element("message.out.seed-50", in: app)
+        let composer = element("composer", in: app)
+        XCTAssertTrue(row.exists && composer.exists, "no tall message or composer\n\(app.debugDescription)")
+        let screen = app.windows.firstMatch.frame.height
+        XCTAssertGreaterThan(row.frame.height, 3 * screen, "the seeded message is not three screens tall: \(row.frame)")
+        // Its top is on screen, below the header, and it fills the chat down to the composer.
+        XCTAssertTrue(row.frame.minY > 120 && row.frame.minY < composer.frame.minY / 2, "the top of the tall message is not on screen: \(row.frame), composer at \(composer.frame.minY)")
+        XCTAssertGreaterThan(row.frame.maxY, composer.frame.minY, "the tall message ends above the composer: \(row.frame)")
     }
 
     @MainActor

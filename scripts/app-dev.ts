@@ -20,6 +20,7 @@
 //   --seed-chat       before Alfred starts, append 300 messages to the event log for the app's chat: they alternate between the
 //                     owner and Alfred, run from one to eight lines, and are numbered #1 to #300, so the newest is easy to tell.
 //                     Alfred's replies #100 to #200 carry a runId, three to a run (#102, #104 and #106 are one run, `seedrb`).
+//                     Alfred's reply #50 is taller than three screens (first line "#50 Alfred 的回复", then 150 paragraphs).
 //                     A log that already has a message is left alone.
 //   --seed-long-chat  before Alfred starts, append 100 messages to the event log for the app's chat, alternating between the
 //                     owner and Alfred and numbered #1 to #100: every fifth reply of Alfred's (#10, #20, ...) is long (30
@@ -526,6 +527,8 @@ function seedMemories(): void {
 
 /** How many messages the chat seed appends. */
 const SEED_CHAT_MESSAGES = 300;
+/** The number of the reply of Alfred's that the chat seed makes taller than three screens. */
+const SEED_TALL_MESSAGE = 50;
 
 /** Whether the log holds a message yet. */
 function hasMessages(events: EventLog): boolean {
@@ -557,6 +560,8 @@ function seedChat(): void {
     const direction = n % 2 === 1 ? "in" : "out";
     const lines = [`#${n} ${direction === "in" ? "我的消息" : "Alfred 的回复"}`];
     for (let line = 2; line <= 1 + ((n * 5) % 8); line++) lines.push(`第 ${line} 行，共 ${1 + ((n * 5) % 8)} 行`);
+    // One reply is taller than any screen: its paragraphs are far more than three screens of text.
+    if (n === SEED_TALL_MESSAGE) for (let paragraph = 1; paragraph <= 150; paragraph++) lines.push("", `第 ${paragraph} 段`);
     const at = new Date(now - (SEED_CHAT_MESSAGES - n) * 60_000).toISOString();
     // Alfred's replies #100 to #200 belong to runs of up to three replies (#102, #104 and #106 are one run), as a run's
     // messages do; no run of the seed exists as an object.

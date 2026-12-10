@@ -96,6 +96,11 @@ private struct MessageList: View {
     }
     /// The rows at least half on screen, by id.
     @State private var visibleIds: Set<String> = []
+    /// Where the row a reveal is after is, in the list's own space, while it is laid out. Kept for that one row: a row
+    /// taller than the list can never be half on screen, so `visibleIds` never holds it, and its place tells where it is.
+    @State private var revealFrame: CGRect?
+    /// The height of the list's window on its rows.
+    @State private var viewportHeight: CGFloat = 0
     /// Whether new content takes the list to its end, and the button is hidden. True at first. Only the owner's own
     /// scrolling, the button, the owner sending and a reveal change it: content that arrives, or a container that changes
     /// size (the keyboard, the composer), moves the list's end away from the screen without the owner having left it.
@@ -141,6 +146,7 @@ private struct MessageList: View {
                     let steps = content.steps
                     let senders = rows.map(sender) + pending.map { _ in RowSender.owner }
                         + steps.map { _ in RowSender.alfred } + [RowSender.alfred]
+                    let revealRowId = revealRequest.map { ReplyKeys(timeline.messages).rowId(forItem: $0.itemId) }
                     // Alfred's bubbles that wait are in the list already, folded to nothing, and unfold when they show:
                     // the lazy stack animates a row it inserts or removes unreliably (a removed row can go at once, and
                     // an update during an insertion can cut it short), and a property it animates reliably.
@@ -161,9 +167,12 @@ private struct MessageList: View {
                                 .fill(Color.accentColor.opacity(highlight?.rowId == row.id ? 0.18 : 0))
                                 .padding(-6)
                                 .allowsHitTesting(false)
+                                // Only while it is tinted, so that a UI test can see a reveal.
+                                .accessibilityIdentifier(highlight?.rowId == row.id ? "message.highlight" : "")
                         }
                         .padding(.top, RowSender.gap(at: index, in: senders))
                         .modifier(Unfolding(isShown: row.isShown))
+                        .modifier(RevealProbe(isActive: row.id == revealRowId, frame: $revealFrame))
                     }
                     ForEach(Array(pending.enumerated()), id: \.element.clientId) { index, pending in
                         PendingRow(model: model, botId: botId, pending: pending)
@@ -198,6 +207,9 @@ private struct MessageList: View {
             .scrollEdgeEffectStyle(.soft, for: .bottom)
             .scrollDismissesKeyboard(.interactively)
             .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.5) { visibleIds = Set($0) }
+            .onScrollGeometryChange(for: CGFloat.self, of: { $0.containerSize.height }) { _, height in
+                viewportHeight = height
+            }
             .onScrollGeometryChange(for: Bool.self, of: ListEnd.isNear) { _, isNear in
                 isNearEnd = isNear
                 if isOwnerScrolling { follows = isNear }
@@ -400,8 +412,14 @@ private struct MessageList: View {
         // The list's row of the item: a stored message of a run is not `m-<id>` there.
         let rowId = ReplyKeys(timeline.messages).rowId(forItem: request.itemId)
         var seen = 0
+        revealFrame = nil
+        defer { revealFrame = nil }
         for _ in 0..<Self.revealAttempts {
-            if visibleIds.contains(rowId) {
+            // A row taller than the list is never half on screen, so it counts as shown when its top is on screen, and it is
+            // scrolled to its top, where the owner sees where it begins. Any other row keeps the half and the centre.
+            let tall = revealFrame.map { $0.height > viewportHeight } ?? false
+            let isShown = tall ? revealFrame.map { $0.minY >= -1 && $0.minY < viewportHeight / 2 } ?? false : visibleIds.contains(rowId)
+            if isShown {
                 seen += 1
                 if seen == 2 {
                     highlight = Highlight(rowId: rowId, number: request.number)
@@ -409,7 +427,7 @@ private struct MessageList: View {
                 }
             } else {
                 seen = 0
-                proxy.scrollTo(rowId, anchor: .center)
+                proxy.scrollTo(rowId, anchor: tall ? .top : .center)
             }
             try? await Task.sleep(for: Self.revealInterval)
             // A newer request, or the list going away, ends this one; the model keeps a request that was not seen.
@@ -1164,6 +1182,19 @@ private struct Composer: View {
         await model.attach(inputs)
         if unreadable > 0 {
             model.actionFailure = [model.actionFailure, "有 \(unreadable) 张照片无法读取"].compactMap { $0 }.joined(separator: "\n")
+        }
+    }
+}
+
+/// Reports the place of the row a reveal is after, in the list's space. Any other row reports a constant, so it adds no
+/// updates, and the row keeps one view structure whether it is the target or not.
+private struct RevealProbe: ViewModifier {
+    let isActive: Bool
+    @Binding var frame: CGRect?
+
+    func body(content: Content) -> some View {
+        content.onGeometryChange(for: CGRect.self) { isActive ? $0.frame(in: .scrollView) : .zero } action: {
+            if isActive { frame = $0 }
         }
     }
 }
