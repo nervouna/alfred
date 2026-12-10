@@ -372,8 +372,8 @@ private struct MessageList: View {
         let replies = ReplyKeys(timeline.messages)
         let live = liveReplies
         for reply in live where reply.isTyping && reply.isConfirmed {
-            let count = replies.counts[reply.runId] ?? 0
-            pacing.follow(reply.runId, existing: (0..<count).map { ReplyPacing.Key(runId: reply.runId, index: $0) })
+            // Everything the run has when it is first followed is on screen already, the draft's parts included.
+            pacing.follow(reply.runId, existing: (replies.counts[reply.runId] ?? 0) + reply.parts.count)
         }
         for message in timeline.messages {
             guard let key = replies.keys[message.id] else { continue }
