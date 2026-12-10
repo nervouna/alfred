@@ -69,7 +69,7 @@ final class ChatUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
         waitUntilStable { messageIds(in: app).count }
 
-        send("不要调用工具。写一篇六千字以上关于秋天的长文，分成至少一百二十条消息，每条两三句话。", in: app)
+        send("不要调用工具。写一篇一万字以上关于秋天的长文，分成至少三百条消息，每条两三句话。", in: app)
         // Alfred has shown five parts and is writing more.
         func part(_ index: Int) -> XCUIElement {
             app.descendants(matching: .any).matching(identifier: index == 0 ? "message.draft" : "message.draft.\(index)").firstMatch
@@ -83,20 +83,16 @@ final class ChatUITests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout: patience), "the list did not come back")
         row.tap()
         XCTAssertTrue(composer(in: app).waitForExistence(timeout: patience), "the chat did not open again")
-        // At once: `exists`, not a wait. The check is for a chat that opens while Alfred still writes, when the parts are
-        // the draft's: a run that has ended has stored them as messages.
-        XCTAssertTrue(
-            app.descendants(matching: .any).matching(identifier: "chat.typing").firstMatch.exists,
-            "Alfred had finished writing when the chat opened again: the check proves nothing\n\(app.debugDescription)"
-        )
-        // The list opens at its end, so the parts before are off the screen: the newest part it shows is the check, read
-        // from one snapshot, since a query per element takes long enough for paced parts to come out meanwhile.
+        // At once, from one snapshot: a query per element takes long enough for paced parts to come out meanwhile. The list
+        // opens at its end, so the parts before are off the screen: the newest part it shows is the check.
         func identifiers(in snapshot: any XCUIElementSnapshot) -> [String] {
             [snapshot.identifier] + snapshot.children.flatMap { identifiers(in: $0) }
         }
-        let newest = try identifiers(in: app.snapshot())
+        let shown = try identifiers(in: app.snapshot())
             .compactMap { $0 == "message.draft" ? 0 : $0.hasPrefix("message.draft.") ? Int($0.dropFirst("message.draft.".count)) : nil }
-            .max() ?? -1
+        // A run that has ended has stored its parts as messages, and the check proves nothing.
+        XCTAssertFalse(shown.isEmpty, "Alfred had finished writing when the chat opened again\n\(app.debugDescription)")
+        let newest = shown.max() ?? -1
         XCTAssertGreaterThanOrEqual(newest, latest, "part \(latest) was shown before the chat closed, and only \(newest) when it opened again\n\(app.debugDescription)")
     }
 
