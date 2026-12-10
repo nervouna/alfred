@@ -34,7 +34,6 @@ final class ResponseFixtureTests: XCTestCase {
                 case "rules.json": _ = try decoder.decode(Rules.self, from: data)
                 case "memory-list.json": _ = try decoder.decode(MemoryList.self, from: data)
                 case "memory-result.json": _ = try decoder.decode(MemoryResult.self, from: data)
-                case "watcher-list.json", "watcher-list-empty.json": _ = try decoder.decode(WatcherList.self, from: data)
                 case "error.json": _ = try decoder.decode(ErrorResponse.self, from: data)
                 default: XCTFail("\(name) has no response type: map its file name to its type in this switch")
                 }

@@ -49,10 +49,4 @@ final class AppHostTests: XCTestCase {
         XCTAssertTrue(text.contains(" · "), "the bundle has no CFBundleVersion or AlfredCommit: \(text)")
         XCTAssertFalse(text.contains("$("), "a build setting was not substituted: \(text)")
     }
-
-    func testTheWordsOfAStatus() throws {
-        XCTAssertEqual(WatcherPresentation.statusLine(try TestData.watcher(TestData.watcherObject("a"))), "每 60 分钟")
-        XCTAssertEqual(WatcherPresentation.statusLine(try TestData.watcher(TestData.watcherObject("a", status: "paused", pausedBy: "owner"))), "已暂停")
-        XCTAssertEqual(WatcherPresentation.statusLine(try TestData.watcher(TestData.watcherObject("a", status: "paused", pausedBy: "failures"))), "连续失败，已暂停")
-    }
 }
