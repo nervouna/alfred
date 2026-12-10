@@ -11,7 +11,7 @@ final class ReplyPacingTests: XCTestCase {
 
     func testPartsThatArriveTogetherShowOneAfterAnother() {
         var pacing = ReplyPacing()
-        pacing.follow("cccccc", existing: [])
+        pacing.follow("cccccc", existing: 0)
         for index in 0..<3 { pacing.see(key(index), length: 10, now: start) }
 
         let gap = ReplyPacing.typingTime(10)
@@ -27,7 +27,7 @@ final class ReplyPacingTests: XCTestCase {
 
     func testAPartThatArrivesLateShowsWhenItArrives() {
         var pacing = ReplyPacing()
-        pacing.follow("cccccc", existing: [])
+        pacing.follow("cccccc", existing: 0)
         pacing.see(key(0), length: 10, now: start)
         let later = start.addingTimeInterval(30)
         pacing.see(key(1), length: 10, now: later)
@@ -36,7 +36,7 @@ final class ReplyPacingTests: XCTestCase {
 
     func testABubbleSeenAgainKeepsItsTime() {
         var pacing = ReplyPacing()
-        pacing.follow("cccccc", existing: [])
+        pacing.follow("cccccc", existing: 0)
         pacing.see(key(0), length: 10, now: start)
         pacing.see(key(0), length: 10, now: start.addingTimeInterval(5))
         XCTAssertTrue(pacing.shows(key(0), at: start))
@@ -44,21 +44,41 @@ final class ReplyPacingTests: XCTestCase {
 
     func testAnUnseenBubbleOfAFollowedRunWaits() {
         var pacing = ReplyPacing()
-        pacing.follow("cccccc", existing: [])
+        pacing.follow("cccccc", existing: 0)
         XCTAssertFalse(pacing.shows(key(0), at: start))
     }
 
     func testTheBubblesARunHadWhenFollowedAndOtherRunsShowAtOnce() {
         var pacing = ReplyPacing()
-        pacing.follow("cccccc", existing: [key(0)])
+        pacing.follow("cccccc", existing: 1)
         XCTAssertTrue(pacing.shows(key(0), at: start))
         XCTAssertTrue(pacing.shows(key(0, run: "dddddd"), at: start))
         XCTAssertFalse(pacing.isWaiting(at: start))
     }
 
+    /// A chat that opens while Alfred writes shows every bubble of an unfollowed run, then follows the run: the stored
+    /// messages and the draft's parts it had are seen after the follow, and none of them goes back to waiting.
+    func testTheBubblesOnScreenWhenARunIsFollowedStayShown() {
+        var pacing = ReplyPacing()
+        for index in 0..<4 { XCTAssertTrue(pacing.shows(key(index), at: start)) }
+        // One stored message and three draft parts.
+        pacing.follow("cccccc", existing: 4)
+        for index in 0..<4 { pacing.see(key(index), length: 10, now: start) }
+        for index in 0..<4 { XCTAssertTrue(pacing.shows(key(index), at: start), "bubble \(index) went back to waiting") }
+        XCTAssertFalse(pacing.isWaiting(at: start))
+
+        // What the run writes after it is paced.
+        let later = start.addingTimeInterval(5)
+        pacing.see(key(4), length: 10, now: later)
+        pacing.see(key(5), length: 10, now: later)
+        XCTAssertTrue(pacing.shows(key(4), at: later))
+        XCTAssertFalse(pacing.shows(key(5), at: later))
+        XCTAssertTrue(pacing.shows(key(5), at: later.addingTimeInterval(ReplyPacing.typingTime(10))))
+    }
+
     func testADraftPartIsKeptForAFollowedRunOnly() {
         var pacing = ReplyPacing()
-        pacing.follow("cccccc", existing: [])
+        pacing.follow("cccccc", existing: 0)
         pacing.remember(key(1), text: "一")
         pacing.remember(key(1), text: "二")
         pacing.remember(key(0, run: "dddddd"), text: "三")

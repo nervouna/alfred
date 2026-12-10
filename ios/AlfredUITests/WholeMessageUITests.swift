@@ -1,7 +1,8 @@
 import XCTest
 
 /// Pairs the app with a running `scripts/app-dev.ts --seed-long-message` and looks at the long messages of Alfred's: the chat
-/// shows each whole, with no cut, no fade and no Button in place of its text, and scrolling reaches the end of it. It runs no
+/// shows each whole, with no cut, no fade and no Button in place of its text, and scrolling reaches the end of it, and a chat
+/// opened from the list on these loaded messages shows them at once. It runs no
 /// model. The pairing comes from the environment variable `ALFRED_PAIRING` (pass `TEST_RUNNER_ALFRED_PAIRING` to xcodebuild);
 /// without it the test skips itself.
 ///
@@ -65,17 +66,46 @@ final class WholeMessageUITests: XCTestCase {
         }
     }
 
+    /// A chat opened when its messages are loaded shows them at once: every part of the reply of one run and the answer
+    /// after it are there at the first look, with no typing bubble, on the first open and on opening it again.
+    @MainActor
+    func testLoadedRepliesShowAtOnceWhenTheChatOpens() throws {
+        let app = try launchPaired(opening: false)
+        let row = element("chats.row.alfred", in: app)
+        // The row previews the chat's last message once the stream's backlog, which brings them all at once, is in.
+        let last = element("chats.last.alfred", in: app)
+        let deadline = Date().addingTimeInterval(patience)
+        func isLoaded() -> Bool { last.exists && !last.label.trimmingCharacters(in: .whitespaces).isEmpty }
+        while !isLoaded(), Date() < deadline { usleep(200_000) }
+        XCTAssertTrue(isLoaded(), "the chat's messages did not load\n\(app.debugDescription)")
+
+        for open in ["first", "second"] {
+            row.tap()
+            XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience), "the chat did not open (\(open))")
+            // At once: `exists`, not a wait, so a bubble that unfolds or waits on a typing pause is caught.
+            let ids = ["seed-long-5", "seed-long-6", "seed-long-7", "seed-long-9"].map { "message.out." + $0 }
+            let missing = ids.filter { !element($0, in: app).exists }
+            XCTAssertTrue(missing.isEmpty, "not shown at once on the \(open) open: \(missing)\n\(app.debugDescription)")
+            XCTAssertFalse(element("chat.typing", in: app).exists, "Alfred types on the \(open) open\n\(app.debugDescription)")
+            element("chat.header.back", in: app).tap()
+            XCTAssertTrue(row.waitForExistence(timeout: patience), "the list did not come back")
+            // The chat is a while in the background before it opens again.
+            sleep(2)
+        }
+    }
+
     // MARK: Pairing
 
     @MainActor
-    private func launchPaired() throws -> XCUIApplication {
+    private func launchPaired(opening: Bool = true) throws -> XCUIApplication {
         guard let pairing = ProcessInfo.processInfo.environment["ALFRED_PAIRING"], !pairing.isEmpty else {
             throw XCTSkip("ALFRED_PAIRING is not set: start scripts/app-dev.ts --seed-long-message and pass its pairing to run this test")
         }
         continueAfterFailure = false
         let app = alfredApp()
         app.launch()
-        pairAlfred(app, pairing: pairing)
+        pairAlfred(app, pairing: pairing, opening: opening)
+        guard opening else { return app }
         XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience))
         XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
         return app

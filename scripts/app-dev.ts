@@ -3,7 +3,7 @@
 // device. It opens the workspace's history and the document store as `run` does, so deliveries become documents and the
 // app's revisions and undos run. It prints the pairing to paste into the app, then every event as it happens: [event] for
 // stored ones, [live] for message deltas and steps. Ctrl-C or SIGTERM stops everything; it exits 0.
-// usage: node scripts/app-dev.ts [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-bot] [--seed-watcher] [--watcher-fixture <file>] [--ideas-at <HH:MM>] [--friction-at <HH:MM>]
+// usage: node scripts/app-dev.ts [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-draft] [--seed-bot] [--seed-watcher] [--watcher-fixture <file>] [--ideas-at <HH:MM>] [--friction-at <HH:MM>]
 //   --port            the workbench's loopback port (default 8787)
 //   --model           the model the owner's messages run on (default haiku)
 //   --repair          revoke the simulator's device and pair a new one. A device's token is shown once and
@@ -30,6 +30,12 @@
 //                     collapses; then the owner's message and a reply of three parts (one run: a paragraph, a sentence and a
 //                     numbered list of 12 to 14 lines, then two one-line parts), and the owner's message and a reply of 11 to 13
 //                     lines with no run, which the chat shows whole. A log that already has a message is left alone.
+//   --seed-draft      before Alfred starts, append the owner's message and a chat run of Alfred's that stays running (`seeddr`)
+//                     to the event log; once the stack is up, publish a part of the run's reply every second while it runs
+//                     (message.delta on one stream, each part a numbered sentence closed by the split line), so the chat
+//                     shows a reply of many parts being written without the model. A part is live and never stored, so the
+//                     app sees only the parts published while it is connected. A log that has the run already is left
+//                     alone; the parts are published either way.
 //   --seed-bot        before Alfred starts, create the bot helper (助手, haiku, run budget $0.5, no extra tools, told to answer
 //                     briefly) through the bot store, for the app's bots. A bot with that id is left alone.
 //   --seed-watcher    create one of Alfred's watchers (示例价格, a `changes` watcher on /price of an example URL, every 5 minutes)
@@ -55,6 +61,7 @@ import qrcode from "qrcode-terminal";
 import { envSettings, isModelKey, parseFrictionAt, parseIdeasAt } from "../src/agent/config.ts";
 import { memoryCommands } from "../src/agent/memory-edit.ts";
 import { MEMORY_DIR, formatMemory, syncMemoryIndex } from "../src/agent/memory.ts";
+import { SPLIT } from "../src/agent/reply.ts";
 import { rulesCommands } from "../src/agent/rules.ts";
 import { describeEvent } from "../src/api/client.ts";
 import type { LiveEvent } from "../src/api/schema.ts";
@@ -90,7 +97,7 @@ import { createLocalHandler } from "./local-stack.ts";
 
 const REQUIRED = ["ALFRED_STATE_DIR", "ALFRED_WORKSPACE", "ALFRED_ANTHROPIC_API_KEY"];
 const USAGE =
-  "usage: node scripts/app-dev.ts [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-bot] [--seed-watcher] [--watcher-fixture <file>] [--ideas-at <HH:MM>] [--friction-at <HH:MM>]";
+  "usage: node scripts/app-dev.ts [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-draft] [--seed-bot] [--seed-watcher] [--watcher-fixture <file>] [--ideas-at <HH:MM>] [--friction-at <HH:MM>]";
 const DEVICE_NAME = "simulator";
 /** Placeholder Access values for the pairing. Nothing checks them: the workbench runs here without the Access check. */
 const ACCESS_CLIENT_ID = "app-dev.access";
@@ -105,6 +112,7 @@ interface Options {
   seedChat: boolean;
   seedLongChat: boolean;
   seedLongMessage: boolean;
+  seedDraft: boolean;
   seedBot: boolean;
   seedWatcher: boolean;
   /** A JSON file the watcher poller returns for every URL, read at each check, so no check touches the network. */
@@ -126,6 +134,7 @@ function parseArgs(args: string[]): Options {
     seedChat: false,
     seedLongChat: false,
     seedLongMessage: false,
+    seedDraft: false,
     seedBot: false,
     seedWatcher: false,
   };
@@ -146,6 +155,8 @@ function parseArgs(args: string[]): Options {
       options.seedLongChat = true;
     } else if (arg === "--seed-long-message") {
       options.seedLongMessage = true;
+    } else if (arg === "--seed-draft") {
+      options.seedDraft = true;
     } else if (arg === "--seed-bot") {
       options.seedBot = true;
     } else if (arg === "--seed-watcher") {
@@ -637,6 +648,70 @@ function seedLongMessage(): void {
   log.info("app-dev: appended the long message seed to the event log");
 }
 
+// The draft seed's run, in the contract's run id format, and the one stream all its parts go out on.
+const SEED_DRAFT_RUN = "seeddr";
+const SEED_DRAFT_STREAM = `${SEED_DRAFT_RUN}.0`;
+/** How often the draft seed publishes a part. */
+const SEED_DRAFT_EVERY_MS = 1_000;
+
+/** Whether the log has a run.updated of the run `runId`. */
+function hasRun(events: EventLog, runId: string): boolean {
+  for (let after = 0; ; ) {
+    const page = events.readSince(after, 500);
+    if (page.some((event) => event.type === "run.updated" && event.data.id === runId)) return true;
+    const last = page.at(-1);
+    if (!last) return false;
+    after = last.id;
+  }
+}
+
+/**
+ * Appends the owner's message and a chat run of Alfred's that is running, recorded as a chat run is: a task run with no
+ * task. Nothing ends it, and no run file backs it, so a restarted stack does not mark it lost. Only when the log does not
+ * have the run yet.
+ */
+function seedDraft(): void {
+  const events = sharedEventLog();
+  if (hasRun(events, SEED_DRAFT_RUN)) {
+    log.info(`app-dev: the event log already has the run ${SEED_DRAFT_RUN}, so the draft is not seeded again`);
+    return;
+  }
+  const at = new Date().toISOString();
+  const text = "写一篇很长的回复，分成很多条";
+  if (!events.append("message.created", { id: "seed-draft-1", channel: "app", direction: "in", text, files: [], at })) {
+    throw new Error("the owner's message of the draft seed was not appended");
+  }
+  if (!events.append("run.updated", { id: SEED_DRAFT_RUN, kind: "task", title: text, status: "running", startedAt: at, costUsd: 0, files: [] })) {
+    throw new Error(`the run ${SEED_DRAFT_RUN} of the draft seed was not appended`);
+  }
+  log.info(`app-dev: appended the owner's message and the running run ${SEED_DRAFT_RUN} to the event log`);
+}
+
+/**
+ * Publishes a part of the draft seed's reply now and every SEED_DRAFT_EVERY_MS: a numbered sentence and the split line,
+ * which closes it, so the app shows it as a part of its own. Returns the function that stops it.
+ */
+function startDraftParts(): () => void {
+  const events = sharedEventLog();
+  let n = 0;
+  const publish = (): void => {
+    n++;
+    const text = `第 ${n} 条：秋天的风吹过田野，树叶一片片变黄了。\n${SPLIT}\n`;
+    if (!events.publish("message.delta", { runId: SEED_DRAFT_RUN, streamId: SEED_DRAFT_STREAM, text })) {
+      throw new Error(`part ${n} of the draft seed was not published`);
+    }
+  };
+  publish();
+  const timer = setInterval(() => {
+    try {
+      publish();
+    } catch (err) {
+      log.error(`app-dev: ${describeError(err)}`);
+    }
+  }, SEED_DRAFT_EVERY_MS);
+  return () => clearInterval(timer);
+}
+
 async function main(options: Options): Promise<void> {
   const server = `http://127.0.0.1:${options.port}`;
   // Set here whatever the shell says, so the workbench forwards to this stack's command API and to no other.
@@ -663,6 +738,7 @@ async function main(options: Options): Promise<void> {
     if (options.seedChat) seedChat();
     if (options.seedLongChat) seedLongChat();
     if (options.seedLongMessage) seedLongMessage();
+    if (options.seedDraft) seedDraft();
     if (options.seedBot) seedBot();
     // Wired as `run` wires them: the one history and document store (opened after the seed, so it finds the seeded
     // documents and imports nothing), the one task store behind the handler, which runs the tasks, the one idea store,
@@ -727,6 +803,8 @@ async function main(options: Options): Promise<void> {
         else console.log(`[event] ${describeEvent({ id: event.id, type: event.type, data: JSON.stringify(event) })}`);
       }),
     );
+    // Once the API is up, so the parts go out on its stream; stopped before it closes.
+    if (options.seedDraft) cleanups.push(startDraftParts());
     const devices = new DeviceStore(path.join(STATE_DIR, "app"));
     cleanups.push(await startWorkbench({ workspace: WORKSPACE_DIR, tcp: { host: "127.0.0.1", port: options.port }, devices }));
 
