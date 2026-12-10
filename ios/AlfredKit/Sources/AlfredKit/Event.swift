@@ -25,10 +25,6 @@ public struct Event: Decodable, Hashable, Sendable {
         case settingsUpdated(AlfredSettings)
         /// A bot was created or changed: the whole bot, as Alfred now holds it. Not part of the chat.
         case botUpdated(Bot)
-        /// A watcher was created or changed: the whole watcher, as Alfred now holds it. Not part of the chat.
-        case watcherUpdated(Watcher)
-        /// A watcher was deleted: its id, and its bot when it has one. Not part of the chat.
-        case watcherRemoved(id: String, botId: String?)
         /// The owner granted a bot a computer, changed or withdrew it. Not part of the chat, and the app has no screen for it.
         case computerAccess(ComputerAccessChange)
         /// A bot ran a command on a computer. Not part of the chat, and the app has no screen for it.
@@ -73,11 +69,6 @@ public struct Event: Decodable, Hashable, Sendable {
             payload = .settingsUpdated(try container.decode(AlfredSettings.self, forKey: .data))
         case "bot.updated":
             payload = .botUpdated(try container.decode(Bot.self, forKey: .data))
-        case "watcher.updated":
-            payload = .watcherUpdated(try container.decode(Watcher.self, forKey: .data))
-        case "watcher.removed":
-            let removed = try container.decode(WatcherRemoved.self, forKey: .data)
-            payload = .watcherRemoved(id: removed.id, botId: removed.botId)
         case "computer.access":
             payload = .computerAccess(try container.decode(ComputerAccessChange.self, forKey: .data))
         case "computer.exec":
@@ -90,11 +81,5 @@ public struct Event: Decodable, Hashable, Sendable {
     /// The data of a `document.removed` event.
     private struct DocumentRemoved: Decodable {
         let id: String
-    }
-
-    /// The data of a `watcher.removed` event.
-    private struct WatcherRemoved: Decodable {
-        let id: String
-        let botId: String?
     }
 }

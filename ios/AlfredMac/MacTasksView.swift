@@ -7,7 +7,6 @@ import SwiftUI
 enum MacRoute: Hashable {
     case task(String)
     case run(String)
-    case watcher(String)
     case document(String)
     case file(String)
 }
@@ -19,7 +18,6 @@ extension View {
             switch route {
             case let .task(id): MacTaskDetailView(taskId: id)
             case let .run(id): MacRunDetailView(runId: id)
-            case let .watcher(id): MacWatcherDetailView(watcherId: id)
             case let .document(id): MacDocumentScreen(documentId: id)
             case let .file(path): MacFileScreen(path: path)
             }
@@ -27,8 +25,8 @@ extension View {
     }
 }
 
-/// The 任务 list: the owner's tasks, the ended ones collapsed below, then the watchers and the recent runs. The tasks and
-/// watchers come from the model, which keeps them current from the stream; the runs are fetched when the list appears
+/// The 任务 list: the owner's tasks, the ended ones collapsed below, then the recent runs. The tasks come
+/// from the model, which keeps them current from the stream; the runs are fetched when the list appears
 /// and on 刷新, and a run the stream knows takes its status from there.
 struct MacTasksView: View {
     @Environment(AppModel.self) private var model
@@ -40,16 +38,15 @@ struct MacTasksView: View {
         RunPresentation.merged(loaded: loaded.runs, streamed: model.runs)
     }
 
-    /// Every failed read of the list, in the order it reads them: the runs, the tasks, the watchers.
+    /// Every failed read of the list, in the order it reads them: the runs and the tasks.
     private var failures: [String] {
-        [loaded.failure, model.taskFailure, model.watcherFailure].compactMap { $0 }
+        [loaded.failure, model.taskFailure].compactMap { $0 }
     }
 
     var body: some View {
         let open = model.taskCatalog.open
         let ended = model.taskCatalog.ended
-        let watchers = model.watcherCatalog.all
-        let isEmpty = open.isEmpty && ended.isEmpty && runs.isEmpty && watchers.isEmpty
+        let isEmpty = open.isEmpty && ended.isEmpty && runs.isEmpty
         NavigationStack {
             List {
                 if !isEmpty {
@@ -69,16 +66,6 @@ struct MacTasksView: View {
                         endedToggle(count: ended.count)
                         if showsEnded {
                             ForEach(ended) { task in row(task) }
-                        }
-                    }
-                }
-                if !watchers.isEmpty {
-                    Section("监视器") {
-                        ForEach(watchers) { watcher in
-                            NavigationLink(value: MacRoute.watcher(watcher.id)) {
-                                MacWatcherRow(watcher: watcher, botName: BotTag.name(of: watcher.botId, in: model.bots))
-                            }
-                            .accessibilityIdentifier("watcher.row.\(watcher.id)")
                         }
                     }
                 }
@@ -174,10 +161,8 @@ struct MacTasksView: View {
 
     private func reload() async {
         async let tasks: Void = model.refreshTasks()
-        async let watchers: Void = model.refreshWatchers()
         await loaded.load(using: model.client)
         await tasks
-        await watchers
     }
 }
 
@@ -214,29 +199,6 @@ private struct MacTaskRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-        }
-        .accessibilityElement(children: .combine)
-    }
-}
-
-/// A watcher in a list: its title, a tag when it is a bot's, and how it is polled or why it is not.
-private struct MacWatcherRow: View {
-    let watcher: Watcher
-    let botName: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Text(verbatim: watcher.title)
-                    .lineLimit(2)
-                if let botName, let botId = watcher.botId {
-                    BotTagView(name: botName, id: botId)
-                }
-            }
-            Text(WatcherPresentation.statusLine(watcher))
-                .font(.subheadline)
-                .foregroundStyle(watcher.status == .active ? Color.secondary : Color.orange)
-                .lineLimit(1)
         }
         .accessibilityElement(children: .combine)
     }
