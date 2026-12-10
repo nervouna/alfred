@@ -191,12 +191,12 @@ describe("prefix-size output", () => {
   it("measures Alfred's plain chat a quarter or more below what was captured on 2026-12-04 (62k characters), with the rarely used tools deferred", () => {
     const chat = plain.runs[0];
     assert.ok(chat);
-    // The tools of tasks, bots, watchers, computer access, friction and spend are loaded through ToolSearch since #459.
+    // The tools of tasks, bots, computer access, friction and spend are loaded through ToolSearch since #459.
     assert.ok(chat.total < 62_000 * 0.75, `total ${chat.total}`);
     assert.ok(chat.tools.count >= 10 && chat.tools.count <= 20, `tools ${chat.tools.count}`);
     const names = chat.tools.items.map((t) => t.label);
     for (const name of ["Agent", "AskUserQuestion", "Grep", "ToolSearch", "mcp__alfred__deliver", "mcp__alfred__bot_ask"]) assert.ok(names.includes(name), name);
-    for (const name of ["mcp__alfred__task_create", "mcp__alfred__spend_query", "mcp__alfred__watcher_propose", "mcp__alfred__friction_add"]) assert.equal(names.includes(name), false, `${name} is deferred`);
+    for (const name of ["mcp__alfred__task_create", "mcp__alfred__spend_query", "mcp__alfred__friction_add"]) assert.equal(names.includes(name), false, `${name} is deferred`);
     assert.equal(names.some((n) => n.startsWith("mcp__alfred__computer_exec") || n === "mcp__alfred__save_media"), false);
   });
 

@@ -145,8 +145,8 @@ test("a proposal that names spend_query is accepted, and the refusal's list and 
 
   const refused = await s.call("bot_propose", { ...reader, id: "other", tools: ["Bash"] });
   assert.ok(refused.isError);
-  assert.match(textOf(refused), /mcp__alfred__watcher_propose, mcp__alfred__spend_query and the configured external tools/);
-  assert.match(systemPrompt(new Date("2026-12-01T01:00:00Z"), { botProposals: "propose" }), /mcp__alfred__watcher_propose, mcp__alfred__spend_query and the configured external tools/);
+  assert.match(textOf(refused), /mcp__alfred__spend_query and the configured external tools/);
+  assert.match(systemPrompt(new Date("2026-12-01T01:00:00Z"), { botProposals: "propose" }), /mcp__alfred__spend_query and the configured external tools/);
   assert.match(String((s.tools.find((t) => t.name === "bot_propose")?.inputSchema as { tools?: { description?: string } }).tools?.description), /mcp__alfred__spend_query/, "the field names it too");
   assert.equal(botToolOffer({ tools: ["mcp__alfred__spend_query"] }, []).spend, true);
   assert.deepEqual(botToolOffer({ tools: ["mcp__alfred__spend_query"] }, []).ignored, []);

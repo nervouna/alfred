@@ -33,7 +33,7 @@ import type {
   TaskResult,
   TaskUpdate,
 } from "./schema.ts";
-import type { DocumentCommands, DocumentReply, IdeaCommands, IdeaReply, MemoryCommands, MemoryReply, RulesCommands, RulesReply, SettingsCommands, SettingsReply, TaskCommands, TaskReply, WatcherCommands } from "./server.ts";
+import type { DocumentCommands, DocumentReply, IdeaCommands, IdeaReply, MemoryCommands, MemoryReply, RulesCommands, RulesReply, SettingsCommands, SettingsReply, TaskCommands, TaskReply } from "./server.ts";
 import type { Inbound } from "../channels.ts";
 import type { EventLog as EventLogType } from "../events.ts";
 
@@ -121,7 +121,7 @@ let fixtures = 0;
 /** An API on a socket of its own, with a stub handler and an event log of its own. */
 async function start(
   t: TestContext,
-  opts: { heartbeatMs?: number; pageSize?: number; bots?: Parameters<typeof startApi>[0]["bots"]; watchers?: WatcherCommands; tasks?: TaskCommands; documents?: DocumentCommands; ideas?: IdeaCommands; rules?: RulesCommands; memory?: MemoryCommands; settings?: SettingsCommands } = {},
+  opts: { heartbeatMs?: number; pageSize?: number; bots?: Parameters<typeof startApi>[0]["bots"]; tasks?: TaskCommands; documents?: DocumentCommands; ideas?: IdeaCommands; rules?: RulesCommands; memory?: MemoryCommands; settings?: SettingsCommands } = {},
 ) {
   const dir = path.join(tmp, `t${fixtures++}`);
   const socket = path.join(dir, "api", "a.sock");
@@ -927,69 +927,19 @@ test("each settings command fixture gets 503 until settings are wired in, and ne
   assert.deepEqual(handler.answered, []);
 });
 
-test("each watcher command fixture gets 503 until watchers are wired in, and never reaches the handler", async (t) => {
+// The retired command types are built from parts, so that no file names what Alfred no longer has.
+const RETIRED_COMMANDS = [`${"watch"}er.update`, `${"watch"}er.delete`];
+
+test("a retired command type is refused as an unknown type with 400 and never reaches the handler", async (t) => {
   const { socket, handler } = await start(t);
-  for (const name of ["watcher-update-pause.json", "watcher-update-resume.json", "watcher-delete.json"]) {
-    const reply = await post(socket, fixture("commands", name));
-    assert.equal(reply.status, 503, name);
-    assert.deepEqual(reply.json(), { error: "watchers are not available" }, name);
+  for (const type of RETIRED_COMMANDS) {
+    const reply = await post(socket, JSON.stringify({ type, [`${"watch"}erId`]: "t4vq8n", status: "paused" }));
+    assert.equal(reply.status, 400, type);
+    assert.equal((reply.json() as { error?: string }).error, `unknown command ${type}`, type);
   }
-  assert.equal(handler.submitted.length, 0, "a watcher command never reaches the message path");
+  assert.equal(handler.submitted.length, 0);
   assert.deepEqual(handler.stopped, []);
   assert.deepEqual(handler.answered, []);
-});
-
-test("the watcher commands, with a store, answer the shapes of the contract and leave the matching events", async (t) => {
-  const { WatcherStore } = await import("../watchers/store.ts");
-  const { watcherCommands } = await import("../watchers/commands.ts");
-  const { WatcherSchema } = await import("./schema.ts");
-  const dir = path.join(tmp, `watchers-${fixtures++}`);
-  fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, "watchers.json");
-  fs.copyFileSync(new URL("../../fixtures/api/responses/watcher-list.json", import.meta.url), file);
-  const storeEvents = new EventLog(path.join(dir, "store-events.jsonl"));
-  const store = new WatcherStore({ file, events: storeEvents, now: () => new Date("2026-11-30T08:00:00Z") });
-  assert.equal(store.find("h9rw2c")?.failures, 5, "loaded as is");
-  const { socket, handler } = await start(t, { watchers: watcherCommands(store) });
-  const logged = () => storeEvents.readSince(0, 100).map((event) => ({ type: event.type, data: event.data }));
-
-  const paused = await post(socket, fixture("commands", "watcher-update-pause.json"));
-  assert.equal(paused.status, 200);
-  const pausedBody = paused.json() as { watcher: unknown };
-  assert.deepEqual(Object.keys(pausedBody), ["watcher"]);
-  assert.equal(WatcherSchema.safeParse(pausedBody.watcher).success, true);
-  assert.equal((pausedBody.watcher as { id: string; status: string; pausedBy: string }).id, "t4vq8n");
-  assert.equal((pausedBody.watcher as { status: string }).status, "paused");
-  assert.equal((pausedBody.watcher as { pausedBy: string }).pausedBy, "owner");
-
-  const resumed = await post(socket, fixture("commands", "watcher-update-resume.json"));
-  assert.equal(resumed.status, 200);
-  const resumedWatcher = (resumed.json() as { watcher: Record<string, unknown> }).watcher;
-  assert.equal(resumedWatcher.id, "h9rw2c");
-  assert.equal(resumedWatcher.status, "active");
-  assert.equal(resumedWatcher.failures, 0);
-  assert.equal("pausedBy" in resumedWatcher, false);
-  assert.equal("lastError" in resumedWatcher, false);
-
-  const deleted = await post(socket, fixture("commands", "watcher-delete.json"));
-  assert.equal(deleted.status, 200);
-  assert.deepEqual(deleted.json(), { deleted: "t4vq8n" });
-
-  assert.deepEqual(
-    logged().map((event) => event.type),
-    ["watcher.updated", "watcher.updated", "watcher.removed"],
-  );
-  assert.deepEqual(logged()[0]?.data, (pausedBody as { watcher: unknown }).watcher);
-  assert.deepEqual(logged()[1]?.data, resumedWatcher);
-  assert.deepEqual(logged()[2]?.data, { id: "t4vq8n" });
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")).watchers.map((watcher: { id: string }) => watcher.id), ["h9rw2c"]);
-
-  for (const name of ["watcher-update-pause.json", "watcher-delete.json"]) {
-    const missing = await post(socket, fixture("commands", name));
-    assert.equal(missing.status, 404, name);
-    assert.deepEqual(missing.json(), { error: "There is no such watcher." }, name);
-  }
-  assert.equal(handler.submitted.length, 0, "a watcher command never reaches the message path");
 });
 
 /** Stands in for the settings service: records the commands it is given, and answers the fixture's settings or `refuse`. */

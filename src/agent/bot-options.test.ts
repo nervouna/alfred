@@ -149,7 +149,7 @@ test("a subagent's call of spend_query is denied in a bot's run that has the too
 });
 
 test("the prompt that makes bots and the refusal of a proposal both list spend_query", () => {
-  assert.match(systemPrompt(new Date("2026-12-01T01:00:00Z"), { botProposals: "propose" }), /mcp__alfred__bot_propose, mcp__alfred__bot_ask \(asks another bot; every ask needs the owner's tap\), mcp__alfred__watcher_propose, mcp__alfred__spend_query and the configured/);
+  assert.match(systemPrompt(new Date("2026-12-01T01:00:00Z"), { botProposals: "propose" }), /mcp__alfred__bot_propose, mcp__alfred__bot_ask \(asks another bot; every ask needs the owner's tap\), mcp__alfred__spend_query and the configured/);
 });
 
 test("the bot section says the agent chooses the tools and speaks of them by what they do", () => {
@@ -285,57 +285,10 @@ test("Alfred's prompt without a bot context is what it was, with one sentence ab
   assert.equal(legacy.split("bots/").length, 1, "no other mention of bots/");
 });
 
-// The watcher tools: a bot is offered them when its `tools` name watcher_propose, on the terms the task tools are offered.
-const { botToolOffer } = await import("./bot-tools.ts");
-const { WatcherStore } = await import("../watchers/store.ts");
-const { EventLog } = await import("../events.ts");
-const { WATCHER_TOOL_NAMES } = await import("./watcher-tools.ts");
-
 function botAlfredTools(options: ReturnType<typeof agentOptions>): string[] {
   const server = options.mcpServers?.alfred as unknown as { instance: { _registeredTools: Record<string, unknown> } };
   return Object.keys(server.instance._registeredTools);
 }
-
-test("botToolOffer reports watchers for watcher_propose, which is not ignored; watcher_list alone is ignored", () => {
-  const [list, propose] = WATCHER_TOOL_NAMES as [string, string];
-  const offer = botToolOffer({ tools: [propose] }, []);
-  assert.equal(offer.watchers, true);
-  assert.deepEqual(offer.ignored, []);
-  assert.ok(!offer.alfred.includes(propose), "it is not among the tools every bot gets");
-  assert.equal(botToolOffer({ tools: [list, propose, "WebSearch"] }, []).watchers, true);
-  const alone = botToolOffer({ tools: [list] }, []);
-  assert.equal(alone.watchers, false);
-  assert.deepEqual(alone.ignored, [list]);
-  assert.equal(botToolOffer({ tools: ["WebSearch"] }, []).watchers, false);
-});
-
-test("a bot that names watcher_propose gets both watcher tools and the Watchers section in its attended chat, and no other bot or run does", () => {
-  prepareWorkspace();
-  ensureBotHome(workspace, BOT.id);
-  const dir = fs.mkdtempSync(path.join(tmp, "watchers-"));
-  const watchers = new WatcherStore({ file: path.join(dir, "watchers.json"), events: new EventLog(path.join(dir, "events.jsonl")) });
-  const named = bot(["mcp__alfred__watcher_propose"]);
-  const names = WATCHER_TOOL_NAMES.map((n) => n.replace("mcp__alfred__", ""));
-
-  const chat = agentOptions({ out: appOutbound(), model: "opus", ask, bot: named, watchers });
-  assert.deepEqual(botAlfredTools(chat).filter((n) => n.startsWith("watcher_")), names);
-  for (const name of WATCHER_TOOL_NAMES) assert.ok(chat.allowedTools?.includes(name), name);
-  assert.match(String(chat.systemPrompt), /^# Watchers$/m);
-
-  const others = {
-    "a bot that names nothing": agentOptions({ out: appOutbound(), model: "opus", ask, bot: bot([]), watchers }),
-    "a bot that names only watcher_list": agentOptions({ out: appOutbound(), model: "opus", ask, bot: bot(["mcp__alfred__watcher_list"]), watchers }),
-    "its task run": agentOptions({ out: appOutbound(), model: "opus", ask, bot: named, watchers, task: { budgetUsd: 1 } }),
-    "its revision run": agentOptions({ out: appOutbound(), model: "opus", ask, bot: named, watchers, revision: { budgetUsd: 1 } }),
-    "its chat with no ask": agentOptions({ out: appOutbound(), model: "opus", bot: named, watchers }),
-    "its chat with no watcher store": agentOptions({ out: appOutbound(), model: "opus", ask, bot: named }),
-  };
-  for (const [what, options] of Object.entries(others)) {
-    assert.deepEqual(botAlfredTools(options).filter((n) => n.startsWith("watcher_")), [], what);
-    assert.ok(!options.allowedTools?.some((n) => n.includes("watcher_")), what);
-    assert.doesNotMatch(String(options.systemPrompt), /^# Watchers$/m, what);
-  }
-});
 
 test("every bot's attended chat has friction_add, never friction_review, with the Friction ledger section (not the deferred line), whatever its tools name", async () => {
   const { FrictionStore } = await import("../friction/store.ts");
@@ -381,27 +334,6 @@ test("a subagent's call to friction_add is denied in a bot's chat that has it, a
   // The main thread's own call (no agent_id) is not a subagent's and is not denied by this guard.
   const main = await guard.hooks[0]?.({ ...input, agent_id: undefined, agent_type: undefined } as never, "t", { signal: new AbortController().signal });
   assert.notEqual((main as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision, "deny");
-});
-
-test("a bot's watcher_propose fetches with the real fetchJson only after the tap: a private host is refused, and nothing is created", async () => {
-  prepareWorkspace();
-  ensureBotHome(workspace, BOT.id);
-  const dir = fs.mkdtempSync(path.join(tmp, "watchers-"));
-  const watchers = new WatcherStore({ file: path.join(dir, "watchers.json"), events: new EventLog(path.join(dir, "events.jsonl")) });
-  let asked = 0;
-  const tapped = async (questions: { question: string }[]) => {
-    asked++;
-    return { answers: { [questions[0]?.question ?? ""]: "确认" }, via: "tap" as const };
-  };
-  const options = agentOptions({ out: appOutbound(), model: "opus", ask: tapped, bot: bot(["mcp__alfred__watcher_propose"]), watchers });
-  const server = options.mcpServers?.alfred as unknown as { instance: { _registeredTools: Record<string, { handler: (a: unknown, e: unknown) => Promise<unknown> }> } };
-  const refused = (await server.instance._registeredTools.watcher_propose?.handler(
-    { title: "t", url: "https://127.0.0.1/p.json", pointer: "/a", condition: { kind: "changes" }, intervalMinutes: 5 },
-    {},
-  )) as { isError?: boolean };
-  assert.equal(refused.isError, true);
-  assert.equal(asked, 1);
-  assert.equal(watchers.list().length, 0);
 });
 
 test("from Alfred's chat a task made for a bot is stored with the bot's id, and one with no botId is Alfred's", async () => {

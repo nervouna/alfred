@@ -2,14 +2,7 @@ import AlfredKit
 import Foundation
 import XCTest
 
-/// Shapes the app no longer knows. The server's fixtures keep a few of them until the server drops them too.
-enum RetiredFixtures {
-    /// A watcher fixture of `fixtures/api/`: no Swift type reads it any more.
-    static func contains(_ file: URL) -> Bool {
-        file.lastPathComponent.hasPrefix("watcher-")
-    }
-}
-
+/// Events the app no longer knows: an old event log may still hold them.
 final class RetiredEventTests: XCTestCase {
     private func decode(_ json: String) throws -> StreamEvent {
         try JSONDecoder().decode(StreamEvent.self, from: Data(json.utf8))

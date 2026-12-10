@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, mock, test } from "node:test";
 
-import type { BotList, IdeaList, Settings, TaskList, WatcherList } from "../api/schema.ts";
+import type { BotList, IdeaList, Settings, TaskList } from "../api/schema.ts";
 
 // store.ts reads these at import time, so set them before loading the modules under test.
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "alfred-workbench-")));
@@ -23,11 +23,10 @@ const { DOCUMENTS_FILE, DocumentStore } = await import("../documents/store.ts");
 const { VERSIONS_GIT_DIR, Versions } = await import("../documents/versions.ts");
 const { IDEAS_FILE } = await import("../ideas/store.ts");
 const { BOTS_FILE } = await import("../bots/store.ts");
-const { WATCHERS_FILE } = await import("../watchers/store.ts");
 const { SETTINGS_MIRROR_FILE } = await import("../settings/store.ts");
 const { SPEND_MIRROR_FILE } = await import("../spend.ts");
 const { localDate } = await import("../files.ts");
-const { BotListSchema, DocumentDetailSchema, DocumentListSchema, ErrorResponseSchema, IdeaListSchema, MemoryListSchema, RulesSchema, RunDetailSchema, RunListSchema, SettingsDetailSchema, TaskDetailSchema, TaskListSchema, WatcherListSchema } = await import("../api/schema.ts");
+const { BotListSchema, DocumentDetailSchema, DocumentListSchema, ErrorResponseSchema, IdeaListSchema, MemoryListSchema, RulesSchema, RunDetailSchema, RunListSchema, SettingsDetailSchema, TaskDetailSchema, TaskListSchema } = await import("../api/schema.ts");
 const { AccessVerifier } = await import("./access.ts");
 const { DeviceStore } = await import("./devices.ts");
 const { REPORT_CSP, createHandler, inlineImages, startWorkbench } = await import("./server.ts");
@@ -855,61 +854,6 @@ test("an ideas file that does not fit answers 500 on the route, and the log name
   }
   const logged = lines.mock.calls.map((call) => String(call.arguments[0]));
   assert.ok(logged.some((line) => line.includes(IDEAS_FILE)), "the log names the file");
-});
-
-// --- /api/watchers ----------------------------------------------------------
-
-const watcherList = JSON.parse(fs.readFileSync(new URL("../../fixtures/api/responses/watcher-list.json", import.meta.url), "utf8")) as WatcherList;
-
-test("GET /api/watchers answers an empty list when there is no watchers file", async () => {
-  fs.rmSync(WATCHERS_FILE, { force: true });
-  const res = await fetch(`${open}/api/watchers`, { headers: bearer(paired.token) });
-  assert.equal(res.status, 200);
-  assert.equal(res.headers.get("content-type"), "application/json; charset=utf-8");
-  assert.equal(res.headers.get("cache-control"), "no-store");
-  assert.deepEqual(await res.json(), { watchers: [] });
-});
-
-test("GET /api/watchers gives the watchers of the file, oldest created first", async () => {
-  fs.mkdirSync(path.dirname(WATCHERS_FILE), { recursive: true });
-  try {
-    fs.writeFileSync(WATCHERS_FILE, JSON.stringify({ watchers: [...watcherList.watchers].reverse() }));
-    const res = await fetch(`${open}/api/watchers`, { headers: bearer(paired.token) });
-    assert.equal(res.status, 200);
-    const body = WatcherListSchema.parse(await res.json());
-    assert.equal(body.watchers.length, 2);
-    const created = body.watchers.map((watcher) => Date.parse(watcher.createdAt));
-    assert.deepEqual(created, [...created].sort((a, b) => a - b));
-    assert.deepEqual(new Set(body.watchers.map((watcher) => watcher.id)), new Set(watcherList.watchers.map((watcher) => watcher.id)));
-  } finally {
-    fs.rmSync(WATCHERS_FILE, { force: true });
-  }
-});
-
-test("GET /api/watchers needs a device token, refuses other methods with 405, and a trigger device gets 403", async () => {
-  await assertApiError(await fetch(`${open}/api/watchers`), 401, "without a token");
-  await assertApiError(await fetch(`${guarded}/api/watchers`), 403, "on the tunnel without Access");
-  const wrong = await fetch(`${open}/api/watchers`, { method: "POST", headers: bearer(paired.token), body: "{}" });
-  assert.equal(wrong.status, 405);
-  assert.equal(wrong.headers.get("allow"), "GET");
-  const trigger = devices.createDevice("watch hook", "trigger");
-  await assertApiError(await fetch(`${open}/api/watchers`, { headers: bearer(trigger.token) }), 403, "a trigger device");
-});
-
-test("a watchers file that does not fit answers 500 on the route, and the log names the file", async () => {
-  fs.mkdirSync(path.dirname(WATCHERS_FILE), { recursive: true });
-  const lines = mock.method(console, "error", () => {});
-  try {
-    for (const body of ["{ not json", JSON.stringify({ watchers: [{ id: "h9rw2c" }] })]) {
-      fs.writeFileSync(WATCHERS_FILE, body);
-      await assertApiError(await fetch(`${open}/api/watchers`, { headers: bearer(paired.token) }), 500, `list: ${body}`);
-    }
-  } finally {
-    lines.mock.restore();
-    fs.rmSync(WATCHERS_FILE, { force: true });
-  }
-  const logged = lines.mock.calls.map((call) => String(call.arguments[0]));
-  assert.ok(logged.some((line) => line.includes(WATCHERS_FILE)), "the log names the file");
 });
 
 // --- /api/bots --------------------------------------------------------------

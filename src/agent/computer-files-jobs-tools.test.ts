@@ -239,10 +239,10 @@ test("a read is allowed in an observe grant and in an unattended run, and goes d
 
 // --- computer_write ----------------------------------------------------------------------------
 
-test("a write is refused before the hub in a scheduled task, a watcher run, a webhook run and a revision run, and in an observe grant", async (t) => {
+test("a write is refused before the hub in a scheduled task, a webhook run and a revision run, and in an observe grant", async (t) => {
   prepareWorkspace();
-  // A watcher's and a webhook's run are runs of a task (docs/computers.md): the same `task` parameter as a schedule's.
-  const runs = { "a scheduled task": { task: { budgetUsd: 1 } }, "a watcher run": { task: { budgetUsd: 1 } }, "a webhook run": { task: { budgetUsd: 1 } }, "a revision run": { revision: { budgetUsd: 1 } } } as const;
+  // A webhook's run is a run of a task (docs/computers.md): the same `task` parameter as a schedule's.
+  const runs = { "a scheduled task": { task: { budgetUsd: 1 } }, "a webhook run": { task: { budgetUsd: 1 } }, "a revision run": { revision: { budgetUsd: 1 } } } as const;
   for (const [what, run] of Object.entries(runs)) {
     const s = await setup(t, { grants: { x: "operate" } });
     const options = agentOptions({ out: appOutbound(), model: "sonnet", computerAccess: { access: s.access, hub: s.hub }, bot: BOT, ...run });
