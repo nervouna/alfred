@@ -1847,3 +1847,61 @@ test("a recurring task that reaches its last day is done when its last run is ta
   assert.ok(t.finished(blocker.id));
   assert.equal(s.store.get(last.id)?.status, "done");
 });
+
+/** A recurring task on its last day, taken at 23:30 Taipei while a one-time blocker holds the side queue; the store has marked it done. */
+function lastDayBehindBlocker(s: ReturnType<typeof stack>) {
+  const blocker = oneTime(s, "挡路的", {}, 830);
+  const last = s.store.create({ title: "最后一次", brief: "Brief of 最后一次", schedule: { kind: "daily", time: "23:00", until: "2026-10-27" } }, "manual");
+  clock = new Date("2026-10-27T15:30:00Z");
+  return { blocker, last };
+}
+
+test("the owner ending a task whose last run the store already took drops that run from the queue, from the app and from chat", async () => {
+  for (const via of ["app", "chat"] as const) {
+    const s = stack();
+    const hold = held();
+    const { blocker, last } = lastDayBehindBlocker(s);
+    const t = start(s, {
+      turn: async (prompt, signal, options) => {
+        if (isScheduled(options)) return hold.turn(prompt, signal);
+        await callTool(options, "task_update", { taskId: last.id, status: "done" });
+        return "好的。";
+      },
+    });
+    await until("the blocker's run to start", () => hold.waiting === 1 && t.agent.taskQueries.length === 1);
+    assert.equal(s.store.get(last.id)?.status, "done", "the store has ended it");
+
+    if (via === "app") assert.ok((await taskCommands(s.store, t.handler).update({ type: "task.update", taskId: last.id, status: "done" })).ok);
+    else {
+      await t.send("结束最后一次");
+      await until("the chat run to end", () => t.chatDone(1));
+    }
+    hold.release("好");
+    await until("the blocker's run to end", () => t.finished(blocker.id));
+    await sleep(150);
+
+    assert.equal(t.agent.taskQueries.length, 1, `the queued last run never started (${via})`);
+    assert.deepEqual(t.taskRuns(last.id), [], "no run record");
+    assert.deepEqual(t.messages().filter((m) => m.taskId === last.id), [], "nothing posted");
+  }
+});
+
+test("the owner ending a task whose last run the store already took aborts that run when it is live", async () => {
+  const s = stack();
+  const hold = held();
+  const { blocker, last } = lastDayBehindBlocker(s);
+  const t = start(s, { turn: hold.turn });
+  await until("the blocker's run to start", () => hold.waiting === 1);
+  hold.release("好");
+  await until("the last run to start", () => t.agent.taskQueries.length === 2 && hold.waiting === 1);
+  assert.match(t.agent.taskQueries[1]?.prompts[0] ?? "", /Brief of 最后一次/);
+  assert.equal(s.store.get(last.id)?.status, "done");
+
+  assert.ok((await taskCommands(s.store, t.handler).update({ type: "task.update", taskId: last.id, status: "done" })).ok);
+  await until("the last run to end", () => t.finished(last.id));
+  await sleep(100);
+
+  assert.equal(t.taskRuns(last.id)[0]?.status, "stopped");
+  assert.deepEqual(t.messages().filter((m) => m.taskId === last.id), [], "nothing posted");
+  assert.ok(t.finished(blocker.id));
+});

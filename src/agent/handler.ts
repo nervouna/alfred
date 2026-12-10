@@ -602,10 +602,19 @@ function outputOf(tokens: Readonly<Record<string, ModelTokens>>): number {
   return Object.values(tokens).reduce((sum, t) => sum + t.output, 0);
 }
 
-/** The reply for one result of a run that was capped at `budgetUsd`. */
-function resultReply(result: SDKResultMessage, budgetUsd: number | undefined): string {
+/**
+ * Whether a success with `is_error` is only auto mode having left calls unchecked: the run is shadow and every denial carries
+ * `auto_mode_unchecked`. Nothing failed then, and the owner already has the notice of the call. No denials, or any other one, is an error.
+ */
+function onlyUnchecked(result: SDKResultMessage, shadow: boolean): boolean {
+  const denials = result.permission_denials ?? [];
+  return shadow && denials.length > 0 && denials.every((d) => d.auto_mode_unchecked !== undefined);
+}
+
+/** The reply for one result of a run that was capped at `budgetUsd`; `shadow` is whether the run's query ran in auto mode's shadow. */
+function resultReply(result: SDKResultMessage, budgetUsd: number | undefined, shadow = false): string {
   if (result.subtype === "success") {
-    return result.is_error ? `出错了：${result.result}` : result.result.trim() || "完成。";
+    return result.is_error && !onlyUnchecked(result, shadow) ? `出错了：${result.result}` : result.result.trim() || "完成。";
   }
   if (result.subtype === "error_max_turns") return `运行步骤超过 ${MAX_TURNS} 步，已中止。发“继续”可以接着做。`;
   if (result.subtype === "error_max_budget_usd") {
@@ -1684,7 +1693,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
         if (empty) logEmptyResult(recorder, models.tokensKnown ? outputOf(models.deltaTokens) : undefined);
         await sendReply(run, result.result, footer, empty && !didSomething(recorder) ? NO_ANSWER : "完成。");
       } else {
-        await run.out.text(resultReply(result, run.budgetUsd) + footer).catch((err) => log.error(`reply failed run=${recorder.id}: ${describeError(err)}`));
+        await run.out.text(resultReply(result, run.budgetUsd, run.shadow !== undefined) + footer).catch((err) => log.error(`reply failed run=${recorder.id}: ${describeError(err)}`));
       }
     };
 
