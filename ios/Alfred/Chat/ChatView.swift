@@ -161,6 +161,8 @@ private struct MessageList: View {
                                 .fill(Color.accentColor.opacity(highlight?.rowId == row.id ? 0.18 : 0))
                                 .padding(-6)
                                 .allowsHitTesting(false)
+                                // Only while it is tinted, so that a UI test can see a reveal.
+                                .accessibilityIdentifier(highlight?.rowId == row.id ? "message.highlight" : "")
                         }
                         .padding(.top, RowSender.gap(at: index, in: senders))
                         .modifier(Unfolding(isShown: row.isShown))
