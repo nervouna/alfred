@@ -71,11 +71,11 @@ final class WholeMessageUITests: XCTestCase {
     func testLoadedRepliesShowAtOnceWhenTheChatOpens() throws {
         let app = try launchPaired(opening: false)
         let row = element("chats.row.alfred", in: app)
-        // The list's preview is the seed's last message: the chat's messages are loaded.
-        let last = element("chats.last.alfred", in: app)
-        let loaded = NSPredicate(format: "label BEGINSWITH %@", "这是一个没有运行记录的答案")
-        expectation(for: loaded, evaluatedWith: last)
-        waitForExpectations(timeout: patience)
+        // The row's preview is the seed's last message: the chat's messages are loaded.
+        let loaded = NSPredicate(format: "label CONTAINS %@", "这是一个没有运行记录的答案")
+        let deadline = Date().addingTimeInterval(patience)
+        while !(row.exists && loaded.evaluate(with: row)), Date() < deadline { usleep(200_000) }
+        XCTAssertTrue(loaded.evaluate(with: row), "the chat's messages did not load\n\(app.debugDescription)")
 
         for open in ["first", "second"] {
             row.tap()
