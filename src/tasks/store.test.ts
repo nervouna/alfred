@@ -337,6 +337,21 @@ test("onStatusChange hears a status change made through update, and nothing else
   assert.equal(heard.length, 3, "and that is not a change of the owner's");
 });
 
+test("an explicit done on a task that is done already is announced, and a store's own done is not", () => {
+  const { store } = open();
+  const heard: [string, string, string][] = [];
+  store.onStatusChange((task, previous) => heard.push([task.id, previous, task.status]));
+  const once = store.create({ title: "一次", brief: "x", schedule: { kind: "once", at: "2026-10-26T02:00:00.000Z" } }, "manual");
+  clock = at("2026-10-26T03:00:00Z");
+  assert.equal(store.takeDue().length, 1);
+  assert.deepEqual(heard, []);
+
+  store.update(once.id, { status: "done" });
+  assert.deepEqual(heard, [[once.id, "done", "done"]]);
+  store.update(once.id, { title: "改名" });
+  assert.equal(heard.length, 1, "a done that is not asked for is not an end");
+});
+
 test("a listener is told after the change is saved and logged, may stop listening, and cannot fail the update", () => {
   const { file, events, store } = open();
   const task = store.create({ title: "晨报", brief: "x", schedule: morning }, "manual");
