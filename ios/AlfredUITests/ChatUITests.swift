@@ -69,7 +69,7 @@ final class ChatUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
         waitUntilStable { messageIds(in: app).count }
 
-        send("不要调用工具。写一篇关于秋天的长文，分成至少四十条消息，每条一两句话。", in: app)
+        send("不要调用工具。写一篇六千字以上关于秋天的长文，分成至少一百二十条消息，每条两三句话。", in: app)
         // Alfred has shown five parts and is writing more.
         func part(_ index: Int) -> XCUIElement {
             app.descendants(matching: .any).matching(identifier: index == 0 ? "message.draft" : "message.draft.\(index)").firstMatch
@@ -89,7 +89,15 @@ final class ChatUITests: XCTestCase {
             app.descendants(matching: .any).matching(identifier: "chat.typing").firstMatch.exists,
             "Alfred had finished writing when the chat opened again: the check proves nothing\n\(app.debugDescription)"
         )
-        XCTAssertTrue(part(latest).exists, "part \(latest), shown before the chat closed, did not show at once\n\(app.debugDescription)")
+        // The list opens at its end, so the parts before are off the screen: the newest part it shows is the check, read
+        // from one snapshot, since a query per element takes long enough for paced parts to come out meanwhile.
+        func identifiers(in snapshot: any XCUIElementSnapshot) -> [String] {
+            [snapshot.identifier] + snapshot.children.flatMap { identifiers(in: $0) }
+        }
+        let newest = try identifiers(in: app.snapshot())
+            .compactMap { $0 == "message.draft" ? 0 : $0.hasPrefix("message.draft.") ? Int($0.dropFirst("message.draft.".count)) : nil }
+            .max() ?? -1
+        XCTAssertGreaterThanOrEqual(newest, latest, "part \(latest) was shown before the chat closed, and only \(newest) when it opened again\n\(app.debugDescription)")
     }
 
     /// The attach button offers photos and files, and is the way to the pickers.
