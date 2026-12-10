@@ -372,6 +372,26 @@ test("a change that needs the tap carries the title change with it, and shows it
   assert.deepEqual([s.store.get(task.id)?.title, s.store.get(task.id)?.model], ["早报", "opus"]);
 });
 
+test("ending a task that is done already is an end, not a no-op: the store announces it, and the reply says the task is ended", async () => {
+  const s = setup();
+  const task = existing(s);
+  await s.call("task_update", { taskId: task.id, status: "done" });
+  const heard: string[] = [];
+  s.store.onStatusChange((changed, previous) => heard.push(`${changed.id} ${previous} ${changed.status}`));
+
+  const again = await s.call("task_update", { taskId: task.id, status: "done" });
+  assert.equal(s.asked.length, 0);
+  assert.deepEqual(heard, [`${task.id} done done`], "the stop is reached");
+  assert.equal(again.isError, undefined);
+  assert.match(textOf(again), /is ended/);
+  assert.doesNotMatch(textOf(again), /nothing changed/i);
+
+  await s.call("task_update", { taskId: task.id, status: "paused" });
+  const pausedAgain = await s.call("task_update", { taskId: task.id, status: "paused" });
+  assert.match(textOf(pausedAgain), /nothing changed/i, "only an end is announced again");
+  assert.equal(heard.length, 2, "the pause was heard once, the repeated pause not");
+});
+
 test("a value the task already has is no change: nothing is asked and nothing is written", async () => {
   const s = setup();
   const task = existing(s, { model: "haiku" });

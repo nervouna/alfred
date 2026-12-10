@@ -84,8 +84,9 @@ export class TaskStore {
 
   /**
    * Calls the listener after every update() that changes a task's status, once the change is saved and logged. It is
-   * not told of a new task, of the done that takeDue gives a one-time task as its run is taken (the owner changed
-   * nothing), or of a change that leaves the status as it was. A listener that throws is logged and does not fail the
+   * not told of a new task, of the done that takeDue gives a task as its last run is taken (the owner changed
+   * nothing), or of a change that leaves the status as it was, except an update that asks for done on a task that
+   * is done already: the owner ends it again, and a last run the store left going or queued is still theirs to stop. A listener that throws is logged and does not fail the
    * update. Returns a function that stops the listening.
    */
   onStatusChange(listener: StatusListener): () => void {
@@ -166,7 +167,8 @@ export class TaskStore {
       updatedAt: now.toISOString(),
       ...(nextRunAt ? { nextRunAt } : {}),
     });
-    if (saved.status !== current.status) this.announceStatus(saved, current.status);
+    // An explicit done on a done task is announced too: takeDue may have marked it done while its last run is still queued or live.
+    if (saved.status !== current.status || (changes.status === "done" && current.status === "done")) this.announceStatus(saved, current.status);
     return saved;
   }
 

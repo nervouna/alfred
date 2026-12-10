@@ -118,7 +118,7 @@ function changeLines(current: Task, changes: TaskChanges): string[] {
   return lines;
 }
 
-/** What the call changes: the fields it gives that differ from the task's. A value the task already has is no change. */
+/** What the call changes: the fields it gives that differ from the task's. A value the task already has is no change, except an end: done on a done task still stops its last run. */
 function realChanges(current: Task, given: TaskChanges): TaskChanges {
   const changes: TaskChanges = {};
   if (given.title !== undefined && given.title !== current.title) changes.title = given.title;
@@ -126,7 +126,7 @@ function realChanges(current: Task, given: TaskChanges): TaskChanges {
   if (given.schedule !== undefined && !isDeepStrictEqual(given.schedule, current.schedule)) changes.schedule = given.schedule;
   if (given.model !== undefined && given.model !== current.model) changes.model = given.model;
   if (given.budgetUsd !== undefined && given.budgetUsd !== current.budgetUsd) changes.budgetUsd = given.budgetUsd;
-  if (given.status !== undefined && given.status !== current.status) changes.status = given.status;
+  if (given.status !== undefined && (given.status !== current.status || given.status === "done")) changes.status = given.status;
   return changes;
 }
 
@@ -287,6 +287,9 @@ export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: Ab
         const task = store.update(taskId, changes);
         if (!task) return fail(`There is no task ${taskId}, so nothing changed. task_list shows the ids.`);
         log.info(`agent changed task ${task.id} (${Object.keys(changes).join(", ")})${needsTap(changes) ? " (confirmed by the owner)" : ""}`);
+        if (current.status === "done" && changes.status === "done" && Object.keys(changes).length === 1) {
+          return ok(`Task ${task.id} ${JSON.stringify(task.title)} is ended: it was done already, and any run of it still queued or live is stopped.`);
+        }
         const now = task.status === "active" ? `next run ${nextRun(task)}.` : `it is ${task.status} and has no next run.`;
         return ok(`Updated task ${task.id} ${JSON.stringify(task.title)} (${Object.keys(changes).join(", ")}): ${now}${needsTap(changes) ? " The owner confirmed the change." : ""}`);
       } catch (err) {
