@@ -131,7 +131,7 @@ export class EventLog {
     const size = fileSize(this.file);
     if (size === this.seenSize) return;
     const text = readFile(this.file);
-    this.last = parseLog(text, this.file).at(-1)?.id ?? 0;
+    this.last = largestLoggedId(text);
     this.torn = text !== "" && !text.endsWith("\n");
     this.seenSize = size;
   }
@@ -155,6 +155,29 @@ function parseLog(text: string, file: string): Event[] {
     else log.warn(`skipping a line of ${file} that is not a valid event (a write cut short by a crash?)`);
   }
   return events;
+}
+
+/**
+ * The largest id of any line that is JSON with a positive integer id, valid event or not, so an id a
+ * retired event type left behind is never reused; 0 when there is none. A torn line does not count.
+ */
+function largestLoggedId(text: string): number {
+  let largest = 0;
+  for (const line of text.split("\n")) {
+    const id = loggedId(line);
+    if (id > largest) largest = id;
+  }
+  return largest;
+}
+
+function loggedId(line: string): number {
+  try {
+    const value: unknown = JSON.parse(line);
+    const id = typeof value === "object" && value !== null && "id" in value ? value.id : undefined;
+    return Number.isSafeInteger(id) && (id as number) > 0 ? (id as number) : 0;
+  } catch {
+    return 0;
+  }
 }
 
 function parseEvent(line: string): Event | undefined {

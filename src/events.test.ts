@@ -202,3 +202,34 @@ test("an invalid live event is not published, and a listener that throws does no
   assert.ok(log.publish("message.delta", delta));
   assert.equal(heard.length, 1);
 });
+
+test("the last id counts a well-formed line of a type the schema no longer knows", () => {
+  const file = logFile("retired");
+  const log = new EventLog(file);
+  log.append("run.updated", run);
+  // A line a retired event type left behind: valid JSON with an id, but not a valid event any more.
+  fs.appendFileSync(file, `${JSON.stringify({ id: 2, at: "2026-12-11T00:00:00.000Z", type: "watcher.updated", data: { id: "w1" } })}\n`);
+
+  assert.equal(new EventLog(file).lastId(), 2);
+  assert.equal(log.append("run.updated", run)?.id, 3, "the new event does not reuse the retired line's id");
+  assert.deepEqual(log.readSince(0).map((e) => e.id), [1, 3], "replay still serves only valid events");
+});
+
+test("interleaved writers: a retired line from another writer, then a torn line, never lets an id repeat", () => {
+  const file = logFile("interleaved");
+  const writer = new EventLog(file);
+  const reader = new EventLog(file);
+  assert.equal(writer.append("run.updated", run)?.id, 1);
+  assert.equal(reader.lastId(), 1);
+
+  // Another process appends a retired event type; the reader has not looked at the file since.
+  fs.appendFileSync(file, `${JSON.stringify({ id: 2, at: "2026-12-11T00:00:00.000Z", type: "watcher.removed", data: { id: "w1" } })}\n`);
+  assert.equal(reader.lastId(), 2);
+
+  // Then a crash leaves a torn line with a higher id; it must not count.
+  fs.appendFileSync(file, '{"id":9,"at":"2026-12-11T00:00:0');
+  assert.equal(writer.append("run.updated", run)?.id, 3);
+  assert.equal(new EventLog(file).lastId(), 3);
+  assert.equal(reader.append("run.updated", run)?.id, 4, "the other instance continues after the new event");
+  assert.deepEqual(reader.readSince(0).map((e) => e.id), [1, 3, 4]);
+});
