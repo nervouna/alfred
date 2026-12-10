@@ -1,0 +1,63 @@
+import XCTest
+
+/// Pairs the app with a running `scripts/app-dev.ts --seed-draft` and leaves and reopens Alfred's chat while Alfred is
+/// writing a reply of many parts: the parts written before the chat opened show at once, and only what comes after is
+/// paced. The seed holds a chat run that never ends and publishes a part of its reply every second, so the test runs no
+/// model; it spends nothing and changes nothing. Use a stack of its own: its run stays running, which other chat tests do
+/// not expect. The pairing comes from the environment variable `ALFRED_PAIRING` (pass `TEST_RUNNER_ALFRED_PAIRING` to
+/// xcodebuild); without it the test skips itself.
+final class DraftReopenUITests: XCTestCase {
+    private let patience: TimeInterval = 30
+
+    @MainActor
+    func testPartsWrittenBeforeTheChatOpensShowAtOnce() throws {
+        guard let pairing = ProcessInfo.processInfo.environment["ALFRED_PAIRING"], !pairing.isEmpty else {
+            throw XCTSkip("ALFRED_PAIRING is not set: start scripts/app-dev.ts --seed-draft and pass its pairing to run this test")
+        }
+        continueAfterFailure = false
+
+        let app = alfredApp()
+        app.launch()
+        pairAlfred(app, pairing: pairing)
+        XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
+
+        // Alfred has shown eight parts on this screen and is writing more.
+        var latest = -1
+        let deadline = Date().addingTimeInterval(patience)
+        while latest < 7, Date() < deadline {
+            usleep(250_000)
+            latest = try shownParts(in: app).max() ?? -1
+        }
+        XCTAssertGreaterThanOrEqual(latest, 7, "the seeded run's parts did not show: is the stack running with --seed-draft?\n\(app.debugDescription)")
+
+        element("chat.header.back", in: app).tap()
+        let row = element("chats.row.alfred", in: app)
+        XCTAssertTrue(row.waitForExistence(timeout: patience), "the list did not come back")
+        row.tap()
+        XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience), "the chat did not open again")
+        // The list opens at its end, so the parts before are off the screen: the newest part it shows is the check.
+        let shown = try shownParts(in: app)
+        XCTAssertFalse(shown.isEmpty, "no part of the draft showed when the chat opened again\n\(app.debugDescription)")
+        let newest = shown.max() ?? -1
+        XCTAssertGreaterThanOrEqual(newest, latest, "part \(latest) was shown before the chat closed, and only \(newest) when it opened again\n\(app.debugDescription)")
+    }
+
+    /// The indexes of the draft's parts on screen (`message.draft` is the first, `message.draft.<n>` the others), read
+    /// from one snapshot: a query per element takes long enough for paced parts to come out meanwhile.
+    @MainActor
+    private func shownParts(in app: XCUIApplication) throws -> [Int] {
+        func identifiers(in snapshot: any XCUIElementSnapshot) -> [String] {
+            [snapshot.identifier] + snapshot.children.flatMap { identifiers(in: $0) }
+        }
+        return try identifiers(in: app.snapshot()).compactMap { identifier in
+            if identifier == "message.draft" { return 0 }
+            guard identifier.hasPrefix("message.draft.") else { return nil }
+            return Int(identifier.dropFirst("message.draft.".count))
+        }
+    }
+
+    @MainActor
+    private func element(_ identifier: String, in app: XCUIApplication) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: identifier).firstMatch
+    }
+}
