@@ -185,9 +185,45 @@ test("Invariant 8: a turn the SDK ends with is_error because of an unchecked cal
   await until("the run to end", () => t.ended(runId));
   assert.equal(readRunFile(runId)?.status, "done");
   assert.deepEqual(t.texts.filter((text) => text.startsWith("自动判断")), [denialNotice("改任务")]);
-  // Today such a turn's text reaches the owner as an error reply (resultReply): recorded here, reported on the PR.
-  assert.ok(t.texts.includes("出错了：没能改成。"), JSON.stringify(t.texts));
+  // Nothing failed: the turn's own text reaches the owner, and no line calls it an error.
+  assert.ok(t.texts.includes("没能改成。"), JSON.stringify(t.texts));
+  assert.deepEqual(t.texts.filter((text) => text.startsWith("出错了")), []);
   assert.deepEqual(readDecisions().slice(before).map((d) => [d.group, d.verdict]), [["tasks", "unchecked"]]);
+});
+
+const UNCHECKED = { tool_name: "mcp__alfred__task_update", tool_use_id: "toolu_u", tool_input: {}, auto_mode_unchecked: "no_verdict" as const };
+
+test("Invariant 8: an unchecked-only is_error turn with no text sends 完成。", async () => {
+  process.env.ALFRED_AUTO_MODE = "shadow";
+  const t = start(() => ({ messages: [toolUse("toolu_u", "mcp__alfred__task_update", {})], results: [{ is_error: true, result: "  ", permission_denials: [UNCHECKED] }] }));
+  await t.handler.submit({ text: "把任务改到九点", files: [] });
+  const [runId] = t.runIds();
+  assert.ok(runId);
+  await until("the run to end", () => t.ended(runId));
+  assert.ok(t.texts.includes("完成。"), JSON.stringify(t.texts));
+  assert.deepEqual(t.texts.filter((text) => text.startsWith("出错了")), []);
+});
+
+test("Invariant 8: an is_error turn with an ordinary denial beside the unchecked one is still an error", async () => {
+  process.env.ALFRED_AUTO_MODE = "shadow";
+  const t = start(() => ({
+    messages: [toolUse("toolu_u", "mcp__alfred__task_update", {})],
+    results: [{ is_error: true, result: "没能改成。", permission_denials: [UNCHECKED, { tool_name: "Bash", tool_use_id: "toolu_o", tool_input: {} }] }],
+  }));
+  await t.handler.submit({ text: "把任务改到九点", files: [] });
+  const [runId] = t.runIds();
+  assert.ok(runId);
+  await until("the run to end", () => t.ended(runId));
+  assert.ok(t.texts.includes("出错了：没能改成。"), JSON.stringify(t.texts));
+});
+
+test("Invariant 8: an is_error turn with the setting off is still an error, whatever its denials carry", async () => {
+  const t = start(() => ({ messages: [toolUse("toolu_u", "mcp__alfred__task_update", {})], results: [{ is_error: true, result: "没能改成。", permission_denials: [UNCHECKED] }] }));
+  await t.handler.submit({ text: "把任务改到九点", files: [] });
+  const [runId] = t.runIds();
+  assert.ok(runId);
+  await until("the run to end", () => t.ended(runId));
+  assert.ok(t.texts.includes("出错了：没能改成。"), JSON.stringify(t.texts));
 });
 
 test("Invariant 8: with the setting off nothing is noticed or logged, whatever the results say", async () => {
