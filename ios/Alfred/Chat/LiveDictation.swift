@@ -82,11 +82,12 @@ final class LiveDictationSession: DictationSession {
 
         let engine = AVAudioEngine()
         let (inputSequence, input) = AsyncStream<AnalyzerInput>.makeStream()
-        let converter = ConverterBox(AnalyzerInputConverter(analyzerFormat: format))
+        let inputFormat = engine.inputNode.outputFormat(forBus: 0)
+        guard let converter = ConverterBox(from: inputFormat, to: format) else { throw DictationFailure.noAudioFormat }
         let session = LiveDictationSession(engine: engine, analyzer: analyzer, converter: converter, input: input)
         do {
             let node = engine.inputNode
-            node.installTap(onBus: 0, bufferSize: 4096, format: node.outputFormat(forBus: 0), block: tap(converter, into: input))
+            node.installTap(onBus: 0, bufferSize: 4096, format: inputFormat, block: tap(converter, into: input))
             engine.prepare()
             try engine.start()
             try await analyzer.start(inputSequence: inputSequence)
@@ -102,8 +103,7 @@ final class LiveDictationSession: DictationSession {
     /// The tap runs on the audio thread, so it is made outside the main actor and holds nothing of it.
     nonisolated private static func tap(_ converter: ConverterBox, into input: AsyncStream<AnalyzerInput>.Continuation) -> AVAudioNodeTapBlock {
         { buffer, _ in
-            guard let converted = try? converter.converter.convert(buffer, at: nil) else { return }
-            for item in converted { input.yield(item) }
+            if let converted = converter.convert(buffer) { input.yield(AnalyzerInput(buffer: converted)) }
         }
     }
 
@@ -155,9 +155,7 @@ final class LiveDictationSession: DictationSession {
         engine.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         // The tap is gone, so the converter is no longer used from the audio thread.
-        if let rest = try? converter.converter.flush() {
-            for item in rest { input.yield(item) }
-        }
+        if let rest = converter.flush() { input.yield(AnalyzerInput(buffer: rest)) }
         input.finish()
         Task { [analyzer, output] in
             do {
@@ -172,9 +170,44 @@ final class LiveDictationSession: DictationSession {
 
 /// The converter the audio thread uses while the tap is installed, and the main actor once it is removed.
 private final class ConverterBox: @unchecked Sendable {
-    let converter: AnalyzerInputConverter
+    private let converter: AVAudioConverter
+    private let format: AVAudioFormat
 
-    init(_ converter: AnalyzerInputConverter) {
+    init?(from input: AVAudioFormat, to output: AVAudioFormat) {
+        guard let converter = AVAudioConverter(from: input, to: output) else { return nil }
         self.converter = converter
+        format = output
+    }
+
+    /// The tapped buffer in the analyzer's format, or nil when there is nothing to hand on.
+    func convert(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let ratio = format.sampleRate / buffer.format.sampleRate
+        let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 1024
+        var supplied = false
+        return run(capacity: capacity) { _, status in
+            if supplied {
+                status.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            status.pointee = .haveData
+            return buffer
+        }
+    }
+
+    /// What the converter still holds once no more audio comes.
+    func flush() -> AVAudioPCMBuffer? {
+        run(capacity: 8192) { _, status in
+            status.pointee = .endOfStream
+            return nil
+        }
+    }
+
+    private func run(capacity: AVAudioFrameCount, input: AVAudioConverterInputBlock) -> AVAudioPCMBuffer? {
+        guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error, withInputFrom: input)
+        guard status != .error, output.frameLength > 0 else { return nil }
+        return output
     }
 }
