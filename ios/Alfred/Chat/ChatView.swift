@@ -1011,8 +1011,10 @@ private struct Composer: View {
     @State private var loadingPhotos = 0
     @FocusState private var isFocused: Bool
     /// Whether the owner's finger is on the microphone. A gesture state goes back to false however the touch ends,
-    /// cancelled included, so the release always reaches the model.
+    /// cancelled included, so the release always reaches the model, which tells a tap from a hold: one touch, one path.
     @GestureState private var isHoldingMicrophone = false
+    /// Whether a long press of the empty field holds the microphone on; false again however the touch ends.
+    @GestureState private var isHoldingField = false
     @Environment(\.scenePhase) private var scenePhase
 
     private var room: Int {
@@ -1025,12 +1027,22 @@ private struct Composer: View {
             && !model.isStaging && loadingPhotos == 0 && !model.isDictating
     }
 
-    /// The microphone shows in the send button's place while the composer is empty (no text, no files, none coming in),
-    /// and stays for a press or a download under way.
-    private var showsMicrophone: Bool {
-        let isEmpty = !ComposerKey.canSend(model.composerText, hasAttachments: !model.draftAttachments.isEmpty)
+    /// Whether the composer holds nothing: no text, no files, none coming in.
+    private var isDraftEmpty: Bool {
+        !ComposerKey.canSend(model.composerText, hasAttachments: !model.draftAttachments.isEmpty)
             && !model.isStaging && loadingPhotos == 0
-        return model.dictationLocale != nil && (model.dictationState != .idle || isEmpty)
+    }
+
+    /// The microphone shows whenever the phone can recognise speech: in the send button's place while the composer is
+    /// empty, to its leading side once there is a draft.
+    private var showsMicrophone: Bool {
+        model.dictationLocale != nil
+    }
+
+    /// Whether a long press of the field talks: the composer is empty and the field has no focus (no keyboard), or the
+    /// press already holds the microphone. Otherwise the field's long press is the system's.
+    private var fieldTalks: Bool {
+        showsMicrophone && !isFocused && ((isDraftEmpty && model.dictationState == .idle) || isHoldingField)
     }
 
     private var hasStrip: Bool {
@@ -1067,6 +1079,17 @@ private struct Composer: View {
             } else {
                 model.releaseMicrophone()
             }
+        }
+        .onChange(of: isHoldingField) { _, holding in
+            if holding {
+                model.pressMicrophone(afterHold: true)
+            } else {
+                model.releaseMicrophone()
+            }
+        }
+        // A picker covers the chat: the microphone is not on behind it.
+        .onChange(of: showsPhotoPicker || showsFileImporter) { _, covered in
+            if covered { model.stopDictation() }
         }
         .photosPicker(
             isPresented: $showsPhotoPicker,
@@ -1131,8 +1154,15 @@ private struct Composer: View {
                             .frame(maxWidth: .infinity, minHeight: Self.rowHeight, alignment: .leading)
                             .accessibilityIdentifier("composer.transcript")
                     }
+                    // Over the empty field without a keyboard: a tap focuses it, a long press talks until released.
+                    if fieldTalks {
+                        Color.clear
+                            .contentShape(.rect)
+                            .gesture(fieldGesture)
+                            .accessibilityHidden(true)
+                    }
                 }
-                sendSlot
+                trailingControls
             }
         }
         .clipShape(.rect(cornerRadius: Self.cornerRadius))
@@ -1173,15 +1203,38 @@ private struct Composer: View {
         return finalized + volatile
     }
 
-    /// The send button's place at the trailing edge, as wide as the button so that the text does not reflow when the
-    /// button comes and goes. The send button is there only while there is something to send; while there is not, the
-    /// microphone is, if the phone can recognise speech.
-    private var sendSlot: some View {
-        ZStack {
+    /// One gesture for the field, so one touch does one thing: a long press of `dictationHold` holds the microphone on
+    /// until it ends; a touch released sooner focuses the field.
+    private var fieldGesture: some Gesture {
+        let hold = model.dictationHold.components
+        return LongPressGesture(minimumDuration: Double(hold.seconds) + Double(hold.attoseconds) / 1e18)
+            .sequenced(before: DragGesture(minimumDistance: 0))
+            .updating($isHoldingField) { value, holding, _ in
+                if case .second(true, _) = value { holding = true }
+            }
+            .exclusively(before: TapGesture().onEnded { isFocused = true })
+    }
+
+    /// The microphone, if the phone can recognise speech, then the send button's place at the trailing edge. While the
+    /// composer is empty the microphone takes that place; once there is a draft it stays on the leading side of it. The
+    /// microphone is the first view in both cases, so a touch on it is not cut off when the send button comes or goes.
+    private var trailingControls: some View {
+        HStack(spacing: 0) {
             if showsMicrophone {
                 microphone
                     .transition(.scale.combined(with: .opacity))
             }
+            if !showsMicrophone || !isDraftEmpty {
+                sendSlot
+            }
+        }
+        .animation(.easeOut(duration: 0.15), value: isDraftEmpty)
+    }
+
+    /// The send button's place, as wide as the button so that the text does not reflow when the button comes and goes.
+    /// The send button is there only while there is something to send and no dictation is bringing its text in.
+    private var sendSlot: some View {
+        ZStack {
             if canSend {
                 Button(action: send) {
                     Image(systemName: "arrow.up")
@@ -1202,7 +1255,7 @@ private struct Composer: View {
         .animation(.easeOut(duration: 0.15), value: canSend)
     }
 
-    /// Hold to talk: filled in the accent colour with a light pulse while it listens, a ring of the download's progress
+    /// Tap to talk until the next tap, or hold to talk until release: filled in the accent colour with a light pulse while it listens, a ring of the download's progress
     /// while the recogniser's model comes in.
     private var microphone: some View {
         let isListening = if case .listening = model.dictationState { true } else { false }
@@ -1231,7 +1284,8 @@ private struct Composer: View {
         .gesture(DragGesture(minimumDistance: 0).updating($isHoldingMicrophone) { _, holding, _ in holding = true })
         .accessibilityElement()
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel(isListening ? "正在听" : "按住说话")
+        .accessibilityLabel(isListening ? "正在听，点按结束" : "点按或按住说话")
+        .accessibilityAction { model.tapMicrophone() }
         .accessibilityIdentifier("mic")
     }
 

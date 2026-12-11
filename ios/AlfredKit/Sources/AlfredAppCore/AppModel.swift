@@ -190,7 +190,10 @@ public final class AppModel {
     /// The tab on screen.
     public var selectedTab = AppTab.chat {
         didSet {
-            if selectedTab != .chat { stopSpeaking() }
+            if selectedTab != .chat {
+                stopDictation()
+                stopSpeaking()
+            }
             noteIdeasSeen()
             noteChatsSeen()
         }
@@ -202,7 +205,7 @@ public final class AppModel {
             if !ComposerKey.canSend(composerText) { isVoiceDraft = false }
         }
     }
-    /// Whether the composer's text began as a dictation into the empty composer: the message it becomes is sent as voice.
+    /// Whether the composer's text holds a dictated part: the message it becomes is sent as voice.
     public private(set) var isVoiceDraft = false
     /// The locale the composer dictates in, once the phone has said it can; nil shows no microphone.
     public private(set) var dictationLocale: Locale?
@@ -241,8 +244,8 @@ public final class AppModel {
     /// Counts the presses of the microphone. Whatever belongs to an older press (its preparation, its session's results,
     /// its timers) is dropped.
     @ObservationIgnored private var dictationGeneration = 0
-    /// Whether the owner's finger is on the microphone for the current press.
-    @ObservationIgnored private var isMicrophonePressed = false
+    /// Why the microphone is wanted for the current press, if it still is.
+    @ObservationIgnored private var microphoneWant = MicrophoneWant.none
     /// The session of the current press, from its start until its text is in the composer.
     @ObservationIgnored private var dictationSession: (any DictationSession)?
     /// The current press's work (preparation, then reading the session) and its limit and finishing timers.
@@ -1446,6 +1449,11 @@ public final class AppModel {
         dictationLocale = nil
     }
 
+    /// How long a press lasts before it is a hold: the field's long press waits as long.
+    public var dictationHold: Duration {
+        dictationTiming.minimumHold
+    }
+
     /// Whether a press is under way: the composer shows the press and no send button until its text is in.
     public var isDictating: Bool {
         switch dictationState {
@@ -1454,29 +1462,67 @@ public final class AppModel {
         }
     }
 
-    /// The owner's finger went down on the microphone. A first press downloads the model if it is missing and asks for
-    /// the microphone; recording starts once the hold is long enough, and only while the finger stays.
-    public func pressMicrophone() {
+    /// The owner's finger went down on the microphone, or a long press of the empty field reached the hold
+    /// (`afterHold`). A first press downloads the model if it is missing and asks for the microphone; recording starts
+    /// once the hold is long enough. A touch released before the hold is a tap: listening then stays on until the next
+    /// tap. A touch held past it, and the field's long press, end listening on release. A touch while a dictation is
+    /// under way starts nothing: its release decides.
+    public func pressMicrophone(afterHold: Bool = false) {
         // Before dictation touches the audio: otherwise Alfred's voice is what it hears.
         stopSpeaking()
-        guard dictationState == .idle, let locale = dictationLocale else { return }
+        guard dictationState == .idle else { return }
+        if afterHold {
+            begin(.held, holdUntil: .now)
+        } else {
+            let now = ContinuousClock.now
+            begin(.finger(since: now), holdUntil: now + dictationTiming.minimumHold)
+        }
+    }
+
+    /// The finger left the microphone or the field, or the system took the touch away. Released before the hold, the
+    /// touch that started the press is a tap and leaves the microphone wanted; a later touch is the next tap and stops
+    /// listening, unless a tap's start is still preparing. Anything else stops.
+    public func releaseMicrophone() {
+        switch microphoneWant {
+        case let .finger(since) where ContinuousClock.now - since < dictationTiming.minimumHold:
+            microphoneWant = .tapped
+        case .tapped where dictationState == .preparing:
+            break
+        case .none, .finger, .held, .tapped:
+            stopDictation()
+        }
+    }
+
+    /// A tap on the microphone that is not a touch (an accessibility activation): starts listening when idle, stops it
+    /// while listening, and is ignored while a start prepares, the last results come in, or the model downloads.
+    public func tapMicrophone() {
+        stopSpeaking()
+        switch dictationState {
+        case .idle:
+            begin(.tapped, holdUntil: .now)
+        case .preparing:
+            if case .finger = microphoneWant { microphoneWant = .tapped }
+        case .listening:
+            stopDictation()
+        case .installing, .finishing:
+            break
+        }
+    }
+
+    private func begin(_ want: MicrophoneWant, holdUntil deadline: ContinuousClock.Instant) {
+        guard let locale = dictationLocale else { return }
         dictationGeneration += 1
         let generation = dictationGeneration
-        isMicrophonePressed = true
-        let deadline = ContinuousClock.now + dictationTiming.minimumHold
+        microphoneWant = want
         dictationTask = Task { await self.beginDictation(generation, locale: locale, holdUntil: deadline) }
     }
 
-    /// The owner's finger left the microphone.
-    public func releaseMicrophone() {
-        stopDictation()
-    }
-
-    /// Turns the microphone off: the release, the limit, an interruption, the app leaving the foreground or the chat
-    /// leaving the screen. What was heard goes into the composer once its last results are in; a press that has not
-    /// started recording records nothing. A download goes on: it does not use the microphone.
+    /// Turns the microphone off: the next tap, the release of a hold, the limit, an interruption, the app leaving the
+    /// foreground, the chat leaving the screen or another tab. What was heard goes into the composer once its last
+    /// results are in; a press that has not started recording records nothing. A download goes on: it does not use the
+    /// microphone.
     public func stopDictation() {
-        isMicrophonePressed = false
+        microphoneWant = .none
         switch dictationState {
         case .preparing:
             dictationGeneration += 1
@@ -1517,7 +1563,7 @@ public final class AppModel {
         }
         guard isCurrent(generation) else { return }
         try? await Task.sleep(until: deadline)
-        guard isCurrent(generation), isMicrophonePressed else {
+        guard isCurrent(generation), microphoneWant != .none else {
             if generation == dictationGeneration { endPress() }
             return
         }
@@ -1531,7 +1577,7 @@ public final class AppModel {
             return
         }
         // The press may have ended while the recogniser started: the microphone goes off and nothing is kept.
-        guard isCurrent(generation), isMicrophonePressed else {
+        guard isCurrent(generation), microphoneWant != .none else {
             session.stop()
             if generation == dictationGeneration { endPress() }
             return
@@ -1578,7 +1624,8 @@ public final class AppModel {
     }
 
     /// Puts what the session heard into the composer and ends the press. Anything the session reports after this is
-    /// dropped. Text that lands in an empty composer makes the draft a dictation; text added to what is there does not.
+    /// dropped. Text added to a draft follows it on the same line, after a space when the draft ends in Latin script; the
+    /// draft then holds a dictated part.
     private func commitDictation() {
         let transcript: DictationTranscript
         switch dictationState {
@@ -1589,17 +1636,28 @@ public final class AppModel {
         let text = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         if ComposerKey.canSend(composerText) {
-            composerText += (composerText.hasSuffix("\n") ? "" : "\n") + text
+            composerText += Self.separator(after: composerText) + text
         } else {
             composerText = text
-            isVoiceDraft = true
         }
+        isVoiceDraft = true
+    }
+
+    /// What goes between a draft and the dictation appended to it: a space after a Latin letter, a digit or Latin
+    /// punctuation, nothing after CJK text or punctuation, nor after a space or a line break that is already there.
+    static func separator(after draft: String) -> String {
+        // The last grapheme's base scalar: `e` followed by a combining accent counts as the letter it is.
+        guard let grapheme = draft.last, !grapheme.isWhitespace, let last = grapheme.unicodeScalars.first else { return "" }
+        if last.isASCII { return " " }
+        // Latin-1 Supplement letters through Latin Extended-B, and Latin Extended Additional.
+        let isLatin = (0x00C0...0x024F).contains(last.value) || (0x1E00...0x1EFF).contains(last.value)
+        return isLatin ? " " : ""
     }
 
     /// Ends the current press without writing anything: the session's microphone is off and its later results dropped.
     private func endPress() {
         dictationGeneration += 1
-        isMicrophonePressed = false
+        microphoneWant = .none
         dictationSession?.stop()
         dictationSession = nil
         dictationTask?.cancel()

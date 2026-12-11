@@ -120,7 +120,13 @@ final class ChatUITests: XCTestCase {
         assertInside(send, field)
         XCTAssertEqual(attach.frame.maxY, field.frame.maxY, accuracy: 2, "the attach button should stay at the bottom")
         XCTAssertEqual(send.frame.maxY, field.frame.maxY, accuracy: 2, "the send button should stay at the bottom")
-        XCTAssertFalse(app.buttons["mic"].exists, "the microphone should not show while there is something to send")
+        if await dictationIsSupported() {
+            // The microphone stays beside the draft, on the send button's leading side.
+            let mic = app.buttons["mic"]
+            XCTAssertTrue(mic.exists, "the microphone should stay beside a draft\n\(app.debugDescription)")
+            assertInside(mic, field)
+            XCTAssertLessThanOrEqual(mic.frame.maxX, send.frame.minX + 1, "the microphone should be on the send button's leading side")
+        }
 
         // Blank again: the microphone takes the send button's place, inside the field at its trailing edge.
         clear(composer(in: app))
@@ -131,15 +137,15 @@ final class ChatUITests: XCTestCase {
         waitUntilStill(field, attach, mic)
         assertInside(mic, field)
         XCTAssertGreaterThan(mic.frame.midX, composer(in: app).frame.midX, "the microphone should be at the trailing edge")
-        XCTAssertEqual(mic.label, "按住说话")
+        XCTAssertEqual(mic.label, "点按或按住说话")
     }
 
     /// The blank composer shows the microphone (`mic`) in the send button's place; once text is typed the send button
-    /// takes that place and the microphone goes, and it comes back when the text is deleted. Only presence and place:
-    /// real speech is tried on the phone. When `ALFRED_SHOTS` names a directory, it saves `composer-mic.png` and
-    /// `composer-send.png`. It needs no model.
+    /// takes that place and the microphone stays on its leading side, so more can be dictated into the draft; when the
+    /// text is deleted the microphone takes the place again. Only presence and place: real speech is tried on the phone.
+    /// When `ALFRED_SHOTS` names a directory, it saves `composer-mic.png` and `composer-send.png`. It needs no model.
     @MainActor
-    func testTheMicrophoneGivesWayToTheSendButtonOnceTextIsTyped() async throws {
+    func testTheMicrophoneStaysBesideTheSendButtonOnceTextIsTyped() async throws {
         guard let pairing = ProcessInfo.processInfo.environment["ALFRED_PAIRING"], !pairing.isEmpty else {
             throw XCTSkip("ALFRED_PAIRING is not set: start scripts/app-dev.ts and pass its pairing to run this test")
         }
@@ -165,10 +171,19 @@ final class ChatUITests: XCTestCase {
         composer(in: app).tap()
         composer(in: app).typeText("你好")
         XCTAssertTrue(send.waitForExistence(timeout: patience), "no send button after typing\n\(app.debugDescription)")
-        XCTAssertTrue(mic.waitForNonExistence(timeout: patience), "the microphone stayed after typing\n\(app.debugDescription)")
-        waitUntilStill(field, send)
+        if canDictate {
+            XCTAssertTrue(mic.exists, "the microphone went once text was typed\n\(app.debugDescription)")
+            waitUntilStill(field, send, mic)
+        } else {
+            waitUntilStill(field, send)
+        }
         snapshot("composer-send")
         try await requireDictation()
+        assertInside(mic, field)
+        assertInside(send, field)
+        XCTAssertLessThanOrEqual(mic.frame.maxX, send.frame.minX + 1, "the microphone should be on the send button's leading side")
+        XCTAssertEqual(mic.frame.midY, send.frame.midY, accuracy: 1, "the microphone and the send button should share the row")
+        XCTAssertEqual(mic.label, "点按或按住说话")
         let micPlace = try XCTUnwrap(place)
         XCTAssertEqual(send.frame.midX, micPlace.midX, accuracy: 1, "the send button should take the microphone's place")
         XCTAssertEqual(send.frame.midY, micPlace.midY, accuracy: 1, "the send button should take the microphone's place")

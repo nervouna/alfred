@@ -145,19 +145,152 @@ final class AppModelDictationTests: XCTestCase {
         XCTAssertTrue(fake.sessions.isEmpty)
     }
 
-    func testAShortPressRecordsNothingAndLeavesTheComposer() async throws {
-        let fake = FakeDictation()
-        let (model, _) = try await makeModel(fake, timing: DictationTiming(minimumHold: .milliseconds(200), limit: .seconds(60), finishing: .seconds(60)))
-        model.composerText = " "
+    // MARK: Tap to toggle, hold to talk
+
+    private let tapTiming = DictationTiming(minimumHold: .milliseconds(200), limit: .seconds(60), finishing: .seconds(60))
+
+    /// A touch on the microphone released before the hold: as the view's one gesture reports it.
+    private func touch(_ model: AppModel) {
         model.pressMicrophone()
         model.releaseMicrophone()
-        try await Task.sleep(for: .milliseconds(400))
-        XCTAssertTrue(fake.sessions.isEmpty)
-        XCTAssertEqual(model.dictationState, .idle)
-        XCTAssertEqual(model.composerText, " ")
     }
 
-    // MARK: Invariant 1: the microphone is on only while the finger is
+    func testATapStartsListeningAndASecondTapStopsAndCommits() async throws {
+        let fake = FakeDictation()
+        let (model, _) = try await makeModel(fake, timing: tapTiming)
+        touch(model)
+        await eventually { fake.sessions.count == 1 && isListening(model) }
+        let session = try XCTUnwrap(fake.sessions.first)
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(session.isMicrophoneOn, "a tap should leave the microphone on after the finger left")
+        session.say(.finalized("点一下说话"))
+        await eventually { model.dictationState == .listening(transcript([.finalized("点一下说话")])) }
+        touch(model)
+        XCTAssertFalse(session.isMicrophoneOn)
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(model.composerText, "点一下说话")
+        XCTAssertTrue(model.isVoiceDraft)
+        XCTAssertEqual(fake.sessions.count, 1)
+    }
+
+    func testAHoldEndsOnRelease() async throws {
+        let fake = FakeDictation()
+        let (model, _) = try await makeModel(fake, timing: DictationTiming(minimumHold: .milliseconds(50), limit: .seconds(60), finishing: .seconds(60)))
+        model.pressMicrophone()
+        await eventually { fake.sessions.count == 1 && isListening(model) }
+        let session = try XCTUnwrap(fake.sessions.first)
+        session.say(.finalized("按住说"))
+        await eventually { model.dictationState == .listening(transcript([.finalized("按住说")])) }
+        model.releaseMicrophone()
+        XCTAssertFalse(session.isMicrophoneOn)
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(model.composerText, "按住说")
+    }
+
+    /// The field's long press has already lasted the hold when it reaches the model: its release ends listening however
+    /// soon it follows.
+    func testALongPressOfTheFieldEndsOnReleaseHoweverSoon() async throws {
+        let fake = FakeDictation()
+        fake.holdsStart = true
+        let (model, _) = try await makeModel(fake, timing: tapTiming)
+        model.pressMicrophone(afterHold: true)
+        await eventually { fake.isStarting }
+        model.releaseMicrophone()
+        XCTAssertEqual(model.dictationState, .idle)
+        fake.finishStart()
+        await eventually { fake.sessions.first?.isMicrophoneOn == false }
+        XCTAssertEqual(model.dictationState, .idle)
+    }
+
+    func testALongPressOfTheFieldListensWithoutWaitingForASecondHold() async throws {
+        let fake = FakeDictation()
+        let (model, _) = try await makeModel(fake, timing: DictationTiming(minimumHold: .seconds(30), limit: .seconds(60), finishing: .seconds(60)))
+        model.pressMicrophone(afterHold: true)
+        await eventually { isListening(model) }
+        model.releaseMicrophone()
+        await eventually { model.dictationState == .idle }
+    }
+
+    func testATapWhileFinishingDoesNothing() async throws {
+        let fake = FakeDictation()
+        let (model, _) = try await makeModel(fake, timing: tapTiming)
+        touch(model)
+        await eventually { isListening(model) }
+        let session = try XCTUnwrap(fake.sessions.first)
+        session.endsOnStop = false
+        session.say(.finalized("一次"))
+        touch(model)
+        XCTAssertTrue(isFinishing(model))
+        touch(model)
+        model.tapMicrophone()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(isFinishing(model))
+        XCTAssertEqual(fake.sessions.count, 1)
+        session.end()
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(model.composerText, "一次", "one dictation should be appended once")
+    }
+
+    /// The tap entry point: starts when idle, stops when listening, and a second tap while a tap's start is still
+    /// preparing changes nothing.
+    func testTheTapEntryPointTogglesAndIgnoresATapWhilePreparing() async throws {
+        let fake = FakeDictation()
+        fake.holdsMicrophoneRequest = true
+        let (model, _) = try await makeModel(fake, timing: tapTiming)
+        model.tapMicrophone()
+        await eventually { fake.isAskingForMicrophone }
+        XCTAssertEqual(model.dictationState, .preparing)
+        model.tapMicrophone()
+        touch(model)
+        XCTAssertEqual(model.dictationState, .preparing)
+        fake.answerMicrophone(true)
+        await eventually { isListening(model) }
+        let session = try XCTUnwrap(fake.sessions.first)
+        model.tapMicrophone()
+        XCTAssertFalse(session.isMicrophoneOn)
+        await eventually { model.dictationState == .idle }
+    }
+
+    /// A touch that began as a hold on a tapped session is the next tap: its release stops listening.
+    func testAHoldOnATappedSessionStopsItOnRelease() async throws {
+        let fake = FakeDictation()
+        let (model, _) = try await makeModel(fake, timing: tapTiming)
+        touch(model)
+        await eventually { isListening(model) }
+        let session = try XCTUnwrap(fake.sessions.first)
+        model.pressMicrophone()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertTrue(session.isMicrophoneOn)
+        model.releaseMicrophone()
+        XCTAssertFalse(session.isMicrophoneOn)
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(fake.sessions.count, 1)
+    }
+
+    func testTheLimitStopsATappedSession() async throws {
+        let fake = FakeDictation()
+        let (model, _) = try await makeModel(fake, timing: DictationTiming(minimumHold: .milliseconds(100), limit: .milliseconds(200), finishing: .seconds(60)))
+        touch(model)
+        await eventually { isListening(model) }
+        let session = try XCTUnwrap(fake.sessions.first)
+        session.say(.finalized("说了很久"))
+        await eventually { !session.isMicrophoneOn }
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(model.composerText, "说了很久")
+    }
+
+    func testLeavingTheChatTabStopsATappedSession() async throws {
+        let fake = FakeDictation()
+        let (model, _) = try await makeModel(fake, timing: tapTiming)
+        touch(model)
+        await eventually { isListening(model) }
+        let session = try XCTUnwrap(fake.sessions.first)
+        model.selectedTab = .tasks
+        XCTAssertFalse(session.isMicrophoneOn)
+        await eventually { model.dictationState == .idle }
+    }
+
+    // MARK: Invariant 1: the microphone is on only while the owner asked for it and can see it
 
     func testLettingGoWhileThePermissionIsAskedRecordsNothing() async throws {
         let fake = FakeDictation()
@@ -304,7 +437,7 @@ final class AppModelDictationTests: XCTestCase {
         XCTAssertFalse(model.isDictating)
     }
 
-    // MARK: Invariant 5: no result after its session
+    // MARK: Invariant 4: no result after its session, none twice
 
     func testALateResultDoesNotChangeTheComposerOrALaterDraft() async throws {
         let fake = FakeDictation()
@@ -335,7 +468,7 @@ final class AppModelDictationTests: XCTestCase {
         XCTAssertEqual(model.composerText, "新的")
     }
 
-    // MARK: Invariant 3: voice exactly when the text began as a dictation
+    // MARK: Invariant 3: voice exactly when the draft holds a dictated part
 
     func testADictationEditedAndSentGoesAsVoice() async throws {
         let fake = FakeDictation()
@@ -391,8 +524,8 @@ final class AppModelDictationTests: XCTestCase {
     }
 
     /// 讨论 writes into the composer from another tab while a dictation is under way: the dictation lands after it, and
-    /// the draft did not begin as a dictation.
-    func testDiscussingWhileDictatingIsTyped() async throws {
+    /// the draft holds a dictated part.
+    func testDiscussingWhileDictatingIsVoice() async throws {
         let fake = FakeDictation()
         let (model, server) = try await makeModel(fake)
         let session = try await press(model, fake)
@@ -403,9 +536,76 @@ final class AppModelDictationTests: XCTestCase {
         await eventually { model.dictationState == .idle }
         XCTAssertTrue(model.composerText.hasPrefix(discussed))
         XCTAssertTrue(model.composerText.hasSuffix("我觉得可以"))
+        XCTAssertFalse(model.composerText.dropFirst(discussed.count).contains("\n"))
+        XCTAssertTrue(model.isVoiceDraft)
+        await sendComposer(model)
+        XCTAssertEqual(try XCTUnwrap(server.requests(to: "/api/commands").first?.command)["input"], "voice")
+    }
+
+    func testTypedTextWithADictatedPartGoesAsVoice() async throws {
+        let fake = FakeDictation()
+        let (model, server) = try await makeModel(fake)
+        model.composerText = "打的"
+        XCTAssertNil(model.draftInput)
+        try await dictate(["说的"], model, fake)
+        XCTAssertEqual(model.composerText, "打的说的")
+        XCTAssertTrue(model.isVoiceDraft)
+        await sendComposer(model)
+        XCTAssertEqual(try XCTUnwrap(server.requests(to: "/api/commands").first?.command)["input"], "voice")
+    }
+
+    func testDeletingADraftWithADictatedPartMakesItTyped() async throws {
+        let fake = FakeDictation()
+        let (model, server) = try await makeModel(fake)
+        model.composerText = "打的"
+        try await dictate(["说的"], model, fake)
+        model.composerText = ""
         XCTAssertFalse(model.isVoiceDraft)
+        model.composerText = "再打的"
         await sendComposer(model)
         XCTAssertNil(try XCTUnwrap(server.requests(to: "/api/commands").first?.command)["input"])
+    }
+
+    // MARK: Appending to a draft
+
+    private func append(_ words: String, to draft: String) async throws -> String {
+        let fake = FakeDictation()
+        let (model, _) = try await makeModel(fake)
+        model.composerText = draft
+        try await dictate([words], model, fake)
+        return model.composerText
+    }
+
+    func testADictationAfterLatinTextFollowsASpace() async throws {
+        let afterLetter = try await append("明天", to: "check the weather")
+        XCTAssertEqual(afterLetter, "check the weather 明天")
+        let afterDigit = try await append("点", to: "3")
+        XCTAssertEqual(afterDigit, "3 点")
+        let afterPunctuation = try await append("and more", to: "Hello,")
+        XCTAssertEqual(afterPunctuation, "Hello, and more")
+        let afterAccent = try await append("ok", to: "café")
+        XCTAssertEqual(afterAccent, "café ok")
+        // The same letter written as `e` and a combining accent: the grapheme decides, not its last scalar.
+        let afterDecomposed = try await append("please", to: "cafe\u{301}")
+        XCTAssertEqual(afterDecomposed, "cafe\u{301} please")
+    }
+
+    func testADictationAfterChineseTextFollowsDirectly() async throws {
+        let afterText = try await append("天气", to: "看看")
+        XCTAssertEqual(afterText, "看看天气")
+        let afterPunctuation = try await append("明天呢", to: "今天好。")
+        XCTAssertEqual(afterPunctuation, "今天好。明天呢")
+        let afterQuote = try await append("对", to: "他说「好」")
+        XCTAssertEqual(afterQuote, "他说「好」对")
+    }
+
+    /// A draft that ends in a space or a line break is already apart from what follows; nothing is added, and a
+    /// dictation never starts a line of its own.
+    func testADictationAfterWhitespaceFollowsDirectly() async throws {
+        let afterSpace = try await append("明天", to: "check ")
+        XCTAssertEqual(afterSpace, "check 明天")
+        let afterBreak = try await append("明天", to: "第一行\n")
+        XCTAssertEqual(afterBreak, "第一行\n明天")
     }
 
     /// A result of the old session arrives after the owner typed a new draft: it changes neither the text nor how it goes.
@@ -425,7 +625,30 @@ final class AppModelDictationTests: XCTestCase {
         XCTAssertNil(try XCTUnwrap(server.requests(to: "/api/commands").first?.command)["input"])
     }
 
-    // MARK: Invariant 4: a retried dictation is still voice
+    /// The finishing time ran out, the owner sent the draft, then the old session's results come: nothing lands in the
+    /// emptied composer and nothing more is sent.
+    func testAResultAfterTheDraftWasSentChangesNothing() async throws {
+        let fake = FakeDictation()
+        let (model, server) = try await makeModel(fake, timing: DictationTiming(minimumHold: .milliseconds(100), limit: .seconds(60), finishing: .milliseconds(50)))
+        touch(model)
+        await eventually { isListening(model) }
+        let session = try XCTUnwrap(fake.sessions.first)
+        session.endsOnStop = false
+        session.say(.finalized("先说的"))
+        await eventually { model.dictationState == .listening(transcript([.finalized("先说的")])) }
+        touch(model)
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(model.composerText, "先说的")
+        await sendComposer(model)
+        session.say(.finalized("迟到的"))
+        session.end()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(model.composerText, "")
+        XCTAssertFalse(model.isVoiceDraft)
+        XCTAssertEqual(server.requests(to: "/api/commands").map { $0.command?["text"] }, ["先说的"])
+    }
+
+    // MARK: Invariant 3: a retried dictation is still voice
 
     func testARetriedDictationGoesAsVoiceWithTheSameClientId() async throws {
         let fake = FakeDictation()
