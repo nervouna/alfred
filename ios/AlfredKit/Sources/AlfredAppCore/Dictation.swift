@@ -134,7 +134,9 @@ public struct DictationHearing: Hashable, Sendable {
     private func chosen(by text: (DictationTranscript) -> String) -> Int? {
         let heard = transcripts.indices.filter { !failed.contains($0) }
         guard heard.count == 2 else { return heard.first }
-        return Self.holdsHan(text(transcripts[0])) ? 0 : 1
+        // English unless the Chinese text holds Han, and never an empty English text over a Chinese one that heard words.
+        let english = text(transcripts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return Self.holdsHan(text(transcripts[0])) || english.isEmpty ? 0 : 1
     }
 
     /// Whether `text` holds at least one character of the Han script.

@@ -913,6 +913,8 @@ final class AppModelDictationTests: XCTestCase {
         XCTAssertEqual(heard("3点", "3 o'clock").final, "3点")
         XCTAssertEqual(heard("", "Hi").final, "Hi")
         XCTAssertEqual(heard("", "").final, "")
+        // The Chinese transcript has no Han but English heard nothing: the words heard are kept, not dropped.
+        XCTAssertEqual(heard("6", "").final, "6")
         // A transcriber that ended changes no more.
         var ended = heard("OK。", "Okay.")
         ended.apply(.ended(transcriber: 0))
