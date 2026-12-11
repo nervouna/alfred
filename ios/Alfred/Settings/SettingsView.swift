@@ -35,6 +35,7 @@ struct SettingsView: View {
                     ideasSection
                 }
                 notificationSection
+                speechSection
                 deviceSection
                 versionSection
             }
@@ -241,6 +242,32 @@ struct SettingsView: View {
                 .accessibilityIdentifier("settings.notifications")
             Button("打开系统设置") { model.openNotificationSettings() }
                 .accessibilityIdentifier("settings.notifications.open")
+        }
+    }
+
+    /// Reading Alfred's replies to a dictated message aloud: kept on the phone.
+    private var speechSection: some View {
+        Section("朗读") {
+            Toggle("朗读语音回复", isOn: Binding(get: { model.speaksReplies }, set: { model.speaksReplies = $0 }))
+                .accessibilityIdentifier("speakReplies")
+            Picker("声音", selection: Binding(get: { model.speechVoiceId ?? "" }, set: { model.speechVoiceId = $0.isEmpty ? nil : $0 })) {
+                let voices = model.chineseVoices
+                if voices.isEmpty {
+                    Text("系统默认").tag("")
+                }
+                ForEach(voices) { voice in
+                    Text(Self.label(of: voice)).tag(voice.id)
+                }
+            }
+            .accessibilityIdentifier("speechVoice")
+        }
+    }
+
+    private static func label(of voice: SpeechVoice) -> String {
+        switch voice.quality {
+        case .premium: "\(voice.name)（高级）"
+        case .enhanced: "\(voice.name)（增强）"
+        case .standard: voice.name
         }
     }
 
