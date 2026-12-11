@@ -75,6 +75,8 @@ final class LiveDictationSession: DictationSession {
         }
         let analyzer = SpeechAnalyzer(modules: [transcriber])
         try await analyzer.prepareToAnalyze(in: format)
+        // A press that ended while the analyzer prepared never turns the microphone on.
+        try Task.checkCancellation()
 
         let audio = AVAudioSession.sharedInstance()
         try audio.setCategory(.record, mode: .measurement)
@@ -83,17 +85,27 @@ final class LiveDictationSession: DictationSession {
         let engine = AVAudioEngine()
         let (inputSequence, input) = AsyncStream<AnalyzerInput>.makeStream()
         let inputFormat = engine.inputNode.outputFormat(forBus: 0)
-        guard let converter = ConverterBox(from: inputFormat, to: format) else { throw DictationFailure.noAudioFormat }
+        guard let converter = ConverterBox(from: inputFormat, to: format) else {
+            try? audio.setActive(false, options: .notifyOthersOnDeactivation)
+            throw DictationFailure.noAudioFormat
+        }
         let session = LiveDictationSession(engine: engine, analyzer: analyzer, converter: converter, input: input)
-        do {
-            let node = engine.inputNode
-            node.installTap(onBus: 0, bufferSize: 4096, format: inputFormat, block: tap(converter, into: input))
-            engine.prepare()
-            try engine.start()
-            try await analyzer.start(inputSequence: inputSequence)
-        } catch {
-            session.stop()
-            throw error
+        // The engine records from `engine.start()` on, while the analyzer may still be starting: a press that ends
+        // then cancels this task, and the microphone goes off at once rather than when the analyzer is ready.
+        try await withTaskCancellationHandler {
+            do {
+                let node = engine.inputNode
+                node.installTap(onBus: 0, bufferSize: 4096, format: inputFormat, block: tap(converter, into: input))
+                engine.prepare()
+                try engine.start()
+                try await analyzer.start(inputSequence: inputSequence)
+                try Task.checkCancellation()
+            } catch {
+                session.stop()
+                throw error
+            }
+        } onCancel: {
+            Task { @MainActor in session.stop() }
         }
         session.readResults(of: transcriber)
         session.watchTheAudioSession()
