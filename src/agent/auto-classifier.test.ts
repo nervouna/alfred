@@ -90,7 +90,7 @@ function everyKind(s: ReturnType<typeof stores>, ask = owner().ask, decisions?: 
 }
 
 /** Options as data, so two builds of the same run compare equal; the environment by its names only. */
-function normalized(options: Options): unknown {
+function normalized(options: Options): Record<string, unknown> {
   return JSON.parse(
     JSON.stringify(options, (key, value: unknown) => {
       if (typeof value === "function") return "[function]";
@@ -102,7 +102,7 @@ function normalized(options: Options): unknown {
       }
       return value;
     }),
-  );
+  ) as Record<string, unknown>;
 }
 
 async function callTool(options: Options, name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }> {
