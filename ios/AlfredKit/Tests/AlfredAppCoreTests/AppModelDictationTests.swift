@@ -110,7 +110,7 @@ final class AppModelDictationTests: XCTestCase {
         await eventually { model.dictationInstalled && model.dictationState == .idle }
         model.releaseMicrophone()
 
-        XCTAssertEqual(fake.installs, [Locale(identifier: "zh-CN")])
+        XCTAssertEqual(fake.installs, [[Locale(identifier: "zh-CN")]])
         XCTAssertEqual(fake.microphoneRequests, 0)
         XCTAssertTrue(fake.sessions.isEmpty)
         // Once it is in, a press records.
@@ -412,7 +412,6 @@ final class AppModelDictationTests: XCTestCase {
         XCTAssertEqual(transcript.finalized, "今天天气")
         XCTAssertEqual(transcript.volatile, "不错")
         transcript.apply(.finalized("不错。"))
-        transcript.apply(.interrupted)
         XCTAssertEqual(transcript.finalized, "今天天气不错。")
         XCTAssertEqual(transcript.volatile, "")
     }
@@ -444,12 +443,14 @@ final class AppModelDictationTests: XCTestCase {
         let (model, _) = try await makeModel(fake, timing: DictationTiming(minimumHold: .zero, limit: .seconds(60), finishing: .milliseconds(100)))
         let first = try await press(model, fake)
         first.endsOnStop = false
+        first.say(.finalized("前半"))
         first.say(.volatile("半句"))
-        await eventually { model.dictationState == .listening(transcript([.volatile("半句")])) }
+        await eventually { model.dictationState == .listening(transcript([.finalized("前半"), .volatile("半句")])) }
         model.releaseMicrophone()
-        // The recogniser never ends its updates: the finishing time runs out and what was heard is the text.
+        // The recogniser never ends its updates: the finishing time runs out and what was finalised is the text, never
+        // the guess after it.
         await eventually { model.dictationState == .idle }
-        XCTAssertEqual(model.composerText, "半句")
+        XCTAssertEqual(model.composerText, "前半")
 
         // A later press while the old session is still open: its results reach neither draft.
         model.composerText = ""
@@ -665,5 +666,260 @@ final class AppModelDictationTests: XCTestCase {
         XCTAssertEqual(sent.map { $0.command?["clientId"] }, [clientId, clientId])
         XCTAssertEqual(sent.map { $0.command?["input"] }, ["voice", "voice"])
         XCTAssertTrue(model.failedClientIds.isEmpty)
+    }
+
+    // MARK: Two transcribers: Chinese and English on the same audio (#575)
+
+    private let chinese = Locale(identifier: "zh-CN")
+    private let english = Locale(identifier: "en-US")
+    private let zh = 0
+    private let en = 1
+
+    /// A phone that recognises both Chinese and English.
+    private func bilingual(englishInstalled: Bool = true) -> FakeDictation {
+        let fake = FakeDictation()
+        fake.availabilities["en-US"] = .supported(english, installed: englishInstalled)
+        return fake
+    }
+
+    /// What the field shows while a press is under way.
+    private func liveText(_ model: AppModel) -> String? {
+        switch model.dictationState {
+        case let .listening(heard), let .finishing(heard): heard.text
+        case .idle, .preparing, .installing: nil
+        }
+    }
+
+    func testBothTranscribersStartOnOnePress() async throws {
+        let fake = bilingual()
+        let (model, _) = try await makeModel(fake)
+        XCTAssertEqual(model.dictationLocales, [chinese, english])
+        XCTAssertEqual(model.dictationLocale, chinese)
+        _ = try await press(model, fake)
+        XCTAssertEqual(fake.starts, [[chinese, english]])
+    }
+
+    func testAPhoneWithOnlyChineseRunsOneTranscriber() async throws {
+        let fake = FakeDictation()
+        let (model, _) = try await makeModel(fake)
+        XCTAssertEqual(model.dictationLocales, [chinese])
+        try await dictate(["只有中文"], model, fake)
+        XCTAssertEqual(fake.starts, [[chinese]])
+        XCTAssertEqual(model.composerText, "只有中文")
+    }
+
+    func testAMissingModelOfThePairIsInstalledInOneRequest() async throws {
+        let fake = bilingual(englishInstalled: false)
+        let (model, _) = try await makeModel(fake)
+        XCTAssertFalse(model.dictationInstalled)
+        model.pressMicrophone()
+        await eventually { model.dictationInstalled && model.dictationState == .idle }
+        model.releaseMicrophone()
+        XCTAssertEqual(fake.installs, [[chinese, english]])
+        XCTAssertTrue(fake.sessions.isEmpty)
+        _ = try await press(model, fake)
+        XCTAssertEqual(fake.starts, [[chinese, english]])
+    }
+
+    func testEnglishSpeechIsCommittedAsEnglish() async throws {
+        let fake = bilingual()
+        let (model, _) = try await makeModel(fake)
+        let session = try await press(model, fake)
+        session.say(.finalized("Hellolfrd Can you check the wethern。"), on: zh)
+        session.say(.finalized("Hello, Alfred. Can you check the weather?"), on: en)
+        await eventually { liveText(model) == "Hello, Alfred. Can you check the weather?" }
+        model.releaseMicrophone()
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(model.composerText, "Hello, Alfred. Can you check the weather?")
+        XCTAssertTrue(model.isVoiceDraft)
+    }
+
+    /// The live text is English while only English is heard, and switches as soon as the Chinese transcript holds Han.
+    func testMandarinIsCommittedAsChinese() async throws {
+        let fake = bilingual()
+        let (model, _) = try await makeModel(fake)
+        let session = try await press(model, fake)
+        session.say(.finalized("Jin tian tian qi"), on: en)
+        await eventually { liveText(model) == "Jin tian tian qi" }
+        session.say(.volatile("今天"), on: zh)
+        await eventually { liveText(model) == "今天" }
+        session.say(.finalized("今天天气不错。"), on: zh)
+        await eventually { liveText(model) == "今天天气不错。" }
+        model.releaseMicrophone()
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(model.composerText, "今天天气不错。")
+    }
+
+    /// Invariant 2: the English final and its end come first, the stop lands between the two finals, and the press
+    /// waits for the Chinese one.
+    func testAnEnglishFinalFirstThenAChineseFinalWithHanCommitsChinese() async throws {
+        let fake = bilingual()
+        let (model, _) = try await makeModel(fake)
+        let session = try await press(model, fake)
+        session.endsOnStop = false
+        session.say(.finalized("Jin tian."), on: en)
+        await eventually { liveText(model) == "Jin tian." }
+        model.releaseMicrophone()
+        XCTAssertTrue(isFinishing(model))
+        session.end(en)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(isFinishing(model), "the press finished before the Chinese transcriber did")
+        XCTAssertEqual(model.composerText, "")
+        session.say(.finalized("今天。"), on: zh)
+        session.end(zh)
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(model.composerText, "今天。")
+    }
+
+    func testAChineseFinalWithoutHanAndEnglishTextCommitsEnglish() async throws {
+        let fake = bilingual()
+        let (model, _) = try await makeModel(fake)
+        let session = try await press(model, fake)
+        session.endsOnStop = false
+        model.releaseMicrophone()
+        session.say(.finalized("Hellolfrd。"), on: zh)
+        session.end(zh)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(isFinishing(model))
+        session.say(.finalized("Hello, Alfred."), on: en)
+        session.end(en)
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(model.composerText, "Hello, Alfred.")
+    }
+
+    /// Invariant 1: the live text follows the guesses, the commit only the finals. A Chinese guess with Han shows
+    /// Chinese, but the Chinese final holds none, so English is committed, and never the guess.
+    func testTheCommitIsChosenOnTheFinalsNotTheGuesses() async throws {
+        let fake = bilingual()
+        let (model, _) = try await makeModel(fake)
+        let session = try await press(model, fake)
+        session.say(.finalized("Okay."), on: en)
+        session.say(.finalized("OK。"), on: zh)
+        await eventually { liveText(model) == "Okay." }
+        session.say(.volatile("好"), on: zh)
+        await eventually { liveText(model) == "OK。好" }
+        model.releaseMicrophone()
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(model.composerText, "Okay.")
+    }
+
+    /// Invariant 3: the Chinese transcriber fails while listening; the microphone stays on and English is the text.
+    func testAChineseFailureLeavesTheEnglishText() async throws {
+        let fake = bilingual()
+        let (model, _) = try await makeModel(fake)
+        let session = try await press(model, fake)
+        session.say(.finalized("你好"), on: zh)
+        await eventually { liveText(model) == "你好" }
+        session.fail(zh)
+        await eventually { liveText(model) == "" }
+        XCTAssertTrue(isListening(model))
+        XCTAssertTrue(session.isMicrophoneOn)
+        session.say(.finalized("Hello."), on: en)
+        await eventually { liveText(model) == "Hello." }
+        model.releaseMicrophone()
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(model.composerText, "Hello.")
+    }
+
+    /// Invariant 3: the English transcriber fails while finishing; Chinese is the text even without Han.
+    func testAnEnglishFailureWhileFinishingLeavesTheChineseText() async throws {
+        let fake = bilingual()
+        let (model, _) = try await makeModel(fake)
+        let session = try await press(model, fake)
+        session.endsOnStop = false
+        session.say(.finalized("OK。"), on: zh)
+        session.say(.finalized("Okay."), on: en)
+        await eventually { liveText(model) == "Okay." }
+        model.releaseMicrophone()
+        session.fail(en)
+        await eventually { liveText(model) == "OK。" }
+        XCTAssertTrue(isFinishing(model))
+        session.end(zh)
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(model.composerText, "OK。")
+    }
+
+    /// Invariant 3: both fail while listening; the microphone goes off and the draft is as before the press.
+    func testBothFailingLeavesTheComposerAsBefore() async throws {
+        let fake = bilingual()
+        let (model, _) = try await makeModel(fake)
+        model.composerText = "打的"
+        let session = try await press(model, fake)
+        session.say(.finalized("你好"), on: zh)
+        session.say(.finalized("Hello"), on: en)
+        session.fail(zh)
+        session.fail(en)
+        await eventually { model.dictationState == .idle }
+        XCTAssertFalse(session.isMicrophoneOn)
+        XCTAssertEqual(model.composerText, "打的")
+        XCTAssertFalse(model.isVoiceDraft)
+    }
+
+    func testAFailedSingleTranscriberLeavesTheComposerAsBefore() async throws {
+        let fake = FakeDictation()
+        let (model, _) = try await makeModel(fake)
+        let session = try await press(model, fake)
+        session.endsOnStop = false
+        session.say(.finalized("你好"))
+        model.releaseMicrophone()
+        session.fail(zh)
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(model.composerText, "")
+        XCTAssertFalse(model.isVoiceDraft)
+    }
+
+    /// Invariant 2: the finishing time runs out with the Chinese transcriber still open; its late final, and a late
+    /// result of the English one, change nothing.
+    func testAFinalOfEitherStreamAfterTheCommitChangesNothing() async throws {
+        let fake = bilingual()
+        let (model, _) = try await makeModel(fake, timing: DictationTiming(minimumHold: .zero, limit: .seconds(60), finishing: .milliseconds(100)))
+        let session = try await press(model, fake)
+        session.endsOnStop = false
+        session.say(.finalized("Hello."), on: en)
+        session.end(en)
+        model.releaseMicrophone()
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(model.composerText, "Hello.")
+        session.say(.finalized("你好。"), on: zh)
+        session.end(zh)
+        session.say(.finalized("Late."), on: en)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(model.composerText, "Hello.")
+        XCTAssertEqual(model.dictationState, .idle)
+    }
+
+    func testAnInterruptionWithTwoTranscribersCommitsTheChosenText() async throws {
+        let fake = bilingual()
+        let (model, _) = try await makeModel(fake)
+        let session = try await press(model, fake)
+        session.say(.finalized("天气。"), on: zh)
+        session.say(.finalized("Tian qi."), on: en)
+        await eventually { liveText(model) == "天气。" }
+        session.say(.interrupted)
+        await eventually { !session.isMicrophoneOn }
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(model.composerText, "天气。")
+    }
+
+    func testTheChoiceRuleReadsHanInTheChineseTranscript() {
+        func heard(_ chinese: String, _ english: String) -> DictationHearing {
+            var hearing = DictationHearing(transcribers: 2)
+            if !chinese.isEmpty { hearing.apply(.update(.finalized(chinese), transcriber: 0)) }
+            if !english.isEmpty { hearing.apply(.update(.finalized(english), transcriber: 1)) }
+            return hearing
+        }
+        // Chinese punctuation is not Han.
+        XCTAssertEqual(heard("Hello。", "Hello.").final, "Hello.")
+        XCTAssertEqual(heard("3点", "3 o'clock").final, "3点")
+        XCTAssertEqual(heard("", "Hi").final, "Hi")
+        XCTAssertEqual(heard("", "").final, "")
+        // A transcriber that ended changes no more.
+        var ended = heard("OK。", "Okay.")
+        ended.apply(.ended(transcriber: 0))
+        ended.apply(.update(.finalized("好"), transcriber: 0))
+        XCTAssertEqual(ended.final, "Okay.")
+        XCTAssertFalse(ended.isComplete)
+        ended.apply(.ended(transcriber: 1))
+        XCTAssertTrue(ended.isComplete)
     }
 }
