@@ -30,7 +30,14 @@ struct LiveDictation: DictationSystem {
     }
 
     func start(_ locale: Locale) async throws -> any DictationSession {
-        try await LiveDictationSession.start(transcriber: Self.transcriber(locale))
+        // A model on the phone is shared by every app, a reservation is Alfred's own: without one the analysis fails
+        // (`assetLocaleNotAllocated`) when the model was installed by the system or another app. Alfred reserves one
+        // locale, well under `maximumReservedLocales`.
+        let wanted = locale.identifier(.bcp47)
+        if await !AssetInventory.reservedLocales.contains(where: { $0.identifier(.bcp47) == wanted }) {
+            try await AssetInventory.reserve(locale: locale)
+        }
+        return try await LiveDictationSession.start(transcriber: Self.transcriber(locale))
     }
 
     /// Transcription with the guesses that are still changing, so the field can show them as the owner speaks.
