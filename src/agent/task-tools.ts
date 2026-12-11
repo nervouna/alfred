@@ -185,16 +185,126 @@ const createFields = TaskCreateSchema.shape;
 // The flag is left out: marking a task webhook-triggerable is the owner's act in the app, never the agent's.
 const { type: _type, webhook: _webhook, ...updateFields } = TaskUpdateSchema.shape;
 
+/** What a call of task_create or task_update does: refuse or answer at once (`result`), or apply, after the owner taps `card` when it has one. */
+type CallPlan = { result: CallToolResult } | { card?: Question; unchanged: string; apply: (confirmed: boolean) => CallToolResult };
+type CallToolResult = ReturnType<typeof ok> | ReturnType<typeof fail>;
+
+// The inputs as the tools parse them; the tools add descriptions only, which change nothing in parsing.
+const createInput = z.object({
+  botId: z.string().optional(),
+  title: createFields.title,
+  brief: createFields.brief,
+  schedule: createFields.schedule,
+  model: createFields.model,
+  budgetUsd: createFields.budgetUsd,
+});
+const updateInput = z.object(updateFields);
+type CreateArgs = z.infer<typeof createInput>;
+type UpdateArgs = z.infer<typeof updateInput>;
+
+/** task_create's checks and card. `confirmed` is false when the call showed no card (a run whose task tools are on auto mode's classifier). */
+function planCreate(store: TaskStore, bots: BotStore | undefined, { botId, title, brief, schedule, model, budgetUsd }: CreateArgs): CallPlan {
+  // Alfred's own task is the one with no bot, whether botId is left out or names Alfred.
+  const owner = botId === undefined || botId === DEFAULT_BOT_ID ? undefined : botId;
+  if (owner !== undefined) {
+    if (!bots) return { result: fail("No task was created: bots cannot be given tasks here, so leave botId out.") };
+    if (!bots.get(owner)) return { result: fail(`No task was created: there is no bot "${owner}". The bots are: ${bots.list().map((b) => b.id).join(", ") || "none"}.`) };
+  }
+  const unavailable = refusedSchedule(schedule);
+  if (unavailable) return { result: fail(`No task was created: ${unavailable}`) };
+  const card = confirmation("新任务", [
+    `创建定时任务「${title}」？`,
+    ...(owner !== undefined ? [botLine(bots, owner)] : []),
+    `时间：${scheduleText(schedule)}`,
+    `模型：${model ?? DEFAULT_TASK_MODEL}`,
+    `每次运行上限：${money(budgetUsd ?? DEFAULT_TASK_BUDGET_USD)}`,
+    `简报：${brief}`,
+  ]);
+  const apply = (confirmed: boolean) => {
+    try {
+      const task = store.create({ title, brief, schedule, model, budgetUsd, ...(owner !== undefined ? { botId: owner } : {}) }, "chat");
+      log.info(`agent created task ${task.id} ${JSON.stringify(task.title)}${owner !== undefined ? ` for bot ${owner}` : ""} (${confirmed ? "confirmed by the owner" : "no card: auto mode"})`);
+      return ok(
+        `Created task ${task.id} ${JSON.stringify(task.title)}${owner !== undefined ? ` (bot ${owner})` : ""}: ${scheduleText(task.schedule)}, next run ${nextRun(task)}, model ${task.model}, cap ${money(task.budgetUsd)} per run. ${confirmed ? "The owner confirmed it, so it is active." : "It is active."}`,
+      );
+    } catch (err) {
+      if (err instanceof InvalidTask) return fail(`No task was created: ${err.message}`);
+      log.error(`creating a task failed: ${describeError(err)}`);
+      return fail(`No task was created: ${describeError(err)}`);
+    }
+  };
+  return { card, unchanged: "no task was created", apply };
+}
+
+/** task_update's checks, and its card when the change needs a tap. */
+function planUpdate(store: TaskStore, bots: BotStore | undefined, { taskId, ...given }: UpdateArgs): CallPlan {
+  const current = store.get(taskId);
+  if (!current) return { result: fail(`There is no task ${taskId}, so nothing changed. task_list shows the ids.`) };
+  if (Object.values(given).every((value) => value === undefined)) return { result: fail("Name at least one field to change.") };
+  const changes = realChanges(current, given);
+  const unavailable = changes.schedule === undefined ? undefined : refusedSchedule(changes.schedule);
+  if (unavailable) return { result: fail(`Task ${taskId} was not changed: ${unavailable}`) };
+  if (Object.keys(changes).length === 0) return { result: ok(`Task ${taskId} already has those values, so nothing changed.`) };
+  const tap = needsTap(changes);
+  const card = tap
+    ? confirmation("改任务", [`修改定时任务「${current.title}」（${current.id}）？`, ...(current.botId !== undefined ? [botLine(bots, current.botId)] : []), ...changeLines(current, changes)])
+    : undefined;
+  const apply = (confirmed: boolean) => {
+    try {
+      const task = store.update(taskId, changes);
+      if (!task) return fail(`There is no task ${taskId}, so nothing changed. task_list shows the ids.`);
+      log.info(`agent changed task ${task.id} (${Object.keys(changes).join(", ")})${tap ? (confirmed ? " (confirmed by the owner)" : " (no card: auto mode)") : ""}`);
+      if (current.status === "done" && changes.status === "done" && Object.keys(changes).length === 1) {
+        return ok(`Task ${task.id} ${JSON.stringify(task.title)} is ended: it was done already, and any run of it still queued or live is stopped.`);
+      }
+      const now = task.status === "active" ? `next run ${nextRun(task)}.` : `it is ${task.status} and has no next run.`;
+      return ok(`Updated task ${task.id} ${JSON.stringify(task.title)} (${Object.keys(changes).join(", ")}): ${now}${tap && confirmed ? " The owner confirmed the change." : ""}`);
+    } catch (err) {
+      if (err instanceof InvalidTask) return fail(`Task ${taskId} was not changed: ${err.message}`);
+      log.error(`changing task ${taskId} failed: ${describeError(err)}`);
+      return fail(`Task ${taskId} was not changed: ${describeError(err)}`);
+    }
+  };
+  return { card, unchanged: `task ${taskId} was not changed`, apply };
+}
+
+/** What taskCallCard finds: the card the call would show (with the input as the tool will get it), none (the tool refuses or answers it, or it needs no tap), or input that does not parse. */
+export type TaskCallCard = { card: Question; unchanged: string; args: Record<string, unknown> } | { card: undefined } | { invalid: string };
+
+/**
+ * For canUseTool in a run whose task tools show no card (auto mode's classifier, #568): the card a call of task_create or
+ * task_update would show today, from its raw input parsed as the tool parses it. Undefined for any other tool.
+ */
+export function taskCallCard(store: TaskStore, bots: BotStore | undefined, toolName: string, input: Record<string, unknown>): TaskCallCard | undefined {
+  const schema = toolName === "mcp__alfred__task_create" ? createInput : toolName === "mcp__alfred__task_update" ? updateInput : undefined;
+  if (!schema) return undefined;
+  const parsed = schema.safeParse(input);
+  if (!parsed.success) return { invalid: parsed.error.issues.map((i) => `${i.path.map(String).join(".") || "input"}: ${i.message}`).join("; ") };
+  const plan = toolName === "mcp__alfred__task_create" ? planCreate(store, bots, parsed.data as CreateArgs) : planUpdate(store, bots, parsed.data as UpdateArgs);
+  return "result" in plan || !plan.card ? { card: undefined } : { card: plan.card, unchanged: plan.unchanged, args: parsed.data };
+}
+
 /**
  * The task tools, over the owner's task store. `ask` holds a question for the owner (the handler's askOwner) and
  * `signal` is the run's: a stop or the run's end cancels a question that is open, and the tool then changes nothing.
  * `bots` is the bot store: a task may be made for one of its bots; without it only Alfred's tasks can be made.
+ * `cardless` is for a run whose tasks group is on auto mode's classifier (agentOptions, #568): task_create and task_update show
+ * no card of their own, since a call reaches them only when the classifier allowed it or the card asked through canUseTool
+ * (taskCallCard) was confirmed. Their checks, and the caps in the contract's schema, are the same.
  */
-export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: AbortSignal, bots?: BotStore) {
+export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: AbortSignal, bots?: BotStore, { cardless = false }: { cardless?: boolean } = {}) {
   const monthlyHelp = monthlyTasksEnabled() ? ` {kind: "monthly", days: [1 to 31, ascending], time: "HH:MM"} runs on those days of each month; a month without a day skips it.` : "";
   const scheduleHelp = `{kind: "daily", time: "HH:MM"}, {kind: "weekly", days: [1 to 7, Monday is 1, ascending], time: "HH:MM"}, {kind: "interval", hours: 1 to 168} or {kind: "once", at: an ISO time in UTC ending in Z}.${monthlyHelp} A time of day is in the owner's time zone, ${ownerZone()}. Every kind but once may add until: "YYYY-MM-DD", the last local day it runs, inclusive; after it the task is done. Use until when the owner says when the work should stop, instead of writing "stop after date X" in the brief.`;
 
-  const tapped = (question: Question, extra: unknown, unchanged: string) => askToConfirm(ask, signal, question, extra, unchanged);
+  const run = async (plan: CallPlan, extra: unknown) => {
+    if ("result" in plan) return plan.result;
+    if (plan.card && !cardless) {
+      const refused = await askToConfirm(ask, signal, plan.card, extra, plan.unchanged);
+      if (refused) return refused;
+      return plan.apply(true);
+    }
+    return plan.apply(false);
+  };
 
   const taskList = tool(
     "task_list",
@@ -223,37 +333,7 @@ export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: Ab
       model: createFields.model.describe(`Default ${DEFAULT_TASK_MODEL}; haiku is cheapest`),
       budgetUsd: createFields.budgetUsd.describe(`Per-run spend cap in USD; default ${DEFAULT_TASK_BUDGET_USD}, at most 20. A run that reaches it is stopped, so give a realistic one. ${CAP_FACT}`),
     },
-    async ({ botId, title, brief, schedule, model, budgetUsd }, extra) => {
-      // Alfred's own task is the one with no bot, whether botId is left out or names Alfred.
-      const owner = botId === undefined || botId === DEFAULT_BOT_ID ? undefined : botId;
-      if (owner !== undefined) {
-        if (!bots) return fail("No task was created: bots cannot be given tasks here, so leave botId out.");
-        if (!bots.get(owner)) return fail(`No task was created: there is no bot "${owner}". The bots are: ${bots.list().map((b) => b.id).join(", ") || "none"}.`);
-      }
-      const unavailable = refusedSchedule(schedule);
-      if (unavailable) return fail(`No task was created: ${unavailable}`);
-      const question = confirmation("新任务", [
-        `创建定时任务「${title}」？`,
-        ...(owner !== undefined ? [botLine(bots, owner)] : []),
-        `时间：${scheduleText(schedule)}`,
-        `模型：${model ?? DEFAULT_TASK_MODEL}`,
-        `每次运行上限：${money(budgetUsd ?? DEFAULT_TASK_BUDGET_USD)}`,
-        `简报：${brief}`,
-      ]);
-      const refused = await tapped(question, extra, "no task was created");
-      if (refused) return refused;
-      try {
-        const task = store.create({ title, brief, schedule, model, budgetUsd, ...(owner !== undefined ? { botId: owner } : {}) }, "chat");
-        log.info(`agent created task ${task.id} ${JSON.stringify(task.title)}${owner !== undefined ? ` for bot ${owner}` : ""} (confirmed by the owner)`);
-        return ok(
-          `Created task ${task.id} ${JSON.stringify(task.title)}${owner !== undefined ? ` (bot ${owner})` : ""}: ${scheduleText(task.schedule)}, next run ${nextRun(task)}, model ${task.model}, cap ${money(task.budgetUsd)} per run. The owner confirmed it, so it is active.`,
-        );
-      } catch (err) {
-        if (err instanceof InvalidTask) return fail(`No task was created: ${err.message}`);
-        log.error(`creating a task failed: ${describeError(err)}`);
-        return fail(`No task was created: ${describeError(err)}`);
-      }
-    },
+    async (args, extra) => run(planCreate(store, bots, args), extra),
     { searchHint: "schedule a recurring task daily weekly report create scheduled job" },
   );
 
@@ -266,38 +346,7 @@ export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: Ab
       schedule: updateFields.schedule.describe(scheduleHelp),
       status: updateFields.status.describe("paused and done apply at once; active (resuming) is confirmed by the owner first"),
     },
-    async ({ taskId, ...given }, extra) => {
-      const current = store.get(taskId);
-      if (!current) return fail(`There is no task ${taskId}, so nothing changed. task_list shows the ids.`);
-      if (Object.values(given).every((value) => value === undefined)) return fail("Name at least one field to change.");
-      const changes = realChanges(current, given);
-      const unavailable = changes.schedule === undefined ? undefined : refusedSchedule(changes.schedule);
-      if (unavailable) return fail(`Task ${taskId} was not changed: ${unavailable}`);
-      if (Object.keys(changes).length === 0) return ok(`Task ${taskId} already has those values, so nothing changed.`);
-      if (needsTap(changes)) {
-        const question = confirmation("改任务", [
-          `修改定时任务「${current.title}」（${current.id}）？`,
-          ...(current.botId !== undefined ? [botLine(bots, current.botId)] : []),
-          ...changeLines(current, changes),
-        ]);
-        const refused = await tapped(question, extra, `task ${taskId} was not changed`);
-        if (refused) return refused;
-      }
-      try {
-        const task = store.update(taskId, changes);
-        if (!task) return fail(`There is no task ${taskId}, so nothing changed. task_list shows the ids.`);
-        log.info(`agent changed task ${task.id} (${Object.keys(changes).join(", ")})${needsTap(changes) ? " (confirmed by the owner)" : ""}`);
-        if (current.status === "done" && changes.status === "done" && Object.keys(changes).length === 1) {
-          return ok(`Task ${task.id} ${JSON.stringify(task.title)} is ended: it was done already, and any run of it still queued or live is stopped.`);
-        }
-        const now = task.status === "active" ? `next run ${nextRun(task)}.` : `it is ${task.status} and has no next run.`;
-        return ok(`Updated task ${task.id} ${JSON.stringify(task.title)} (${Object.keys(changes).join(", ")}): ${now}${needsTap(changes) ? " The owner confirmed the change." : ""}`);
-      } catch (err) {
-        if (err instanceof InvalidTask) return fail(`Task ${taskId} was not changed: ${err.message}`);
-        log.error(`changing task ${taskId} failed: ${describeError(err)}`);
-        return fail(`Task ${taskId} was not changed: ${describeError(err)}`);
-      }
-    },
+    async (args, extra) => run(planUpdate(store, bots, args), extra),
     { searchHint: "change pause resume end a scheduled task update schedule" },
   );
 

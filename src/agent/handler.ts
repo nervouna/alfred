@@ -147,7 +147,8 @@ import { EXTRACT_MODEL, MEMORY_LOCK_FILE, MEMORY_SCAN_LOCK_FILE, MemoryScanSched
 import type { ScanReport } from "./memory-scan.ts";
 import { type Locked, MemoryLock, capIndex, loadMemories, syncMemoryIndex } from "./memory.ts";
 import { QUESTION_TOOL, answersFromReply, denyPermissionPrompts, questionHook } from "./questions.ts";
-import { SHADOW_TOOL_NAMES, ShadowDecisions, autoMode, checkAutoMode } from "./auto-mode.ts";
+import { SHADOW_TOOL_NAMES, ShadowDecisions, autoMode, checkAutoMode, classifierCanUseTool, classifierGroups } from "./auto-mode.ts";
+import type { ClassifierGroup } from "./auto-mode.ts";
 import type { AskOwner, QuestionOutcome } from "./questions.ts";
 import { revisionMessage, revisionPrompt, revisionSettings, revisionsSection } from "./revision.ts";
 import { RULES_FILE, type RulesWatch, RulesTracker, rulesDisclosure, seedRules, watchRules } from "./rules.ts";
@@ -160,7 +161,7 @@ import type { AgentUserState, RevisionDelivery, RunRef, TaskDelivery } from "./s
 import { SubagentTracker, agentFailureHook, subagentGuard, subagentRulesHook, unattendedAdmission, writeScope } from "./subagents.ts";
 import type { AgentAdmission, LiveSubagent } from "./subagents.ts";
 import { DEFERRED_TOOL_NAMES } from "./deferred.ts";
-import { TASK_TOOL_NAMES, readConfirmation, taskToolDefinitions } from "./task-tools.ts";
+import { TASK_TOOL_NAMES, readConfirmation, taskCallCard, taskToolDefinitions } from "./task-tools.ts";
 import { FRICTION_ADD_TOOL_NAMES, FRICTION_TOOL_NAMES, frictionToolDefinitions, quotableMessages } from "./friction-tools.ts";
 import type { QuotableMessage } from "./friction-tools.ts";
 import { BOT_PROPOSAL_TOOL_NAMES, botProposalToolDefinitions } from "./bot-proposal-tools.ts";
@@ -844,9 +845,11 @@ export function agentOptions(params: {
   // five tools it takes off allowedTools are asked through `cardAsk`, which keeps the owner's tap for the decisions log.
   const decisions = autoMode() === "shadow" && params.ask && !unattended && !bot ? (params.decisions ?? new ShadowDecisions(runId)) : undefined;
   const cardAsk = params.ask && decisions ? decisions.wrapAsk(params.ask) : params.ask;
+  // The groups switched from their card to the classifier (#568), read now so a change applies to the next run: only in such a run.
+  const classifier: ReadonlySet<ClassifierGroup> = decisions ? classifierGroups() : new Set();
   // The task tools confirm with the owner through `ask`, and only the chat has an owner to ask: an unattended run never gets them.
   // The bot store lets a task be made for one of the owner's bots (task-tools.ts); without it only Alfred's tasks.
-  const taskTools = params.tasks && cardAsk && !unattended && !bot ? taskToolDefinitions(params.tasks, cardAsk, params.abortController?.signal, params.bots) : undefined;
+  const taskTools = params.tasks && cardAsk && !unattended && !bot ? taskToolDefinitions(params.tasks, cardAsk, params.abortController?.signal, params.bots, { cardless: classifier.has("tasks") }) : undefined;
   // Alfred's chat gets both; a bot's chat gets what the owner named in its `tools`, on the same terms (an owner to ask, a bot store, never an unattended run).
   const botProposals = offered ? offered.botProposals : "propose";
   const botTools = params.bots && cardAsk && !unattended && botProposals !== "none" ? botProposalToolDefinitions(params.bots, cardAsk, params.abortController?.signal, botProposals, !bot) : undefined;
@@ -921,8 +924,13 @@ export function agentOptions(params: {
     permissionMode: decisions ? "auto" : "dontAsk",
     // Second line behind CLAUDE_CODE_FORK_SUBAGENT=0 in agentEnv: the fork type is denied even if the switch is ignored.
     disallowedTools: ["Agent(fork)"],
-    // Not a way to grant anything: the CLI enables AskUserQuestion only when a canUseTool is set (see questions.ts).
-    canUseTool: params.ask ? denyPermissionPrompts : undefined,
+    // Not a way to grant anything: the CLI enables AskUserQuestion only when a canUseTool is set (see questions.ts). With the tasks
+    // group on the classifier, a task call the classifier hands to it gets the tool's card, and the tap decides; every other call is denied.
+    canUseTool: params.ask
+      ? decisions && taskTools && params.tasks && classifier.has("tasks")
+        ? classifierCanUseTool({ groups: classifier, cardOf: (name, input) => taskCallCard(params.tasks!, params.bots, name, input), ask: params.ask, decisions, signal: params.abortController?.signal })
+        : denyPermissionPrompts
+      : undefined,
     mcpServers: { alfred: createAlfredTools(params.out, params.abortController?.signal, params.run, decisions ? asking.map((def) => decisions.wrapTool(def)) : asking, params.documents, replying, spendQuery, { mediaOrigins: media.main ? media.origins : [], generateImage }, quiet, deferring ? new Set(DEFERRED_TOOL_NAMES) : undefined), ...offer.mcpServers },
     // A server's headers travel in the initialize request, never on the command line.
     mcpServersDelivery: "initialize",
