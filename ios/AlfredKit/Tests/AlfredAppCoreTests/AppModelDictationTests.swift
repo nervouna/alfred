@@ -840,7 +840,9 @@ final class AppModelDictationTests: XCTestCase {
     }
 
     /// Invariant 3: both fail while listening; the microphone goes off and the draft is as before the press.
-    func testBothFailingLeavesTheComposerAsBefore() async throws {
+    /// An analyzer error ends every result stream at once (Apple's `SpeechAnalyzer` documentation): what was finalised
+    /// before it is kept, chosen by the same rule.
+    func testBothFailingKeepsTheFinalisedText() async throws {
         let fake = bilingual()
         let (model, _) = try await makeModel(fake)
         model.composerText = "打的"
@@ -851,11 +853,11 @@ final class AppModelDictationTests: XCTestCase {
         session.fail(en)
         await eventually { model.dictationState == .idle }
         XCTAssertFalse(session.isMicrophoneOn)
-        XCTAssertEqual(model.composerText, "打的")
-        XCTAssertFalse(model.isVoiceDraft)
+        XCTAssertEqual(model.composerText, "打的你好")
+        XCTAssertTrue(model.isVoiceDraft)
     }
 
-    func testAFailedSingleTranscriberLeavesTheComposerAsBefore() async throws {
+    func testAFailedSingleTranscriberKeepsTheFinalisedText() async throws {
         let fake = FakeDictation()
         let (model, _) = try await makeModel(fake)
         let session = try await press(model, fake)
@@ -864,8 +866,8 @@ final class AppModelDictationTests: XCTestCase {
         model.releaseMicrophone()
         session.fail(zh)
         await eventually { model.dictationState == .idle }
-        XCTAssertEqual(model.composerText, "")
-        XCTAssertFalse(model.isVoiceDraft)
+        XCTAssertEqual(model.composerText, "你好")
+        XCTAssertTrue(model.isVoiceDraft)
     }
 
     /// Invariant 2: the finishing time runs out with the Chinese transcriber still open; its late final, and a late

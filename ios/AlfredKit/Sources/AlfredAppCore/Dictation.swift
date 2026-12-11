@@ -125,14 +125,17 @@ public struct DictationHearing: Hashable, Sendable {
         chosen(by: \.text).map { transcripts[$0] } ?? DictationTranscript()
     }
 
-    /// What the composer takes: the chosen transcriber's finalised text, chosen on the finalised texts. Nil when every
-    /// transcriber failed.
+    /// What the composer takes: the chosen transcriber's finalised text, chosen on the finalised texts, also after every
+    /// transcriber failed. Nil only without transcribers.
     public var final: String? {
         chosen(by: \.finalized).map { transcripts[$0].finalized }
     }
 
     private func chosen(by text: (DictationTranscript) -> String) -> Int? {
-        let heard = transcripts.indices.filter { !failed.contains($0) }
+        // A failure of one leaves the other's text. An analyzer error ends every stream at once, so when all have failed
+        // what each finalised before still counts.
+        let open = transcripts.indices.filter { !failed.contains($0) }
+        let heard = open.isEmpty ? Array(transcripts.indices) : open
         guard heard.count == 2 else { return heard.first }
         // English unless the Chinese text holds Han, and never an empty English text over a Chinese one that heard words.
         let english = text(transcripts[1]).trimmingCharacters(in: .whitespacesAndNewlines)

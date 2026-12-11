@@ -145,7 +145,7 @@ final class LiveDictationSession: DictationSession {
                             }
                             output.yield(.ended(transcriber: index))
                         } catch {
-                            // The other transcriber goes on alone; this one's text is not used.
+                            // The other goes on alone. An analyzer error fails every stream at once; then what each finalised is kept.
                             output.yield(.failed(transcriber: index))
                         }
                     }
