@@ -352,6 +352,25 @@ final class AppModelSpeechTests: XCTestCase {
         XCTAssertEqual(bed.speech.texts, ["第一条"], "the reply that waited was read after the dictation")
     }
 
+    /// Every way to start listening stops the reply being read: a tap on the microphone (as a touch, or the tap entry
+    /// point) and a long press of the empty field.
+    func testEveryWayToStartListeningStopsSpeech() async throws {
+        let starts: [(String, (AppModel) -> Void)] = [
+            ("a touch", { $0.pressMicrophone(); $0.releaseMicrophone() }),
+            ("the tap entry point", { $0.tapMicrophone() }),
+            ("the field's long press", { $0.pressMicrophone(afterHold: true) }),
+        ]
+        for (path, start) in starts {
+            let bed = try await speakingBed()
+            start(bed.model)
+            XCTAssertFalse(bed.model.isSpeaking, "\(path) did not stop speech")
+            XCTAssertFalse(bed.speech.isSaying, "\(path) left an utterance going")
+            await eventually { if case .listening = bed.model.dictationState { true } else { false } }
+            bed.model.stopDictation()
+            await eventually { bed.model.dictationState == .idle }
+        }
+    }
+
     func testAReplyArrivingWhileDictationListensIsNotReadThenOrLater() async throws {
         let bed = try await makeBed()
         await sendVoice(bed)
