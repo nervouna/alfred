@@ -1449,6 +1449,11 @@ public final class AppModel {
         dictationLocale = nil
     }
 
+    /// How long a press lasts before it is a hold: the field's long press waits as long.
+    public var dictationHold: Duration {
+        dictationTiming.minimumHold
+    }
+
     /// Whether a press is under way: the composer shows the press and no send button until its text is in.
     public var isDictating: Bool {
         switch dictationState {
