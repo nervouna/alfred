@@ -297,6 +297,28 @@ final class AppModelSpeechTests: XCTestCase {
         XCTAssertEqual(bed.speech.texts, [])
     }
 
+    func testAStopBeforeTheEchoKeepsTheRunSilent() async throws {
+        for (path, stop) in [("leaving the chat", { (bed: Bed) in bed.model.chatDisappeared(nil) }), ("the stop control", { (bed: Bed) in bed.model.stopSpeaking() })] {
+            let bed = try await makeBed()
+            await sendVoice(bed)
+            stop(bed)
+            bed.model.chatAppeared(nil)
+            try await deliver([echo(1, clientId: "c-test-1", runId: "r1"), reply(2, runId: "r1", text: "好的")], to: bed)
+            XCTAssertEqual(bed.speech.texts, [], "after \(path), the late echo of a voice message made its run spoken again")
+        }
+    }
+
+    func testAStopBetweenTwoRepliesSaysNothingMore() async throws {
+        let bed = try await speakingBed()
+        // The first reply ends, which schedules the second; the chat goes away before that read starts.
+        bed.speech.finish()
+        await Task.yield()
+        bed.model.chatDisappeared(nil)
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertEqual(bed.speech.texts, ["第一条"], "a read scheduled before a stop started after it")
+        XCTAssertFalse(bed.speech.isSaying)
+    }
+
     // MARK: Invariant 2: once only
 
     func testAReplyThatArrivesTwiceIsReadOnce() async throws {

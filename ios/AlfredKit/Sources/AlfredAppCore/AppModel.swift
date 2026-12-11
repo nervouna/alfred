@@ -1648,13 +1648,15 @@ public final class AppModel {
         }
     }
 
-    /// Stops reading at once and forgets what waits, and every spoken run: their later replies are shown, not read.
+    /// Stops reading at once and forgets what waits, every spoken run and every voice message whose echo has not come:
+    /// their later replies are shown, not read.
     public func stopSpeaking() {
         speechGeneration += 1
         speechTask?.cancel()
         speechTask = nil
         speechQueue = []
         spokenRuns = []
+        sentVoiceClientIds = []
         if isSpeaking { isSpeaking = false }
         speech.stop()
     }
@@ -1710,6 +1712,8 @@ public final class AppModel {
         let generation = speechGeneration
         let voice = voiceId(for: next.utterance.language)
         speechTask = Task {
+            // A stop between scheduling this read and its start: say nothing.
+            guard generation == speechGeneration, !Task.isCancelled else { return }
             let end = await speech.speak(next.utterance.text, voiceId: voice, language: next.utterance.language)
             guard generation == speechGeneration else { return }
             speechTask = nil
