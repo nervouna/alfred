@@ -54,9 +54,9 @@ public struct Chats: Hashable, Sendable {
     }
 
     /// Shows the owner's message in its chat before the server has it.
-    public mutating func addPending(botId: String?, clientId: String, text: String, files: [FileRef] = []) {
+    public mutating func addPending(botId: String?, clientId: String, text: String, files: [FileRef] = [], input: InputKind? = nil) {
         update(Bot.chatId(of: botId), resumingAfter: lastEventId) {
-            $0.addPending(clientId: clientId, text: text, files: files)
+            $0.addPending(clientId: clientId, text: text, files: files, input: input)
         }
     }
 
