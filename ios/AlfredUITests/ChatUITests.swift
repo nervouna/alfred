@@ -150,26 +150,28 @@ final class ChatUITests: XCTestCase {
         pairAlfred(app, pairing: pairing)
         XCTAssertTrue(composer(in: app).waitForExistence(timeout: patience), "the chat did not appear\n\(app.debugDescription)")
         XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
-        // The microphone shows once the app has asked the recogniser; the screenshot waits a while for it.
-        _ = app.buttons["mic"].waitForExistence(timeout: 10)
-        snapshot("composer-mic")
-        try await requireDictation()
-
         let field = app.descendants(matching: .any).matching(identifier: "composer.field").firstMatch
         let mic = app.buttons["mic"]
         let send = app.buttons["发送"]
-        XCTAssertTrue(mic.waitForExistence(timeout: patience), "no microphone in the blank composer\n\(app.debugDescription)")
+        let canDictate = await dictationIsSupported()
+        // Both screenshots are taken whether or not the simulator can dictate; the microphone's checks only when it can.
+        if canDictate {
+            XCTAssertTrue(mic.waitForExistence(timeout: patience), "no microphone in the blank composer\n\(app.debugDescription)")
+        }
         XCTAssertFalse(send.exists)
-        let place = mic.frame
+        snapshot("composer-mic")
+        let place = mic.exists ? mic.frame : nil
 
         composer(in: app).tap()
         composer(in: app).typeText("你好")
         XCTAssertTrue(send.waitForExistence(timeout: patience), "no send button after typing\n\(app.debugDescription)")
         XCTAssertTrue(mic.waitForNonExistence(timeout: patience), "the microphone stayed after typing\n\(app.debugDescription)")
         waitUntilStill(field, send)
-        XCTAssertEqual(send.frame.midX, place.midX, accuracy: 1, "the send button should take the microphone's place")
-        XCTAssertEqual(send.frame.midY, place.midY, accuracy: 1, "the send button should take the microphone's place")
         snapshot("composer-send")
+        try await requireDictation()
+        let micPlace = try XCTUnwrap(place)
+        XCTAssertEqual(send.frame.midX, micPlace.midX, accuracy: 1, "the send button should take the microphone's place")
+        XCTAssertEqual(send.frame.midY, micPlace.midY, accuracy: 1, "the send button should take the microphone's place")
 
         clear(composer(in: app))
         XCTAssertTrue(mic.waitForExistence(timeout: patience), "the microphone did not come back once the text was deleted")
@@ -181,15 +183,19 @@ final class ChatUITests: XCTestCase {
     /// the same framework on the same simulator, so a microphone missing for any other reason still fails.
     @MainActor
     private func requireDictation() async throws {
-        var supported = false
-        if SpeechTranscriber.isAvailable {
-            for identifier in ["zh-CN", "en-CN", "zh-Hans-CN"] where await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: identifier)) != nil {
-                supported = true
-            }
-        }
-        if !supported {
+        if await !dictationIsSupported() {
             throw XCTSkip("SpeechTranscriber on this simulator supports neither zh-CN nor the app's preferred languages, so the app shows no microphone")
         }
+    }
+
+    /// Whether the simulator's recogniser supports one of the languages the app tries.
+    @MainActor
+    private func dictationIsSupported() async -> Bool {
+        guard SpeechTranscriber.isAvailable else { return false }
+        for identifier in ["zh-CN", "en-CN", "zh-Hans-CN"] where await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: identifier)) != nil {
+            return true
+        }
+        return false
     }
 
     /// Deletes the text of a text view from its end (`.forwardDelete` types U+F728).
