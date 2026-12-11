@@ -2,8 +2,8 @@ import AlfredAppCore
 import AVFoundation
 import Speech
 
-/// Dictation on the phone: the microphone through `AVAudioEngine` into `SpeechAnalyzer` with `SpeechTranscriber`,
-/// whose models run on the device. No audio is written anywhere or sent anywhere.
+/// Dictation on the phone: the microphone through `AVAudioEngine` into one `SpeechAnalyzer` with a `SpeechTranscriber`
+/// per locale, all on the same audio, whose models run on the device. No audio is written anywhere or sent anywhere.
 @MainActor
 struct LiveDictation: DictationSystem {
     func availability(for locale: Locale) async -> DictationAvailability {
@@ -15,8 +15,9 @@ struct LiveDictation: DictationSystem {
         return .supported(supported, installed: installed)
     }
 
-    func install(_ locale: Locale, progress: @escaping @MainActor @Sendable (Double) -> Void) async throws {
-        guard let request = try await AssetInventory.assetInstallationRequest(supporting: [Self.transcriber(locale)]) else { return }
+    func install(_ locales: [Locale], progress: @escaping @MainActor @Sendable (Double) -> Void) async throws {
+        // One request for every model, so the download ring covers them all.
+        guard let request = try await AssetInventory.assetInstallationRequest(supporting: locales.map(Self.transcriber)) else { return }
         let observation = request.progress.observe(\.fractionCompleted, options: [.initial, .new]) { progressObject, _ in
             let fraction = progressObject.fractionCompleted
             Task { @MainActor in progress(fraction) }
@@ -29,15 +30,15 @@ struct LiveDictation: DictationSystem {
         await AVAudioApplication.requestRecordPermission()
     }
 
-    func start(_ locale: Locale) async throws -> any DictationSession {
+    func start(_ locales: [Locale]) async throws -> any DictationSession {
         // A model on the phone is shared by every app, a reservation is Alfred's own: without one the analysis fails
-        // (`assetLocaleNotAllocated`) when the model was installed by the system or another app. Alfred reserves one
-        // locale, well under `maximumReservedLocales`.
-        let wanted = locale.identifier(.bcp47)
-        if await !AssetInventory.reservedLocales.contains(where: { $0.identifier(.bcp47) == wanted }) {
+        // (`assetLocaleNotAllocated`) when the model was installed by the system or another app. Alfred reserves at most
+        // two locales, Chinese and English, under `maximumReservedLocales`.
+        let reserved = await AssetInventory.reservedLocales.map { $0.identifier(.bcp47) }
+        for locale in locales where !reserved.contains(locale.identifier(.bcp47)) {
             try await AssetInventory.reserve(locale: locale)
         }
-        return try await LiveDictationSession.start(transcriber: Self.transcriber(locale))
+        return try await LiveDictationSession.start(transcribers: locales.map(Self.transcriber))
     }
 
     /// Transcription with the guesses that are still changing, so the field can show them as the owner speaks.
@@ -51,11 +52,11 @@ enum DictationFailure: Error {
 }
 
 /// One recording. The microphone is on from `start` until `stop`; an interruption, a lost route or a reset of the media
-/// services stops it too. Its updates end once the analyzer has finished the audio it took, or failed.
+/// services stops it too. Its updates end once every transcriber has finished the audio it took, or failed.
 @MainActor
 final class LiveDictationSession: DictationSession {
-    let updates: AsyncStream<DictationUpdate>
-    private let output: AsyncStream<DictationUpdate>.Continuation
+    let updates: AsyncStream<DictationEvent>
+    private let output: AsyncStream<DictationEvent>.Continuation
     private let input: AsyncStream<AnalyzerInput>.Continuation
     private let engine: AVAudioEngine
     private let analyzer: SpeechAnalyzer
@@ -80,11 +81,11 @@ final class LiveDictationSession: DictationSession {
         self.lease = lease
     }
 
-    static func start(transcriber: SpeechTranscriber) async throws -> LiveDictationSession {
-        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber]) else {
+    static func start(transcribers: [SpeechTranscriber]) async throws -> LiveDictationSession {
+        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: transcribers) else {
             throw DictationFailure.noAudioFormat
         }
-        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        let analyzer = SpeechAnalyzer(modules: transcribers)
         try await analyzer.prepareToAnalyze(in: format)
         // A press that ended while the analyzer prepared never turns the microphone on.
         try Task.checkCancellation()
@@ -117,7 +118,7 @@ final class LiveDictationSession: DictationSession {
         } onCancel: {
             Task { @MainActor in session.stop() }
         }
-        session.readResults(of: transcriber)
+        session.readResults(of: transcribers)
         session.watchTheAudioSession()
         return session
     }
@@ -129,15 +130,26 @@ final class LiveDictationSession: DictationSession {
         }
     }
 
-    private func readResults(of transcriber: SpeechTranscriber) {
+    /// Reads every transcriber's results apart; the updates end only once each of them has ended or failed, so a
+    /// late final of one is not cut off by the end of the other.
+    private func readResults(of transcribers: [SpeechTranscriber]) {
         Task { [output] in
-            do {
-                for try await result in transcriber.results {
-                    let text = String(result.text.characters)
-                    output.yield(result.isFinal ? .finalized(text) : .volatile(text))
+            await withTaskGroup(of: Void.self) { group in
+                for (index, transcriber) in transcribers.enumerated() {
+                    let results = transcriber.results
+                    group.addTask {
+                        do {
+                            for try await result in results {
+                                let text = String(result.text.characters)
+                                output.yield(.update(result.isFinal ? .finalized(text) : .volatile(text), transcriber: index))
+                            }
+                            output.yield(.ended(transcriber: index))
+                        } catch {
+                            // The other transcriber goes on alone; this one's text is not used.
+                            output.yield(.failed(transcriber: index))
+                        }
+                    }
                 }
-            } catch {
-                // A failed analysis ends the updates like a finished one; the model keeps what it has.
             }
             output.finish()
         }
