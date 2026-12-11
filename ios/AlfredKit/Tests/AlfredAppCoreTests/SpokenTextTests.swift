@@ -50,6 +50,44 @@ final class SpokenTextTests: XCTestCase {
         XCTAssertEqual(spoken(String(repeating: "短", count: 2000))?.count, 2000)
     }
 
+    func testAnEmojiOnlyReplyIsNotRead() {
+        XCTAssertNil(spoken("👌"))
+        XCTAssertNil(spoken("👍🏽🎉"))
+        XCTAssertNil(spoken("。👌"))
+    }
+
+    func testAnEmojiIsLeftOutAndTheSpaceAroundItIsTidied() {
+        XCTAssertEqual(spoken("好的👌"), "好的")
+        XCTAssertEqual(spoken("Done ✅ thanks"), "Done thanks")
+        XCTAssertEqual(spoken("好的 👌，明天见"), "好的，明天见")
+    }
+
+    func testAnEmojiSequenceIsLeftOutWhole() throws {
+        let family = "我们一家 👨‍👩‍👧 出去玩"
+        let flag = "去 🇨🇳 旅行"
+        let keycap = "第 1️⃣ 点"
+        for markdown in [family, flag, keycap] {
+            let result = try XCTUnwrap(spoken(markdown))
+            XCTAssertFalse(result.unicodeScalars.contains { $0.properties.isEmoji || $0.properties.isEmojiPresentation })
+            XCTAssertFalse(result.unicodeScalars.contains("\u{200D}"))
+            XCTAssertFalse(result.unicodeScalars.contains("\u{FE0F}"))
+            XCTAssertFalse(result.contains("  "))
+        }
+        XCTAssertEqual(spoken(family), "我们一家 出去玩")
+        XCTAssertEqual(spoken(flag), "去 旅行")
+        XCTAssertEqual(spoken(keycap), "第 点")
+    }
+
+    func testDigitsAndSymbolsThatAreNotEmojiStay() {
+        XCTAssertEqual(spoken("第1步"), "第1步")
+        XCTAssertEqual(spoken("C# 和 ©"), "C# 和 ©")
+    }
+
+    func testAnEmojiOnlyTableRowAndHeadingVanish() {
+        let markdown = "# 👌\n\n正文\n\n| 名称 | 状态 |\n| --- | --- |\n| 甲 | 👌 |\n| 👍 | 🎉 |\n| 乙 | 好 |"
+        XCTAssertEqual(spoken(markdown), "正文\n名称，状态\n甲\n乙，好")
+    }
+
     func testTheLanguageIsChineseUnlessTheTextIsEnglish() {
         XCTAssertEqual(SpokenText.language(of: "今天天气很好"), .chinese)
         XCTAssertEqual(SpokenText.language(of: "The weather is nice today."), .english)
