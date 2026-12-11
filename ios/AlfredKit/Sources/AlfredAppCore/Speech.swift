@@ -101,12 +101,15 @@ public enum SpokenText {
             case let .table(table):
                 let rows = ([table.header] + table.rows)
                     .filter { !$0.isEmpty }
-                    .map { $0.map(spoken).joined(separator: "，") }
+                    .map { $0.map(spoken).filter { !$0.isEmpty }.joined(separator: "，") }
+                    .filter { !$0.isEmpty }
                 pieces.append(.text(rows.joined(separator: "\n")))
             case .paragraph, .heading:
+                let body = spoken(block.text)
+                guard !body.isEmpty else { continue }
                 // A number reads as the item it counts; a bullet is not read.
                 let marker = block.marker.flatMap { $0 == "•" ? nil : $0 + " " } ?? ""
-                pieces.append(.text(marker + spoken(block.text)))
+                pieces.append(.text(marker + body))
             }
         }
         let prose = pieces.compactMap { piece -> String? in
@@ -123,7 +126,8 @@ public enum SpokenText {
             }
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
-        guard !text.isEmpty else { return nil }
+        // Nothing to say when only punctuation and whitespace are left, as after an emoji-only reply.
+        guard text.contains(where: { $0.isLetter || $0.isNumber }) else { return nil }
         return Utterance(text: String(text.prefix(limit)), language: language)
     }
 
@@ -141,7 +145,34 @@ public enum SpokenText {
             if let link = run.link, isAddress(piece, of: link) { continue }
             out += piece.replacing(bareURL, with: "")
         }
-        return out
+        return removingEmoji(from: out)
+    }
+
+    /// Whether a character is an emoji: a pictograph the platform shows as one (`isEmojiPresentation`, which covers flags,
+    /// skin tones and ZWJ sequences), a keycap, or an emoji-capable scalar that U+FE0F asks to show as a picture.
+    static func isEmoji(_ character: Character) -> Bool {
+        let scalars = character.unicodeScalars
+        if scalars.contains(where: { $0.properties.isEmojiPresentation }) { return true }
+        if scalars.contains("\u{20E3}") { return true }
+        return scalars.contains("\u{FE0F}") && scalars.contains { $0.properties.isEmoji }
+    }
+
+    /// The text without its emoji. The space in front of an emoji goes too when the emoji would leave two spaces, or a
+    /// space before punctuation or at the end.
+    static func removingEmoji(from text: String) -> String {
+        let characters = Array(text)
+        var out: [Character] = []
+        for (index, character) in characters.enumerated() {
+            guard isEmoji(character) else {
+                out.append(character)
+                continue
+            }
+            if let last = out.last, last.isWhitespace {
+                let following: Character? = index + 1 < characters.count ? characters[index + 1] : nil
+                if following.map({ $0.isWhitespace || $0.isPunctuation }) ?? true { out.removeLast() }
+            }
+        }
+        return String(out)
     }
 
     private static func isAddress(_ text: String, of link: URL) -> Bool {
