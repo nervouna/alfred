@@ -207,9 +207,14 @@ public final class AppModel {
     }
     /// Whether the composer's text holds a dictated part: the message it becomes is sent as voice.
     public private(set) var isVoiceDraft = false
-    /// The locale the composer dictates in, once the phone has said it can; nil shows no microphone.
-    public private(set) var dictationLocale: Locale?
-    /// Whether the recogniser's model for `dictationLocale` is on the phone.
+    /// The locales the composer dictates in at once, once the phone has said it can: Chinese and English, or the one
+    /// it supports. Empty shows no microphone.
+    public private(set) var dictationLocales: [Locale] = []
+    /// The first locale the composer dictates in; nil shows no microphone.
+    public var dictationLocale: Locale? {
+        dictationLocales.first
+    }
+    /// Whether the recogniser's models for every one of `dictationLocales` are on the phone.
     public private(set) var dictationInstalled = false
     /// Where dictation is: what the composer's microphone and field show.
     public private(set) var dictationState = DictationState.idle
@@ -248,6 +253,8 @@ public final class AppModel {
     @ObservationIgnored private var microphoneWant = MicrophoneWant.none
     /// The session of the current press, from its start until its text is in the composer.
     @ObservationIgnored private var dictationSession: (any DictationSession)?
+    /// What the current session's transcribers have recognised; the state shows the chosen transcript.
+    @ObservationIgnored private var dictationHearing = DictationHearing(transcribers: 0)
     /// The current press's work (preparation, then reading the session) and its limit and finishing timers.
     @ObservationIgnored private var dictationTask: Task<Void, Never>?
     @ObservationIgnored private var dictationTimer: Task<Void, Never>?
@@ -1429,24 +1436,40 @@ public final class AppModel {
 
     // MARK: Dictation
 
-    /// The recognition locales to try, in order: Chinese, then the owner's preferred languages.
-    private static var dictationCandidates: [Locale] {
-        [Locale(identifier: "zh-CN")] + Locale.preferredLanguages.map(Locale.init(identifier:))
+    /// The English locales to pair with Chinese, in order: US English, then the owner's preferred English locales.
+    private static var englishCandidates: [Locale] {
+        [Locale(identifier: "en-US")] + Locale.preferredLanguages.map(Locale.init(identifier:)).filter { $0.language.languageCode == .english }
     }
 
-    /// Finds the locale the composer dictates in: the first candidate the phone's recogniser supports. Nothing changes
-    /// while a press is under way.
-    public func refreshDictation() async {
-        for candidate in Self.dictationCandidates {
+    /// The locales to try alone when the phone does not recognise Chinese: the owner's preferred languages, in order.
+    private static var fallbackCandidates: [Locale] {
+        Locale.preferredLanguages.map(Locale.init(identifier:))
+    }
+
+    /// The first of `candidates` the phone's recogniser supports, and whether its model is on the phone.
+    private func firstSupported(_ candidates: [Locale]) async -> (Locale, installed: Bool)? {
+        for candidate in candidates {
             if case let .supported(locale, installed) = await dictation.availability(for: candidate) {
-                guard dictationState == .idle else { return }
-                dictationLocale = locale
-                dictationInstalled = installed
-                return
+                return (locale, installed)
             }
         }
+        return nil
+    }
+
+    /// Finds the locales the composer dictates in: Chinese and an English locale together when the phone supports both,
+    /// otherwise the one it supports (Chinese, or the first preferred language). Nothing changes while a press is under
+    /// way.
+    public func refreshDictation() async {
+        var found: [(Locale, installed: Bool)] = []
+        if let chinese = await firstSupported([Locale(identifier: "zh-CN")]) {
+            found = [chinese]
+            if let english = await firstSupported(Self.englishCandidates) { found.append(english) }
+        } else if let other = await firstSupported(Self.fallbackCandidates) {
+            found = [other]
+        }
         guard dictationState == .idle else { return }
-        dictationLocale = nil
+        dictationLocales = found.map(\.0)
+        dictationInstalled = found.allSatisfy(\.installed)
     }
 
     /// How long a press lasts before it is a hold: the field's long press waits as long.
@@ -1510,11 +1533,12 @@ public final class AppModel {
     }
 
     private func begin(_ want: MicrophoneWant, holdUntil deadline: ContinuousClock.Instant) {
-        guard let locale = dictationLocale else { return }
+        let locales = dictationLocales
+        guard !locales.isEmpty else { return }
         dictationGeneration += 1
         let generation = dictationGeneration
         microphoneWant = want
-        dictationTask = Task { await self.beginDictation(generation, locale: locale, holdUntil: deadline) }
+        dictationTask = Task { await self.beginDictation(generation, locales: locales, holdUntil: deadline) }
     }
 
     /// Turns the microphone off: the next tap, the release of a hold, the limit, an interruption, the app leaving the
@@ -1548,9 +1572,9 @@ public final class AppModel {
         generation == dictationGeneration && !Task.isCancelled
     }
 
-    private func beginDictation(_ generation: Int, locale: Locale, holdUntil deadline: ContinuousClock.Instant) async {
+    private func beginDictation(_ generation: Int, locales: [Locale], holdUntil deadline: ContinuousClock.Instant) async {
         if !dictationInstalled {
-            await installDictation(generation, locale: locale)
+            await installDictation(generation, locales: locales)
             return
         }
         dictationState = .preparing
@@ -1569,7 +1593,7 @@ public final class AppModel {
         }
         let session: any DictationSession
         do {
-            session = try await dictation.start(locale)
+            session = try await dictation.start(locales)
         } catch {
             guard isCurrent(generation) else { return }
             actionFailure = "无法开始听写"
@@ -1583,38 +1607,41 @@ public final class AppModel {
             return
         }
         dictationSession = session
-        dictationState = .listening(DictationTranscript())
+        dictationHearing = DictationHearing(transcribers: locales.count)
+        dictationState = .listening(dictationHearing.live)
         dictationTimer = Task { [limit = dictationTiming.limit] in
             try? await Task.sleep(for: limit)
             guard !Task.isCancelled, generation == self.dictationGeneration else { return }
             self.stopDictation()
         }
-        for await update in session.updates {
+        // The press ends once every transcriber has ended or failed (or the updates end), so no final of either
+        // lands after the commit.
+        for await event in session.updates {
             guard generation == dictationGeneration else { return }
+            dictationHearing.apply(event)
             switch dictationState {
-            case var .listening(transcript):
-                transcript.apply(update)
-                dictationState = .listening(transcript)
-            case var .finishing(transcript):
-                transcript.apply(update)
-                dictationState = .finishing(transcript)
+            case .listening:
+                dictationState = .listening(dictationHearing.live)
+            case .finishing:
+                dictationState = .finishing(dictationHearing.live)
             case .idle, .preparing, .installing:
                 return
             }
-            if update == .interrupted { stopDictation() }
+            if event == .interrupted { stopDictation() }
+            if dictationHearing.isComplete { break }
         }
         guard generation == dictationGeneration else { return }
         commitDictation()
     }
 
-    private func installDictation(_ generation: Int, locale: Locale) async {
+    private func installDictation(_ generation: Int, locales: [Locale]) async {
         dictationState = .installing(0)
         do {
-            try await dictation.install(locale) { [weak self] fraction in
+            try await dictation.install(locales) { [weak self] fraction in
                 guard let self, generation == self.dictationGeneration, case .installing = self.dictationState else { return }
                 self.dictationState = .installing(fraction)
             }
-            if dictationLocale == locale { dictationInstalled = true }
+            if dictationLocales == locales { dictationInstalled = true }
         } catch {
             if generation == dictationGeneration { actionFailure = "无法下载语音识别模型" }
         }
@@ -1623,17 +1650,18 @@ public final class AppModel {
         }
     }
 
-    /// Puts what the session heard into the composer and ends the press. Anything the session reports after this is
-    /// dropped. Text added to a draft follows it on the same line, after a space when the draft ends in Latin script; the
-    /// draft then holds a dictated part.
+    /// Puts what the session heard into the composer and ends the press: one transcriber's finalised text, chosen on
+    /// the finalised texts, never a guess and never a mix; nothing when every transcriber failed. Anything the session
+    /// reports after this is dropped. Text added to a draft follows it on the same line, after a space when the draft
+    /// ends in Latin script; the draft then holds a dictated part.
     private func commitDictation() {
-        let transcript: DictationTranscript
+        let heard: String?
         switch dictationState {
-        case let .listening(heard), let .finishing(heard): transcript = heard
-        case .idle, .preparing, .installing: transcript = DictationTranscript()
+        case .listening, .finishing: heard = dictationHearing.final
+        case .idle, .preparing, .installing: heard = nil
         }
         endPress()
-        let text = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = (heard ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         if ComposerKey.canSend(composerText) {
             composerText += Self.separator(after: composerText) + text
@@ -1664,6 +1692,7 @@ public final class AppModel {
         dictationTask = nil
         dictationTimer?.cancel()
         dictationTimer = nil
+        dictationHearing = DictationHearing(transcribers: 0)
         dictationState = .idle
     }
 

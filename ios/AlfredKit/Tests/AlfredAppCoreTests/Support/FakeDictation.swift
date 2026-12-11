@@ -13,17 +13,21 @@ final class FakeDictation: DictationSystem {
     var holdsMicrophoneRequest = false
     private var microphoneWaiter: CheckedContinuation<Bool, Never>?
     private(set) var microphoneRequests = 0
-    private(set) var installs: [Locale] = []
+    /// The locales of each install request and each start, in order.
+    private(set) var installs: [[Locale]] = []
+    private(set) var starts: [[Locale]] = []
     private(set) var sessions: [FakeDictationSession] = []
 
     func availability(for locale: Locale) async -> DictationAvailability {
         availabilities[locale.identifier(.bcp47)] ?? .unsupported
     }
 
-    func install(_ locale: Locale, progress: @escaping @MainActor @Sendable (Double) -> Void) async throws {
-        installs.append(locale)
+    func install(_ locales: [Locale], progress: @escaping @MainActor @Sendable (Double) -> Void) async throws {
+        installs.append(locales)
         progress(0.5)
-        availabilities[locale.identifier(.bcp47)] = .supported(locale, installed: true)
+        for locale in locales {
+            availabilities[locale.identifier(.bcp47)] = .supported(locale, installed: true)
+        }
     }
 
     func requestMicrophone() async -> Bool {
@@ -52,7 +56,8 @@ final class FakeDictation: DictationSystem {
     /// Called when a start begins, before the session exists: a shared log orders it against other fakes.
     var onStart: (() -> Void)?
 
-    func start(_ locale: Locale) async throws -> any DictationSession {
+    func start(_ locales: [Locale]) async throws -> any DictationSession {
+        starts.append(locales)
         onStart?()
         let session = FakeDictationSession()
         if holdsStart { await withCheckedContinuation { startWaiter = $0 } }
@@ -62,11 +67,12 @@ final class FakeDictation: DictationSystem {
 }
 
 /// A session whose microphone is "on" until `stop`. By default its updates end when it is stopped, as the recogniser's
-/// do once the last results are in; `endsOnStop = false` keeps them open, for a recogniser that is late.
+/// do once the last results are in; `endsOnStop = false` keeps them open, for a recogniser that is late. Each
+/// transcriber's results, end and failure are said apart.
 @MainActor
 final class FakeDictationSession: DictationSession {
-    let updates: AsyncStream<DictationUpdate>
-    private let continuation: AsyncStream<DictationUpdate>.Continuation
+    let updates: AsyncStream<DictationEvent>
+    private let continuation: AsyncStream<DictationEvent>.Continuation
     var endsOnStop = true
     private(set) var stops = 0
 
@@ -81,10 +87,25 @@ final class FakeDictationSession: DictationSession {
         if endsOnStop { continuation.finish() }
     }
 
-    func say(_ update: DictationUpdate) {
-        continuation.yield(update)
+    /// A result of transcriber `index`: the first, the only one when a single locale is dictated.
+    func say(_ update: DictationUpdate, on index: Int = 0) {
+        continuation.yield(.update(update, transcriber: index))
     }
 
+    func say(_ event: DictationEvent) {
+        continuation.yield(event)
+    }
+
+    /// Transcriber `index` has given its last result; the updates stay open.
+    func end(_ index: Int) {
+        continuation.yield(.ended(transcriber: index))
+    }
+
+    func fail(_ index: Int) {
+        continuation.yield(.failed(transcriber: index))
+    }
+
+    /// Ends the updates: every transcriber is done.
     func end() {
         continuation.finish()
     }
