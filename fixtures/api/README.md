@@ -123,6 +123,12 @@ An ask run is a run of kind `ask` that another bot's run started by asking this 
 
 The fixtures tell one story around the bot `x` ("X"): `commands/message-send-bot.json` is the owner's message to it, `events/message-created-bot-in.json` its stored message (same `clientId`), `events/run-updated-bot.json` and `live/message-delta-bot.json` its run, `events/question-asked-bot.json` a question that run asks, `commands/task-create-bot.json` and `events/task-updated-bot.json` a task for it, and `events/bot-updated.json` and `responses/bot-list.json` the bot itself. `responses/bot-list-empty.json` is the list before any bot exists.
 
+## Spoken input
+
+`input` says how the owner gave a message: `text` (typed) or `voice` (dictated in the app, already turned into text on the device). It is optional on a `message.send` and on a `Message`; absent means `text`, so every message already logged replays unchanged. Alfred writes `input: "voice"` on the inbound `message.created` of a dictated message and never writes `"text"`, the way it never writes `botId` as `"alfred"`; an outbound message never has it. Nothing shows the field yet, and the model sees the same text as for a typed message.
+
+`commands/message-send-voice.json` is a dictated message and `events/message-created-app-in-voice.json` its stored form (same `clientId`). `invalid-commands/message-send-input-unknown.json` is refused for an `input` other than `text` or `voice`. Commands are strict, so a server older than this change refuses a `message.send` with `input` (400): the server deploys before an app that sends it.
+
 ## Computer access
 
 `computer.access` records the owner's decision, made by tapping a confirmation card, about a bot's access to a computer. There is no command: nothing but the tap writes it. `data` is `{botId, computerId, computerName, profile}`: `botId` is a bot's id or `alfred`; `computerId` is the computer's device id (1-64 letters, digits, `_`, `-`); `computerName` is 1 to 64 characters, as it was when the owner decided; `profile` is `observe`, `operate` or `none`, which withdraws the grant. The app decodes the event and ignores it.

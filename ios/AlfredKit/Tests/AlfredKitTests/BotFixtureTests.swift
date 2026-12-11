@@ -46,4 +46,12 @@ final class BotFixtureTests: XCTestCase {
         XCTAssertTrue(Bot.isAlfred(message.botId))
         XCTAssertTrue(Bot.isAlfred("alfred"))
     }
+
+    func testDictatedMessageCarriesInputAndOthersDoNot() throws {
+        guard case let .messageCreated(voice) = try decode(Event.self, "events/message-created-app-in-voice.json").payload else { return XCTFail("message") }
+        XCTAssertEqual(voice.input, .voice)
+        XCTAssertEqual(voice.clientId, "c-v-5e21")
+        guard case let .messageCreated(typed) = try decode(Event.self, "events/message-created-app-in.json").payload else { return XCTFail("message") }
+        XCTAssertNil(typed.input)
+    }
 }

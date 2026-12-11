@@ -56,6 +56,8 @@ export interface Inbound {
   clientId?: string;
   /** The bot the message was sent to; Alfred's messages carry none. */
   botId?: string;
+  /** Set only for a message the owner dictated; a typed message has no key. */
+  input?: "voice";
 }
 
 /** What the channel talks to: the owner's intake queue. */
@@ -125,17 +127,19 @@ function recordMessage(
     taskId?: string;
     clientId?: string;
     botId?: string;
+    input?: "voice";
     error?: string;
   },
 ): void {
   // A message with neither text nor files leaves nothing to show.
   if (!message.text.trim() && message.files.length === 0) return;
-  const { runId, taskId, clientId, botId, error, ...rest } = message;
+  const { runId, taskId, clientId, botId, input, error, ...rest } = message;
   events.append("message.created", {
     id: crypto.randomUUID(),
     ...rest,
     at: new Date().toISOString(),
     ...(botId ? { botId } : {}),
+    ...(input === "voice" ? { input } : {}),
     ...(runId ? { runId } : {}),
     ...(taskId ? { taskId } : {}),
     ...(clientId ? { clientId } : {}),
@@ -145,7 +149,7 @@ function recordMessage(
 
 /** Records a message from the owner on `channel`, with its files and the run it started or steered, if any. */
 export function recordInbound(events: EventLog, channel: Channel, inbound: Inbound, runId?: string): void {
-  recordMessage(events, { channel, direction: "in", text: inbound.text, files: inbound.files, runId, clientId: inbound.clientId, botId: inbound.botId });
+  recordMessage(events, { channel, direction: "in", text: inbound.text, files: inbound.files, runId, clientId: inbound.clientId, botId: inbound.botId, input: inbound.input });
 }
 
 /**
