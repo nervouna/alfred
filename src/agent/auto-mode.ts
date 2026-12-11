@@ -5,18 +5,27 @@
 // once per call: the tap where the card is answered (the `ask` the group's tools are given, by the card's header), or `none`
 // when the call reached the tool and showed no card; a denial from the permission_denied frame and the result's
 // permission_denials, joined by tool use id. The log holds no argument, card text, reason or anyone's words.
+//
+// A group on the classifier (#568; ALFRED_AUTO_CLASSIFIER, only `tasks` so far): in a shadow run its tools show no card of their
+// own. The classifier's allow runs the call with no card; a call it hands to canUseTool gets the tool's card there, and the tap
+// decides (classifierCanUseTool); its deny is a refusal with the notice, as in shadow. A call asked through canUseTool is logged
+// with verdict `ask` and that tap.
 
 import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
 import path from "node:path";
 
-import type { SDKMessage, SDKResultMessage, SdkMcpToolDefinition } from "@anthropic-ai/claude-agent-sdk";
+import type { CanUseTool, SDKMessage, SDKResultMessage, SdkMcpToolDefinition } from "@anthropic-ai/claude-agent-sdk";
+
+import type { Question } from "../api/schema.ts";
 
 import { describeError, log } from "../log.ts";
 import { WORKBENCH_STATE_DIR } from "../runs.ts";
 import { shadowGroupOfGrant } from "./computer-access-tools.ts";
+import { denyPermissionPrompts } from "./questions.ts";
 import type { AskOwner } from "./questions.ts";
-import { confirmationTap } from "./task-tools.ts";
+import { confirmationTap, readConfirmation } from "./task-tools.ts";
+import type { TaskCallCard } from "./task-tools.ts";
 
 export const AUTO_MODE_VAR = "ALFRED_AUTO_MODE";
 export type AutoMode = "off" | "shadow";
@@ -25,7 +34,8 @@ export const AUTO_DECISIONS_LOG = path.join(WORKBENCH_STATE_DIR, "auto-decisions
 /** The card groups whose decisions are counted, and `other-profile` for a computer card that is not an `observe` grant, never counted. */
 export const SHADOW_GROUPS = ["tasks", "bots", "ask", "computer"] as const;
 export type ShadowGroup = (typeof SHADOW_GROUPS)[number] | "other-profile";
-export type Verdict = "allow" | "deny" | "unchecked";
+/** `ask`: a group on the classifier, whose call the classifier handed to canUseTool, where the card was shown. */
+export type Verdict = "allow" | "deny" | "unchecked" | "ask";
 export type Tap = "confirm" | "decline" | "other" | "none";
 
 /** One line of the decisions log: these six fields and nothing else. */
@@ -65,9 +75,44 @@ export function autoMode(): AutoMode {
   return "off";
 }
 
+export const CLASSIFIER_VAR = "ALFRED_AUTO_CLASSIFIER";
+/** The groups that can leave their card for the classifier. The other groups stay on their cards until their own change. */
+export const CLASSIFIER_GROUPS = ["tasks"] as const;
+export type ClassifierGroup = (typeof CLASSIFIER_GROUPS)[number];
+/** The tools of each group on the classifier: only these may get a card through canUseTool. */
+const CLASSIFIER_TOOLS: Record<ClassifierGroup, readonly string[]> = { tasks: ["mcp__alfred__task_create", "mcp__alfred__task_update"] };
+
+let refusedGroups: string | undefined;
+/**
+ * The groups switched from their card to the classifier, read at each run: a comma- or space-separated list of names. Unset or
+ * empty is none. A name that is not in CLASSIFIER_GROUPS is refused with a log line (once per value) and ignored; its group stays
+ * on its card. It applies only in a shadow run (agentOptions).
+ */
+export function classifierGroups(): ReadonlySet<ClassifierGroup> {
+  const raw = process.env[CLASSIFIER_VAR]?.trim() ?? "";
+  const names = raw.split(/[\s,]+/).filter(Boolean);
+  const known = new Set(names.filter((name): name is ClassifierGroup => (CLASSIFIER_GROUPS as readonly string[]).includes(name)));
+  const unknown = names.filter((name) => !(CLASSIFIER_GROUPS as readonly string[]).includes(name));
+  if (unknown.length && refusedGroups !== raw) {
+    refusedGroups = raw;
+    log.error(`${CLASSIFIER_VAR}: ${unknown.map((name) => JSON.stringify(name.slice(0, 40))).join(", ")} refused and ignored: only ${CLASSIFIER_GROUPS.join(", ")} can leave its card, so the group stays on its card`);
+  }
+  return known;
+}
+
 /** At startup: says which mode Alfred's chat runs in, and refuses an unknown value with a clear line (it stays off). */
 export function checkAutoMode(): void {
-  if (autoMode() === "shadow") log.info(`${AUTO_MODE_VAR}=shadow: Alfred's attended chat runs in auto mode for ${SHADOW_TOOL_NAMES.join(", ")}; their cards still decide`);
+  const groups = classifierGroups();
+  if (autoMode() === "shadow") {
+    log.info(`${AUTO_MODE_VAR}=shadow: Alfred's attended chat runs in auto mode for ${SHADOW_TOOL_NAMES.join(", ")}; their cards still decide${groups.size ? `, except for the groups on the classifier: ${[...groups].join(", ")}` : ""}`);
+  } else if (groups.size) {
+    log.info(`${CLASSIFIER_VAR} names ${[...groups].join(", ")}, but ${AUTO_MODE_VAR} is not shadow, so every card stays`);
+  }
+}
+
+/** Whether a tool is one of a group on the classifier: only its calls get a card through canUseTool, and show none of their own. */
+export function onClassifier(groups: ReadonlySet<ClassifierGroup>, toolName: string): boolean {
+  return [...groups].some((group) => CLASSIFIER_TOOLS[group].includes(toolName));
 }
 
 /** The one line the owner gets when auto mode did not let a group's call through. Fixed text and the card's header only. */
@@ -145,15 +190,21 @@ export function countDecisions(decisions: readonly AutoDecision[]): GroupCounts[
   });
 }
 
-/** The `auto` command's output: counts only, one row per group, and whether it qualifies. */
-export function decisionLines(decisions: readonly AutoDecision[]): string[] {
+/**
+ * The `auto` command's output: counts only, one row per group, and whether it qualifies. A group on the classifier (`classifier`,
+ * by default the setting's groups when ALFRED_AUTO_MODE is shadow) is marked so, and its lines do not count toward the threshold; then, or when the log has any, an `ask`
+ * column counts the calls asked through canUseTool.
+ */
+export function decisionLines(decisions: readonly AutoDecision[], classifier: ReadonlySet<string> = autoMode() === "shadow" ? classifierGroups() : new Set()): string[] {
   const fallback = decisions.filter((d) => d.fallback).length;
   const head = `auto mode decisions: ${decisions.length}${fallback ? ` (${fallback} written in runs that used the local fallback classifier)` : ""}`;
-  const cols = ["group", "allow+confirm", "allow+decline", "allow+other", "allow+none", "deny", "unchecked", "qualifies"];
+  const asked = classifier.size > 0 || decisions.some((d) => d.verdict === "ask");
+  const cols = ["group", "allow+confirm", "allow+decline", "allow+other", "allow+none", "deny", "unchecked", ...(asked ? ["ask"] : []), "qualifies"];
   const rows = countDecisions(decisions).map((c) => {
     const pairs = c.allowConfirm + c.allowDecline;
-    const qualifies = c.group === "other-profile" ? "never counted" : c.qualifies ? "yes" : c.allowDecline ? "no (an allow was declined)" : `no (${pairs} of ${QUALIFYING_PAIRS})`;
-    return [c.group, c.allowConfirm, c.allowDecline, c.allowOther, c.allowNone, c.deny, c.unchecked, qualifies].map(String);
+    const qualifies = classifier.has(c.group) ? "on the classifier (not counted)" : c.group === "other-profile" ? "never counted" : c.qualifies ? "yes" : c.allowDecline ? "no (an allow was declined)" : `no (${pairs} of ${QUALIFYING_PAIRS})`;
+    const ask = decisions.filter((d) => d.group === c.group && d.verdict === "ask").length;
+    return [c.group, c.allowConfirm, c.allowDecline, c.allowOther, c.allowNone, c.deny, c.unchecked, ...(asked ? [ask] : []), qualifies].map(String);
   });
   const widths = cols.map((col, i) => Math.max(col.length, ...rows.map((r) => (r[i] ?? "").length)));
   const line = (cells: string[]) => cells.map((cell, i) => cell.padEnd(widths[i] ?? 0)).join("  ").trimEnd();
@@ -180,6 +231,10 @@ export class ShadowDecisions {
   private readonly inputs = new Map<string, Record<string, unknown>>();
   /** Tool use ids of a subagent's calls: never a group's decision. */
   private readonly subagentCalls = new Set<string>();
+  /** Tool use ids of calls asked through canUseTool: logged there, so a denial of one is the owner's answer, with no line or notice. */
+  private readonly askedCalls = new Set<string>();
+  /** Confirmed calls asked through canUseTool that have not reached their tool yet, by tool and input: the tool then logs nothing. */
+  private readonly askedConfirmed = new Map<string, number>();
   private fallback = false;
   private closed = false;
   readonly runId: string;
@@ -205,7 +260,8 @@ export class ShadowDecisions {
         try {
           return await def.handler(args, extra);
         } finally {
-          this.record({ group: shadow.group((args ?? {}) as Record<string, unknown>), verdict: "allow", tap: state.tap ?? "none" });
+          const input = (args ?? {}) as Record<string, unknown>;
+          if (!this.takeAsked(name, input)) this.record({ group: shadow.group(input), verdict: "allow", tap: state.tap ?? "none" });
         }
       });
     };
@@ -221,6 +277,35 @@ export class ShadowDecisions {
       if (state && card && questions.length === 1 && GROUP_HEADERS.has(card.header)) state.tap = confirmationTap(outcome, card);
       return outcome;
     };
+  }
+
+  /**
+   * A call of a group on the classifier asked through canUseTool, with the tap there: one line with verdict `ask`. A denial of it
+   * is the owner's answer (no second line, no notice), and once confirmed its tool logs nothing when it runs.
+   */
+  asked(toolName: string, toolUseId: string, input: Record<string, unknown>, tap: Tap): void {
+    const shadow = SHADOW_TOOLS[toolName];
+    if (!shadow) return;
+    this.askedCalls.add(toolUseId);
+    this.record({ group: shadow.group(input), verdict: "ask", tap });
+    if (tap === "confirm") {
+      const key = callKey(toolName, input);
+      this.askedConfirmed.set(key, (this.askedConfirmed.get(key) ?? 0) + 1);
+    }
+  }
+
+  /** A call canUseTool refused before any card (input that does not parse): the agent is told why, so its denial gets no line or notice. */
+  refusedInput(toolUseId: string): void {
+    this.askedCalls.add(toolUseId);
+  }
+
+  private takeAsked(toolName: string, input: Record<string, unknown>): boolean {
+    const key = callKey(toolName, input);
+    const count = this.askedConfirmed.get(key) ?? 0;
+    if (!count) return false;
+    if (count === 1) this.askedConfirmed.delete(key);
+    else this.askedConfirmed.set(key, count - 1);
+    return true;
   }
 
   /** Each message of the run's query: the main thread's calls of a group's tool, and permission_denied frames. */
@@ -251,7 +336,7 @@ export class ShadowDecisions {
 
   private deny(toolUseId: string, toolName: string, input: Record<string, unknown> | undefined, unchecked: boolean): void {
     const shadow = SHADOW_TOOLS[toolName];
-    if (!shadow || this.subagentCalls.has(toolUseId)) return;
+    if (!shadow || this.subagentCalls.has(toolUseId) || this.askedCalls.has(toolUseId)) return;
     const had = this.denied.get(toolUseId);
     if (had) {
       if (unchecked) had.verdict = "unchecked";
@@ -281,4 +366,46 @@ export class ShadowDecisions {
     const lines = this.pending.splice(0).map((line) => ({ ...line, fallback: this.fallback }));
     appendDecisions(lines, this.file);
   }
+}
+
+/** A call by its tool and input with keys sorted, so a call asked through canUseTool and the same call at its tool match. */
+function callKey(toolName: string, input: unknown): string {
+  const sorted = (value: unknown): unknown =>
+    Array.isArray(value) ? value.map(sorted) : value && typeof value === "object" ? Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).sort(([a], [b]) => (a < b ? -1 : 1)).map(([k, v]) => [k, sorted(v)])) : value;
+  return `${toolName} ${JSON.stringify(sorted(input))}`;
+}
+
+/**
+ * canUseTool for a shadow run with groups on the classifier (#568). A call of such a group's tool that the classifier handed here
+ * gets the card the tool would show today (`cardOf`), asked through `ask`, and the tap decides: 确认 allows it, and the tool shows
+ * no card of its own; anything else denies it with what the agent is told today. A call that would show no card is let through
+ * to the tool's own checks. Every other call, a subagent's and another server's, is denied by denyPermissionPrompts, as today.
+ */
+export function classifierCanUseTool(opts: {
+  groups: ReadonlySet<ClassifierGroup>;
+  cardOf: (toolName: string, input: Record<string, unknown>) => TaskCallCard | undefined;
+  ask: AskOwner;
+  decisions: ShadowDecisions;
+  signal?: AbortSignal;
+}): CanUseTool {
+  return async (toolName, input, options) => {
+    const ours = !options.mcpServer || (options.mcpServer.source === "sdk" && options.mcpServer.name === "alfred");
+    const found = !options.agentID && ours && onClassifier(opts.groups, toolName) ? opts.cardOf(toolName, input) : undefined;
+    if (!found) return denyPermissionPrompts(toolName, input, options);
+    if ("invalid" in found) {
+      opts.decisions.refusedInput(options.toolUseID);
+      return { behavior: "deny", message: `${toolName} input is invalid: ${found.invalid}.` };
+    }
+    if (!found.card) return { behavior: "allow", updatedInput: input };
+    const card: Question = found.card;
+    const signal = opts.signal ? AbortSignal.any([opts.signal, options.signal]) : options.signal;
+    const outcome = await opts.ask([card], signal);
+    const tap = confirmationTap(outcome, card);
+    opts.decisions.asked(toolName, options.toolUseID, found.args, tap);
+    const reading = readConfirmation(outcome, card, found.unchanged);
+    // The tool gets the input the card showed, never the raw one: a field that was no change when the card was drawn (an
+    // `active` on a task the owner then paused) must not apply after the tap.
+    if (reading.confirmed) return { behavior: "allow", updatedInput: found.args, decisionClassification: "user_temporary" };
+    return { behavior: "deny", message: reading.message, decisionClassification: "user_reject" };
+  };
 }

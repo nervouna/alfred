@@ -159,6 +159,7 @@ The variables are defaults. The app can override `ALFRED_MAX_BUDGET_USD`, `ALFRE
 | `ALFRED_MONTHLY_BUDGET_USD` | `200` | spend per calendar month: once reached, no new run starts this month |
 | `ALFRED_SESSION_IDLE_HOURS` | `4` | idle hours before the next task starts a new session; `0` disables |
 | `ALFRED_AUTO_MODE` | `off` | `shadow` runs Alfred's attended chat in the Agent SDK's auto mode for the task, bot, `bot_ask` and computer access proposals, with their cards still deciding ([docs/agent.md](docs/agent.md#auto-mode-in-shadow)); any other value is refused at start and stays `off` |
+| `ALFRED_AUTO_CLASSIFIER` | unset | With `ALFRED_AUTO_MODE=shadow`, the card groups that leave their card for the classifier, comma-separated; only `tasks` is known. The classifier's allow runs `task_create`/`task_update` with no card, and a call it is unsure of gets the tool's card ([docs/agent.md](docs/agent.md#auto-mode-in-shadow)); an unknown name is refused at start and ignored |
 | `ALFRED_COMPACT_TOKENS` | `100000` | context size at which Claude Code compacts; `0` keeps its own window, else at least 20000 |
 | `ALFRED_MMX_BIN` | `$CLAUDE_CONFIG_DIR/skills/mmx/bin/mmx` (`~/.claude/…` when unset) | `mmx` executable for `generate_image` |
 | `ALFRED_MEMORY_SCAN_MINUTES` | `60` | interval between memory scans; `0` turns them off (`npm run memory-scan` still works) |

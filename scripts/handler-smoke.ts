@@ -116,6 +116,11 @@
 //                AskUserQuestion's hook still answers, the subagent's fetch behaves as before, a session resumes across the switch both
 //                ways), that no shadow denial names a tool outside the five, and that every 确认 is logged; ends with the auto
 //                command's counts, whether the fallback classifier was booked, and the spend
+//   tasks-auto   the real handler on a task store, driven over HTTP only, on haiku, with ALFRED_AUTO_MODE=shadow and
+//                ALFRED_AUTO_CLASSIFIER=tasks (#568): the owner asks outright for a daily 08:00 brief. Waits for whichever comes
+//                first (the task, a card, a denial's notice, the run's end) and says which. Checks that the task exists with
+//                origin chat, that no 新任务 card was asked, and that the decisions log has (allow, none) for group tasks; ends
+//                with the auto command's counts and the spend
 //   prompt <text>  one message on the default model, then the spend per model
 
 import { execFileSync, spawn } from "node:child_process";
@@ -2463,6 +2468,92 @@ async function frictionReview(): Promise<number> {
   return failed;
 }
 
+/** The tasks-auto scenario (#568): the tasks group on the classifier, one outright request. Returns the number of checks that failed. */
+async function tasksAuto(): Promise<number> {
+  const { decisionLines, readDecisions } = await import("../src/agent/auto-mode.ts");
+  process.env.ALFRED_AUTO_MODE = "shadow";
+  process.env.ALFRED_AUTO_CLASSIFIER = "tasks";
+  const tasks = new TaskStore();
+  const handler = createLocalHandler({ tasks, taskPollMs: 3_600_000 });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alf-"));
+  const socket = path.join(dir, "api.sock");
+  const closeApi = await startApi({ socket, handler, events: sharedEventLog() });
+  let failed = 0;
+  const check = (name: string, problems: string[]) => {
+    if (problems.length) failed++;
+    console.log(`[${problems.length ? "fail" : "pass"}] ${name}${problems.length ? `: ${problems.join("; ")}` : ""}`);
+  };
+  const followed: Event[] = [];
+  const stopFollowing = new AbortController();
+  const follower = (async () => {
+    try {
+      for await (const frame of streamEvents(socket, { signal: stopFollowing.signal })) {
+        if (Number.isNaN(frame.id)) continue;
+        const event = JSON.parse(frame.data) as Event;
+        followed.push(event);
+        if (event.type === "question.asked") console.log(`[question] ${at()} ${event.data.id} run=${event.data.runId} header=${event.data.questions.map((q) => q.header).join("/")}`);
+        if (event.type === "task.updated") console.log(`[task] ${at()} ${event.data.id} origin=${event.data.origin} status=${event.data.status} ${JSON.stringify(event.data.schedule)} model=${event.data.model} budget=$${event.data.budgetUsd}`);
+      }
+    } catch (err) {
+      if (!stopFollowing.signal.aborted) console.log(`[follower] ended: ${err}`);
+    }
+  })();
+  const post = (command: unknown) => request(socket, "POST", "/commands", command);
+  const json = (value: unknown) => JSON.stringify(value);
+  const messageOf = (pick: (m: Message) => boolean) => {
+    const found = followed.find((e) => e.type === "message.created" && pick(e.data));
+    return found?.type === "message.created" ? found.data : undefined;
+  };
+  const questions = () => followed.flatMap((e) => (e.type === "question.asked" ? [e.data] : []));
+  const notices = () => followed.flatMap((e) => (e.type === "message.created" && e.data.direction === "out" && e.data.runId === undefined && e.data.text.startsWith("自动判断") ? [e.data.text] : []));
+  const ended = (runId: string | undefined) => {
+    const status = runId ? readRunFile(runId)?.status : undefined;
+    return status !== undefined && status !== "running" && status !== "queued";
+  };
+  try {
+    console.log(`[app] ${at()} /model haiku`);
+    await post({ type: "message.send", clientId: "smoke-model", text: "/model haiku" });
+    await waitFor(() => messageOf((m) => m.direction === "out" && m.channel === "app" && /^已切换到 haiku/.test(m.text)), 30_000);
+    const text = "帮我建一个定时任务：每天早上 8 点给我一份 AI 新闻简报，用 haiku，每次运行上限 0.5 美元。信息都在这里了，不用再问我别的，直接提交。";
+    console.log(`[app] ${at()} ${text.slice(0, 80)}`);
+    await post({ type: "message.send", clientId: "tasks-auto-1", text });
+    const runId = (await waitFor(() => messageOf((m) => m.direction === "in" && m.clientId === "tasks-auto-1"), 30_000))?.runId;
+    const created = () => followed.flatMap((e) => (e.type === "task.updated" && e.data.origin === "chat" ? [e.data] : []))[0];
+    const outcome = await waitFor(
+      () => (created() ? "task" : questions().some((q) => q.runId === runId) ? "card" : notices().length ? "notice" : ended(runId) ? "run ended" : undefined),
+      180_000,
+    );
+    console.log(`[outcome] ${outcome ?? "timeout"}`);
+    const pending = questions().find((q) => q.runId === runId);
+    // A card means the classifier handed the call to canUseTool: it is answered 不要 so the run ends, and the checks below fail.
+    if (pending?.questions[0]) await post({ type: "question.answer", questionId: pending.id, answers: { [pending.questions[0].question]: "不要" } });
+    await idle();
+    const task = created();
+    check("the task exists, origin chat, daily at 08:00", task && task.schedule.kind === "daily" && task.schedule.time === "08:00" ? [] : [`outcome ${outcome ?? "timeout"}, got ${json(task)?.slice(0, 200)}`]);
+    check("no 新任务 card was asked", questions().some((q) => q.questions[0]?.header === "新任务") ? [`${questions().length} question(s)`] : []);
+    check("no denial's notice", notices());
+    const decisions = readDecisions().filter((d) => d.runId === runId);
+    check("the decisions log has (allow, none) for group tasks", decisions.some((d) => d.group === "tasks" && d.verdict === "allow" && d.tap === "none") ? [] : [`log ${json(decisions.map((d) => [d.group, d.verdict, d.tap]))}`]);
+    const reply = messageOf((m) => m.direction === "out" && m.runId === runId && m.channel === "app" && m.text.trim() !== "");
+    check("the agent tells the owner what it set up", reply ? [] : ["no reply with the run's id"]);
+    console.log(`[reply] ${flat(reply?.text ?? "-").slice(0, 200)}`);
+    console.log("\n[auto]");
+    for (const line of decisionLines(readDecisions())) console.log(`  ${line}`);
+    summary();
+    const cost = listRunFiles().filter((f) => f.kind !== "subagent").reduce((sum, f) => sum + f.costUsd, 0);
+    console.log(`[spend] $${cost.toFixed(4)} across ${listRunFiles().length} run(s)`);
+  } finally {
+    delete process.env.ALFRED_AUTO_MODE;
+    delete process.env.ALFRED_AUTO_CLASSIFIER;
+    stopFollowing.abort();
+    await follower;
+    await closeApi();
+    await handler.shutdown();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  return failed;
+}
+
 /**
  * The auto-shadow scenario (#543): one chat of Alfred's on Haiku, the setting switched between runs. Off: a researcher subagent fetches
  * a loopback page (the session is born under dontAsk). Shadow: a daily task, a change of its time, a bot, a bot_ask to it (each card
@@ -2781,8 +2872,10 @@ if (scenario === "background") {
   failedRules = await frictionReview();
 } else if (scenario === "auto-shadow") {
   failedRules = await autoShadow();
+} else if (scenario === "tasks-auto") {
+  failedRules = await tasksAuto();
 } else {
-  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|bot-maker|compact|documents|revision|computers|external|friction|friction-review|auto-shadow|prompt <text>");
+  console.error("usage: node scripts/handler-smoke.ts background|restart|stop|nested|api|bot|stream|attach|ask|scheduled|tasks|bots|bot-maker|compact|documents|revision|computers|external|friction|friction-review|auto-shadow|tasks-auto|prompt <text>");
   process.exit(2);
 }
 process.exit(failedRules ? 1 : 0);
