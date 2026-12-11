@@ -403,7 +403,9 @@ export function classifierCanUseTool(opts: {
     const tap = confirmationTap(outcome, card);
     opts.decisions.asked(toolName, options.toolUseID, found.args, tap);
     const reading = readConfirmation(outcome, card, found.unchanged);
-    if (reading.confirmed) return { behavior: "allow", updatedInput: input, decisionClassification: "user_temporary" };
+    // The tool gets the input the card showed, never the raw one: a field that was no change when the card was drawn (an
+    // `active` on a task the owner then paused) must not apply after the tap.
+    if (reading.confirmed) return { behavior: "allow", updatedInput: found.args, decisionClassification: "user_temporary" };
     return { behavior: "deny", message: reading.message, decisionClassification: "user_reject" };
   };
 }

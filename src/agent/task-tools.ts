@@ -186,7 +186,9 @@ const createFields = TaskCreateSchema.shape;
 const { type: _type, webhook: _webhook, ...updateFields } = TaskUpdateSchema.shape;
 
 /** What a call of task_create or task_update does: refuse or answer at once (`result`), or apply, after the owner taps `card` when it has one. */
-type CallPlan = { result: CallToolResult } | { card?: Question; unchanged: string; apply: (confirmed: boolean) => CallToolResult };
+// `approved` is the input that applies exactly the change the card shows (task_update: the task id and the real changes only), so a
+// call confirmed through canUseTool cannot pick up a field that was no change when the card was drawn (#570, Codex).
+type CallPlan = { result: CallToolResult } | { card?: Question; unchanged: string; approved?: Record<string, unknown>; apply: (confirmed: boolean) => CallToolResult };
 type CallToolResult = ReturnType<typeof ok> | ReturnType<typeof fail>;
 
 // The inputs as the tools parse them; the tools add descriptions only, which change nothing in parsing.
@@ -265,10 +267,10 @@ function planUpdate(store: TaskStore, bots: BotStore | undefined, { taskId, ...g
       return fail(`Task ${taskId} was not changed: ${describeError(err)}`);
     }
   };
-  return { card, unchanged: `task ${taskId} was not changed`, apply };
+  return { card, unchanged: `task ${taskId} was not changed`, approved: { taskId, ...changes }, apply };
 }
 
-/** What taskCallCard finds: the card the call would show (with the input as the tool will get it), none (the tool refuses or answers it, or it needs no tap), or input that does not parse. */
+/** What taskCallCard finds: the card the call would show (with `args`, the input the tool gets once the card is confirmed), none (the tool refuses or answers it, or it needs no tap), or input that does not parse. */
 export type TaskCallCard = { card: Question; unchanged: string; args: Record<string, unknown> } | { card: undefined } | { invalid: string };
 
 /**
@@ -281,7 +283,7 @@ export function taskCallCard(store: TaskStore, bots: BotStore | undefined, toolN
   const parsed = schema.safeParse(input);
   if (!parsed.success) return { invalid: parsed.error.issues.map((i) => `${i.path.map(String).join(".") || "input"}: ${i.message}`).join("; ") };
   const plan = toolName === "mcp__alfred__task_create" ? planCreate(store, bots, parsed.data as CreateArgs) : planUpdate(store, bots, parsed.data as UpdateArgs);
-  return "result" in plan || !plan.card ? { card: undefined } : { card: plan.card, unchanged: plan.unchanged, args: parsed.data };
+  return "result" in plan || !plan.card ? { card: undefined } : { card: plan.card, unchanged: plan.unchanged, args: plan.approved ?? parsed.data };
 }
 
 /**

@@ -308,3 +308,34 @@ test("the auto command marks a group on the classifier, which then does not qual
   assert.doesNotMatch(withEnv("shadow", undefined, () => decisionLines([])).join("\n"), /classifier|unchecked +ask/);
   assert.doesNotMatch(withEnv(undefined, "tasks", () => decisionLines([])).join("\n"), /classifier|unchecked +ask/, "not on the classifier while auto mode is off");
 });
+
+test("a confirmed 改任务 applies only the change its card showed, even when the task changed while the card was open", async () => {
+  prepareWorkspace();
+  const s = stores();
+  const task = s.tasks.create({ ...DAILY, schedule: { kind: "daily", time: "08:00" } } as never, "chat");
+  const asked: Question[] = [];
+  // The owner pauses the task in the app while the card is open, then taps 确认.
+  const ask = async (questions: Question[]) => {
+    const [q] = questions;
+    assert.ok(q);
+    asked.push(q);
+    s.tasks.update(task.id, { status: "paused" });
+    return { answers: { [q.question]: "确认" }, via: "tap" as const };
+  };
+  const decisions = new ShadowDecisions("run-race", () => {}, () => false, path.join(s.dir, "auto-decisions.jsonl"));
+  const chat = withEnv("shadow", "tasks", () => agentOptions({ out: appOutbound(), model: "sonnet", ask, tasks: s.tasks, bots: s.bots, decisions }));
+  // status "active" is no change on an active task, so the card shows only the schedule.
+  const input = { taskId: task.id, status: "active", schedule: { kind: "daily", time: "10:00" } };
+  const allowed = await permit(chat, "mcp__alfred__task_update", input, { toolUseID: "toolu_race" });
+  assert.equal(allowed?.behavior, "allow");
+  assert.equal(asked.length, 1);
+  assert.doesNotMatch(asked[0]?.question ?? "", /状态/);
+  const updatedInput = allowed?.behavior === "allow" ? (allowed.updatedInput as Record<string, unknown>) : input;
+  const result = await callTool(chat, "task_update", updatedInput);
+  assert.ok(!result.isError, result.text);
+  assert.equal(asked.length, 1, "no second card");
+  const after = s.tasks.get(task.id);
+  assert.deepEqual(after?.schedule, { kind: "daily", time: "10:00" });
+  assert.equal(after?.status, "paused", "the pause made while the card was open stays");
+  decisions.close();
+});
