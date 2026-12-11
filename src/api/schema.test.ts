@@ -1104,6 +1104,27 @@ test("a bot id is 1 to 32 lowercase letters, digits and -, starting with a lette
   }
 });
 
+test("message.send takes input text or voice, absent means text, and a stored message takes the same", () => {
+  const send = { type: "message.send", clientId: "c-1", text: "hi" };
+  for (const input of ["text", "voice"]) assert.equal(parseCommand({ ...send, input }).ok, true, input);
+  assert.equal(parseCommand(send).ok, true);
+  for (const input of ["video", "", "Voice", null]) assert.equal(parseCommand({ ...send, input }).ok, false, String(input));
+  const message = { id: "m1", channel: "app", direction: "in", text: "hi", files: [], at: "2026-11-28T03:10:00.000Z" };
+  assert.equal(MessageSchema.safeParse(message).success, true);
+  assert.equal(MessageSchema.safeParse({ ...message, input: "voice" }).success, true);
+  assert.equal(MessageSchema.safeParse({ ...message, input: "video" }).success, false);
+});
+
+test("the voice fixtures tell one story: the command and its stored message share a client id and the input", () => {
+  const command = JSON.parse(readFixture("commands", "message-send-voice.json"));
+  const event = JSON.parse(readFixture("events", "message-created-app-in-voice.json"));
+  assert.equal(parseCommand(command).ok, true);
+  assert.equal(MessageSchema.safeParse(event.data).success, true);
+  assert.equal(event.data.clientId, command.clientId);
+  assert.equal(event.data.text, command.text);
+  assert.equal(event.data.input, command.input);
+});
+
 test("alfred is a valid botId on both commands and means the same as leaving it out", () => {
   const send = { type: "message.send", clientId: "c-1", text: "hi" };
   const create = {

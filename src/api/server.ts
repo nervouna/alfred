@@ -466,7 +466,7 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
     // Remembered before the handler is awaited, so a second post of the same id meanwhile is a duplicate.
     remember(command.clientId);
     try {
-      await handler.submit({ text: command.text, clientId: command.clientId, files, ...(forBot ? { botId: forBot } : {}) });
+      await handler.submit({ text: command.text, clientId: command.clientId, files, ...(forBot ? { botId: forBot } : {}), ...(command.input === "voice" ? { input: "voice" as const } : {}) });
     } catch (err) {
       accepted.delete(command.clientId);
       throw err;

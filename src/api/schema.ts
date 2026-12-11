@@ -144,10 +144,14 @@ export const FileRefSchema = z
 // A file in the inbox, where inbound media and app uploads are saved.
 const InboxPathSchema = WorkspacePathSchema.refine((path) => path.startsWith("inbox/"), "must start with inbox/");
 
+/** How the owner gave a message: typed, or dictated in the app. Absent means text. */
+export const InputKindSchema = z.enum(["text", "voice"]);
+
 export const MessageSchema = z
   .object({
     id: z.string().min(1).max(64),
     botId: BotIdSchema.optional(),
+    input: InputKindSchema.optional(),
     channel: ChannelSchema,
     direction: z.enum(["in", "out"]),
     text: z.string(),
@@ -963,6 +967,7 @@ export const MessageSendSchema = z
     clientId: ClientIdSchema,
     text: CommandTextSchema,
     files: CommandFilesSchema.optional(),
+    input: InputKindSchema.optional(),
   })
   .refine((command) => command.text !== "" || command.files !== undefined, {
     path: ["text"],

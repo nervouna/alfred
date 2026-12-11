@@ -371,6 +371,16 @@ test("message.send hands the message to the handler once and answers 202", async
   assert.equal(handler.submitted.length, 2);
 });
 
+test("a voice message.send reaches submit with input voice, a text one without the key", async (t) => {
+  const { socket, handler } = await start(t);
+  assert.equal((await post(socket, { ...message, input: "voice" })).status, 202);
+  assert.equal((await post(socket, { ...message, clientId: "c-2", input: "text" })).status, 202);
+  assert.deepEqual(handler.submitted, [
+    { text: "你好", clientId: "c-1", files: [], input: "voice" },
+    { text: "你好", clientId: "c-2", files: [] },
+  ]);
+});
+
 test("a client id that was accepted among the last 1000 is not submitted again", async (t) => {
   const { socket, handler } = await start(t);
   assert.equal((await post(socket, message)).status, 202);

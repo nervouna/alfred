@@ -170,6 +170,16 @@ test("recordInbound records the files, the client id and the run, and skips a me
   assert.deepEqual(second?.files, [{ path: "inbox/2026-10-25/image-083110.jpg", kind: "image" }]);
 });
 
+test("recordInbound writes input voice only for a voice message", () => {
+  const events = newLog();
+  recordInbound(events, "app", { text: "明天有什么安排", files: [], input: "voice" });
+  recordInbound(events, "app", { text: "明天有什么安排", files: [] });
+  const [voice, typed, ...rest] = messages(events);
+  assert.equal(rest.length, 0);
+  assert.equal(voice?.input, "voice");
+  assert.equal(typed !== undefined && "input" in typed, false);
+});
+
 test("the serial queue runs tasks one at a time in order, and a failing task does not stop it", async () => {
   const queue = new SerialQueue();
   const order: string[] = [];

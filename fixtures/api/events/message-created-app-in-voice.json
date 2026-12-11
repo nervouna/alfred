@@ -1,0 +1,15 @@
+{
+  "id": 33,
+  "at": "2026-11-28T03:10:00.000Z",
+  "type": "message.created",
+  "data": {
+    "id": "m2002",
+    "channel": "app",
+    "direction": "in",
+    "text": "明天上午有什么安排",
+    "files": [],
+    "at": "2026-11-28T03:10:00.000Z",
+    "input": "voice",
+    "clientId": "c-v-5e21"
+  }
+}

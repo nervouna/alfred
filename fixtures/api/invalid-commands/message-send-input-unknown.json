@@ -1,0 +1,6 @@
+{
+  "type": "message.send",
+  "clientId": "c-v-5e21",
+  "text": "明天上午有什么安排",
+  "input": "video"
+}
