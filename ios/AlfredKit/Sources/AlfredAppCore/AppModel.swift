@@ -1476,12 +1476,13 @@ public final class AppModel {
         }
         dictationState = .preparing
         let allowed = await dictation.requestMicrophone()
-        guard isCurrent(generation) else { return }
+        // The owner lifts the finger to answer the system's prompt, which ends the press: a refusal is still said.
         guard allowed else {
             actionFailure = "没有麦克风权限，可以在设置里打开。"
-            endPress()
+            if generation == dictationGeneration { endPress() }
             return
         }
+        guard isCurrent(generation) else { return }
         try? await Task.sleep(until: deadline)
         guard isCurrent(generation), isMicrophonePressed else {
             if generation == dictationGeneration { endPress() }

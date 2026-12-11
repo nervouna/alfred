@@ -130,6 +130,21 @@ final class AppModelDictationTests: XCTestCase {
         XCTAssertTrue(fake.sessions.isEmpty)
     }
 
+    /// The owner lifts the finger to answer the system's prompt, then refuses: the refusal is still said.
+    func testARefusalAfterLettingGoIsStillSaid() async throws {
+        let fake = FakeDictation()
+        fake.holdsMicrophoneRequest = true
+        let (model, _) = try await makeModel(fake)
+        model.pressMicrophone()
+        await eventually { fake.isAskingForMicrophone }
+        model.releaseMicrophone()
+        fake.answerMicrophone(false)
+        await eventually { model.actionFailure != nil }
+        XCTAssertEqual(model.actionFailure, "没有麦克风权限，可以在设置里打开。")
+        XCTAssertEqual(model.dictationState, .idle)
+        XCTAssertTrue(fake.sessions.isEmpty)
+    }
+
     func testAShortPressRecordsNothingAndLeavesTheComposer() async throws {
         let fake = FakeDictation()
         let (model, _) = try await makeModel(fake, timing: DictationTiming(minimumHold: .milliseconds(200), limit: .seconds(60), finishing: .seconds(60)))
@@ -156,6 +171,22 @@ final class AppModelDictationTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertTrue(fake.sessions.isEmpty, "a session started after the finger left")
         XCTAssertEqual(model.dictationState, .idle)
+    }
+
+    /// The finger leaves while the recogniser starts: the session it returns has its microphone turned off at once.
+    func testLettingGoWhileTheRecogniserStartsStopsTheSession() async throws {
+        let fake = FakeDictation()
+        fake.holdsStart = true
+        let (model, _) = try await makeModel(fake)
+        model.pressMicrophone()
+        await eventually { fake.isStarting }
+        model.releaseMicrophone()
+        XCTAssertEqual(model.dictationState, .idle)
+        fake.finishStart()
+        await eventually { fake.sessions.count == 1 }
+        await eventually { fake.sessions.first?.isMicrophoneOn == false }
+        XCTAssertEqual(model.dictationState, .idle)
+        XCTAssertEqual(model.composerText, "")
     }
 
     func testReleasingStopsTheMicrophone() async throws {

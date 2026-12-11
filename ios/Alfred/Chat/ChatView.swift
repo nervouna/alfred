@@ -1025,9 +1025,12 @@ private struct Composer: View {
             && !model.isStaging && loadingPhotos == 0 && !model.isDictating
     }
 
-    /// The microphone shows in the send button's place while there is nothing to send, and stays for a press under way.
+    /// The microphone shows in the send button's place while the composer is empty (no text, no files, none coming in),
+    /// and stays for a press or a download under way.
     private var showsMicrophone: Bool {
-        model.dictationLocale != nil && !canSend
+        let isEmpty = !ComposerKey.canSend(model.composerText, hasAttachments: !model.draftAttachments.isEmpty)
+            && !model.isStaging && loadingPhotos == 0
+        return model.dictationLocale != nil && (model.dictationState != .idle || isEmpty)
     }
 
     private var hasStrip: Bool {
@@ -1152,8 +1155,7 @@ private struct Composer: View {
         let transcript: DictationTranscript
         switch model.dictationState {
         case let .listening(heard), let .finishing(heard): transcript = heard
-        case .preparing: transcript = DictationTranscript()
-        case .idle, .installing: return nil
+        case .idle, .preparing, .installing: return nil
         }
         var finalized = AttributedString(transcript.finalized)
         var volatile = AttributedString(transcript.volatile.isEmpty && transcript.finalized.isEmpty ? "正在听…" : transcript.volatile)
@@ -1194,7 +1196,7 @@ private struct Composer: View {
     /// Hold to talk: filled in the accent colour with a light pulse while it listens, a ring of the download's progress
     /// while the recogniser's model comes in.
     private var microphone: some View {
-        let isListening = model.isDictating
+        let isListening = if case .listening = model.dictationState { true } else { false }
         return ZStack {
             if case let .installing(fraction) = model.dictationState {
                 Circle()

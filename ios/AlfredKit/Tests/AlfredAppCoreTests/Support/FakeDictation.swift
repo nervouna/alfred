@@ -39,8 +39,19 @@ final class FakeDictation: DictationSystem {
 
     var isAskingForMicrophone: Bool { microphoneWaiter != nil }
 
+    /// When set, a start waits until the test lets it finish with `finishStart`.
+    var holdsStart = false
+    private var startWaiter: CheckedContinuation<Void, Never>?
+    var isStarting: Bool { startWaiter != nil }
+
+    func finishStart() {
+        startWaiter?.resume()
+        startWaiter = nil
+    }
+
     func start(_ locale: Locale) async throws -> any DictationSession {
         let session = FakeDictationSession()
+        if holdsStart { await withCheckedContinuation { startWaiter = $0 } }
         sessions.append(session)
         return session
     }
