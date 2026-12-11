@@ -1646,7 +1646,8 @@ public final class AppModel {
     /// What goes between a draft and the dictation appended to it: a space after a Latin letter, a digit or Latin
     /// punctuation, nothing after CJK text or punctuation, nor after a space or a line break that is already there.
     static func separator(after draft: String) -> String {
-        guard let last = draft.unicodeScalars.last, !last.properties.isWhitespace else { return "" }
+        // The last grapheme's base scalar: `e` followed by a combining accent counts as the letter it is.
+        guard let grapheme = draft.last, !grapheme.isWhitespace, let last = grapheme.unicodeScalars.first else { return "" }
         if last.isASCII { return " " }
         // Latin-1 Supplement letters through Latin Extended-B, and Latin Extended Additional.
         let isLatin = (0x00C0...0x024F).contains(last.value) || (0x1E00...0x1EFF).contains(last.value)

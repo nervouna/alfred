@@ -585,6 +585,9 @@ final class AppModelDictationTests: XCTestCase {
         XCTAssertEqual(afterPunctuation, "Hello, and more")
         let afterAccent = try await append("ok", to: "café")
         XCTAssertEqual(afterAccent, "café ok")
+        // The same letter written as `e` and a combining accent: the grapheme decides, not its last scalar.
+        let afterDecomposed = try await append("please", to: "cafe\u{301}")
+        XCTAssertEqual(afterDecomposed, "cafe\u{301} please")
     }
 
     func testADictationAfterChineseTextFollowsDirectly() async throws {
