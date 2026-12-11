@@ -126,6 +126,15 @@ test("buildPrompt lists the task runs delivered since the last message before th
   assert.equal(runTitle(prompt), "第二条是什么意思", "the section does not name the run");
 });
 
+test("buildPrompt adds the spoken-style line to a dictated message, just before the text", () => {
+  const line = "The owner dictated this message (speech recognition on their phone, so a word may be misheard) and may hear your reply read aloud. Unless they ask for something else, reply in a spoken style: short plain sentences, no lists, tables, headings, links, code or Markdown. If a word that matters looks misheard, ask.";
+  assert.equal(buildPrompt("hi", { attachments: [], input: undefined }), "hi", "a typed message has no line");
+  const dictated = buildPrompt("总结一下", { attachments: ["inbox/a.pdf"], input: "voice" });
+  assert.equal(dictated, `Attached files (workspace paths):\n- inbox/a.pdf\n\n${line}\n\n总结一下`);
+  assert.ok(dictated.indexOf(line) < dictated.indexOf("总结一下"), "the line sits before the owner's text");
+  assert.equal(runTitle(buildPrompt("对比三家 VPS\n要月价", { attachments: ["inbox/a.pdf"], input: "voice" })), "对比三家 VPS");
+});
+
 test("buildPrompt lists the attachments before the text", () => {
   assert.equal(buildPrompt("hi", { attachments: [] }), "hi");
   const prompt = buildPrompt("总结一下", { attachments: ["inbox/2026-10-10/a.pdf"] });

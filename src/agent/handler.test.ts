@@ -519,6 +519,22 @@ test("a message during a run steers it: no text is sent for it, and the same run
   assert.deepEqual(t.agent.prompts, ["查 VPS 价格", "只看便宜的"], "one run, two messages");
 });
 
+test("a dictated message that steers a run carries the spoken-style line; a typed one does not", async () => {
+  const hold = held();
+  const t = setup({ turn: hold.turn });
+  await t.send("查 VPS 价格");
+  await until("the run to start", () => hold.waiting === 1);
+  await t.send("只看便宜的", { clientId: "c-2", input: "voice" });
+  hold.release("第一轮");
+  await until("the second turn", () => hold.waiting === 1);
+  hold.release("第二轮");
+  await until("the run to finish", () => t.finished());
+
+  const [typed, dictated] = t.agent.prompts;
+  assert.equal(typed, "查 VPS 价格", "the typed message is unchanged");
+  assert.match(dictated ?? "", /^The owner dictated this message .*\n\n只看便宜的$/s, "the steered prompt is the line, then the text");
+});
+
 test("two messages in a row during a run get no text until the run's own reply", async () => {
   const hold = held();
   const t = setup({ turn: hold.turn });
