@@ -74,6 +74,17 @@ public struct DictationTranscript: Hashable, Sendable {
     }
 }
 
+/// Why the microphone is wanted for the current press.
+enum MicrophoneWant: Equatable {
+    case none
+    /// A finger has been on the microphone since then: a tap or a hold, as its release tells.
+    case finger(since: ContinuousClock.Instant)
+    /// A hold proved before the press reached the model: the field's long press.
+    case held
+    /// A tap: on until the next tap.
+    case tapped
+}
+
 /// Where dictation is for the composer.
 public enum DictationState: Hashable, Sendable {
     case idle
@@ -86,7 +97,7 @@ public enum DictationState: Hashable, Sendable {
     case finishing(DictationTranscript)
 }
 
-/// How long a hold has to be before it records, how long it may record, and how long the last results may take.
+/// How long a press has to be before it is a hold that records, how long it may record, and how long the last results may take.
 public struct DictationTiming: Sendable {
     public var minimumHold: Duration
     public var limit: Duration

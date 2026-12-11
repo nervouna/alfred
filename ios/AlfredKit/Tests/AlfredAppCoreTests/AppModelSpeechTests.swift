@@ -352,11 +352,11 @@ final class AppModelSpeechTests: XCTestCase {
         XCTAssertEqual(bed.speech.texts, ["第一条"], "the reply that waited was read after the dictation")
     }
 
-    /// Every way to start listening stops the reply being read: a tap on the microphone (as a touch, or the tap entry
-    /// point) and a long press of the empty field.
+    /// Every way to start listening stops the reply being read: a finger on the microphone (a tap or a hold), the tap
+    /// entry point and a long press of the empty field.
     func testEveryWayToStartListeningStopsSpeech() async throws {
         let starts: [(String, (AppModel) -> Void)] = [
-            ("a touch", { $0.pressMicrophone(); $0.releaseMicrophone() }),
+            ("a finger on the microphone", { $0.pressMicrophone() }),
             ("the tap entry point", { $0.tapMicrophone() }),
             ("the field's long press", { $0.pressMicrophone(afterHold: true) }),
         ]
