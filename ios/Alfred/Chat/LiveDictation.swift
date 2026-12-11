@@ -183,31 +183,41 @@ private final class ConverterBox: @unchecked Sendable {
     func convert(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         let ratio = format.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 1024
-        var supplied = false
-        return run(capacity: capacity) { _, status in
-            if supplied {
-                status.pointee = .noDataNow
-                return nil
-            }
-            supplied = true
-            status.pointee = .haveData
-            return buffer
-        }
+        return run(capacity: capacity, feeding: InputFeed(buffer))
     }
 
     /// What the converter still holds once no more audio comes.
     func flush() -> AVAudioPCMBuffer? {
-        run(capacity: 8192) { _, status in
-            status.pointee = .endOfStream
-            return nil
-        }
+        run(capacity: 8192, feeding: InputFeed(nil))
     }
 
-    private func run(capacity: AVAudioFrameCount, input: AVAudioConverterInputBlock) -> AVAudioPCMBuffer? {
+    private func run(capacity: AVAudioFrameCount, feeding feed: InputFeed) -> AVAudioPCMBuffer? {
         guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
         var error: NSError?
-        let status = converter.convert(to: output, error: &error, withInputFrom: input)
+        let status = converter.convert(to: output, error: &error) { _, status in feed.next(status) }
         guard status != .error, output.frameLength > 0 else { return nil }
         return output
+    }
+}
+
+/// The one buffer a conversion is given, handed over once; without a buffer it ends the stream. The converter calls
+/// the input block synchronously inside `convert`, so nothing here is touched from two threads.
+private final class InputFeed: @unchecked Sendable {
+    private var buffer: AVAudioPCMBuffer?
+    private let endsStream: Bool
+
+    init(_ buffer: AVAudioPCMBuffer?) {
+        self.buffer = buffer
+        endsStream = buffer == nil
+    }
+
+    func next(_ status: UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer? {
+        if let buffer {
+            self.buffer = nil
+            status.pointee = .haveData
+            return buffer
+        }
+        status.pointee = endsStream ? .endOfStream : .noDataNow
+        return nil
     }
 }
