@@ -28,6 +28,18 @@ public struct Channel: ExtensibleString {
     public static let wechat = Channel(rawValue: "wechat")
 }
 
+/// How the owner gave a message. A message without it was typed.
+public struct InputKind: ExtensibleString {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public static let text = InputKind(rawValue: "text")
+    public static let voice = InputKind(rawValue: "voice")
+}
+
 /// The kind of an attached file.
 public struct FileKind: ExtensibleString {
     public let rawValue: String

@@ -91,7 +91,7 @@ final class CommandFixtureTests: XCTestCase {
 
     func testMessageSendWithFilesCarriesThem() throws {
         let withText = try decodeCommand("commands/message-send-files.json")
-        guard case let .messageSend(clientId, text, files, _) = withText else {
+        guard case let .messageSend(clientId, text, files, _, _) = withText else {
             return XCTFail("expected message.send, got \(withText)")
         }
         XCTAssertEqual(clientId, "c-7f3a9f")
@@ -100,7 +100,7 @@ final class CommandFixtureTests: XCTestCase {
         XCTAssertEqual(files.map(\.kind?.rawValue), ["image"])
 
         let filesOnly = try decodeCommand("commands/message-send-files-only.json")
-        guard case let .messageSend(_, emptyText, pdfs, _) = filesOnly else {
+        guard case let .messageSend(_, emptyText, pdfs, _, _) = filesOnly else {
             return XCTFail("expected message.send, got \(filesOnly)")
         }
         XCTAssertEqual(emptyText, "")
@@ -109,7 +109,7 @@ final class CommandFixtureTests: XCTestCase {
 
     func testMessageSendWithoutFilesHasNoFilesKeyWhenEncoded() throws {
         let command = try decodeCommand("commands/message-send.json")
-        guard case let .messageSend(_, _, files, _) = command else {
+        guard case let .messageSend(_, _, files, _, _) = command else {
             return XCTFail("expected message.send, got \(command)")
         }
         XCTAssertEqual(files.count, 0)
@@ -125,6 +125,21 @@ final class CommandFixtureTests: XCTestCase {
         XCTAssertEqual(draft.botId, "x")
         let plain = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Command.messageSend(clientId: "c", text: "t"))) as? [String: Any]
         XCTAssertNil(try XCTUnwrap(plain)["botId"])
+    }
+
+    func testVoiceMessageSendCarriesInputOnlyWhenSet() throws {
+        let send = try decodeCommand("commands/message-send-voice.json")
+        XCTAssertEqual(send, .messageSend(clientId: "c-v-5e21", text: "明天上午有什么安排", input: .voice))
+        let voice = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(send)) as? [String: Any])
+        XCTAssertEqual(voice["input"] as? String, "voice")
+        let plain = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(try decodeCommand("commands/message-send.json"))) as? [String: Any])
+        XCTAssertNil(plain["input"])
+    }
+
+    func testUnknownInputIsStillAnInputKindToTheClient() throws {
+        let data = try Data(contentsOf: Fixtures.directory.appending(path: "invalid-commands/message-send-input-unknown.json"))
+        guard case let .messageSend(_, _, _, _, input) = try JSONDecoder().decode(Command.self, from: data) else { return XCTFail("message.send") }
+        XCTAssertEqual(input?.rawValue, "video")
     }
 
     private func decodeCommand(_ name: String) throws -> Command {

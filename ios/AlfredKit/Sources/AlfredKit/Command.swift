@@ -1,8 +1,9 @@
 /// A command the client sends to Alfred. Alfred validates it; this type only shapes the JSON.
 public enum Command: Hashable, Sendable, Codable {
     /// `files` are inbox paths the owner attached. `text` is empty only when `files` is not.
+    /// An `input` of `.voice` marks a dictated message; nil means typed and is never encoded. A server older than the key refuses it.
     /// A `botId` of nil, like `"alfred"`, addresses Alfred; any other bot is answered 503 until the bot store exists.
-    case messageSend(clientId: String, text: String, files: [FileRef] = [], botId: String? = nil)
+    case messageSend(clientId: String, text: String, files: [FileRef] = [], botId: String? = nil, input: InputKind? = nil)
     case runStop(runId: String)
     /// Answers an open question. `answers` maps a question's text to its answer: an option's label, the labels of
     /// several joined with `, ` for a multi-select question, or free text of 1 to 2000 characters.
@@ -37,7 +38,7 @@ public enum Command: Hashable, Sendable, Codable {
     case memoryDelete(file: String, version: String)
 
     private enum CodingKeys: String, CodingKey {
-        case type, botId, clientId, text, runId, files, questionId, answers
+        case type, botId, input, clientId, text, runId, files, questionId, answers
         case title, brief, schedule, model, budgetUsd, taskId, status, webhook, payload
         case documentId, version, annotations
         case ideaId, reason, note
@@ -56,7 +57,8 @@ public enum Command: Hashable, Sendable, Codable {
                 clientId: try container.decode(String.self, forKey: .clientId),
                 text: try container.decode(String.self, forKey: .text),
                 files: try container.decodeIfPresent([FileRef].self, forKey: .files) ?? [],
-                botId: try container.decodeIfPresent(String.self, forKey: .botId)
+                botId: try container.decodeIfPresent(String.self, forKey: .botId),
+                input: try container.decodeIfPresent(InputKind.self, forKey: .input)
             )
         case "run.stop":
             self = .runStop(runId: try container.decode(String.self, forKey: .runId))
@@ -172,11 +174,12 @@ public enum Command: Hashable, Sendable, Codable {
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case let .messageSend(clientId, text, files, botId):
+        case let .messageSend(clientId, text, files, botId, input):
             try container.encode("message.send", forKey: .type)
             try container.encodeIfPresent(botId, forKey: .botId)
             try container.encode(clientId, forKey: .clientId)
             try container.encode(text, forKey: .text)
+            try container.encodeIfPresent(input, forKey: .input)
             if !files.isEmpty {
                 try container.encode(files, forKey: .files)
             }
