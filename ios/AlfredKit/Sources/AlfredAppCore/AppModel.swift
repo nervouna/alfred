@@ -190,6 +190,7 @@ public final class AppModel {
     /// The tab on screen.
     public var selectedTab = AppTab.chat {
         didSet {
+            if selectedTab != .chat { stopSpeaking() }
             noteIdeasSeen()
             noteChatsSeen()
         }
@@ -209,6 +210,10 @@ public final class AppModel {
     public private(set) var dictationInstalled = false
     /// Where dictation is: what the composer's microphone and field show.
     public private(set) var dictationState = DictationState.idle
+    /// Whether a reply is being read aloud, or waits to be: the chat shows a stop control.
+    public private(set) var isSpeaking = false
+    /// The owner's choices for reading replies aloud, kept on the phone.
+    public let speechPreferences: SpeechPreferences
     /// The task whose detail the 任务 tab should open. It stays until the tab has opened it (`taskOpenHandled`).
     public private(set) var taskOpenRequest: TaskOpenRequest?
     /// Where the chat should scroll to. It stays until the chat has seen the row on screen (`revealHandled`).
@@ -243,6 +248,20 @@ public final class AppModel {
     /// The current press's work (preparation, then reading the session) and its limit and finishing timers.
     @ObservationIgnored private var dictationTask: Task<Void, Never>?
     @ObservationIgnored private var dictationTimer: Task<Void, Never>?
+    @ObservationIgnored private let speech: any SpeechSystem
+    /// The client ids of the voice messages this launch sent whose echo has not come yet.
+    @ObservationIgnored private var sentVoiceClientIds: Set<String> = []
+    /// The runs whose replies are read aloud: a voice message of this launch started or steered them, and they have not
+    /// ended. Every stop forgets them.
+    @ObservationIgnored private var spokenRuns: Set<String> = []
+    /// Every reply of a spoken run that was considered, read or not, so that none is read twice or later.
+    @ObservationIgnored private var consideredReplies: Set<String> = []
+    /// The replies waiting to be read, in order, with the chat each is in.
+    @ObservationIgnored private var speechQueue: [(botId: String?, utterance: Utterance)] = []
+    /// The reply being read.
+    @ObservationIgnored private var speechTask: Task<Void, Never>?
+    /// Counts the stops, so an utterance that ends after one is not taken for the current one.
+    @ObservationIgnored private var speechGeneration = 0
     /// The APNs environment this build registers with; `nil` registers nothing.
     @ObservationIgnored private let pushEnvironment: PushEnvironment?
     /// Which app the token is registered for; `nil` is the iPhone app, which the server takes for an absent value.
@@ -286,6 +305,8 @@ public final class AppModel {
         pushApp: PushApp? = nil,
         dictation: any DictationSystem = NoDictation(),
         dictationTiming: DictationTiming = DictationTiming(),
+        speech: any SpeechSystem = NoSpeech(),
+        speechPreferences: SpeechPreferences = SpeechPreferences(),
         draftFile: DraftFile? = nil,
         fileCache: FileCache? = nil,
         eventCache: EventCache? = nil,
@@ -309,6 +330,8 @@ public final class AppModel {
         self.pushApp = pushApp
         self.dictation = dictation
         self.dictationTiming = dictationTiming
+        self.speech = speech
+        self.speechPreferences = speechPreferences
         self.makeClientId = makeClientId
         self.openStream = openStream
         self.eventCache = eventCache
@@ -420,6 +443,9 @@ public final class AppModel {
         eventCache?.clear()
         cacheCheck = nil
         lastStoredId = 0
+        stopSpeaking()
+        sentVoiceClientIds = []
+        consideredReplies = []
         visibleChat = nil
         chatPath = []
         cancelDictation()
@@ -475,6 +501,7 @@ public final class AppModel {
     public func background() {
         isForeground = false
         stopDictation()
+        stopSpeaking()
         stopStream()
     }
 
@@ -587,6 +614,7 @@ public final class AppModel {
 
     private func rebuildFromStart() {
         stopStream()
+        stopSpeaking()
         eventCache?.clear()
         cacheCheck = nil
         lastStoredId = 0
@@ -616,6 +644,7 @@ public final class AppModel {
         // How a generation went is in the list, not in its run: read it again now that the run has ended.
         if !replaying, IdeaCatalog.endsGeneration(event) { refreshIdeasAfterGeneration() }
         trackItem(of: event)
+        if !replaying { considerSpeaking(event) }
         if case let .event(stored) = event, case let .messageCreated(message) = stored.payload, let clientId = message.clientId {
             failedClientIds.remove(clientId)
             if let sent = outgoingAttachments.removeValue(forKey: clientId) {
@@ -644,6 +673,7 @@ public final class AppModel {
     /// A chat left the screen. Another chat that has appeared since stays the visible one.
     public func chatDisappeared(_ botId: String?) {
         stopDictation()
+        stopSpeaking()
         if visibleChat == Bot.chatId(of: botId) { visibleChat = nil }
     }
 
@@ -1321,6 +1351,7 @@ public final class AppModel {
         guard !text.isEmpty || !attachments.isEmpty else { return }
         let clientId = makeClientId()
         let botId = Bot.isAlfred(botId) ? nil : botId
+        if input == .voice { sentVoiceClientIds.insert(clientId) }
         changeChats { $0.addPending(botId: botId, clientId: clientId, text: text, input: input) }
         if !attachments.isEmpty {
             outgoingAttachments[clientId] = attachments
@@ -1426,6 +1457,8 @@ public final class AppModel {
     /// The owner's finger went down on the microphone. A first press downloads the model if it is missing and asks for
     /// the microphone; recording starts once the hold is long enough, and only while the finger stays.
     public func pressMicrophone() {
+        // Before dictation touches the audio: otherwise Alfred's voice is what it hears.
+        stopSpeaking()
         guard dictationState == .idle, let locale = dictationLocale else { return }
         dictationGeneration += 1
         let generation = dictationGeneration
@@ -1579,6 +1612,110 @@ public final class AppModel {
     /// Ends any press and drops what it heard (unpairing).
     private func cancelDictation() {
         endPress()
+    }
+
+    // MARK: Reading replies aloud
+
+    /// Whether replies to a voice message are read aloud. Turning it off stops what is being read.
+    public var speaksReplies: Bool {
+        get { speechPreferences.speaksReplies }
+        set {
+            speechPreferences.speaksReplies = newValue
+            if !newValue { stopSpeaking() }
+        }
+    }
+
+    /// The Chinese voices installed on the phone, best first.
+    public var chineseVoices: [SpeechVoice] {
+        speech.voices().best { $0.language == "zh-CN" }
+    }
+
+    /// The Chinese voice replies are read in: the owner's choice while it is installed, otherwise the best installed one.
+    public var speechVoiceId: String? {
+        get {
+            let voices = chineseVoices
+            if let chosen = speechPreferences.voiceId, voices.contains(where: { $0.id == chosen }) { return chosen }
+            return voices.first?.id
+        }
+        set { speechPreferences.voiceId = newValue }
+    }
+
+    /// The voice for a language: the chosen Chinese voice, or the best installed English one.
+    private func voiceId(for language: SpeechLanguage) -> String? {
+        switch language {
+        case .chinese: speechVoiceId
+        case .english: speech.voices().best { $0.language.hasPrefix("en") }.first?.id
+        }
+    }
+
+    /// Stops reading at once and forgets what waits, and every spoken run: their later replies are shown, not read.
+    public func stopSpeaking() {
+        speechGeneration += 1
+        speechTask?.cancel()
+        speechTask = nil
+        speechQueue = []
+        spokenRuns = []
+        if isSpeaking { isSpeaking = false }
+        speech.stop()
+    }
+
+    /// Whether a reply in a chat may be read now: the switch is on, the chat is the one on screen with the app in front,
+    /// and no dictation is under way.
+    private func maySpeak(in botId: String?) -> Bool {
+        speaksReplies && isChatVisible(botId: botId) && dictationState == .idle
+    }
+
+    /// What a live stored event means for reading aloud: the echo of a voice message this launch sent makes its run spoken,
+    /// a reply of a spoken run is queued, and a run that ends is spoken no longer.
+    private func considerSpeaking(_ event: StreamEvent) {
+        guard case let .event(stored) = event else { return }
+        switch stored.payload {
+        case let .messageCreated(message) where message.direction == .inbound:
+            guard let clientId = message.clientId, sentVoiceClientIds.remove(clientId) != nil, message.input == .voice,
+                  let runId = message.runId
+            else { return }
+            spokenRuns.insert(runId)
+        case let .messageCreated(message) where message.direction == .outbound:
+            guard let runId = message.runId, spokenRuns.contains(runId),
+                  consideredReplies.insert(message.id).inserted,
+                  maySpeak(in: message.botId),
+                  let utterance = SpokenText.utterance(for: message)
+            else { return }
+            speechQueue.append((message.botId, utterance))
+            isSpeaking = true
+            speakNext()
+        case let .runUpdated(run) where RunPresentation.isEnded(run.status):
+            // What is queued is still read; what comes after is not.
+            spokenRuns.remove(run.id)
+        default:
+            break
+        }
+    }
+
+    /// Reads the next queued reply once the one before has been said; with none left, gives the audio back.
+    private func speakNext() {
+        guard speechTask == nil else { return }
+        guard let next = speechQueue.first else {
+            if isSpeaking {
+                isSpeaking = false
+                speech.stop()
+            }
+            return
+        }
+        guard maySpeak(in: next.botId) else {
+            stopSpeaking()
+            return
+        }
+        speechQueue.removeFirst()
+        let generation = speechGeneration
+        let voice = voiceId(for: next.utterance.language)
+        speechTask = Task {
+            let end = await speech.speak(next.utterance.text, voiceId: voice, language: next.utterance.language)
+            guard generation == speechGeneration else { return }
+            speechTask = nil
+            // Cut off by something the model did not ask for (an interruption, a route lost): stop.
+            if end == .finished { speakNext() } else { stopSpeaking() }
+        }
     }
 
     // MARK: Attachments

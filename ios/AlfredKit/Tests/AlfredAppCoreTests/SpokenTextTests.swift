@@ -1,0 +1,58 @@
+import AlfredKit
+import XCTest
+
+@testable import AlfredAppCore
+
+/// What a reply is read as: the bubble's text without addresses or code, cut at 2,000 characters.
+final class SpokenTextTests: XCTestCase {
+    private func spoken(_ markdown: String) -> String? {
+        SpokenText.utterance(markdown: markdown)?.text
+    }
+
+    func testPlainTextIsReadAsTheBubbleShowsIt() {
+        XCTAssertEqual(spoken("**今天**天气不错。\n\n明天下雨。"), "今天天气不错。\n明天下雨。")
+    }
+
+    func testALinkIsReadAsItsText() {
+        XCTAssertEqual(spoken("详情见[这篇文章](https://example.com/a)。"), "详情见这篇文章。")
+    }
+
+    func testABareURLIsSkipped() {
+        XCTAssertEqual(spoken("详情见 https://example.com/a?b=1 这里。"), "详情见  这里。")
+        XCTAssertEqual(spoken("详情见 <https://example.com/a> 这里。"), "详情见  这里。")
+        XCTAssertEqual(spoken("看 www.example.com 吧"), "看  吧")
+    }
+
+    func testACodeBlockIsSaidAsSkippedInTheLanguageOfTheText() {
+        XCTAssertEqual(spoken("运行这个命令：\n\n```sh\nls -la\n```\n\n就好了。"), "运行这个命令：\n代码略过\n就好了。")
+        let english = SpokenText.utterance(markdown: "Run this command in the terminal to list the files:\n\n```sh\nls -la\n```\n\nThat is all you need.")
+        XCTAssertEqual(english?.language, .english)
+        XCTAssertEqual(english?.text, "Run this command in the terminal to list the files:\ncode skipped\nThat is all you need.")
+    }
+
+    func testAMessageWithOnlyAFileOrAnErrorIsNotRead() throws {
+        XCTAssertNil(spoken(""))
+        XCTAssertNil(spoken("  \n"))
+        let failed = try TestData.streamEvent(TestData.messageEvent(1, id: "m1", direction: "out", text: "出错", at: "2026-12-12T03:00:00.000Z"))
+        guard case let .event(stored) = failed, case let .messageCreated(message) = stored.payload else { return XCTFail("not a message") }
+        XCTAssertNotNil(SpokenText.utterance(for: message))
+        var data = TestData.messageEvent(1, id: "m1", direction: "out", text: "出错", at: "2026-12-12T03:00:00.000Z")
+        var payload = data["data"] as? [String: Any] ?? [:]
+        payload["error"] = "boom"
+        data["data"] = payload
+        guard case let .event(withError) = try TestData.streamEvent(data), case let .messageCreated(errored) = withError.payload else { return XCTFail("not a message") }
+        XCTAssertNil(SpokenText.utterance(for: errored))
+    }
+
+    func testTheTextIsCutAt2000Characters() {
+        let long = String(repeating: "长", count: 2500)
+        XCTAssertEqual(spoken(long)?.count, 2000)
+        XCTAssertEqual(spoken(String(repeating: "短", count: 2000))?.count, 2000)
+    }
+
+    func testTheLanguageIsChineseUnlessTheTextIsEnglish() {
+        XCTAssertEqual(SpokenText.language(of: "今天天气很好"), .chinese)
+        XCTAssertEqual(SpokenText.language(of: "The weather is nice today."), .english)
+        XCTAssertEqual(SpokenText.language(of: "Das Wetter ist heute schön."), .chinese)
+    }
+}
