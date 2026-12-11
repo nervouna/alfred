@@ -45,6 +45,9 @@ targets:
         UILaunchScreen: {}
         # The scanner in the pairing screen uses the camera.
         NSCameraUsageDescription: Alfred 用相机扫描配对二维码。
+        # The composer's hold-to-talk. SpeechAnalyzer and SpeechTranscriber ask for no speech-recognition authorisation,
+        # so there is no NSSpeechRecognitionUsageDescription.
+        NSMicrophoneUsageDescription: Alfred 用麦克风把你说的话在手机上转成文字，录音不会离开手机。
         # Lets the simulator reach a local Alfred over http on 127.0.0.1.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true

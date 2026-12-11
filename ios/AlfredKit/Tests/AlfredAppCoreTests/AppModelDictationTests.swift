@@ -287,18 +287,20 @@ final class AppModelDictationTests: XCTestCase {
         await eventually { model.dictationState == .idle }
         XCTAssertEqual(model.composerText, "半句")
 
-        first.say(.finalized("迟到的"))
-        try await Task.sleep(for: .milliseconds(100))
-        XCTAssertEqual(model.composerText, "半句")
-
-        // A later press: the old session's results do not reach it.
+        // A later press while the old session is still open: its results reach neither draft.
         model.composerText = ""
         let second = try await press(model, fake)
         first.say(.finalized("旧的"))
         second.say(.finalized("新的"))
         await eventually { model.dictationState == .listening(transcript([.finalized("新的")])) }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(model.dictationState, .listening(transcript([.finalized("新的")])))
         model.releaseMicrophone()
         await eventually { model.dictationState == .idle }
+        XCTAssertEqual(model.composerText, "新的")
+
+        first.say(.finalized("迟到的"))
+        try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(model.composerText, "新的")
     }
 

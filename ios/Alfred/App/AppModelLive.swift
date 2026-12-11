@@ -3,12 +3,13 @@ import AlfredKit
 
 extension AppModel {
     /// The model the app runs on: credentials from the keychain, requests on the shared session, notifications from
-    /// the system, registered for the APNs environment the build was signed for.
+    /// the system, registered for the APNs environment the build was signed for, and dictation on the device.
     static func live() -> AppModel {
         AppModel(
             store: AppKeychain.store(),
             push: LivePushSystem(),
             pushEnvironment: PushToken.environment(),
+            dictation: LiveDictation(),
             draftFile: .standard,
             fileCache: FileCache.standard(),
             eventCache: EventCache.standard(),

@@ -1010,14 +1010,24 @@ private struct Composer: View {
     @State private var pickedPhotos: [PhotosPickerItem] = []
     @State private var loadingPhotos = 0
     @FocusState private var isFocused: Bool
+    /// Whether the owner's finger is on the microphone. A gesture state goes back to false however the touch ends,
+    /// cancelled included, so the release always reaches the model.
+    @GestureState private var isHoldingMicrophone = false
+    @Environment(\.scenePhase) private var scenePhase
 
     private var room: Int {
         AttachmentLimits.maxCount - model.draftAttachments.count
     }
 
+    /// Whether there is something to send, and no dictation is still bringing its text in.
     private var canSend: Bool {
         ComposerKey.canSend(model.composerText, hasAttachments: !model.draftAttachments.isEmpty)
-            && !model.isStaging && loadingPhotos == 0
+            && !model.isStaging && loadingPhotos == 0 && !model.isDictating
+    }
+
+    /// The microphone shows in the send button's place while there is nothing to send, and stays for a press under way.
+    private var showsMicrophone: Bool {
+        model.dictationLocale != nil && !canSend
     }
 
     private var hasStrip: Bool {
@@ -1033,6 +1043,19 @@ private struct Composer: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
+        .task { await model.refreshDictation() }
+        // The microphone is on only while the finger is on it and the app is in front.
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { model.stopDictation() }
+        }
+        .onDisappear { model.stopDictation() }
+        .onChange(of: isHoldingMicrophone) { _, holding in
+            if holding {
+                model.pressMicrophone()
+            } else {
+                model.releaseMicrophone()
+            }
+        }
         .photosPicker(
             isPresented: $showsPhotoPicker,
             selection: $pickedPhotos,
@@ -1071,20 +1094,32 @@ private struct Composer: View {
             }
             HStack(alignment: .bottom, spacing: 0) {
                 attachButton
-                TextField("消息", text: $model.composerText, axis: .vertical)
-                    .lineLimit(1...6)
-                    .textFieldStyle(.plain)
-                    .focused($isFocused)
-                    .padding(.vertical, 10)
-                    .frame(minHeight: Self.rowHeight)
-                    // The whole row takes the tap, not only the line of text in it.
-                    .contentShape(.rect)
-                    .onTapGesture { isFocused = true }
-                    .accessibilityIdentifier("composer")
-                    // A hardware keyboard's Return: sends as the Mac does. The software keyboard's Return does not come
-                    // here; it still inserts a line break. After the identifier, so the background view does not
-                    // take it as a second element named composer.
-                    .background(ComposerReturnKey(isActive: isFocused, canSend: canSend, send: send))
+                ZStack(alignment: .leading) {
+                    TextField("消息", text: $model.composerText, axis: .vertical)
+                        .lineLimit(1...6)
+                        .textFieldStyle(.plain)
+                        .focused($isFocused)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: Self.rowHeight)
+                        // The whole row takes the tap, not only the line of text in it.
+                        .contentShape(.rect)
+                        .onTapGesture { isFocused = true }
+                        .accessibilityIdentifier("composer")
+                        // A hardware keyboard's Return: sends as the Mac does. The software keyboard's Return does not
+                        // come here; it still inserts a line break. After the identifier, so the background view does
+                        // not take it as a second element named composer.
+                        .background(ComposerReturnKey(isActive: isFocused, canSend: canSend, send: send))
+                        // Hidden, not removed, while a dictation shows: the field keeps its focus and the keyboard stays.
+                        .opacity(liveTranscript == nil ? 1 : 0)
+                        .allowsHitTesting(liveTranscript == nil)
+                    if let liveTranscript {
+                        Text(liveTranscript)
+                            .lineLimit(1...6)
+                            .padding(.vertical, 10)
+                            .frame(maxWidth: .infinity, minHeight: Self.rowHeight, alignment: .leading)
+                            .accessibilityIdentifier("composer.transcript")
+                    }
+                }
                 sendSlot
             }
         }
@@ -1111,10 +1146,31 @@ private struct Composer: View {
         .accessibilityLabel("添加附件")
     }
 
+    /// What a dictation has recognised while it runs: the finalised words as text, the words still changing in the
+    /// secondary colour. Nil when no dictation is under way.
+    private var liveTranscript: AttributedString? {
+        let transcript: DictationTranscript
+        switch model.dictationState {
+        case let .listening(heard), let .finishing(heard): transcript = heard
+        case .preparing: transcript = DictationTranscript()
+        case .idle, .installing: return nil
+        }
+        var finalized = AttributedString(transcript.finalized)
+        var volatile = AttributedString(transcript.volatile.isEmpty && transcript.finalized.isEmpty ? "正在听…" : transcript.volatile)
+        finalized.foregroundColor = .primary
+        volatile.foregroundColor = .secondary
+        return finalized + volatile
+    }
+
     /// The send button's place at the trailing edge, as wide as the button so that the text does not reflow when the
-    /// button comes and goes. The button is there only while there is something to send.
+    /// button comes and goes. The send button is there only while there is something to send; while there is not, the
+    /// microphone is, if the phone can recognise speech.
     private var sendSlot: some View {
         ZStack {
+            if showsMicrophone {
+                microphone
+                    .transition(.scale.combined(with: .opacity))
+            }
             if canSend {
                 Button(action: send) {
                     Image(systemName: "arrow.up")
@@ -1135,13 +1191,48 @@ private struct Composer: View {
         .animation(.easeOut(duration: 0.15), value: canSend)
     }
 
+    /// Hold to talk: filled in the accent colour with a light pulse while it listens, a ring of the download's progress
+    /// while the recogniser's model comes in.
+    private var microphone: some View {
+        let isListening = model.isDictating
+        return ZStack {
+            if case let .installing(fraction) = model.dictationState {
+                Circle()
+                    .stroke(Color.secondary.opacity(0.3), lineWidth: 3)
+                Circle()
+                    .trim(from: 0, to: max(fraction, 0.02))
+                    .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            } else {
+                Circle()
+                    .fill(isListening ? Color.accentColor : .clear)
+                Image(systemName: isListening ? "mic.fill" : "mic")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(isListening ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
+                    .symbolEffect(.pulse, options: .repeating, isActive: isListening)
+            }
+        }
+        .frame(width: 32, height: 32)
+        .scaleEffect(isListening ? 1.1 : 1)
+        .animation(.easeOut(duration: 0.15), value: isListening)
+        .frame(width: Self.rowHeight, height: Self.rowHeight)
+        .contentShape(.rect)
+        .gesture(DragGesture(minimumDistance: 0).updating($isHoldingMicrophone) { _, holding, _ in holding = true })
+        .accessibilityElement()
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(isListening ? "正在听" : "按住说话")
+        .accessibilityIdentifier("mic")
+    }
+
     /// Sends the typed text as the owner's message, from the send button or a hardware Return.
     private func send() {
         guard canSend else { return }
         let sent = model.composerText
+        // Read before the composer is emptied, which ends the draft's dictation.
+        let input = model.draftInput
         model.composerText = ""
         Self.resetFocusedTextView()
-        Task { await model.sendDraft(sent, botId: botId) }
+        Task { await model.sendDraft(sent, input: input, botId: botId) }
     }
 
     /// Empties the text view that holds focus, through UIKit. After an input method committed text (a picked candidate,
