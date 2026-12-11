@@ -294,6 +294,11 @@ export class ShadowDecisions {
     }
   }
 
+  /** A call canUseTool refused before any card (input that does not parse): the agent is told why, so its denial gets no line or notice. */
+  refusedInput(toolUseId: string): void {
+    this.askedCalls.add(toolUseId);
+  }
+
   private takeAsked(toolName: string, input: Record<string, unknown>): boolean {
     const key = callKey(toolName, input);
     const count = this.askedConfirmed.get(key) ?? 0;
@@ -387,7 +392,10 @@ export function classifierCanUseTool(opts: {
     const ours = !options.mcpServer || (options.mcpServer.source === "sdk" && options.mcpServer.name === "alfred");
     const found = !options.agentID && ours && onClassifier(opts.groups, toolName) ? opts.cardOf(toolName, input) : undefined;
     if (!found) return denyPermissionPrompts(toolName, input, options);
-    if ("invalid" in found) return { behavior: "deny", message: `${toolName} input is invalid: ${found.invalid}.` };
+    if ("invalid" in found) {
+      opts.decisions.refusedInput(options.toolUseID);
+      return { behavior: "deny", message: `${toolName} input is invalid: ${found.invalid}.` };
+    }
     if (!found.card) return { behavior: "allow", updatedInput: input };
     const card: Question = found.card;
     const signal = opts.signal ? AbortSignal.any([opts.signal, options.signal]) : options.signal;

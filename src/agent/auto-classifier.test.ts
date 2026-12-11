@@ -219,6 +219,9 @@ test("Invariant 3 and acceptance 1, 6: a task call runs with no card only in Alf
   for (const kind of ["bot chat", "task", "revision", "asked"] as const) assert.deepEqual(normalized(on[kind]), normalized(shadow[kind]), `${kind} changed`);
   // In Alfred's chat only the canUseTool callback and the task tools' results differ: the options are otherwise the shadow run's.
   assert.deepEqual(normalized(on.chat), normalized(shadow.chat));
+  // normalized() hides functions: canUseTool by identity. A bot's chat keeps today's; an unattended run has none.
+  assert.equal(on["bot chat"].canUseTool, denyPermissionPrompts);
+  for (const kind of ["task", "revision", "asked"] as const) assert.equal(on[kind].canUseTool, undefined, kind);
   assert.equal(on.chat.settings, SHADOW_SETTINGS);
   assert.equal(on.chat.permissionMode, "auto");
 
@@ -270,6 +273,16 @@ test("Invariant 5: with the switch set the guards, the floor and the caps are th
   assert.equal(answer?.behavior, "deny");
   assert.match(answer?.behavior === "deny" ? answer.message : "", /budgetUsd/);
   assert.equal(asked.length, 0);
+  // That refusal is canUseTool's, not the classifier's: its denial in the result gets no notice and no line.
+  const file = path.join(s.dir, "auto-decisions.jsonl");
+  const notices: string[] = [];
+  const decisions = new ShadowDecisions("run-5", (text) => notices.push(text), () => false, file);
+  const chat = withEnv("shadow", "tasks", () => agentOptions({ out: appOutbound(), model: "sonnet", ask, tasks: s.tasks, decisions }));
+  assert.equal((await permit(chat, "mcp__alfred__task_create", over, { toolUseID: "toolu_over" }))?.behavior, "deny");
+  decisions.result({ type: "result", permission_denials: [{ tool_name: "mcp__alfred__task_create", tool_use_id: "toolu_over", tool_input: over }] } as unknown as SDKResultMessage, false);
+  decisions.close();
+  assert.deepEqual(notices, []);
+  assert.deepEqual(readDecisions(file), []);
 });
 
 test("Acceptance 3: a classifier deny of a task call on the classifier gives no card and the one-line notice, as in shadow", async () => {
