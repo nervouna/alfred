@@ -72,6 +72,8 @@ extension AppModel {
             pushApp: .mac,
             // The Mac composer has no microphone.
             dictation: NoDictation(),
+            // Nor does it read replies aloud.
+            speech: NoSpeech(),
             fileCache: FileCache.standard(),
             eventCache: EventCache.standard(),
             seenIdeas: SeenIdeas(defaults: .standard),

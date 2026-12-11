@@ -1039,6 +1039,12 @@ private struct Composer: View {
 
     var body: some View {
         VStack(spacing: 8) {
+            if model.isSpeaking {
+                Button("停止朗读", systemImage: "stop.fill") { model.stopSpeaking() }
+                    .font(.footnote)
+                    .buttonStyle(.glass)
+                    .accessibilityIdentifier("stopSpeaking")
+            }
             if !model.taskRunBanners(botId: botId).isEmpty {
                 TaskRunBanners(model: model, botId: botId)
             }
@@ -1047,9 +1053,12 @@ private struct Composer: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .task { await model.refreshDictation() }
-        // The microphone is on only while the finger is on it and the app is in front.
+        // The microphone is on, and a reply is read aloud, only while the app is in front.
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active { model.stopDictation() }
+            if phase != .active {
+                model.stopDictation()
+                model.stopSpeaking()
+            }
         }
         .onDisappear { model.stopDictation() }
         .onChange(of: isHoldingMicrophone) { _, holding in

@@ -60,6 +60,8 @@ final class LiveDictationSession: DictationSession {
     private let engine: AVAudioEngine
     private let analyzer: SpeechAnalyzer
     private let converter: ConverterBox
+    /// The audio session's lease of this recording.
+    private let lease: Int
     private var observers: [any NSObjectProtocol] = []
     private var isStopped = false
 
@@ -67,13 +69,15 @@ final class LiveDictationSession: DictationSession {
         engine: AVAudioEngine,
         analyzer: SpeechAnalyzer,
         converter: ConverterBox,
-        input: AsyncStream<AnalyzerInput>.Continuation
+        input: AsyncStream<AnalyzerInput>.Continuation,
+        lease: Int
     ) {
         (updates, output) = AsyncStream.makeStream()
         self.engine = engine
         self.analyzer = analyzer
         self.converter = converter
         self.input = input
+        self.lease = lease
     }
 
     static func start(transcriber: SpeechTranscriber) async throws -> LiveDictationSession {
@@ -85,18 +89,17 @@ final class LiveDictationSession: DictationSession {
         // A press that ended while the analyzer prepared never turns the microphone on.
         try Task.checkCancellation()
 
-        let audio = AVAudioSession.sharedInstance()
-        try audio.setCategory(.record, mode: .measurement)
-        try audio.setActive(true)
+        // Through the one owner of the session, which stops any speech first.
+        let lease = try AudioSessionOwner.shared.beginRecording()
 
         let engine = AVAudioEngine()
         let (inputSequence, input) = AsyncStream<AnalyzerInput>.makeStream()
         let inputFormat = engine.inputNode.outputFormat(forBus: 0)
         guard let converter = ConverterBox(from: inputFormat, to: format) else {
-            try? audio.setActive(false, options: .notifyOthersOnDeactivation)
+            AudioSessionOwner.shared.endRecording(lease)
             throw DictationFailure.noAudioFormat
         }
-        let session = LiveDictationSession(engine: engine, analyzer: analyzer, converter: converter, input: input)
+        let session = LiveDictationSession(engine: engine, analyzer: analyzer, converter: converter, input: input, lease: lease)
         // The engine records from `engine.start()` on, while the analyzer may still be starting: a press that ends
         // then cancels this task, and the microphone goes off at once rather than when the analyzer is ready.
         try await withTaskCancellationHandler {
@@ -172,7 +175,7 @@ final class LiveDictationSession: DictationSession {
         observers = []
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        AudioSessionOwner.shared.endRecording(lease)
         // The tap is gone, so the converter is no longer used from the audio thread.
         if let rest = converter.flush() { input.yield(AnalyzerInput(buffer: rest)) }
         input.finish()

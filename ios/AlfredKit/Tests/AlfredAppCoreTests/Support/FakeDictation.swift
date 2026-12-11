@@ -49,7 +49,11 @@ final class FakeDictation: DictationSystem {
         startWaiter = nil
     }
 
+    /// Called when a start begins, before the session exists: a shared log orders it against other fakes.
+    var onStart: (() -> Void)?
+
     func start(_ locale: Locale) async throws -> any DictationSession {
+        onStart?()
         let session = FakeDictationSession()
         if holdsStart { await withCheckedContinuation { startWaiter = $0 } }
         sessions.append(session)
