@@ -70,6 +70,8 @@ extension AppModel {
             push: LivePushSystem(),
             pushEnvironment: PushToken.environment(),
             pushApp: .mac,
+            // The Mac composer has no microphone.
+            dictation: NoDictation(),
             fileCache: FileCache.standard(),
             eventCache: EventCache.standard(),
             seenIdeas: SeenIdeas(defaults: .standard),

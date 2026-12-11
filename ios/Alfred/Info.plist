@@ -33,6 +33,8 @@
 	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>Alfred 用相机扫描配对二维码。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Alfred 用麦克风把你说的话在手机上转成文字，录音不会离开手机。</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 </dict>

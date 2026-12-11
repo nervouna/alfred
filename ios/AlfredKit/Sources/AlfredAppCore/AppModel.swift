@@ -194,8 +194,21 @@ public final class AppModel {
             noteChatsSeen()
         }
     }
-    /// What the owner has typed in the chat's composer and not sent. 讨论 adds an idea to it.
-    public var composerText = ""
+    /// What the owner has typed in the chat's composer and not sent. 讨论 adds an idea to it. Once it is blank, by
+    /// whatever path, the draft is no longer a dictation.
+    public var composerText = "" {
+        didSet {
+            if !ComposerKey.canSend(composerText) { isVoiceDraft = false }
+        }
+    }
+    /// Whether the composer's text began as a dictation into the empty composer: the message it becomes is sent as voice.
+    public private(set) var isVoiceDraft = false
+    /// The locale the composer dictates in, once the phone has said it can; nil shows no microphone.
+    public private(set) var dictationLocale: Locale?
+    /// Whether the recogniser's model for `dictationLocale` is on the phone.
+    public private(set) var dictationInstalled = false
+    /// Where dictation is: what the composer's microphone and field show.
+    public private(set) var dictationState = DictationState.idle
     /// The task whose detail the 任务 tab should open. It stays until the tab has opened it (`taskOpenHandled`).
     public private(set) var taskOpenRequest: TaskOpenRequest?
     /// Where the chat should scroll to. It stays until the chat has seen the row on screen (`revealHandled`).
@@ -218,6 +231,18 @@ public final class AppModel {
     @ObservationIgnored private let makeClientId: () -> String
     @ObservationIgnored private let openStream: StreamOpener
     @ObservationIgnored private let push: any PushSystem
+    @ObservationIgnored private let dictation: any DictationSystem
+    @ObservationIgnored private let dictationTiming: DictationTiming
+    /// Counts the presses of the microphone. Whatever belongs to an older press (its preparation, its session's results,
+    /// its timers) is dropped.
+    @ObservationIgnored private var dictationGeneration = 0
+    /// Whether the owner's finger is on the microphone for the current press.
+    @ObservationIgnored private var isMicrophonePressed = false
+    /// The session of the current press, from its start until its text is in the composer.
+    @ObservationIgnored private var dictationSession: (any DictationSession)?
+    /// The current press's work (preparation, then reading the session) and its limit and finishing timers.
+    @ObservationIgnored private var dictationTask: Task<Void, Never>?
+    @ObservationIgnored private var dictationTimer: Task<Void, Never>?
     /// The APNs environment this build registers with; `nil` registers nothing.
     @ObservationIgnored private let pushEnvironment: PushEnvironment?
     /// Which app the token is registered for; `nil` is the iPhone app, which the server takes for an absent value.
@@ -259,6 +284,8 @@ public final class AppModel {
         push: any PushSystem = NoPushSystem(),
         pushEnvironment: PushEnvironment? = nil,
         pushApp: PushApp? = nil,
+        dictation: any DictationSystem = NoDictation(),
+        dictationTiming: DictationTiming = DictationTiming(),
         draftFile: DraftFile? = nil,
         fileCache: FileCache? = nil,
         eventCache: EventCache? = nil,
@@ -280,6 +307,8 @@ public final class AppModel {
         self.push = push
         self.pushEnvironment = pushEnvironment
         self.pushApp = pushApp
+        self.dictation = dictation
+        self.dictationTiming = dictationTiming
         self.makeClientId = makeClientId
         self.openStream = openStream
         self.eventCache = eventCache
@@ -393,7 +422,9 @@ public final class AppModel {
         lastStoredId = 0
         visibleChat = nil
         chatPath = []
+        cancelDictation()
         composerText = ""
+        isVoiceDraft = false
         taskOpenRequest = nil
         annotationDrafts.clear()
         fileCache?.clear()
@@ -443,6 +474,7 @@ public final class AppModel {
     /// The scene went to the background: drop the stream. The timeline keeps its place for the next `foreground`.
     public func background() {
         isForeground = false
+        stopDictation()
         stopStream()
     }
 
@@ -611,6 +643,7 @@ public final class AppModel {
 
     /// A chat left the screen. Another chat that has appeared since stays the visible one.
     public func chatDisappeared(_ botId: String?) {
+        stopDictation()
         if visibleChat == Bot.chatId(of: botId) { visibleChat = nil }
     }
 
@@ -1269,24 +1302,30 @@ public final class AppModel {
     // MARK: Sending
 
     /// Sends the owner's message with the files chosen for it, and clears them from the draft.
-    public func sendDraft(_ text: String, botId: String? = nil) async {
+    /// `input` is how the text was given: the view reads `draftInput` before it empties the composer.
+    public func sendDraft(_ text: String, input: InputKind? = nil, botId: String? = nil) async {
         let attachments = draftAttachments
         draftAttachments = []
-        await send(text, attachments: attachments, botId: botId)
+        await send(text, attachments: attachments, input: input, botId: botId)
+    }
+
+    /// How the composer's text was given: voice for a dictation, nil for typed text.
+    public var draftInput: InputKind? {
+        isVoiceDraft ? .voice : nil
     }
 
     /// Sends the owner's message: it shows as pending at once, and stays pending until its echo arrives. Its files
     /// are uploaded first, in order; the message goes out once every one is saved. The text may be empty with files.
-    public func send(_ text: String, attachments: [Attachment] = [], botId: String? = nil) async {
+    public func send(_ text: String, attachments: [Attachment] = [], input: InputKind? = nil, botId: String? = nil) async {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !attachments.isEmpty else { return }
         let clientId = makeClientId()
         let botId = Bot.isAlfred(botId) ? nil : botId
-        changeChats { $0.addPending(botId: botId, clientId: clientId, text: text) }
+        changeChats { $0.addPending(botId: botId, clientId: clientId, text: text, input: input) }
         if !attachments.isEmpty {
             outgoingAttachments[clientId] = attachments
         }
-        await deliver(clientId: clientId, text: text, botId: botId)
+        await deliver(clientId: clientId, text: text, input: input, botId: botId)
     }
 
     /// Sends a failed message again with the same client id, so a message that did arrive is not stored twice. Files
@@ -1295,14 +1334,14 @@ public final class AppModel {
         let botId = Bot.isAlfred(botId) ? nil : botId
         guard failedClientIds.contains(clientId), let pending = timeline(botId: botId).pending.first(where: { $0.clientId == clientId }) else { return }
         failedClientIds.remove(clientId)
-        await deliver(clientId: clientId, text: pending.text, botId: botId)
+        await deliver(clientId: clientId, text: pending.text, input: pending.input, botId: botId)
     }
 
-    private func deliver(clientId: String, text: String, botId: String?) async {
+    private func deliver(clientId: String, text: String, input: InputKind?, botId: String?) async {
         do {
             guard let client else { throw URLError(.userAuthenticationRequired) }
             let files = try await upload(filesOf: clientId, using: client)
-            try await client.send(.messageSend(clientId: clientId, text: text, files: files, botId: botId))
+            try await client.send(.messageSend(clientId: clientId, text: text, files: files, botId: botId, input: input))
         } catch {
             // The echo may have come first, with the response lost on the way back.
             if timeline(botId: botId).pending.contains(where: { $0.clientId == clientId }) {
@@ -1352,6 +1391,194 @@ public final class AppModel {
     private func noteProgress(_ fraction: Double, ofAttachment id: UUID, in clientId: String) {
         guard case let .uploading(known)? = outgoingAttachments[clientId]?.first(where: { $0.id == id })?.state, fraction > known else { return }
         setState(.uploading(fraction), ofAttachment: id, in: clientId)
+    }
+
+    // MARK: Dictation
+
+    /// The recognition locales to try, in order: Chinese, then the owner's preferred languages.
+    private static var dictationCandidates: [Locale] {
+        [Locale(identifier: "zh-CN")] + Locale.preferredLanguages.map(Locale.init(identifier:))
+    }
+
+    /// Finds the locale the composer dictates in: the first candidate the phone's recogniser supports. Nothing changes
+    /// while a press is under way.
+    public func refreshDictation() async {
+        for candidate in Self.dictationCandidates {
+            if case let .supported(locale, installed) = await dictation.availability(for: candidate) {
+                guard dictationState == .idle else { return }
+                dictationLocale = locale
+                dictationInstalled = installed
+                return
+            }
+        }
+        guard dictationState == .idle else { return }
+        dictationLocale = nil
+    }
+
+    /// Whether a press is under way: the composer shows the press and no send button until its text is in.
+    public var isDictating: Bool {
+        switch dictationState {
+        case .preparing, .listening, .finishing: true
+        case .idle, .installing: false
+        }
+    }
+
+    /// The owner's finger went down on the microphone. A first press downloads the model if it is missing and asks for
+    /// the microphone; recording starts once the hold is long enough, and only while the finger stays.
+    public func pressMicrophone() {
+        guard dictationState == .idle, let locale = dictationLocale else { return }
+        dictationGeneration += 1
+        let generation = dictationGeneration
+        isMicrophonePressed = true
+        let deadline = ContinuousClock.now + dictationTiming.minimumHold
+        dictationTask = Task { await self.beginDictation(generation, locale: locale, holdUntil: deadline) }
+    }
+
+    /// The owner's finger left the microphone.
+    public func releaseMicrophone() {
+        stopDictation()
+    }
+
+    /// Turns the microphone off: the release, the limit, an interruption, the app leaving the foreground or the chat
+    /// leaving the screen. What was heard goes into the composer once its last results are in; a press that has not
+    /// started recording records nothing. A download goes on: it does not use the microphone.
+    public func stopDictation() {
+        isMicrophonePressed = false
+        switch dictationState {
+        case .preparing:
+            dictationGeneration += 1
+            dictationTask?.cancel()
+            dictationTask = nil
+            dictationState = .idle
+        case let .listening(transcript):
+            dictationState = .finishing(transcript)
+            dictationSession?.stop()
+            let generation = dictationGeneration
+            dictationTimer?.cancel()
+            dictationTimer = Task { [finishing = dictationTiming.finishing] in
+                try? await Task.sleep(for: finishing)
+                guard !Task.isCancelled, generation == self.dictationGeneration else { return }
+                self.commitDictation()
+            }
+        case .idle, .installing, .finishing:
+            break
+        }
+    }
+
+    private func isCurrent(_ generation: Int) -> Bool {
+        generation == dictationGeneration && !Task.isCancelled
+    }
+
+    private func beginDictation(_ generation: Int, locale: Locale, holdUntil deadline: ContinuousClock.Instant) async {
+        if !dictationInstalled {
+            await installDictation(generation, locale: locale)
+            return
+        }
+        dictationState = .preparing
+        let allowed = await dictation.requestMicrophone()
+        // The owner lifts the finger to answer the system's prompt, which ends the press: a refusal is still said.
+        guard allowed else {
+            actionFailure = "没有麦克风权限，可以在设置里打开。"
+            if generation == dictationGeneration { endPress() }
+            return
+        }
+        guard isCurrent(generation) else { return }
+        try? await Task.sleep(until: deadline)
+        guard isCurrent(generation), isMicrophonePressed else {
+            if generation == dictationGeneration { endPress() }
+            return
+        }
+        let session: any DictationSession
+        do {
+            session = try await dictation.start(locale)
+        } catch {
+            guard isCurrent(generation) else { return }
+            actionFailure = "无法开始听写"
+            endPress()
+            return
+        }
+        // The press may have ended while the recogniser started: the microphone goes off and nothing is kept.
+        guard isCurrent(generation), isMicrophonePressed else {
+            session.stop()
+            if generation == dictationGeneration { endPress() }
+            return
+        }
+        dictationSession = session
+        dictationState = .listening(DictationTranscript())
+        dictationTimer = Task { [limit = dictationTiming.limit] in
+            try? await Task.sleep(for: limit)
+            guard !Task.isCancelled, generation == self.dictationGeneration else { return }
+            self.stopDictation()
+        }
+        for await update in session.updates {
+            guard generation == dictationGeneration else { return }
+            switch dictationState {
+            case var .listening(transcript):
+                transcript.apply(update)
+                dictationState = .listening(transcript)
+            case var .finishing(transcript):
+                transcript.apply(update)
+                dictationState = .finishing(transcript)
+            case .idle, .preparing, .installing:
+                return
+            }
+            if update == .interrupted { stopDictation() }
+        }
+        guard generation == dictationGeneration else { return }
+        commitDictation()
+    }
+
+    private func installDictation(_ generation: Int, locale: Locale) async {
+        dictationState = .installing(0)
+        do {
+            try await dictation.install(locale) { [weak self] fraction in
+                guard let self, generation == self.dictationGeneration, case .installing = self.dictationState else { return }
+                self.dictationState = .installing(fraction)
+            }
+            if dictationLocale == locale { dictationInstalled = true }
+        } catch {
+            if generation == dictationGeneration { actionFailure = "无法下载语音识别模型" }
+        }
+        if generation == dictationGeneration, case .installing = dictationState {
+            endPress()
+        }
+    }
+
+    /// Puts what the session heard into the composer and ends the press. Anything the session reports after this is
+    /// dropped. Text that lands in an empty composer makes the draft a dictation; text added to what is there does not.
+    private func commitDictation() {
+        let transcript: DictationTranscript
+        switch dictationState {
+        case let .listening(heard), let .finishing(heard): transcript = heard
+        case .idle, .preparing, .installing: transcript = DictationTranscript()
+        }
+        endPress()
+        let text = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        if ComposerKey.canSend(composerText) {
+            composerText += (composerText.hasSuffix("\n") ? "" : "\n") + text
+        } else {
+            composerText = text
+            isVoiceDraft = true
+        }
+    }
+
+    /// Ends the current press without writing anything: the session's microphone is off and its later results dropped.
+    private func endPress() {
+        dictationGeneration += 1
+        isMicrophonePressed = false
+        dictationSession?.stop()
+        dictationSession = nil
+        dictationTask?.cancel()
+        dictationTask = nil
+        dictationTimer?.cancel()
+        dictationTimer = nil
+        dictationState = .idle
+    }
+
+    /// Ends any press and drops what it heard (unpairing).
+    private func cancelDictation() {
+        endPress()
     }
 
     // MARK: Attachments

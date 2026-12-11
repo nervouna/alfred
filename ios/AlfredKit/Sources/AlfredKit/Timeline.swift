@@ -4,6 +4,8 @@ public struct PendingMessage: Hashable, Sendable {
     public let clientId: String
     public let text: String
     public let files: [FileRef]
+    /// How the owner gave the text: `voice` for a dictation, so that a retry still says so; nil for typed text.
+    public let input: InputKind?
 }
 
 /// The reply a run is writing: the text of its latest stream, shown before the stored message replaces it.
@@ -96,8 +98,8 @@ public struct Timeline: Hashable, Sendable {
     }
 
     /// Shows the owner's message before the server has it.
-    public mutating func addPending(clientId: String, text: String, files: [FileRef] = []) {
-        pending.append(PendingMessage(clientId: clientId, text: text, files: files))
+    public mutating func addPending(clientId: String, text: String, files: [FileRef] = [], input: InputKind? = nil) {
+        pending.append(PendingMessage(clientId: clientId, text: text, files: files, input: input))
     }
 
     public mutating func apply(_ event: StreamEvent) {

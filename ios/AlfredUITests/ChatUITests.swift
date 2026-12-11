@@ -1,3 +1,4 @@
+import Speech
 import XCTest
 
 /// Pairs the app with a running `scripts/app-dev.ts` and chats with it. The pairing comes from the environment
@@ -77,9 +78,10 @@ final class ChatUITests: XCTestCase {
     }
 
     /// The composer is one glass field (`composer.field`): the attach and send buttons sit inside its frame, the send
-    /// button only while there is something to send, and both stay at the bottom as the text grows. It needs no model.
+    /// button only while there is something to send, and both stay at the bottom as the text grows. While the field is
+    /// blank, the send button's place holds the microphone, inside the field at its trailing edge. It needs no model.
     @MainActor
-    func testTheComposerIsOneFieldHoldingTheAttachAndSendButtons() throws {
+    func testTheComposerIsOneFieldHoldingTheAttachAndSendButtons() async throws {
         guard let pairing = ProcessInfo.processInfo.environment["ALFRED_PAIRING"], !pairing.isEmpty else {
             throw XCTSkip("ALFRED_PAIRING is not set: start scripts/app-dev.ts and pass its pairing to run this test")
         }
@@ -118,6 +120,90 @@ final class ChatUITests: XCTestCase {
         assertInside(send, field)
         XCTAssertEqual(attach.frame.maxY, field.frame.maxY, accuracy: 2, "the attach button should stay at the bottom")
         XCTAssertEqual(send.frame.maxY, field.frame.maxY, accuracy: 2, "the send button should stay at the bottom")
+        XCTAssertFalse(app.buttons["mic"].exists, "the microphone should not show while there is something to send")
+
+        // Blank again: the microphone takes the send button's place, inside the field at its trailing edge.
+        clear(composer(in: app))
+        XCTAssertTrue(send.waitForNonExistence(timeout: patience), "the send button stayed after the field was cleared")
+        try await requireDictation()
+        let mic = app.buttons["mic"]
+        XCTAssertTrue(mic.waitForExistence(timeout: patience), "no microphone in the blank field\n\(app.debugDescription)")
+        waitUntilStill(field, attach, mic)
+        assertInside(mic, field)
+        XCTAssertGreaterThan(mic.frame.midX, composer(in: app).frame.midX, "the microphone should be at the trailing edge")
+        XCTAssertEqual(mic.label, "按住说话")
+    }
+
+    /// The blank composer shows the microphone (`mic`) in the send button's place; once text is typed the send button
+    /// takes that place and the microphone goes, and it comes back when the text is deleted. Only presence and place:
+    /// real speech is tried on the phone. When `ALFRED_SHOTS` names a directory, it saves `composer-mic.png` and
+    /// `composer-send.png`. It needs no model.
+    @MainActor
+    func testTheMicrophoneGivesWayToTheSendButtonOnceTextIsTyped() async throws {
+        guard let pairing = ProcessInfo.processInfo.environment["ALFRED_PAIRING"], !pairing.isEmpty else {
+            throw XCTSkip("ALFRED_PAIRING is not set: start scripts/app-dev.ts and pass its pairing to run this test")
+        }
+        continueAfterFailure = false
+
+        let app = alfredApp()
+        app.launch()
+        pairAlfred(app, pairing: pairing)
+        XCTAssertTrue(composer(in: app).waitForExistence(timeout: patience), "the chat did not appear\n\(app.debugDescription)")
+        XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
+        let field = app.descendants(matching: .any).matching(identifier: "composer.field").firstMatch
+        let mic = app.buttons["mic"]
+        let send = app.buttons["发送"]
+        let canDictate = await dictationIsSupported()
+        // Both screenshots are taken whether or not the simulator can dictate; the microphone's checks only when it can.
+        if canDictate {
+            XCTAssertTrue(mic.waitForExistence(timeout: patience), "no microphone in the blank composer\n\(app.debugDescription)")
+        }
+        XCTAssertFalse(send.exists)
+        snapshot("composer-mic")
+        let place = mic.exists ? mic.frame : nil
+
+        composer(in: app).tap()
+        composer(in: app).typeText("你好")
+        XCTAssertTrue(send.waitForExistence(timeout: patience), "no send button after typing\n\(app.debugDescription)")
+        XCTAssertTrue(mic.waitForNonExistence(timeout: patience), "the microphone stayed after typing\n\(app.debugDescription)")
+        waitUntilStill(field, send)
+        snapshot("composer-send")
+        try await requireDictation()
+        let micPlace = try XCTUnwrap(place)
+        XCTAssertEqual(send.frame.midX, micPlace.midX, accuracy: 1, "the send button should take the microphone's place")
+        XCTAssertEqual(send.frame.midY, micPlace.midY, accuracy: 1, "the send button should take the microphone's place")
+
+        clear(composer(in: app))
+        XCTAssertTrue(mic.waitForExistence(timeout: patience), "the microphone did not come back once the text was deleted")
+        XCTAssertFalse(send.exists)
+    }
+
+    /// Skips the rest of a test when the simulator's recogniser supports none of the languages the app tries (Chinese,
+    /// then the app's English and Chinese), which is the one case where the app shows no microphone. The test runner asks
+    /// the same framework on the same simulator, so a microphone missing for any other reason still fails.
+    @MainActor
+    private func requireDictation() async throws {
+        if await !dictationIsSupported() {
+            throw XCTSkip("SpeechTranscriber on this simulator supports neither zh-CN nor the app's preferred languages, so the app shows no microphone")
+        }
+    }
+
+    /// Whether the simulator's recogniser supports one of the languages the app tries.
+    @MainActor
+    private func dictationIsSupported() async -> Bool {
+        guard SpeechTranscriber.isAvailable else { return false }
+        for identifier in ["zh-CN", "en-CN", "zh-Hans-CN"] where await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: identifier)) != nil {
+            return true
+        }
+        return false
+    }
+
+    /// Deletes the text of a text view from its end (`.forwardDelete` types U+F728).
+    @MainActor
+    private func clear(_ element: XCUIElement) {
+        let text = (element.value as? String) ?? ""
+        guard !text.isEmpty, text != "消息" else { return }
+        element.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: text.count))
     }
 
     /// Returns once none of the elements has moved for 0.6 s: the keyboard and the field's growth are animations, and the
