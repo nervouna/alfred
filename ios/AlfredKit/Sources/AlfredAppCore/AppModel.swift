@@ -667,6 +667,8 @@ public final class AppModel {
     private func changeChats(_ change: (inout Chats) -> Void) {
         change(&storedChats)
         chatsVersion += 1
+        let path = ChatRoute.withoutAnEmptyBotsList(chatPath, botCount: storedChats.bots.count)
+        if path != chatPath { chatPath = path }
         if let pending = pendingTarget, let botId = pending.botId, storedChats.bots.contains(where: { $0.id == botId }) {
             openChat(for: pending)
         }
@@ -692,6 +694,11 @@ public final class AppModel {
     public func unreadCount(botId: String?) -> Int {
         guard let seen = seenChats.eventId(of: Bot.chatId(of: botId)) else { return 0 }
         return chats.unread(botId: botId, after: seen)
+    }
+
+    /// The unread messages of every bot's chat together: the badge of the 「Bots」 row on the chat list.
+    public var botsUnreadCount: Int {
+        ChatRoute.botsUnread(bots.map { unreadCount(botId: $0.id) })
     }
 
     /// Starts the chats that were not seen before at the stream's last event, and moves the chat on screen up to its last
