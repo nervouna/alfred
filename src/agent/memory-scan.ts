@@ -44,7 +44,10 @@ export const MEMORY_SCAN_LOCK_FILE = path.join(STATE_DIR, "memory-scan.lock");
 export const SCAN_TIMEOUT_MS = 3 * 60_000;
 /** How long a scan waits for the memory lock to write; the batch is retried when it is not free by then. */
 export const SCAN_WRITE_WAIT_MS = 10_000;
-export const EXTRACT_MODEL = MODELS.haiku;
+/** The model of a scan: haiku on the active provider. */
+export function extractModel(): string {
+  return MODELS.haiku;
+}
 /** Input caps per scan; anything beyond is left for the next scan. */
 const MAX_CONVERSATION_CHARS = 60_000;
 const MAX_USER_CHARS = 4_000;
@@ -403,7 +406,7 @@ export function extractionPrompt(memories: Memory[], messages: TranscriptMessage
 /** SDK options for one extraction call. */
 export function extractionOptions(budgetUsd: number, abortController: AbortController): Options {
   return {
-    model: EXTRACT_MODEL,
+    model: extractModel(),
     // Not the workspace: the extractor has no tools and must not share the scanned project dir.
     cwd: STATE_DIR,
     env: agentEnv(),

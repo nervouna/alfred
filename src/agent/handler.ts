@@ -114,6 +114,7 @@ import {
   UNCHECKED_ACTIONS_ENV,
   WORKBENCH_ON,
   WORKBENCH_URL,
+  activeProvider,
   agentEnv,
   checkCompactTokens,
   checkDailyBudget,
@@ -143,7 +144,7 @@ import { withOAuthTokens } from "./mcp-oauth.ts";
 import { xFollowingForRun } from "./x-following.ts";
 import { resolveInside, workspaceGuard } from "./guard.ts";
 import { TaskInput, answeredBy } from "./input.ts";
-import { EXTRACT_MODEL, MEMORY_LOCK_FILE, MEMORY_SCAN_LOCK_FILE, MemoryScanScheduler, failedScanCost, failedScanModels, scanTranscripts, transcriptDirs } from "./memory-scan.ts";
+import { MEMORY_LOCK_FILE, MEMORY_SCAN_LOCK_FILE, MemoryScanScheduler, failedScanCost, failedScanModels, scanTranscripts, transcriptDirs, extractModel } from "./memory-scan.ts";
 import type { ScanReport } from "./memory-scan.ts";
 import { type Locked, MemoryLock, capIndex, loadMemories, syncMemoryIndex } from "./memory.ts";
 import { QUESTION_TOOL, answersFromReply, denyPermissionPrompts, questionHook } from "./questions.ts";
@@ -152,7 +153,7 @@ import type { ClassifierGroup } from "./auto-mode.ts";
 import type { AskOwner, QuestionOutcome } from "./questions.ts";
 import { revisionMessage, revisionPrompt, revisionSettings, revisionsSection } from "./revision.ts";
 import { RULES_FILE, type RulesWatch, RulesTracker, rulesDisclosure, seedRules, watchRules } from "./rules.ts";
-import { NO_SESSION, accountModels, accountRun, addBooked, resumePrevious, retire, rotationDueAt, shouldRotate } from "./session.ts";
+import { NO_SESSION, accountModels, accountRun, addBooked, providerChanged, resumePrevious, retire, rotationDueAt, shouldRotate } from "./session.ts";
 import { splitReply } from "./reply.ts";
 import type { RetireReason } from "./session.ts";
 import { SKILLS_DIR, prepareWorkspacePlugin, skillPlugins } from "./skills.ts";
@@ -965,7 +966,7 @@ type Cap = "day" | "month";
 export async function recordScan(scan: () => Promise<ScanReport>): Promise<ScanReport> {
   const startedAt = new Date().toISOString();
   const record = (status: "done" | "failed", report: Pick<ScanReport, "costUsd" | "applied" | "models">, error?: string) => {
-    const run = new RunRecorder({ kind: "scan", title: "记忆扫描", model: EXTRACT_MODEL, startedAt });
+    const run = new RunRecorder({ kind: "scan", title: "记忆扫描", model: extractModel(), startedAt });
     run.update({ costUsd: report.costUsd, ...(report.models ? report.models : {}) });
     for (const a of report.applied) run.wrote(`memory/${a.file}`, a.action === "create" ? "Write" : "Edit");
     run.finish(status, error);
@@ -1375,7 +1376,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
           // The session of an unattended run is not kept: it is neither the chat's nor on the run's card.
           if (!unattended && run.recorder.record.sessionId !== sessionId) run.recorder.update({ sessionId });
           if (!unattended && sessionId !== store.get(userId).sessionId) {
-            store.update(userId, { ...NO_SESSION, sessionId, sessionStartedAt: new Date().toISOString() });
+            store.update(userId, { ...NO_SESSION, sessionId, sessionStartedAt: new Date().toISOString(), sessionProvider: activeProvider().name });
           }
         } else if (m.type === "system" && m.subtype === "compact_boundary") {
           // Claude Code compacted the session; its metadata has the token counts, when the CLI sends them.
@@ -1725,7 +1726,15 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       let before = store.get(userId);
       const idleSession = before.sessionId;
       const idleHours = setting("sessionIdleHours");
-      if (idleSession && shouldRotate(before, run.startedAt, idleHours)) {
+      const provider = activeProvider().name;
+      if (idleSession && providerChanged(before, provider)) {
+        // A transcript of another provider is not resumed: its thinking blocks cannot be replayed to this one. This is checked
+        // before idle rotation, so a session both old and of another provider is retired once, with this one notice.
+        const was = before.sessionProvider ?? "anthropic";
+        before = store.update(userId, retire(before));
+        retired(userId, idleSession, "provider", `started on ${was}, now ${provider}`);
+        await run.out.text(`模型服务已从 ${was} 换成 ${provider}，已开始新会话。`);
+      } else if (idleSession && shouldRotate(before, run.startedAt, idleHours)) {
         const idle = humanAge(run.startedAt - Date.parse(before.lastRunAt ?? ""));
         before = store.update(userId, retire(before));
         retired(userId, idleSession, "idle", `idle ${idle} > ${idleHours}h`);

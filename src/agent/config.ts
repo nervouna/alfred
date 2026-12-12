@@ -10,12 +10,66 @@ import { rulesPromptSection } from "./rules.ts";
 import type { RulesFile } from "./rules.ts";
 import type { PromptIndex } from "./memory.ts";
 
-export const MODELS = {
-  sonnet: "claude-sonnet-5-5",
-  opus: "claude-opus-5-5",
-  haiku: "claude-haiku-5-5",
-} as const;
-export type ModelKey = keyof typeof MODELS;
+/** The model tiers a run, a task, a bot or a subagent role names; the active provider's profile turns each into a model ID. */
+export type ModelKey = "sonnet" | "opus" | "haiku";
+
+/** A provider of the Anthropic Messages API that Alfred's models run on. */
+export interface ProviderProfile {
+  name: string;
+  /** ANTHROPIC_BASE_URL for Claude Code; none for Anthropic's own API. */
+  baseUrl?: string;
+  /** The environment variable that holds the provider's key. */
+  keyVar: string;
+  /** The model ID of each tier. */
+  models: Record<ModelKey, string>;
+  /** Whether the provider reads PDF document blocks. */
+  pdfDocuments: boolean;
+  /** Whether auto mode's classifier can run on the provider. */
+  autoClassifier: boolean;
+}
+
+export const PROVIDERS = {
+  anthropic: {
+    name: "anthropic",
+    keyVar: "ALFRED_ANTHROPIC_API_KEY",
+    models: { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", haiku: "claude-haiku-5-5" },
+    pdfDocuments: true,
+    autoClassifier: true,
+  },
+  // Every tier on Flash: it reads images and defers tools, and Pro does neither (#584).
+  deepseek: {
+    name: "deepseek",
+    baseUrl: "https://api.deepseek.com/anthropic",
+    keyVar: "ALFRED_DEEPSEEK_API_KEY",
+    models: { sonnet: "deepseek-flash", opus: "deepseek-flash", haiku: "deepseek-flash" },
+    pdfDocuments: false,
+    autoClassifier: false,
+  },
+} as const satisfies Record<string, ProviderProfile>;
+export type ProviderName = keyof typeof PROVIDERS;
+
+export const PROVIDER_VAR = "ALFRED_PROVIDER";
+export const DEFAULT_PROVIDER: ProviderName = "anthropic";
+
+/** The profile ALFRED_PROVIDER names, anthropic when it is unset. Read on each call; an unknown name throws, which stops Alfred at start (agentEnv). */
+export function activeProvider(): ProviderProfile {
+  const name = process.env[PROVIDER_VAR] || DEFAULT_PROVIDER;
+  if (!Object.hasOwn(PROVIDERS, name)) throw new Error(`${PROVIDER_VAR} must be one of ${Object.keys(PROVIDERS).join(", ")}, not ${JSON.stringify(name)}`);
+  return PROVIDERS[name as ProviderName];
+}
+
+/** The model ID of each tier on the active provider: every place that turns a tier into an ID reads it here. */
+export const MODELS: Readonly<Record<ModelKey, string>> = {
+  get sonnet() {
+    return activeProvider().models.sonnet;
+  },
+  get opus() {
+    return activeProvider().models.opus;
+  },
+  get haiku() {
+    return activeProvider().models.haiku;
+  },
+};
 export const DEFAULT_MODEL: ModelKey = "sonnet";
 
 export function isModelKey(value: string): value is ModelKey {
@@ -367,28 +421,42 @@ export function subagentDefinitions(options: { external?: readonly string[]; gen
   return Object.fromEntries(entries) as Record<SubagentRoleName, AgentDefinition>;
 }
 
-const API_KEY_VAR = "ALFRED_ANTHROPIC_API_KEY";
+/** Every provider's key variable: none of them reaches the subprocess under its own name. */
+const KEY_VARS: ReadonlySet<string> = new Set(Object.values(PROVIDERS).map((p) => p.keyVar));
 
 /**
  * Environment for the Claude Code subprocess. Inherited CLAUDE* and ANTHROPIC*
  * variables are dropped: an inherited CLAUDE_CODE_ENTRYPOINT (e.g. when started
  * from a Claude Code terminal) makes the API bill the request as Claude Code,
  * which the Max plan's API credits do not cover, and an inherited key or base
- * URL would send the requests elsewhere. The key comes from its own variable so
- * that a shell's ANTHROPIC_API_KEY is never picked up by accident.
+ * URL would send the requests elsewhere. The key comes from the active
+ * provider's own variable so that a shell's ANTHROPIC_API_KEY is never picked
+ * up by accident. A provider other than Anthropic also gets its base URL and
+ * its model IDs for Claude Code's tier aliases and its own helper calls; with
+ * Anthropic none of those is set.
  */
 export function agentEnv(): Record<string, string> {
-  const apiKey = process.env[API_KEY_VAR];
-  if (!apiKey) throw new Error(`${API_KEY_VAR} must be set`);
+  const provider = activeProvider();
+  const apiKey = process.env[provider.keyVar];
+  if (!apiKey) throw new Error(`${provider.keyVar} must be set`);
   const compactTokens = setting("compactTokens");
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (value === undefined || key === API_KEY_VAR || key.startsWith("CLAUDE") || key.startsWith("ANTHROPIC_")) continue;
+    if (value === undefined || KEY_VARS.has(key) || key.startsWith("CLAUDE") || key.startsWith("ANTHROPIC_")) continue;
     env[key] = value;
   }
   return {
     ...env,
     ANTHROPIC_API_KEY: apiKey,
+    ...(provider.baseUrl
+      ? {
+          ANTHROPIC_BASE_URL: provider.baseUrl,
+          ANTHROPIC_DEFAULT_OPUS_MODEL: provider.models.opus,
+          ANTHROPIC_DEFAULT_SONNET_MODEL: provider.models.sonnet,
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: provider.models.haiku,
+          ANTHROPIC_SMALL_FAST_MODEL: provider.models.haiku,
+        }
+      : {}),
     CLAUDE_CONFIG_DIR: AGENT_CONFIG_DIR,
     CLAUDE_AGENT_SDK_CLIENT_APP: "alfred/0.1.0",
     // The prompt cache lasts an hour, so a message after a pause reads the prompt back instead of writing it again.

@@ -1,0 +1,449 @@
+// The provider profiles (#584): the SDK's environment for each, the refusals at start, every tier turned into the active
+// provider's model ID, and a stored session of another provider never resumed. This file starts on deepseek; a test that
+// needs anthropic sets ALFRED_PROVIDER for its own length, since the profile is read on each call. No model is called.
+// Environments are compared by their variables' names and by named values, never printed whole.
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, test } from "node:test";
+
+import type { Options, query } from "@anthropic-ai/claude-agent-sdk";
+import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+
+import type { Run } from "../api/schema.ts";
+import type { Outbound } from "../channels.ts";
+
+// store.ts and config.ts read these at import time, so set them before loading the modules under test.
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "alfred-provider-")));
+Object.assign(process.env, {
+  ALFRED_WORKSPACE: path.join(tmp, "workspace"),
+  ALFRED_STATE_DIR: path.join(tmp, "state"),
+  ALFRED_PROVIDER: "deepseek",
+  ALFRED_DEEPSEEK_API_KEY: "sk-deepseek-test",
+  ALFRED_ANTHROPIC_API_KEY: "sk-anthropic-test",
+  ALFRED_MEMORY_SCAN_MINUTES: "0",
+  ALFRED_WORKBENCH: "",
+  ALFRED_WORKBENCH_URL: "",
+});
+delete process.env.ALFRED_COMPACT_TOKENS;
+
+const { MODELS, PROVIDERS, activeProvider, agentEnv, subagentDefinitions } = await import("./config.ts");
+const { createAgentHandler, recordScan } = await import("./handler.ts");
+const { extractModel } = await import("./memory-scan.ts");
+const { frictionOptions } = await import("../friction/generate.ts");
+const { ideasOptions } = await import("../ideas/generate.ts");
+const { EventLog } = await import("../events.ts");
+const { listRunFiles } = await import("../runs.ts");
+
+const FLASH = "deepseek-flash";
+const cleanups: (() => Promise<void>)[] = [];
+after(async () => {
+  for (const cleanup of cleanups) await cleanup();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+/** Runs `fn` with the given variables set (undefined deletes one), and puts them back after. */
+async function withEnv<T>(vars: Record<string, string | undefined>, fn: () => T | Promise<T>): Promise<T> {
+  const saved = Object.keys(vars).map((name) => [name, process.env[name]] as const);
+  for (const [name, value] of Object.entries(vars)) {
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+  }
+  try {
+    return await fn();
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function until(what: string, done: () => boolean, ms = 3000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!done()) {
+    if (Date.now() > deadline) assert.fail(`timed out waiting for ${what}`);
+    await sleep(5);
+  }
+}
+
+// --- the environment ---------------------------------------------------------------------------------------------
+
+/** What agentEnv() adds on top of the inherited variables, by name, with the provider's own. */
+const FIXED = ["ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR", "CLAUDE_AGENT_SDK_CLIENT_APP", "ENABLE_PROMPT_CACHING_1H", "CLAUDE_CODE_FORK_SUBAGENT", "CLAUDE_CODE_AUTO_COMPACT_WINDOW"];
+const PROVIDER_VARS = ["ANTHROPIC_BASE_URL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"];
+/** Inherited variables that must not get through: the shell's key and base URL, Claude Code's entry point and both of Alfred's keys. */
+const INHERITED = { ANTHROPIC_API_KEY: "sk-shell", ANTHROPIC_BASE_URL: "https://proxy.invalid", ANTHROPIC_SMALL_FAST_MODEL: "shell-model", CLAUDE_CODE_ENTRYPOINT: "claude-desktop" };
+
+/** The names agentEnv() is expected to pass through from this process: every one but the dropped families and the keys. */
+function passedThrough(): string[] {
+  return Object.keys(process.env).filter(
+    (name) => process.env[name] !== undefined && !name.startsWith("ANTHROPIC_") && !name.startsWith("CLAUDE") && name !== "ALFRED_ANTHROPIC_API_KEY" && name !== "ALFRED_DEEPSEEK_API_KEY",
+  );
+}
+
+/** The problems with an environment's inherited part: a name missing or extra, or a value changed. Names only, never values. */
+function inheritedProblems(env: Record<string, string>, extra: string[]): string[] {
+  const expected = new Set([...passedThrough(), ...FIXED, ...extra]);
+  const problems = [...expected].filter((name) => !(name in env)).map((name) => `missing ${name}`);
+  problems.push(...Object.keys(env).filter((name) => !expected.has(name)).map((name) => `extra ${name}`));
+  problems.push(...passedThrough().filter((name) => env[name] !== process.env[name]).map((name) => `changed ${name}`));
+  return problems;
+}
+
+test("with ALFRED_PROVIDER unset the environment is today's: Alfred's Anthropic key, no base URL and no model variables", async () => {
+  await withEnv({ ...INHERITED, ALFRED_PROVIDER: undefined }, () => {
+    assert.equal(activeProvider().name, "anthropic");
+    const env = agentEnv();
+    assert.deepEqual(inheritedProblems(env, []), []);
+    assert.ok(env.ANTHROPIC_API_KEY === "sk-anthropic-test", "the key is ALFRED_ANTHROPIC_API_KEY's");
+    for (const name of PROVIDER_VARS) assert.equal(name in env, false, `${name} is not set`);
+    assert.equal(env.CLAUDE_CODE_ENTRYPOINT, undefined);
+    assert.equal(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, "100000");
+  });
+});
+
+test("ALFRED_PROVIDER=anthropic gives the same environment as unset", async () => {
+  await withEnv(INHERITED, async () => {
+    const named = await withEnv({ ALFRED_PROVIDER: "anthropic" }, () => agentEnv());
+    const unset = await withEnv({ ALFRED_PROVIDER: undefined }, () => agentEnv());
+    const { ALFRED_PROVIDER: _named, ...rest } = named;
+    assert.deepEqual(Object.keys(rest).sort(), Object.keys(unset).sort());
+    assert.ok(Object.keys(unset).every((name) => rest[name] === unset[name]), "every value is the same");
+  });
+});
+
+test("deepseek: its key as ANTHROPIC_API_KEY, its base URL, deepseek-flash for every tier and for the helper calls", async () => {
+  await withEnv(INHERITED, () => {
+    const env = agentEnv();
+    assert.deepEqual(inheritedProblems(env, PROVIDER_VARS), []);
+    assert.ok(env.ANTHROPIC_API_KEY === "sk-deepseek-test", "the key is ALFRED_DEEPSEEK_API_KEY's");
+    assert.equal(env.ANTHROPIC_BASE_URL, "https://api.deepseek.com/anthropic");
+    assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL, FLASH);
+    assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL, FLASH);
+    assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL, FLASH);
+    assert.equal(env.ANTHROPIC_SMALL_FAST_MODEL, FLASH);
+    assert.equal(env.CLAUDE_CODE_ENTRYPOINT, undefined);
+  });
+});
+
+test("the profiles: anthropic has today's IDs and both capabilities, deepseek has Flash on every tier and neither", () => {
+  assert.deepEqual(PROVIDERS.anthropic, {
+    name: "anthropic",
+    keyVar: "ALFRED_ANTHROPIC_API_KEY",
+    models: { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", haiku: "claude-haiku-5-5" },
+    pdfDocuments: true,
+    autoClassifier: true,
+  });
+  assert.deepEqual(PROVIDERS.deepseek, {
+    name: "deepseek",
+    baseUrl: "https://api.deepseek.com/anthropic",
+    keyVar: "ALFRED_DEEPSEEK_API_KEY",
+    models: { sonnet: FLASH, opus: FLASH, haiku: FLASH },
+    pdfDocuments: false,
+    autoClassifier: false,
+  });
+});
+
+// --- refusals at start ---------------------------------------------------------------------------------------------
+
+function quietOut(): Outbound {
+  return { channel: "app", text: async () => {}, file: async () => "file" };
+}
+
+let handlers = 0;
+const newHandler = (runQuery?: typeof query, stateFile = path.join(tmp, `state-${handlers}`, "agent-state.json")) => {
+  const events = new EventLog(path.join(tmp, `events-${handlers++}`, "events.jsonl"));
+  return { events, stateFile, handler: createAgentHandler({ out: quietOut(), events, stateFile, runQuery }) };
+};
+
+test("an unknown ALFRED_PROVIDER stops Alfred at start, naming the variable", async () => {
+  await withEnv({ ALFRED_PROVIDER: "openai" }, () => {
+    assert.throws(() => newHandler(), /ALFRED_PROVIDER must be one of anthropic, deepseek, not "openai"/);
+  });
+});
+
+test("a missing key of the chosen provider stops Alfred at start, naming its variable", async () => {
+  await withEnv({ ALFRED_DEEPSEEK_API_KEY: undefined }, () => {
+    assert.throws(() => newHandler(), /ALFRED_DEEPSEEK_API_KEY must be set/);
+  });
+  await withEnv({ ALFRED_PROVIDER: undefined, ALFRED_ANTHROPIC_API_KEY: undefined }, () => {
+    assert.throws(() => newHandler(), /ALFRED_ANTHROPIC_API_KEY must be set/);
+  });
+  await withEnv({ ALFRED_PROVIDER: undefined, ALFRED_ANTHROPIC_API_KEY: "" }, () => {
+    assert.throws(() => newHandler(), /ALFRED_ANTHROPIC_API_KEY must be set/);
+  });
+});
+
+// --- a fake agent ---------------------------------------------------------------------------------------------------
+
+interface Seen {
+  options: Options;
+  models: string[];
+}
+
+/** Stands in for the SDK's query(): each message gets an init with `session` and one result; a turn may wait for `gate`. */
+function fakeAgent(session = "sess-1") {
+  const queries: Seen[] = [];
+  let gate: Promise<void> | undefined;
+  let waiting = 0;
+  const runQuery = ((params: { prompt: AsyncIterable<SDKUserMessage>; options?: Options }) => {
+    const seen: Seen = { options: params.options ?? {}, models: [] };
+    queries.push(seen);
+    const outbox: object[] = [];
+    let wake: (() => void) | undefined;
+    let ended = false;
+    const push = (message: object) => {
+      outbox.push(message);
+      wake?.();
+    };
+    void (async () => {
+      for await (const message of params.prompt) {
+        push({ type: "system", subtype: "init", session_id: session });
+        if (gate) {
+          waiting++;
+          await gate;
+          waiting--;
+        }
+        const usage = { inputTokens: 10, outputTokens: 1, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, webSearchRequests: 0, costUSD: 0.001 };
+        push({
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          num_turns: 1,
+          total_cost_usd: 0.001,
+          modelUsage: { [seen.options.model ?? "none"]: usage },
+          session_id: session,
+          user_message_uuid: message.uuid,
+          result: `echo: ${String(message.message.content)}`,
+        });
+      }
+    })().finally(() => {
+      ended = true;
+      wake?.();
+    });
+    async function* messages() {
+      for (;;) {
+        const next = outbox.shift();
+        if (next) {
+          yield next;
+          continue;
+        }
+        if (ended) break;
+        await new Promise<void>((resolve) => (wake = resolve));
+      }
+    }
+    return Object.assign(messages(), {
+      stopTask: async () => {},
+      setModel: async (model: string) => void seen.models.push(model),
+      interrupt: async () => ({ still_queued: [] }),
+    });
+  }) as unknown as typeof query;
+  return {
+    runQuery,
+    queries,
+    hold() {
+      let release!: () => void;
+      gate = new Promise((resolve) => (release = resolve));
+      return () => {
+        gate = undefined;
+        release();
+      };
+    },
+    waiting: () => waiting,
+  };
+}
+
+/** A handler on the fake agent and a channel that keeps what it is sent. */
+function setup(stateFile?: string, session?: string) {
+  const texts: string[] = [];
+  const agent = fakeAgent(session);
+  const events = new EventLog(path.join(tmp, `events-${handlers}`, "events.jsonl"));
+  const file = stateFile ?? path.join(tmp, `state-${handlers}`, "agent-state.json");
+  handlers++;
+  const out: Outbound = { channel: "app", text: async (text) => void texts.push(text), file: async () => "file" };
+  const handler = createAgentHandler({ out, events, stateFile: file, runQuery: agent.runQuery });
+  cleanups.push(() => handler.shutdown());
+  const runs = (): Run[] => events.readSince(0).flatMap((e) => (e.type === "run.updated" ? [e.data] : []));
+  const finished = (n: number) => runs().filter((r) => r.kind === "task" && r.status !== "running" && r.status !== "queued").length >= n;
+  const send = (text: string) => handler.submit({ text, files: [] });
+  const state = () => JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, Record<string, unknown>>;
+  return { handler, agent, texts, runs, finished, send, state, stateFile: file };
+}
+
+// --- tier to ID ------------------------------------------------------------------------------------------------------
+
+test("every tier is deepseek-flash: MODELS, the subagent definitions attended and unattended, the scan, friction and ideas runs", () => {
+  assert.deepEqual({ ...MODELS }, { sonnet: FLASH, opus: FLASH, haiku: FLASH });
+  for (const unattended of [false, true]) {
+    for (const [name, agent] of Object.entries(subagentDefinitions({ unattended }))) assert.equal(agent.model, FLASH, `${name} unattended=${unattended}`);
+  }
+  assert.equal(extractModel(), FLASH);
+  assert.equal(frictionOptions(new AbortController()).model, FLASH);
+  assert.equal(ideasOptions(new AbortController(), "daily").model, FLASH);
+});
+
+test("the tiers follow the provider on each read: back on anthropic they are Claude IDs again", async () => {
+  await withEnv({ ALFRED_PROVIDER: undefined }, () => {
+    assert.deepEqual({ ...MODELS }, { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", haiku: "claude-haiku-5-5" });
+    assert.equal(extractModel(), "claude-haiku-5-5");
+    assert.equal(subagentDefinitions().writer.model, "claude-opus-5-5");
+  });
+});
+
+test("a scan's run record names deepseek-flash", async () => {
+  const before = new Set(listRunFiles().map((r) => r.id));
+  await recordScan(async () => ({ files: 1, messages: 1, applied: [], conflicts: 0, dropped: 0, costUsd: 0.001 }));
+  const scan = listRunFiles().find((r) => !before.has(r.id) && r.kind === "scan");
+  assert.equal(scan?.model, FLASH);
+});
+
+test("a chat run: the query's model and its subagents', setModel, the run record, and the /model and /status replies name deepseek-flash", async () => {
+  const t = setup();
+  await t.send("/model opus");
+  assert.ok(t.texts.includes(`已切换到 opus（${FLASH}）。`), t.texts.join("|"));
+  await t.send("/status");
+  assert.ok(t.texts.some((text) => text.includes(`模型：opus（${FLASH}）`)), t.texts.join("|"));
+
+  const release = t.agent.hold();
+  await t.send("你好");
+  await until("the live turn", () => t.agent.waiting() === 1);
+  await t.send("/model haiku");
+  assert.ok(t.texts.includes(`已切换到 haiku（${FLASH}），当前运行的下一轮起生效。`), t.texts.join("|"));
+  release();
+  await until("the run to end", () => t.finished(1));
+
+  const [seen] = t.agent.queries;
+  assert.equal(seen?.options.model, FLASH);
+  assert.deepEqual(seen?.models, [FLASH], "setModel");
+  for (const [name, agent] of Object.entries(seen?.options.agents ?? {})) assert.equal(agent.model, FLASH, name);
+  const records = t.runs().filter((r) => r.kind === "task");
+  assert.ok(records.length > 0 && records.every((r) => r.model === FLASH), JSON.stringify(records.map((r) => r.model)));
+  const file = listRunFiles().find((r) => r.id === records[0]?.id);
+  assert.equal(file?.model, FLASH);
+  assert.deepEqual(Object.keys(file?.modelCostUsd ?? {}), [FLASH]);
+});
+
+// --- sessions across a switch ----------------------------------------------------------------------------------------
+
+/** A state file whose owner has a stored session, with the given provider recorded (none for a session from before #584). */
+function storedSession(provider: string | undefined): string {
+  const file = path.join(tmp, `stored-${handlers++}`, "agent-state.json");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const owner = { sessionId: "sess-old", sessionStartedAt: new Date().toISOString(), model: "sonnet", sessionCostUsd: 0.5, totalCostUsd: 1, lastRunAt: new Date().toISOString(), ...(provider ? { sessionProvider: provider } : {}) };
+  fs.writeFileSync(file, JSON.stringify({ owner }));
+  return file;
+}
+
+const SWITCHED = "模型服务已从 anthropic 换成 deepseek，已开始新会话。";
+
+test("a session started on anthropic is not resumed on deepseek: the run starts a new one, keeps the old for /resume, and says so once", async () => {
+  const t = setup(storedSession("anthropic"));
+  await t.send("还在吗");
+  await until("the run to end", () => t.finished(1));
+  assert.equal(t.agent.queries[0]?.options.resume, undefined, "the old session is not resumed");
+  assert.deepEqual(t.texts.filter((text) => text === SWITCHED), [SWITCHED]);
+  assert.ok(t.texts.includes("echo: 还在吗"), "the message gets a reply");
+  const owner = t.state().owner;
+  assert.equal(owner?.sessionId, "sess-1");
+  assert.equal(owner?.sessionProvider, "deepseek");
+  assert.equal((owner?.previousSession as { sessionId?: string; sessionProvider?: string })?.sessionId, "sess-old");
+  assert.equal((owner?.previousSession as { sessionProvider?: string })?.sessionProvider, "anthropic");
+});
+
+test("a session with no recorded provider counts as anthropic: resumed on anthropic, a new one on deepseek", async () => {
+  await withEnv({ ALFRED_PROVIDER: undefined }, async () => {
+    const t = setup(storedSession(undefined), "sess-old");
+    await t.send("接着说");
+    await until("the run to end", () => t.finished(1));
+    assert.equal(t.agent.queries[0]?.options.resume, "sess-old");
+    assert.ok(!t.texts.includes(SWITCHED));
+  });
+  const t = setup(storedSession(undefined));
+  await t.send("接着说");
+  await until("the run to end", () => t.finished(1));
+  assert.equal(t.agent.queries[0]?.options.resume, undefined);
+  assert.ok(t.texts.includes(SWITCHED));
+});
+
+test("a session started on deepseek is resumed on deepseek", async () => {
+  const t = setup(storedSession("deepseek"), "sess-old");
+  await t.send("接着说");
+  await until("the run to end", () => t.finished(1));
+  assert.equal(t.agent.queries[0]?.options.resume, "sess-old");
+  assert.ok(!t.texts.includes(SWITCHED));
+});
+
+test("an old session of another provider is retired once, with the provider's notice and not the idle one", async () => {
+  const file = storedSession("anthropic");
+  const stale = JSON.parse(fs.readFileSync(file, "utf8"));
+  stale.owner.lastRunAt = new Date(Date.now() - 30 * 24 * 3_600_000).toISOString();
+  fs.writeFileSync(file, JSON.stringify(stale));
+  const t = setup(file);
+  await t.send("好久不见");
+  await until("the run to end", () => t.finished(1));
+  assert.equal(t.agent.queries[0]?.options.resume, undefined);
+  assert.deepEqual(t.texts.filter((text) => text.includes("新会话")), [SWITCHED]);
+  assert.equal((t.state().owner?.previousSession as { sessionId?: string })?.sessionId, "sess-old");
+});
+
+test("/resume back to the anthropic session on deepseek: the next run still starts a new session", async () => {
+  const t = setup(storedSession("anthropic"));
+  await t.send("一");
+  await until("the first run", () => t.finished(1));
+  await t.send("/resume");
+  assert.equal(t.state().owner?.sessionId, "sess-old");
+  await t.send("二");
+  await until("the second run", () => t.finished(2));
+  assert.equal(t.agent.queries[1]?.options.resume, undefined);
+  assert.equal(t.texts.filter((text) => text === SWITCHED).length, 2);
+});
+
+test("restarted from anthropic onto deepseek on the same state: the next message runs in a new session and gets a reply, and the one after resumes it", async () => {
+  const file = path.join(tmp, `restart-${handlers++}`, "agent-state.json");
+  await withEnv({ ALFRED_PROVIDER: undefined }, async () => {
+    const first = setup(file, "sess-claude");
+    await first.send("你好");
+    await until("the anthropic run", () => first.finished(1));
+    assert.equal(first.state().owner?.sessionProvider, "anthropic");
+    await first.handler.shutdown();
+  });
+  const second = setup(file, "sess-deepseek");
+  await second.send("你好");
+  await until("the deepseek run", () => second.finished(1));
+  assert.equal(second.agent.queries[0]?.options.resume, undefined, "the anthropic session is not resumed");
+  assert.ok(second.texts.includes("echo: 你好"));
+  assert.equal(second.state().owner?.sessionId, "sess-deepseek");
+  assert.equal(second.state().owner?.sessionProvider, "deepseek");
+  await second.send("再来");
+  await until("the next run", () => second.finished(2));
+  assert.equal(second.agent.queries[1]?.options.resume, "sess-deepseek", "the deepseek session is resumed");
+});
+
+test("a bot's chat follows the same rule: its anthropic session is not resumed on deepseek", async () => {
+  const { BotStore } = await import("../bots/store.ts");
+  const file = storedSession(undefined);
+  const stored = JSON.parse(fs.readFileSync(file, "utf8"));
+  stored["bot:echo"] = { ...stored.owner, sessionProvider: "anthropic" };
+  fs.writeFileSync(file, JSON.stringify(stored));
+  const botDir = path.join(tmp, `bots-${handlers}`);
+  const bots = new BotStore({ file: path.join(botDir, "bots.json"), events: new EventLog(path.join(botDir, "bots-events.jsonl")) });
+  bots.create({ id: "echo", name: "回声", description: "Echoes.", instructions: "Echo.", model: "haiku", runBudgetUsd: 0.3, tools: [] });
+  const texts: string[] = [];
+  const agent = fakeAgent();
+  const events = new EventLog(path.join(tmp, `events-${handlers++}`, "events.jsonl"));
+  const out: Outbound = { channel: "app", text: async (text) => void texts.push(text), file: async () => "file" };
+  const handler = createAgentHandler({ out, events, stateFile: file, runQuery: agent.runQuery, bots });
+  cleanups.push(() => handler.shutdown());
+  await handler.submit({ text: "在吗", files: [], botId: "echo" });
+  await until("the bot's run", () => events.readSince(0).some((e) => e.type === "run.updated" && e.data.kind === "task" && e.data.status === "done"));
+  assert.equal(agent.queries[0]?.options.resume, undefined);
+  assert.equal(agent.queries[0]?.options.model, FLASH);
+  const state = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(state["bot:echo"].sessionProvider, "deepseek");
+  assert.equal(state.owner.sessionId, "sess-old", "Alfred's own record is untouched");
+});

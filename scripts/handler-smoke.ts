@@ -137,7 +137,7 @@ import type { SDKAssistantMessage, SDKMessage } from "@anthropic-ai/claude-agent
 
 import { LiveEventSchema, RevisionAcceptedSchema } from "../src/api/schema.ts";
 import type { Event, LiveEvent, Message, Schedule } from "../src/api/schema.ts";
-import { AGENT_CONFIG_DIR } from "../src/agent/config.ts";
+import { AGENT_CONFIG_DIR, MODELS } from "../src/agent/config.ts";
 import { BROWSE_LAUNCHER } from "../src/agent/computer-browse-tool.ts";
 import { EXTERNAL_SERVERS_FILE } from "../src/agent/external.ts";
 import { unescapeMarkdown } from "../src/agent/literal-text.ts";
@@ -2209,7 +2209,7 @@ async function revision(): Promise<number> {
     check("the revision run ends done", run?.status === "done" ? [] : [`run ${runId} ended ${run?.status ?? "never"} ${run?.error ?? ""}`]);
     check(
       "the run is a revision of the document, on haiku",
-      run?.kind === "revision" && run.documentId === document.id && run.model === "claude-haiku-5-5" ? [] : [`kind=${run?.kind} document=${run?.documentId} model=${run?.model}`],
+      run?.kind === "revision" && run.documentId === document.id && run.model === MODELS.haiku ? [] : [`kind=${run?.kind} document=${run?.documentId} model=${run?.model}`],
     );
 
     const now = opened.store.get(document.id);

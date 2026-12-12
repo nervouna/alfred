@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { accountModels, accountRun, addBooked, resumePrevious, retire, rotationDueAt, shouldRotate } from "./session.ts";
+import { accountModels, accountRun, addBooked, providerChanged, resumePrevious, retire, rotationDueAt, shouldRotate } from "./session.ts";
 import type { ModelTokens } from "../runs.ts";
 import type { AgentUserState } from "./state.ts";
 
@@ -60,6 +60,7 @@ test("retire keeps the session for /resume and resets session spend only", () =>
     sessionModelTokens: undefined,
     sessionBooked: undefined,
     sessionStartedAt: "2026-10-10T07:00:00.000Z",
+    sessionProvider: undefined,
   });
   assert.deepEqual(retire(state({ sessionId: undefined })), {});
 });
@@ -298,4 +299,22 @@ test("what a cut run kept travels with its session: retire, /resume there and ba
 
   const older = apply(state({ sessionId: undefined }), { previousSession: { sessionId: "p", sessionCostUsd: 0 } });
   assert.equal(resumePrevious(older, lastRun)?.sessionBooked, undefined, "an older snapshot has none");
+});
+
+test("providerChanged: a stored session of another provider changed, one with no provider recorded is anthropic's, and no session never did", () => {
+  assert.equal(providerChanged(state({ sessionProvider: "anthropic" }), "deepseek"), true);
+  assert.equal(providerChanged(state({ sessionProvider: "deepseek" }), "deepseek"), false);
+  assert.equal(providerChanged(state(), "anthropic"), false, "no provider recorded: anthropic");
+  assert.equal(providerChanged(state(), "deepseek"), true);
+  assert.equal(providerChanged(state({ sessionId: undefined, sessionProvider: "anthropic" }), "deepseek"), false, "no session");
+});
+
+test("the provider travels with the session: retire keeps it with the snapshot, /resume swaps it back, and a new session has none", () => {
+  const retired = apply(state({ sessionProvider: "anthropic" }), retire(state({ sessionProvider: "anthropic" })));
+  assert.equal(retired.sessionProvider, undefined);
+  assert.equal(retired.previousSession?.sessionProvider, "anthropic");
+  const live = apply(retired, { sessionId: "session-b", sessionProvider: "deepseek" });
+  const resumed = apply(live, resumePrevious(live, lastRun) ?? {});
+  assert.deepEqual([resumed.sessionId, resumed.sessionProvider], ["session-a", "anthropic"]);
+  assert.deepEqual([resumed.previousSession?.sessionId, resumed.previousSession?.sessionProvider], ["session-b", "deepseek"]);
 });
