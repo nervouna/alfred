@@ -9,7 +9,7 @@ import type { Options, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 
 import { AGENT_SETTINGS, FRICTION_BUDGET_USD, MODELS, agentEnv, managedPricingArgs } from "../agent/config.ts";
-import { modelSpend } from "../agent/cost.ts";
+import { atProviderSearchPrice, modelSpend } from "../agent/cost.ts";
 import type { ModelSpend } from "../agent/cost.ts";
 import { log } from "../log.ts";
 import { STATE_DIR } from "../store.ts";
@@ -193,7 +193,7 @@ export interface AskOptions {
 export async function askFriction(inputs: FrictionInputs, known: Pick<FrictionRecord, "id" | "what">[], { abortController, runQuery = query }: AskOptions): Promise<Answer> {
   let result: SDKResultMessage | undefined;
   for await (const message of runQuery({ prompt: frictionPrompt(inputs, known), options: frictionOptions(abortController) })) {
-    if (message.type === "result") result = message;
+    if (message.type === "result") result = atProviderSearchPrice(message);
   }
   if (!result) throw new FrictionFailed("the call ended without a result", 0);
   const costUsd = result.total_cost_usd;

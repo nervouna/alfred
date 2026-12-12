@@ -15,6 +15,7 @@
 import { execFileSync } from "node:child_process";
 
 import { query } from "@anthropic-ai/claude-agent-sdk";
+import type { ModelUsage } from "@anthropic-ai/claude-agent-sdk";
 
 import { agentOptions, prepareWorkspace, runTitle } from "../src/agent/handler.ts";
 import { DEFAULT_MODEL, MODELS, WORKBENCH_ON, isModelKey, runIdNote } from "../src/agent/config.ts";
@@ -80,7 +81,7 @@ const stopTimer = stopAfterMs !== undefined && setTimeout(() => {
 
 let results = 0;
 let firstRequest = true;
-let modelUsage: Record<string, { costUSD: number }> = {};
+let modelUsage: Record<string, ModelUsage> = {};
 const options = agentOptions({ out, model, resume, abortController: abort, subagents, run });
 const q = query({ prompt: input, options });
 try {
@@ -146,7 +147,10 @@ try {
 }
 run.finish(abort.signal.aborted ? "stopped" : results > 0 ? "done" : "failed");
 for (const [m, u] of Object.entries(modelUsage).sort((a, b) => b[1].costUSD - a[1].costUSD)) {
-  console.log(`[model] ${m} $${u.costUSD.toFixed(4)}`);
+  console.log(
+    `[model] ${m} $${u.costUSD.toFixed(7)} pricing=${u.costBasis ?? "unreported"} input=${u.inputTokens} output=${u.outputTokens} ` +
+      `cacheRead=${u.cacheReadInputTokens} cacheWrite=${u.cacheCreationInputTokens} webSearches=${u.webSearchRequests}`,
+  );
 }
 if (tracker.running.length) console.log(`[subagents] still marked running at the end: ${tracker.running.map((r) => r.role).join(", ")}`);
 if (abort.signal.aborted) {

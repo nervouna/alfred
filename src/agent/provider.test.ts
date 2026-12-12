@@ -192,7 +192,7 @@ interface Seen {
 }
 
 /** Stands in for the SDK's query(): each message gets an init with `session` and one result; a turn may wait for `gate`. */
-function fakeAgent(session = "sess-1") {
+function fakeAgent(session = "sess-1", reported?: { usage: Record<string, unknown>; totalUsd: number }) {
   const queries: Seen[] = [];
   let gate: Promise<void> | undefined;
   let waiting = 0;
@@ -214,13 +214,13 @@ function fakeAgent(session = "sess-1") {
           await gate;
           waiting--;
         }
-        const usage = { inputTokens: 10, outputTokens: 1, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, webSearchRequests: 0, costUSD: 0.001 };
+        const usage = reported?.usage ?? { inputTokens: 10, outputTokens: 1, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, webSearchRequests: 0, costUSD: 0.001 };
         push({
           type: "result",
           subtype: "success",
           is_error: false,
           num_turns: 1,
-          total_cost_usd: 0.001,
+          total_cost_usd: reported?.totalUsd ?? 0.001,
           modelUsage: { [seen.options.model ?? "none"]: usage },
           session_id: session,
           user_message_uuid: message.uuid,
@@ -264,9 +264,9 @@ function fakeAgent(session = "sess-1") {
 }
 
 /** A handler on the fake agent and a channel that keeps what it is sent. */
-function setup(stateFile?: string, session?: string) {
+function setup(stateFile?: string, session?: string, reported?: Parameters<typeof fakeAgent>[1]) {
   const texts: string[] = [];
-  const agent = fakeAgent(session);
+  const agent = fakeAgent(session, reported);
   const events = new EventLog(path.join(tmp, `events-${handlers}`, "events.jsonl"));
   const file = stateFile ?? path.join(tmp, `state-${handlers}`, "agent-state.json");
   handlers++;
@@ -511,4 +511,17 @@ test("anthropic: no query gets the variable or any extraArgs, a chat run's inclu
     assert.deepEqual(unpricedProblems(seen.options), []);
     assert.equal(seen.options.model, "claude-sonnet-5-5");
   });
+});
+
+test("deepseek: a run's record and the owner's spend take the SDK's per-search charge off a managed result", async () => {
+  // One search on a managed Flash row: the SDK reports the tokens' $0.0024 plus $0.01 (measured, #585).
+  const usage = { inputTokens: 13_230, outputTokens: 656, cacheReadInputTokens: 7_296, cacheCreationInputTokens: 0, webSearchRequests: 1, costUSD: 0.0124, costBasis: "managed" };
+  const t = setup(undefined, undefined, { usage, totalUsd: 0.0124 });
+  await t.send("搜一下");
+  await until("the run to end", () => t.finished(1));
+  const record = t.runs().filter((r) => r.kind === "task").at(-1);
+  const file = listRunFiles().find((r) => r.id === record?.id);
+  assert.ok(Math.abs((file?.costUsd ?? NaN) - 0.0024) < 1e-12, String(file?.costUsd));
+  assert.ok(Math.abs((file?.modelCostUsd?.[FLASH] ?? NaN) - 0.0024) < 1e-12, String(file?.modelCostUsd?.[FLASH]));
+  assert.ok(Math.abs(Number(t.state().owner?.totalCostUsd) - 0.0024) < 1e-12, String(t.state().owner?.totalCostUsd));
 });

@@ -16,7 +16,7 @@ import { z } from "zod";
 import { localDate, uniquePath } from "../files.ts";
 import { describeError, log } from "../log.ts";
 import { STATE_DIR, readJson, writeJson } from "../store.ts";
-import { modelSpend } from "./cost.ts";
+import { atProviderSearchPrice, modelSpend } from "./cost.ts";
 import type { ModelSpend } from "./cost.ts";
 import { AGENT_CONFIG_DIR, AGENT_SETTINGS, MODELS, agentEnv, managedPricingArgs, setting } from "./config.ts";
 import {
@@ -463,7 +463,7 @@ async function extract(prompt: string, budgetUsd: number, signal: AbortSignal): 
   else signal.addEventListener("abort", () => abortController.abort(), { once: true });
   let result: SDKResultMessage | undefined;
   for await (const m of query({ prompt, options: extractionOptions(budgetUsd, abortController) })) {
-    if (m.type === "result") result = m;
+    if (m.type === "result") result = atProviderSearchPrice(m);
   }
   if (!result) throw new Error("extraction ended without a result");
   if (result.subtype !== "success" || result.is_error) {

@@ -10,7 +10,7 @@ import { z } from "zod";
 
 import { AGENT_SETTINGS, IDEAS_BUDGET_USD, MODELS, agentEnv, managedPricingArgs } from "../agent/config.ts";
 import type { ModelKey } from "../agent/config.ts";
-import { modelSpend } from "../agent/cost.ts";
+import { atProviderSearchPrice, modelSpend } from "../agent/cost.ts";
 import type { ModelSpend } from "../agent/cost.ts";
 import { capIndex, indexLine, loadMemories } from "../agent/memory.ts";
 import { describeSchedule } from "../agent/task-tools.ts";
@@ -535,7 +535,7 @@ export interface GenerateOptions {
 export async function generateIdeas(inputs: IdeaInputs, { runId, trigger, abortController, runQuery = query }: GenerateOptions): Promise<Generation> {
   let result: SDKResultMessage | undefined;
   for await (const message of runQuery({ prompt: ideasPrompt(inputs, trigger), options: ideasOptions(abortController, trigger) })) {
-    if (message.type === "result") result = message;
+    if (message.type === "result") result = atProviderSearchPrice(message);
   }
   if (!result) throw new IdeaGenerationFailed("the call ended without a result", 0);
   const costUsd = result.total_cost_usd;

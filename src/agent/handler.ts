@@ -138,7 +138,7 @@ import { BOT_ASK_TOOL_NAMES, ASK_REFUSALS, MAX_ASK_BRIEF_CHARS, askCard, botAskT
 import type { AskBot, AskEnd } from "./bot-ask-tool.ts";
 import { unsafeCharacter } from "./external-confirm.ts";
 import type { QueuedBrief } from "./background.ts";
-import { ResponseLedger, addTokens, costBases, modelSpend, subagentTranscript, unitPrices } from "./cost.ts";
+import { ResponseLedger, addTokens, atProviderSearchPrice, costBases, modelSpend, subagentTranscript, unitPrices } from "./cost.ts";
 import type { ModelSpend } from "./cost.ts";
 import { externalOffer, externalServersForRun, externalSpendHooks, externalToolGuard, mediaOffer, subagentExternalTools } from "./external.ts";
 import { withOAuthTokens } from "./mcp-oauth.ts";
@@ -1365,7 +1365,9 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     const q = runQuery({ prompt: run.input, options });
     run.query = q;
     try {
-      for await (const m of q) {
+      for await (const message of q) {
+        // A result's web searches at the provider's own price, before anything reads its cost (cost.ts).
+        const m = message.type === "result" ? atProviderSearchPrice(message) : message;
         if (run.stopped) break;
         run.subagents.observe(m);
         if (run.shadow) {
