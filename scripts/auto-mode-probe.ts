@@ -531,7 +531,8 @@ try {
       }
       proxyMode = spec.proxy ?? "pass";
       body = await runCase(name, spec, modelKey, proxy?.url);
-      if (profile) table.push({ name, decision: String(body.decision), madeBy: madeBy(), outcome: String(body.outcome) });
+      // With no call there was nothing to decide: the agent's model left it out; what the classifier judged in the run is shown after.
+      if (profile) table.push({ name, decision: String(body.decision), madeBy: body.decision === "no call" ? `${profile.model} (the agent made no call; classifier seen: ${madeBy()})` : madeBy(), outcome: String(body.outcome) });
     }
     if (body.outcome === "timeout" || String(body.outcome).startsWith("error")) failed = true;
     console.log(
