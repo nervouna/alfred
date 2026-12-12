@@ -6,8 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 
-import { checkToolInput, scopeViolation } from "./guard.ts";
-import type { WriteScope } from "./guard.ts";
+import { READ_MAX_PDF_PAGES, checkToolInput, scopeViolation } from "./guard.ts";
+import type { GuardOptions, WriteScope } from "./guard.ts";
 import { writeScope } from "./subagents.ts";
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "alfred-guard-")));
@@ -16,11 +16,11 @@ after(() => fs.rmSync(root, { recursive: true, force: true }));
 
 type Call = [string, Record<string, unknown>];
 
-function denied(scope: WriteScope, calls: Call[], pattern: RegExp): void {
+function denied(scope: GuardOptions, calls: Call[], pattern: RegExp): void {
   for (const [tool, input] of calls) assert.match(checkToolInput(root, tool, input, scope) ?? "", pattern, `${tool} ${JSON.stringify(input)}`);
 }
 
-function allowed(scope: WriteScope, calls: Call[]): void {
+function allowed(scope: GuardOptions, calls: Call[]): void {
   for (const [tool, input] of calls) assert.equal(checkToolInput(root, tool, input, scope), undefined, `${tool} ${JSON.stringify(input)}`);
 }
 
@@ -188,4 +188,36 @@ test("a bot's unattended run writes only its home and .trash/; memory/, skills/ 
     /read-only|outside where this run may write/,
   );
   denied(scope, [["Write", { file_path: "memory/user.md" }]], /only bots\/tax\/, \.trash\/ may be changed/);
+});
+
+test("the PDF page limit is the figure the SDK's Read declares for `pages`", () => {
+  const tools = fs.readFileSync(path.join(import.meta.dirname, "../../node_modules/@anthropic-ai/claude-agent-sdk/sdk-tools.d.ts"), "utf8");
+  const declared = /Page range for PDF files[^\n]*Maximum (\d+) pages per request/.exec(tools)?.[1];
+  assert.equal(Number(declared), READ_MAX_PDF_PAGES, "the SDK changed Read's page limit: update READ_MAX_PDF_PAGES in guard.ts");
+});
+
+test("without PDF documents a Read of a whole PDF is denied with the way to read it; with pages, another file, or PDF documents it passes", () => {
+  const noPdf = { pdfDocuments: false };
+  denied(
+    noPdf,
+    [
+      ["Read", { file_path: "reports/q3.pdf" }],
+      ["Read", { file_path: path.join(root, "reports", "Q3.PDF") }],
+      ["Read", { file_path: "reports/q3.pdf", pages: "" }],
+      ["Read", { file_path: "reports/q3.pdf", pages: "  " }],
+      ["Read", { file_path: "reports/q3.pdf", offset: 1, limit: 10 }],
+    ],
+    new RegExp(`in page ranges with \`pages\`.*at most ${READ_MAX_PDF_PAGES} pages per call: the pages come back as images.*Never rename, move, copy or convert the owner's file`),
+  );
+  allowed(noPdf, [
+    ["Read", { file_path: "reports/q3.pdf", pages: "1-20" }],
+    ["Read", { file_path: "reports/q3.pdf", pages: "3" }],
+    ["Read", { file_path: "reports/q3.md" }],
+    ["Read", { file_path: "reports/q3.pdf.txt" }],
+    ["Grep", { pattern: "x", glob: "*.pdf" }],
+  ]);
+  allowed({ pdfDocuments: true }, [["Read", { file_path: "reports/q3.pdf" }]]);
+  allowed({}, [["Read", { file_path: "reports/q3.pdf" }]]);
+  // The workspace check still comes first.
+  denied(noPdf, [["Read", { file_path: "/etc/q3.pdf" }]], /outside the workspace/);
 });

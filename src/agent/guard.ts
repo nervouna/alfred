@@ -109,7 +109,35 @@ export interface WriteScope {
   outputBase?: string;
 }
 
-export type GuardOptions = WriteScope;
+export interface GuardOptions extends WriteScope {
+  /** False on a provider that cannot read a PDF as a document block (its profile's `pdfDocuments`): a Read of a whole PDF is then denied (pdfReason). */
+  pdfDocuments?: boolean;
+}
+
+/**
+ * The most pages one Read with `pages` returns: the figure the SDK's Read declares for its `pages` parameter ("Maximum 20 pages
+ * per request", FileReadInput in node_modules/@anthropic-ai/claude-agent-sdk/sdk-tools.d.ts). The SDK exports no constant for it;
+ * guard.test.ts fails when the declared figure changes.
+ */
+export const READ_MAX_PDF_PAGES = 20;
+
+/** The denial of a Read of a whole PDF on a provider that drops or refuses PDF document blocks. */
+export function pdfPagesReason(file: string): string {
+  return (
+    `${file} is a PDF, and this model cannot read a PDF in one piece. Read it in page ranges with \`pages\` (for example "1-${READ_MAX_PDF_PAGES}", then the next range), ` +
+    `at most ${READ_MAX_PDF_PAGES} pages per call: the pages come back as images, so charts and scans can be read too. ` +
+    "Never rename, move, copy or convert the owner's file to read it some other way."
+  );
+}
+
+/** A denial reason when a Read would send a whole PDF to a provider that cannot read one (`pdfDocuments` false); Read with `pages`, and any other file, passes. */
+function pdfReason(toolName: string, input: Record<string, unknown>, options: GuardOptions): string | undefined {
+  if (options.pdfDocuments !== false || toolName !== "Read") return undefined;
+  const file = input.file_path;
+  if (typeof file !== "string" || !file.toLowerCase().endsWith(".pdf")) return undefined;
+  const pages = input.pages;
+  return typeof pages === "string" && pages.trim() ? undefined : pdfPagesReason(file);
+}
 
 /** The kinds of file generate_image and save_media write when the call names no output (see outputs.ts). */
 const DEFAULT_OUTPUTS: Record<string, OutputKind[]> = {
@@ -176,9 +204,12 @@ export function readOnlyWrite(root: string, toolName: string, input: Record<stri
   return scopeViolation(root, toolName, input, { readOnly })?.path;
 }
 
-/** Returns a denial reason when a tool call would touch anything outside `root`, a `.git` path, or write where the write scope `options` does not let the run. */
+/**
+ * Returns a denial reason when a tool call would touch anything outside `root`, a `.git` path, read a whole PDF on a provider
+ * that cannot (`options.pdfDocuments` false), or write where the write scope `options` does not let the run.
+ */
 export function checkToolInput(root: string, toolName: string, input: Record<string, unknown>, options: GuardOptions = {}): string | undefined {
-  return gitDirReason(toolName, input) ?? checkWorkspace(root, toolName, input) ?? scopeViolation(root, toolName, input, options)?.reason;
+  return gitDirReason(toolName, input) ?? checkWorkspace(root, toolName, input) ?? pdfReason(toolName, input, options) ?? scopeViolation(root, toolName, input, options)?.reason;
 }
 
 function checkWorkspace(root: string, toolName: string, input: Record<string, unknown>): string | undefined {
@@ -203,7 +234,7 @@ function checkWorkspace(root: string, toolName: string, input: Record<string, un
   return undefined;
 }
 
-/** PreToolUse hook that denies out-of-workspace file access, and writes to the paths `options.readOnly` names. Runs before permission rules. */
+/** PreToolUse hook that denies out-of-workspace file access, a whole-PDF Read where `options.pdfDocuments` is false, and writes to the paths `options.readOnly` names. Runs before permission rules, for the main thread and every subagent. */
 export function workspaceGuard(root: string, options: GuardOptions = {}): HookCallbackMatcher {
   return {
     hooks: [
