@@ -62,9 +62,20 @@ export function isPeak(schedule: PeakSchedule, at: Date): boolean {
   return schedule.hours.some(([from, to]) => hour >= from && hour < to);
 }
 
-/** The rates of `row` in force at `at`: its peak rates in its peak hours, else its off-peak ones. */
+/**
+ * How long before a peak window a query already counts as a peak one, in minutes. The SDK takes one price document per query,
+ * so a query that starts just before a window and runs into it would otherwise record its peak part at off-peak prices (#591).
+ */
+export const PEAK_LEAD_MINUTES = 60;
+
+/** Whether a query starting at `at` is priced at peak rates: it starts in a peak window, or within the lead time before one. */
+export function isPeakOrLead(schedule: PeakSchedule, at: Date): boolean {
+  return isPeak(schedule, at) || isPeak(schedule, new Date(at.getTime() + PEAK_LEAD_MINUTES * 60_000));
+}
+
+/** The rates of `row` for a query starting at `at`: its peak rates in its peak hours and the lead time before them, else its off-peak ones. */
 export function ratesAt(row: PriceRow, at: Date): Rates {
-  if (row.peak && isPeak(row.peak, at)) return { ...row.peak.rates };
+  if (row.peak && isPeakOrLead(row.peak, at)) return { ...row.peak.rates };
   const { peak: _peak, ...rates } = row;
   return rates;
 }

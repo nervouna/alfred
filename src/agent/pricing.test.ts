@@ -14,7 +14,11 @@ const PRO_PEAK = { input: 1.32, output: 3.96, cacheRead: 0.044, cacheWrite5m: 1.
 
 /** Instants in UTC: 2026-12-14 is a Monday, 2026-12-18 a Friday, 2026-12-12 a Saturday and 2026-12-13 a Sunday. */
 const PEAK = ["2026-12-14T01:00:00Z", "2026-12-14T02:30:00Z", "2026-12-14T03:59:59Z", "2026-12-16T06:00:00Z", "2026-12-18T09:59:59Z"];
-const OFF_PEAK = ["2026-12-14T00:59:59Z", "2026-12-14T04:00:00Z", "2026-12-14T05:30:00Z", "2026-12-18T10:00:00Z", "2026-12-18T23:00:00Z", "2026-12-12T02:00:00Z", "2026-12-13T07:00:00Z"];
+/** Off-peak by the clock but within 60 minutes before a window: Monday 00:01 and 00:59, Tuesday 05:30. */
+const LEAD = ["2026-12-14T00:01:00Z", "2026-12-14T00:59:00Z", "2026-12-14T00:30:00Z", "2026-12-15T05:30:00Z", "2026-12-15T05:00:00Z"];
+/** Off-peak and out of every lead: Sunday 23:59, Tuesday 04:30 (a window starts in 90 minutes), Friday 10:00 and 23:30, Saturday 00:30. */
+const NO_LEAD = ["2026-12-13T23:59:00Z", "2026-12-15T04:30:00Z", "2026-12-18T10:00:00Z", "2026-12-18T23:30:00Z", "2026-12-19T00:30:00Z"];
+const OFF_PEAK = ["2026-12-14T04:00:00Z", "2026-12-18T10:00:00Z", "2026-12-18T23:00:00Z", "2026-12-12T02:00:00Z", "2026-12-13T07:00:00Z"];
 
 /** The managed settings document that managedPricingArgs() puts on the command line, parsed. */
 function managedAt(at: string): unknown {
@@ -32,6 +36,18 @@ test("DeepSeek's rows: Flash and V4 Pro at the published rates, cache writes at 
 test("at a peak instant (01:00–04:00 and 06:00–10:00 UTC, Monday to Friday) every row is at its peak rate", () => {
   for (const at of PEAK) {
     assert.deepEqual(pricingOverrides(DEEPSEEK_PRICING, new Date(at)), { "deepseek-flash": FLASH_PEAK, "deepseek-v4-pro": PRO_PEAK }, at);
+  }
+});
+
+test("a query starting within 60 minutes before a window is at peak rates, including across midnight", () => {
+  for (const at of LEAD) {
+    assert.deepEqual(pricingOverrides(DEEPSEEK_PRICING, new Date(at)), { "deepseek-flash": FLASH_PEAK, "deepseek-v4-pro": PRO_PEAK }, at);
+  }
+});
+
+test("outside a window and its lead (Sunday night, 04:30, after 10:00, Friday night, Saturday) every row is at its off-peak rate", () => {
+  for (const at of NO_LEAD) {
+    assert.deepEqual(pricingOverrides(DEEPSEEK_PRICING, new Date(at)), { "deepseek-flash": FLASH_OFF_PEAK, "deepseek-v4-pro": PRO_OFF_PEAK }, at);
   }
 });
 
