@@ -30,8 +30,9 @@ Object.assign(process.env, {
 delete process.env.ALFRED_COMPACT_TOKENS;
 
 const { MODELS, PROVIDERS, activeProvider, agentEnv, subagentDefinitions } = await import("./config.ts");
-const { createAgentHandler, recordScan } = await import("./handler.ts");
-const { extractModel } = await import("./memory-scan.ts");
+const { DEEPSEEK_PRICING, pricingOverrides } = await import("./pricing.ts");
+const { agentOptions, createAgentHandler, recordScan } = await import("./handler.ts");
+const { extractModel, extractionOptions } = await import("./memory-scan.ts");
 const { frictionOptions } = await import("../friction/generate.ts");
 const { ideasOptions } = await import("../ideas/generate.ts");
 const { EventLog } = await import("../events.ts");
@@ -76,8 +77,10 @@ async function until(what: string, done: () => boolean, ms = 3000): Promise<void
 /** What agentEnv() adds on top of the inherited variables, by name, with the provider's own. */
 const FIXED = ["ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR", "CLAUDE_AGENT_SDK_CLIENT_APP", "ENABLE_PROMPT_CACHING_1H", "CLAUDE_CODE_FORK_SUBAGENT", "CLAUDE_CODE_AUTO_COMPACT_WINDOW"];
 const PROVIDER_VARS = ["ANTHROPIC_BASE_URL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"];
+/** Set on a provider with prices, so that Claude Code reads modelPricing from the --managed-settings Alfred passes (#585). */
+const MANAGED = "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST";
 /** Inherited variables that must not get through: the shell's key and base URL, Claude Code's entry point and both of Alfred's keys. */
-const INHERITED = { ANTHROPIC_API_KEY: "sk-shell", ANTHROPIC_BASE_URL: "https://proxy.invalid", ANTHROPIC_SMALL_FAST_MODEL: "shell-model", CLAUDE_CODE_ENTRYPOINT: "claude-desktop" };
+const INHERITED = { ANTHROPIC_API_KEY: "sk-shell", ANTHROPIC_BASE_URL: "https://proxy.invalid", ANTHROPIC_SMALL_FAST_MODEL: "shell-model", CLAUDE_CODE_ENTRYPOINT: "claude-desktop", [MANAGED]: "1" };
 
 /** The names agentEnv() is expected to pass through from this process: every one but the dropped families and the keys. */
 function passedThrough(): string[] {
@@ -120,7 +123,8 @@ test("ALFRED_PROVIDER=anthropic gives the same environment as unset", async () =
 test("deepseek: its key as ANTHROPIC_API_KEY, its base URL, deepseek-flash for every tier and for the helper calls", async () => {
   await withEnv(INHERITED, () => {
     const env = agentEnv();
-    assert.deepEqual(inheritedProblems(env, PROVIDER_VARS), []);
+    assert.deepEqual(inheritedProblems(env, [...PROVIDER_VARS, MANAGED]), []);
+    assert.equal(env[MANAGED], "1", "the SDK reads the prices Alfred hands it");
     assert.ok(env.ANTHROPIC_API_KEY === "sk-deepseek-test", "the key is ALFRED_DEEPSEEK_API_KEY's");
     assert.equal(env.ANTHROPIC_BASE_URL, "https://api.deepseek.com/anthropic");
     assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL, FLASH);
@@ -146,6 +150,7 @@ test("the profiles: anthropic has today's IDs and both capabilities, deepseek ha
     models: { sonnet: FLASH, opus: FLASH, haiku: FLASH },
     pdfDocuments: false,
     autoClassifier: false,
+    pricing: DEEPSEEK_PRICING,
   });
 });
 
@@ -446,4 +451,64 @@ test("a bot's chat follows the same rule: its anthropic session is not resumed o
   const state = JSON.parse(fs.readFileSync(file, "utf8"));
   assert.equal(state["bot:echo"].sessionProvider, "deepseek");
   assert.equal(state.owner.sessionId, "sess-old", "Alfred's own record is untouched");
+});
+
+// --- the provider's prices handed to the SDK (#585) ------------------------------------------------------------------
+
+/** The rates of Flash at either end of a query: the test cannot know which one was in force at the instant it started. */
+const FLASH_RATES = ["2026-12-12T02:00:00Z", "2026-12-14T02:00:00Z"].map((at) => pricingOverrides(DEEPSEEK_PRICING, new Date(at))["deepseek-flash"]);
+
+/** Problems with a query's options on deepseek: the variable, and --managed-settings holding both models' rows and nothing else. */
+function pricedProblems(options: Options): string[] {
+  const problems: string[] = [];
+  if (options.env?.[MANAGED] !== "1") problems.push(`${MANAGED} is not 1`);
+  const args = options.extraArgs ?? {};
+  if (JSON.stringify(Object.keys(args)) !== '["managed-settings"]') problems.push(`extraArgs are ${JSON.stringify(Object.keys(args))}`);
+  const managed = JSON.parse(args["managed-settings"] ?? "{}") as { modelPricing?: { overrides?: Record<string, unknown> } };
+  if (JSON.stringify(Object.keys(managed)) !== '["modelPricing"]') problems.push(`the managed settings hold ${JSON.stringify(Object.keys(managed))}`);
+  const overrides = managed.modelPricing?.overrides ?? {};
+  if (JSON.stringify(Object.keys(overrides).sort()) !== '["deepseek-flash","deepseek-v4-pro"]') problems.push(`rows for ${JSON.stringify(Object.keys(overrides))}`);
+  if (!FLASH_RATES.some((rates) => JSON.stringify(rates) === JSON.stringify(overrides["deepseek-flash"]))) problems.push("Flash's row is not one of its rates");
+  return problems;
+}
+
+/** Problems with a query's options on anthropic: either the variable or any extraArgs at all. */
+function unpricedProblems(options: Options): string[] {
+  const problems: string[] = [];
+  if (options.env && MANAGED in options.env) problems.push(`${MANAGED} is set`);
+  if ("extraArgs" in options) problems.push("extraArgs is set");
+  return problems;
+}
+
+const optionBuilders = (): Record<string, () => Options> => ({
+  agentOptions: () => agentOptions({ out: quietOut(), model: "sonnet" }),
+  extractionOptions: () => extractionOptions(0.1, new AbortController()),
+  frictionOptions: () => frictionOptions(new AbortController()),
+  ideasOptions: () => ideasOptions(new AbortController(), "daily"),
+});
+
+test("deepseek: a chat run's query has the variable and --managed-settings with DeepSeek's rows", async () => {
+  const t = setup();
+  await t.send("你好");
+  await until("the run to end", () => t.finished(1));
+  const [seen] = t.agent.queries;
+  assert.ok(seen);
+  assert.deepEqual(pricedProblems(seen.options), []);
+});
+
+test("deepseek: the options of every other query (tasks, revisions and asks share agentOptions; the scan, friction and ideas) are priced too", () => {
+  for (const [name, build] of Object.entries(optionBuilders())) assert.deepEqual(pricedProblems(build()), [], name);
+});
+
+test("anthropic: no query gets the variable or any extraArgs, a chat run's included, even with the variable inherited", async () => {
+  await withEnv({ ALFRED_PROVIDER: undefined, [MANAGED]: "1" }, async () => {
+    for (const [name, build] of Object.entries(optionBuilders())) assert.deepEqual(unpricedProblems(build()), [], name);
+    const t = setup();
+    await t.send("你好");
+    await until("the run to end", () => t.finished(1));
+    const [seen] = t.agent.queries;
+    assert.ok(seen);
+    assert.deepEqual(unpricedProblems(seen.options), []);
+    assert.equal(seen.options.model, "claude-sonnet-5-5");
+  });
 });

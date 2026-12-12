@@ -318,7 +318,7 @@ test("a day is a local day, and a period with nothing in it is zero", () => {
 
 test("the report names the two figures apart and says which is which", () => {
   const text = spend.formatSpendReport(spend.querySpend({ ...NOVEMBER, groupBy: "kind" }, RUNS, EXTERNAL));
-  assert.match(text, /Run records \(Anthropic usage, what the daily and monthly caps count[^)]*\): \$1\.70 over 3 runs/);
+  assert.match(text, /Run records \(model spend, what the daily and monthly caps count[^)]*\): \$1\.70 over 3 runs/);
   assert.match(text, /External tools \(the owner's price estimates per call, not in the caps\): \$0\.090 over 3 calls/);
   assert.match(text, /\n {2}chat: \$1\.00 \(1 runs\)/);
 });

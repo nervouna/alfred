@@ -124,6 +124,7 @@ import {
   checkWorkbenchSettings,
   installSettings,
   isModelKey,
+  managedPricingArgs,
   runCardUrl,
   runIdNote,
   setting,
@@ -137,7 +138,7 @@ import { BOT_ASK_TOOL_NAMES, ASK_REFUSALS, MAX_ASK_BRIEF_CHARS, askCard, botAskT
 import type { AskBot, AskEnd } from "./bot-ask-tool.ts";
 import { unsafeCharacter } from "./external-confirm.ts";
 import type { QueuedBrief } from "./background.ts";
-import { ResponseLedger, addTokens, modelSpend, subagentTranscript, unitPrices } from "./cost.ts";
+import { ResponseLedger, addTokens, costBases, modelSpend, subagentTranscript, unitPrices } from "./cost.ts";
 import type { ModelSpend } from "./cost.ts";
 import { externalOffer, externalServersForRun, externalSpendHooks, externalToolGuard, mediaOffer, subagentExternalTools } from "./external.ts";
 import { withOAuthTokens } from "./mcp-oauth.ts";
@@ -896,6 +897,8 @@ export function agentOptions(params: {
     cwd: WORKSPACE_DIR,
     // A shadow run denies a call the classifier gave no verdict on, and goes on, instead of throwing auto_mode_unchecked.
     ...(decisions ? { env: { ...agentEnv(), ...UNCHECKED_ACTIONS_ENV } } : { env: agentEnv() }),
+    // The provider's prices at the rate in force now, on a provider that has them (pricing.ts).
+    ...managedPricingArgs(),
     settingSources: [],
     settings: decisions ? SHADOW_SETTINGS : AGENT_SETTINGS,
     systemPrompt: systemPrompt(new Date(), {
@@ -1186,7 +1189,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
   /**
    * The one place spend is counted: adds `costUsd` to the user's total, the day and the month, so to both caps and to the
    * workbench's mirror. `patch` carries whatever else the same state write holds (a chat session's running totals).
-   * Anthropic usage only; a cost of 0 with no patch writes nothing.
+   * Model spend only; a cost of 0 with no patch writes nothing.
    */
   function chargeSpend(userId: string, costUsd: number, patch: Partial<AgentUserState> = {}): void {
     if (costUsd <= 0 && Object.keys(patch).length === 0) return;
@@ -1428,6 +1431,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
           // A turn a subagent's report started answers no message; it carries no uuids. Neither does an interrupted one that was such a turn.
           const uuids = answeredBy(m);
           const notification = !uuids.length && (m.subtype === "success" || interrupted);
+          log.info(`agent result run=${run.recorder.id} cost=$${m.total_cost_usd.toFixed(6)} pricing=[${costBases(m.modelUsage)}]`);
           run.background.settleEnded(m.modelUsage ?? {});
           // The result settles the responses before it, and prices the models it used for an estimate later on.
           run.ledger.settle();

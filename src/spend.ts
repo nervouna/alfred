@@ -48,7 +48,7 @@ export function readSpend(day: string, file = SPEND_MIRROR_FILE): { spentTodayUs
   return { spentTodayUsd: m.day === day ? m.dayUsd : 0, spentMonthUsd: m.month === day.slice(0, 7) ? m.monthUsd : 0 };
 }
 
-/** What Alfred spends outside Anthropic, one line per call of a priced external tool; the caps do not count it. */
+/** What Alfred spends outside model calls, one line per call of a priced external tool; the caps do not count it. */
 export const EXTERNAL_SPEND_LOG = path.join(WORKBENCH_STATE_DIR, "external-spend.jsonl");
 
 /** One line of external-spend.jsonl. `usd` is the owner's estimate (the tool's `priceUsd`), never a provider's bill. */
@@ -321,7 +321,7 @@ export interface SpendReport {
   from: string;
   to: string;
   groupBy: SpendGroup;
-  /** What the caps count: Anthropic usage as the run records hold it. */
+  /** What the caps count: model spend as the run records hold it. */
   runRecords: { totalUsd: number; runs: number; tokens: RowTokens; rows: SpendRow[] };
   /** The owner's estimates for external tools: not in the caps, not in the run records. */
   external: { totalUsd: number; calls: number; rows: SpendRow[]; caps: MonthlyCap[] };
@@ -688,7 +688,7 @@ export function formatSpendReport(report: SpendReport): string {
     ...TOKEN_CLASSES.map((line) => `- ${line}`),
     "",
     ...section(
-      "Run records (Anthropic usage, what the daily and monthly caps count; subagents are inside their parent run)",
+      "Run records (model spend, what the daily and monthly caps count; subagents are inside their parent run)",
       `${money(report.runRecords.totalUsd)} over ${report.runRecords.runs} runs`,
       report.runRecords.rows,
       "runs",

@@ -18,7 +18,7 @@ import { describeError, log } from "../log.ts";
 import { STATE_DIR, readJson, writeJson } from "../store.ts";
 import { modelSpend } from "./cost.ts";
 import type { ModelSpend } from "./cost.ts";
-import { AGENT_CONFIG_DIR, AGENT_SETTINGS, MODELS, agentEnv, setting } from "./config.ts";
+import { AGENT_CONFIG_DIR, AGENT_SETTINGS, MODELS, agentEnv, managedPricingArgs, setting } from "./config.ts";
 import {
   MEMORY_DIR,
   MEMORY_FILE_RE,
@@ -410,6 +410,7 @@ export function extractionOptions(budgetUsd: number, abortController: AbortContr
     // Not the workspace: the extractor has no tools and must not share the scanned project dir.
     cwd: STATE_DIR,
     env: agentEnv(),
+    ...managedPricingArgs(),
     settingSources: [],
     settings: AGENT_SETTINGS,
     systemPrompt: EXTRACTION_SYSTEM_PROMPT,

@@ -8,7 +8,7 @@ import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { Options, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 
-import { AGENT_SETTINGS, FRICTION_BUDGET_USD, MODELS, agentEnv } from "../agent/config.ts";
+import { AGENT_SETTINGS, FRICTION_BUDGET_USD, MODELS, agentEnv, managedPricingArgs } from "../agent/config.ts";
 import { modelSpend } from "../agent/cost.ts";
 import type { ModelSpend } from "../agent/cost.ts";
 import { log } from "../log.ts";
@@ -121,6 +121,7 @@ export function frictionOptions(abortController: AbortController): Options {
     // Not the workspace: the call has no tools and shares no project directory.
     cwd: STATE_DIR,
     env: agentEnv(),
+    ...managedPricingArgs(),
     settingSources: [],
     settings: AGENT_SETTINGS,
     systemPrompt: frictionSystemPrompt(),

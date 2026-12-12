@@ -9,6 +9,8 @@ import { SPLIT } from "./reply.ts";
 import { rulesPromptSection } from "./rules.ts";
 import type { RulesFile } from "./rules.ts";
 import type { PromptIndex } from "./memory.ts";
+import { DEEPSEEK_PRICING, pricingOverrides } from "./pricing.ts";
+import type { ProviderPricing } from "./pricing.ts";
 
 /** The model tiers a run, a task, a bot or a subagent role names; the active provider's profile turns each into a model ID. */
 export type ModelKey = "sonnet" | "opus" | "haiku";
@@ -26,6 +28,8 @@ export interface ProviderProfile {
   pdfDocuments: boolean;
   /** Whether auto mode's classifier can run on the provider. */
   autoClassifier: boolean;
+  /** The provider's own prices, for models Claude Code has no list price for; the SDK prices every query at them (pricing.ts). */
+  pricing?: ProviderPricing;
 }
 
 export const PROVIDERS = {
@@ -44,6 +48,7 @@ export const PROVIDERS = {
     models: { sonnet: "deepseek-flash", opus: "deepseek-flash", haiku: "deepseek-flash" },
     pdfDocuments: false,
     autoClassifier: false,
+    pricing: DEEPSEEK_PRICING,
   },
 } as const satisfies Record<string, ProviderProfile>;
 export type ProviderName = keyof typeof PROVIDERS;
@@ -465,7 +470,21 @@ export function agentEnv(): Record<string, string> {
     CLAUDE_CODE_FORK_SUBAGENT: "0",
     // Read on each call, so a change of the owner's takes effect with the next run.
     ...(compactTokens ? { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(compactTokens) } : {}),
+    // With the --managed-settings of managedPricingArgs(): Claude Code reads modelPricing from that document only with this set.
+    ...(provider.pricing ? { CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1" } : {}),
   };
+}
+
+/**
+ * The CLI arguments that hand the active provider's prices to the SDK, for a query that starts at `at`: `--managed-settings`
+ * with `modelPricing.overrides`, each row at the rate in force then (a query that runs past a peak boundary keeps it). With
+ * agentEnv()'s CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST, the SDK prices the query at them and reports `costBasis: "managed"`.
+ * Nothing on a provider without prices, so the query's options are today's.
+ */
+export function managedPricingArgs(at: Date = new Date()): { extraArgs?: Record<string, string> } {
+  const { pricing } = activeProvider();
+  if (!pricing) return {};
+  return { extraArgs: { "managed-settings": JSON.stringify({ modelPricing: { overrides: pricingOverrides(pricing, at) } }) } };
 }
 
 /**
