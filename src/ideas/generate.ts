@@ -10,7 +10,7 @@ import { z } from "zod";
 
 import { AGENT_SETTINGS, IDEAS_BUDGET_USD, MODELS, agentEnv, managedPricingArgs } from "../agent/config.ts";
 import type { ModelKey } from "../agent/config.ts";
-import { atProviderSearchPrice, modelSpend } from "../agent/cost.ts";
+import { atProviderSearchPrice, costBases, modelSpend } from "../agent/cost.ts";
 import type { ModelSpend } from "../agent/cost.ts";
 import { capIndex, indexLine, loadMemories } from "../agent/memory.ts";
 import { describeSchedule } from "../agent/task-tools.ts";
@@ -538,6 +538,7 @@ export async function generateIdeas(inputs: IdeaInputs, { runId, trigger, abortC
     if (message.type === "result") result = atProviderSearchPrice(message);
   }
   if (!result) throw new IdeaGenerationFailed("the call ended without a result", 0);
+  log.info(`ideas result run=${runId} cost=$${result.total_cost_usd.toFixed(6)} pricing=[${costBases(result.modelUsage)}]`);
   const costUsd = result.total_cost_usd;
   // The query is not resumed, so its modelUsage is the whole of the call.
   const models = modelSpend(result.modelUsage);
