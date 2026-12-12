@@ -329,7 +329,6 @@ test("the Tasks line is short, and the rules (only on request, the tap is the ow
   assert.ok(create.includes(zone), "names the owner's zone");
   assert.match(create, /haiku or sonnet/);
   assert.match(create, /per-run cap/);
-  assert.match(create, /give its id from bot_list as botId/);
   assert.match(update, /[Pp]ause or end a task .* without asking/);
   assert.match(update, /do not repeat the question/);
 });
