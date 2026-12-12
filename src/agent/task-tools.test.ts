@@ -125,6 +125,15 @@ test("the descriptions say what a task's run can do, and what its cap covers", (
   }
 });
 
+test("task_create's description tells Alfred to look at bot_list first and when a bot runs the task", () => {
+  const create = setup().tools.find((def) => def.name === "task_create");
+  assert.match(create?.description ?? "", /call bot_list before proposing a task/);
+  assert.match(create?.description ?? "", /bot whose description fits the brief, or whose tools or computers the work needs and Alfred lacks/);
+  assert.match(create?.description ?? "", /otherwise it is Alfred's own/);
+  assert.match(create?.description ?? "", /If the owner names who runs it, that wins/);
+  assert.match(create?.description ?? "", /Say which bot you proposed and why, in one clause/);
+});
+
 test("task_create asks once, with one single-select question the owner can confirm or refuse, and creates on 确认 with the origin chat", async () => {
   const s = setup({ tap: "确认" });
   const result = await s.call("task_create", briefing);
