@@ -1,7 +1,7 @@
 // A provider's own prices, for a provider whose models Claude Code has no list price for (#585). Alfred hands the rates in
 // force when a query starts to the SDK as host-managed `modelPricing`, and the SDK prices every response of that query at
 // them: run cards, the run log, the caps and maxBudgetUsd then read what the provider charges. cost.ts takes its ratios
-// (output, cache read and cache write against input) from the same rows. Leaf module: no imports, so cost.ts can read it.
+// (output, cache read and cache write against input) from the same rows. Leaf module: no imports.
 
 /** USD per 1M tokens, the five rates a `modelPricing` row needs. */
 export interface Rates {
