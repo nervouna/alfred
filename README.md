@@ -25,6 +25,7 @@ Most of the code is written by Claude Code agents: each issue is a spec, an impl
 - Node.js 24+ (runs TypeScript directly, no build step)
 - The Alfred app (`ios/`), paired with the workbench ([docs/workbench.md](docs/workbench.md)), to talk to it
 - An Anthropic API key in `ALFRED_ANTHROPIC_API_KEY`. Give Alfred a key of its own, in a Console workspace with a spend limit, so a leaked key costs at most that limit and can be revoked without touching anything else
+  - or, with `ALFRED_PROVIDER=deepseek`, a DeepSeek API key in `ALFRED_DEEPSEEK_API_KEY` instead ([Provider](#provider))
 - Optional, for image generation: the [`mmx`](https://www.npmjs.com/package/mmx-cli) CLI with a MiniMax Token Plan key in `~/.mmx/config.json` or `$MMX_CONFIG_DIR/config.json` (check with `mmx quota show`)
 
 ## Usage
@@ -152,7 +153,9 @@ The variables are defaults. The app can override `ALFRED_MAX_BUDGET_USD`, `ALFRE
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `ALFRED_ANTHROPIC_API_KEY` | required | Anthropic API key; inherited `ANTHROPIC_*` variables are ignored |
+| `ALFRED_PROVIDER` | `anthropic` | the provider every model call goes to: `anthropic` or `deepseek` ([Provider](#provider)); any other value stops Alfred at start |
+| `ALFRED_ANTHROPIC_API_KEY` | required with `anthropic` | Anthropic API key; inherited `ANTHROPIC_*` variables are ignored |
+| `ALFRED_DEEPSEEK_API_KEY` | required with `deepseek` | DeepSeek API key |
 | `ALFRED_LOG` | `info` | `debug` logs the agent's stderr |
 | `ALFRED_MAX_BUDGET_USD` | `10` | spend cap per query, follow-ups and background subagents included |
 | `ALFRED_DAILY_BUDGET_USD` | `20` | spend per day (owner's time zone), scheduled runs and idea generations included; once reached, nothing new starts |
@@ -256,6 +259,17 @@ A server that wants an OAuth 2.0 user token (authorization code with PKCE) takes
 | `$ALFRED_WORKBENCH_STATE` (default `…/app/`) | `devices.json` (each device with the SHA-256 of its token, never the token, and its push registration), `push-cursor.json`; directory mode 700, file 600 |
 | `~/Alfred/` (override with `ALFRED_WORKSPACE`) | the workspace: `ALFRED.md`, `inbox/`, `reports/` (a task's in `reports/tasks/<task id>/`), `notes/`, `images/`, `memory/`, `skills/`, `.trash/` (emptied: a file is removed 30 days after Alfred first sees it there) |
 | `$XDG_CACHE_HOME/alfred/ms-playwright/` | Chrome Headless Shell for PDF rendering |
+
+### Provider
+
+Every model call (chats, tasks, revisions, asks, subagents, the memory scan, the friction and ideas runs, and Claude Code's own helper calls) goes to the provider `ALFRED_PROVIDER` names. Its profile is in `src/agent/config.ts` (`PROVIDERS`): the key variable, a base URL and a model ID for each tier.
+
+| Provider | Key | Endpoint | `opus`, `sonnet`, `haiku` |
+| --- | --- | --- | --- |
+| `anthropic` (default) | `ALFRED_ANTHROPIC_API_KEY` | Anthropic's API | `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` |
+| `deepseek` | `ALFRED_DEEPSEEK_API_KEY` | `https://api.deepseek.com/anthropic` | `deepseek-flash` for all three |
+
+The tiers keep their names in `/model`, tasks and bots; replies and run records name the real ID. A missing key of the chosen provider stops Alfred at start. To switch, set `ALFRED_PROVIDER` (and the provider's key) and restart Alfred; to switch back, unset it or set it to `anthropic` and restart. The first message of each chat after a switch starts a new session ([docs/agent.md](docs/agent.md#sessions-and-context)). On `deepseek`, spend figures are not yet priced right.
 
 ## Layout
 
