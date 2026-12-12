@@ -16,9 +16,9 @@ import { z } from "zod";
 import { localDate, uniquePath } from "../files.ts";
 import { describeError, log } from "../log.ts";
 import { STATE_DIR, readJson, writeJson } from "../store.ts";
-import { modelSpend } from "./cost.ts";
+import { atProviderSearchPrice, costBases, modelSpend } from "./cost.ts";
 import type { ModelSpend } from "./cost.ts";
-import { AGENT_CONFIG_DIR, AGENT_SETTINGS, MODELS, agentEnv, setting } from "./config.ts";
+import { AGENT_CONFIG_DIR, AGENT_SETTINGS, MODELS, agentEnv, managedPricingArgs, setting } from "./config.ts";
 import {
   MEMORY_DIR,
   MEMORY_FILE_RE,
@@ -410,6 +410,7 @@ export function extractionOptions(budgetUsd: number, abortController: AbortContr
     // Not the workspace: the extractor has no tools and must not share the scanned project dir.
     cwd: STATE_DIR,
     env: agentEnv(),
+    ...managedPricingArgs(),
     settingSources: [],
     settings: AGENT_SETTINGS,
     systemPrompt: EXTRACTION_SYSTEM_PROMPT,
@@ -462,9 +463,10 @@ async function extract(prompt: string, budgetUsd: number, signal: AbortSignal): 
   else signal.addEventListener("abort", () => abortController.abort(), { once: true });
   let result: SDKResultMessage | undefined;
   for await (const m of query({ prompt, options: extractionOptions(budgetUsd, abortController) })) {
-    if (m.type === "result") result = m;
+    if (m.type === "result") result = atProviderSearchPrice(m);
   }
   if (!result) throw new Error("extraction ended without a result");
+  log.info(`memory scan result cost=$${result.total_cost_usd.toFixed(6)} pricing=[${costBases(result.modelUsage)}]`);
   if (result.subtype !== "success" || result.is_error) {
     const detail = result.subtype === "success" ? result.result : result.errors.join("; ") || result.subtype;
     throw new ScanFailure(`extraction failed (cost $${result.total_cost_usd.toFixed(4)}): ${detail}`, result.total_cost_usd, modelSpend(result.modelUsage));

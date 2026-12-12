@@ -21,7 +21,7 @@
 // shows a call other than the one the agent wrote), and an argument of `include` cannot also be in that tool's `maxArg`. It is never
 // applied to the stand-in's own call: `x_following` is Alfred's own tool, not an entry's, even though every other check in this file
 // resolves it to the hosted tool it stands in for.
-// `spend` is about a tool that costs money outside Anthropic: `priceUsd` is the owner's estimate per call, recorded in the
+// `spend` is about a tool that costs money outside model calls: `priceUsd` is the owner's estimate per call, recorded in the
 // external spend log (src/spend.ts) for each call that succeeds, and `maxPerRun` caps its calls in one run. A tool that is paid by
 // what it returns has `perResult` (a dotted path in the JSON answer to a price, on top of `priceUsd`) and then `reserveUsd`, what one
 // call is assumed to cost at most; `maxArg` gives an argument a ceiling (a number, a string of digits or a list), see external-price.ts.

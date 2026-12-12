@@ -14,10 +14,14 @@ import path from "node:path";
 import type { ModelUsage, SDKPartialAssistantMessage } from "@anthropic-ai/claude-agent-sdk";
 
 import type { ModelTokens } from "../runs.ts";
+import { PROVIDERS } from "./config.ts";
+import type { ProviderProfile } from "./config.ts";
+import type { PriceRow, ProviderPricing } from "./pricing.ts";
 
 /**
  * Anthropic's prices relative to the input-token price: output 5×, cache writes 1.25× with the 5-minute TTL and 2× with the
- * 1-hour TTL. Cache reads are 0.1×, except on Opus 5.5 and Sonnet 5.5, where they are 0.05× (see cacheReadWeight).
+ * 1-hour TTL. Cache reads are 0.1×, except on Opus 5.5 and Sonnet 5.5, where they are 0.05× (see cacheReadWeight). A model
+ * with a price row in a provider profile (pricing.ts) has its own ratios instead (see weightsOf).
  */
 const WEIGHTS = { input: 1, output: 5, cacheWrite: 1.25, cacheWrite1h: 2 };
 /** The models whose cache reads cost half the usual weight: Opus 5.5 and Sonnet 5.5, under any id that names them (dated, with a context suffix, on a cloud provider). */
@@ -27,8 +31,75 @@ const HALF_PRICE_CACHE_READ = /(?:^|[^a-z])(?:opus|sonnet)-5-5(?!\d)/;
 export function cacheReadWeight(model: string): number {
   return HALF_PRICE_CACHE_READ.test(model.toLowerCase()) ? 0.05 : 0.1;
 }
-/** Server-side web search, per request. */
+/** Server-side web search, per request, on Anthropic. */
 const WEB_SEARCH_USD = 0.01;
+
+/** What each class of token costs on a model relative to an input token, and what one web search costs it in USD. */
+export interface Weights {
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cacheWrite1h: number;
+  webSearchUsd: number;
+}
+
+/** A model's price row and its provider's prices, from any profile, matched by ID with case aside; undefined for a model without one. */
+function priceRowOf(model: string): { row: PriceRow; pricing: ProviderPricing } | undefined {
+  const id = model.toLowerCase();
+  for (const profile of Object.values(PROVIDERS) as ProviderProfile[]) {
+    const pricing = profile.pricing;
+    const key = Object.keys(pricing?.models ?? {}).find((name) => name.toLowerCase() === id);
+    const row = key === undefined ? undefined : pricing?.models[key];
+    if (row && pricing && row.input > 0) return { row, pricing };
+  }
+  return undefined;
+}
+
+/**
+ * The weights of `model`. A model with a row in a provider's prices (in any profile, so records from before a switch of
+ * provider split the same way) takes its ratios from the row's off-peak rates and the per-search price from that profile; any
+ * other model has Anthropic's.
+ */
+export function weightsOf(model: string): Weights {
+  const priced = priceRowOf(model);
+  if (!priced) return { output: WEIGHTS.output, cacheRead: cacheReadWeight(model), cacheWrite: WEIGHTS.cacheWrite, cacheWrite1h: WEIGHTS.cacheWrite1h, webSearchUsd: WEB_SEARCH_USD };
+  const { row, pricing } = priced;
+  return {
+    output: row.output / row.input,
+    cacheRead: row.cacheRead / row.input,
+    cacheWrite: row.cacheWrite5m / row.input,
+    cacheWrite1h: row.cacheWrite1h / row.input,
+    webSearchUsd: pricing.webSearchUsd,
+  };
+}
+
+/**
+ * What Claude Code adds to a model's cost per server-side web search. It adds Anthropic's price on a managed row too: a
+ * deepseek-flash query with one search reported its tokens at the row plus $0.01 (SDK 0.3.337, #585).
+ */
+const SDK_WEB_SEARCH_USD = 0.01;
+
+/**
+ * `result` with its web searches at the provider's own price: for each model the SDK priced at a provider's row (`managed`),
+ * the SDK's per-search charge is taken off and the profile's put in its place, in the model's cost and in the total. Every
+ * result a query of Alfred's gets goes through it before anything reads its cost. The SDK's maxBudgetUsd brake still counts
+ * the SDK's own figure. Any other result is returned as it is.
+ */
+export function atProviderSearchPrice<T extends { total_cost_usd: number; modelUsage?: Record<string, ModelUsage> }>(result: T): T {
+  let change = 0;
+  const modelUsage: Record<string, ModelUsage> = {};
+  for (const [model, u] of Object.entries(result.modelUsage ?? {})) {
+    const priced = u.costBasis === "managed" ? priceRowOf(model) : undefined;
+    const searches = priced ? whole(u.webSearchRequests) : 0;
+    // Never below zero: a cost too small to hold the SDK's charge loses all of it.
+    const delta = priced ? Math.max(-u.costUSD, searches * (priced.pricing.webSearchUsd - SDK_WEB_SEARCH_USD)) : 0;
+    modelUsage[model] = delta !== 0 ? { ...u, costUSD: u.costUSD + delta } : u;
+    change += delta;
+  }
+  if (change === 0) return result;
+  return { ...result, total_cost_usd: Math.max(0, result.total_cost_usd + change), modelUsage };
+}
+
 const MAX_LINE_BYTES = 1024 * 1024;
 
 export interface Usage {
@@ -43,18 +114,13 @@ export interface Usage {
 }
 
 function weighted(u: Omit<Usage, "webSearches">, model: string): number {
-  return (
-    u.input * WEIGHTS.input +
-    u.output * WEIGHTS.output +
-    u.cacheRead * cacheReadWeight(model) +
-    u.cacheWrite * WEIGHTS.cacheWrite +
-    u.cacheWrite1h * WEIGHTS.cacheWrite1h
-  );
+  const w = weightsOf(model);
+  return u.input * WEIGHTS.input + u.output * w.output + u.cacheRead * w.cacheRead + u.cacheWrite * w.cacheWrite + u.cacheWrite1h * w.cacheWrite1h;
 }
 
 /** USD of a usage at `price` per input-token equivalent, web searches included. */
 function priceUsage(u: Usage, model: string, price: number): number {
-  return weighted(u, model) * price + u.webSearches * WEB_SEARCH_USD;
+  return weighted(u, model) * price + u.webSearches * weightsOf(model).webSearchUsd;
 }
 
 /** USD per input-token equivalent of each model, from a result's modelUsage. */
@@ -63,7 +129,7 @@ export function unitPrices(modelUsage: Record<string, ModelUsage>): Record<strin
   for (const [model, u] of Object.entries(modelUsage)) {
     // Every agent call caches for an hour (#125) and modelUsage does not split the cache writes by TTL, so they are weighted at the 1-hour rate.
     const tokens = weighted({ input: u.inputTokens, output: u.outputTokens, cacheRead: u.cacheReadInputTokens, cacheWrite: 0, cacheWrite1h: u.cacheCreationInputTokens }, model);
-    if (tokens > 0) prices[model] = Math.max(0, u.costUSD - u.webSearchRequests * WEB_SEARCH_USD) / tokens;
+    if (tokens > 0) prices[model] = Math.max(0, u.costUSD - u.webSearchRequests * weightsOf(model).webSearchUsd) / tokens;
   }
   return prices;
 }
@@ -87,16 +153,17 @@ export function weightedTokens(model: string, tokens: Pick<ModelTokens, "input" 
  * searches take their fixed price first. The parts add up to `usd`. Undefined when there is cost left and no token to carry it.
  */
 export function splitCost(model: string, tokens: ModelTokens, usd: number): CostSplit | undefined {
-  const webSearch = Math.min(usd, tokens.webSearches * WEB_SEARCH_USD);
+  const w = weightsOf(model);
+  const webSearch = Math.min(usd, tokens.webSearches * w.webSearchUsd);
   const rest = usd - webSearch;
   const total = weightedTokens(model, tokens);
   if (total <= 0) return rest > 0 ? undefined : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, webSearch };
   const part = (weight: number) => (rest * weight) / total;
   return {
     input: part(tokens.input * WEIGHTS.input),
-    output: part(tokens.output * WEIGHTS.output),
-    cacheRead: part(tokens.cacheRead * cacheReadWeight(model)),
-    cacheWrite: part(tokens.cacheWrite * WEIGHTS.cacheWrite1h),
+    output: part(tokens.output * w.output),
+    cacheRead: part(tokens.cacheRead * w.cacheRead),
+    cacheWrite: part(tokens.cacheWrite * w.cacheWrite1h),
     webSearch,
   };
 }
@@ -135,6 +202,13 @@ export function tokensOf(u: ModelUsage): ModelTokens {
 export interface ModelSpend {
   modelCostUsd: Record<string, number>;
   modelTokens: Record<string, ModelTokens>;
+}
+
+/** Which price table the SDK priced each model of a result at (list, managed or unknown; unreported when the SDK left it out), for the log: "model basis, …". */
+export function costBases(modelUsage: Record<string, ModelUsage> | undefined): string {
+  return Object.entries(modelUsage ?? {})
+    .map(([model, u]) => `${model} ${u.costBasis ?? "unreported"}`)
+    .join(", ");
 }
 
 /** The cost and tokens of a modelUsage that is the whole of a call (a query that was not resumed, so its totals start at zero). */

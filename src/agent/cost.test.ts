@@ -6,7 +6,7 @@ import { after, test } from "node:test";
 
 import type { SDKPartialAssistantMessage } from "@anthropic-ai/claude-agent-sdk";
 
-import { ResponseLedger, TranscriptUsage, addTokens, cacheReadWeight, modelSpend, subagentTranscript, unitPrices } from "./cost.ts";
+import { ResponseLedger, TranscriptUsage, addTokens, atProviderSearchPrice, cacheReadWeight, modelSpend, splitCost, subagentTranscript, unitPrices, weightsOf } from "./cost.ts";
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "alfred-cost-"));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -260,4 +260,97 @@ test("a ledger tells the responses that ended from a cut one, per stream, and a 
 
   ledger.settle();
   assert.deepEqual(ledger.estimate({ sonnet: 1 }).complete, { usd: 0, byModel: {}, tokens: {} });
+});
+
+// --- a provider's own prices (#585) ----------------------------------------------------------------------------------
+
+const close = (a: number | undefined, b: number, what: string) => assert.ok(Math.abs((a ?? NaN) - b) < 1e-12, `${what}: ${a} is not ${b}`);
+
+test("a model without a price row keeps Anthropic's weights and $0.01 a search", () => {
+  assert.deepEqual(weightsOf("claude-sonnet-5-5"), { output: 5, cacheRead: 0.05, cacheWrite: 1.25, cacheWrite1h: 2, webSearchUsd: 0.01 });
+  assert.deepEqual(weightsOf("claude-opus-5-5"), { output: 5, cacheRead: 0.05, cacheWrite: 1.25, cacheWrite1h: 2, webSearchUsd: 0.01 });
+  assert.deepEqual(weightsOf("claude-haiku-5-5"), { output: 5, cacheRead: 0.1, cacheWrite: 1.25, cacheWrite1h: 2, webSearchUsd: 0.01 });
+  assert.deepEqual(weightsOf("some-other-model"), { output: 5, cacheRead: 0.1, cacheWrite: 1.25, cacheWrite1h: 2, webSearchUsd: 0.01 });
+});
+
+test("DeepSeek's models take their ratios from their rows: Flash output 4×, cache read 0.02×; V4 Pro 3× and 1/30×; writes 1×, searches free", () => {
+  const flash = weightsOf("deepseek-flash");
+  close(flash.output, 4, "flash output");
+  close(flash.cacheRead, 0.02, "flash cache read");
+  close(flash.cacheWrite, 1, "flash 5-minute write");
+  close(flash.cacheWrite1h, 1, "flash 1-hour write");
+  assert.equal(flash.webSearchUsd, 0);
+  const pro = weightsOf("DeepSeek-V4-Pro");
+  close(pro.output, 3, "pro output");
+  close(pro.cacheRead, 1 / 30, "pro cache read");
+  assert.equal(pro.webSearchUsd, 0);
+});
+
+test("on deepseek-flash a background subagent's share is priced at DeepSeek's ratios from the rate the query's managed figure implies", () => {
+  // The spike's query (#585): 11,322 input, 10,368 cache-read and 398 output tokens, which the SDK priced at Flash's peak row:
+  // 11,322 × 0.30 + 10,368 × 0.006 + 398 × 1.20 per million = $0.003936408. Two searches add nothing.
+  const query = modelUsage(0.003936408, { input: 11_322, output: 398, cacheRead: 10_368, cacheWrite: 0, webSearches: 2 });
+  const prices = unitPrices({ "deepseek-flash": query });
+  close(prices["deepseek-flash"], 0.3e-6, "the unit price is Flash's input rate");
+
+  // A subagent's two responses: 1000 input, 500 output and 2000 cache reads with two searches; then 100 input and 50 output.
+  const file = path.join(tmp, "deepseek.jsonl");
+  fs.writeFileSync(
+    file,
+    [
+      line("d1", "deepseek-flash", { input_tokens: 1000, output_tokens: 500, cache_read_input_tokens: 2000, server_tool_use: { web_search_requests: 2 } }),
+      line("d2", "deepseek-flash", { input_tokens: 100, output_tokens: 50 }),
+    ].join("\n") + "\n",
+  );
+  const transcript = new TranscriptUsage(file);
+  transcript.read();
+  // 1100 × 0.30 + 550 × 1.20 + 2000 × 0.006 per million = $0.001002; at Anthropic's ratios it would be $0.0012 + $0.02.
+  close(transcript.cost(prices), 0.001002, "the subagent's cost");
+
+  // The same responses carried by a stream and never reported: priced the same way.
+  const ledger = new ResponseLedger();
+  ledger.observe(stream({ type: "message_start", message: { id: "s1", model: "deepseek-flash", usage: { input_tokens: 1000, cache_read_input_tokens: 2000 } } }, "toolu_1"));
+  ledger.observe(stream({ type: "message_delta", delta: {}, usage: { output_tokens: 500, server_tool_use: { web_search_requests: 2 } } }, "toolu_1"));
+  ledger.observe(stream({ type: "message_stop" }, "toolu_1"));
+  close(ledger.estimate(prices).usd, 0.000912, "the unreported response");
+});
+
+test("a deepseek-flash record's cost is split over its classes at DeepSeek's ratios, and the parts add up to it", () => {
+  const split = splitCost("deepseek-flash", { input: 11_322, output: 398, cacheRead: 10_368, cacheWrite: 0, webSearches: 2 }, 0.003936408);
+  assert.ok(split);
+  close(split.input, 0.0033966, "input");
+  close(split.output, 0.0004776, "output");
+  close(split.cacheRead, 0.000062208, "cache read");
+  close(split.cacheWrite, 0, "cache write");
+  close(split.webSearch, 0, "web search");
+});
+
+test("the SDK's $0.01 a search on a managed DeepSeek row is replaced by DeepSeek's price, none, in the model's cost and the total", () => {
+  // Measured on deepseek-flash, off-peak (#585): 13,230 input, 656 output, 7,296 cache-read tokens and one search, reported as
+  // $0.0124. The tokens at Flash's off-peak row are 13,230 × 0.15 + 656 × 0.60 + 7,296 × 0.003 per million = $0.0024.
+  const flash = { ...modelUsage(0.0124, { input: 13_230, output: 656, cacheRead: 7_296, cacheWrite: 0, webSearches: 1 }), costBasis: "managed" as const };
+  const fixed = atProviderSearchPrice({ total_cost_usd: 0.0124, modelUsage: { "deepseek-flash": flash } });
+  close(fixed.total_cost_usd, 0.0024, "the total");
+  close(fixed.modelUsage["deepseek-flash"]?.costUSD, 0.0024, "the model's cost");
+  assert.equal(fixed.modelUsage["deepseek-flash"]?.webSearchRequests, 1, "the count of searches stays");
+  close(unitPrices(fixed.modelUsage)["deepseek-flash"], 0.15e-6, "the unit price is Flash's off-peak input rate");
+
+  // A cost too small to hold the charge goes to zero, never below.
+  const tiny = atProviderSearchPrice({ total_cost_usd: 0.004, modelUsage: { "deepseek-flash": { ...flash, costUSD: 0.004, webSearchRequests: 3 } } });
+  assert.equal(tiny.modelUsage["deepseek-flash"]?.costUSD, 0);
+  assert.equal(tiny.total_cost_usd, 0);
+});
+
+test("a result priced at list prices, at an unknown model's guess, or with no searches is returned as it is", () => {
+  const claude = { ...modelUsage(0.05, { input: 1000, output: 10, cacheRead: 0, cacheWrite: 0, webSearches: 2 }), costBasis: "list" as const };
+  const listed = { total_cost_usd: 0.05, modelUsage: { "claude-sonnet-5-5": claude } };
+  assert.equal(atProviderSearchPrice(listed), listed);
+  const managedClaude = { total_cost_usd: 0.05, modelUsage: { "claude-sonnet-5-5": { ...claude, costBasis: "managed" as const } } };
+  assert.equal(atProviderSearchPrice(managedClaude), managedClaude, "a managed model with no row of Alfred's");
+  const guessed = { total_cost_usd: 0.05, modelUsage: { "deepseek-flash": { ...claude, costBasis: "unknown" as const } } };
+  assert.equal(atProviderSearchPrice(guessed), guessed);
+  const none = { total_cost_usd: 0.05, modelUsage: { "deepseek-flash": { ...claude, webSearchRequests: 0, costBasis: "managed" as const } } };
+  assert.equal(atProviderSearchPrice(none), none);
+  const empty = { total_cost_usd: 0 };
+  assert.equal(atProviderSearchPrice(empty), empty);
 });
