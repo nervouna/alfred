@@ -19,15 +19,21 @@ const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "alfred-auto-m
 process.env.ALFRED_WORKSPACE = path.join(tmp, "workspace");
 process.env.ALFRED_STATE_DIR = path.join(tmp, "state");
 process.env.ALFRED_ANTHROPIC_API_KEY = "sk-test";
+process.env.ALFRED_DEEPSEEK_API_KEY = "sk-deepseek-test";
 delete process.env.ALFRED_AUTO_MODE;
+delete process.env.ALFRED_AUTO_CLASSIFIER;
+delete process.env.ALFRED_PROVIDER;
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 afterEach(() => {
   delete process.env.ALFRED_AUTO_MODE;
+  delete process.env.ALFRED_AUTO_CLASSIFIER;
+  delete process.env.ALFRED_PROVIDER;
 });
 
 const { agentOptions, prepareWorkspace } = await import("./handler.ts");
 const { AGENT_SETTINGS, AUTO_MODE_FLOOR, SHADOW_SETTINGS, agentEnv } = await import("./config.ts");
-const { ShadowDecisions, SHADOW_TOOL_NAMES, appendDecisions, countDecisions, decisionLines, denialNotice, readDecisions } = await import("./auto-mode.ts");
+const { ShadowDecisions, SHADOW_TOOL_NAMES, appendDecisions, autoMode, checkAutoMode, classifierGroups, countDecisions, decisionLines, denialNotice, readDecisions } = await import("./auto-mode.ts");
+const { log } = await import("../log.ts");
 const { denyPermissionPrompts } = await import("./questions.ts");
 const { ideasOptions } = await import("../ideas/generate.ts");
 const { TaskStore } = await import("../tasks/store.ts");
@@ -345,4 +351,49 @@ test("the auto command's counts: per group the allow pairs by tap, the denials a
   assert.match(printed[0] ?? "", /^auto mode decisions: 11$/);
   assert.match(printed.find((l) => l.startsWith("tasks")) ?? "", /^tasks +10 +0 +0 +0 +0 +0 +yes$/);
   assert.match(printed.find((l) => l.startsWith("ask")) ?? "", /no \(an allow was declined\)$/);
+});
+
+// --- a provider without a checked classifier (#586) ------------------------------------------------------------------
+
+test("on deepseek auto mode is off whatever ALFRED_AUTO_MODE says, no group is on the classifier, and the chat's options are those of off", () => {
+  const s = stores();
+  process.env.ALFRED_PROVIDER = "deepseek";
+  process.env.ALFRED_AUTO_CLASSIFIER = "tasks";
+  const off = withMode("off", () => normalized(everyKind(s).chat));
+  assert.equal(withMode("shadow", () => autoMode()), "off");
+  assert.equal(classifierGroups().size, 0);
+  const chat = withMode("shadow", () => everyKind(s).chat);
+  assert.equal(chat.permissionMode, "dontAsk");
+  assert.deepEqual(normalized(chat), off);
+  // The counts mark no group as on the classifier.
+  assert.doesNotMatch(decisionLines([]).join("\n"), /on the classifier/);
+});
+
+test("on anthropic auto mode and the classifier groups are as configured", () => {
+  const s = stores();
+  for (const provider of [undefined, "anthropic"]) {
+    if (provider) process.env.ALFRED_PROVIDER = provider;
+    process.env.ALFRED_AUTO_CLASSIFIER = "tasks";
+    assert.equal(withMode("shadow", () => autoMode()), "shadow");
+    assert.equal(withMode("off", () => autoMode()), "off");
+    assert.deepEqual([...classifierGroups()], ["tasks"]);
+    const chat = withMode("shadow", () => everyKind(s).chat);
+    assert.equal(chat.permissionMode, "auto");
+  }
+});
+
+test("at start on deepseek one line says the setting is overridden; none when nothing asked for auto mode, and none on anthropic", (t) => {
+  const info = t.mock.method(log, "info", () => {});
+  process.env.ALFRED_PROVIDER = "deepseek";
+  process.env.ALFRED_AUTO_CLASSIFIER = "tasks";
+  withMode("shadow", () => checkAutoMode());
+  assert.equal(info.mock.callCount(), 1);
+  assert.match(String(info.mock.calls[0]?.arguments[0]), /overridden.*deepseek.*off.*card/);
+  delete process.env.ALFRED_AUTO_CLASSIFIER;
+  withMode(undefined, () => checkAutoMode());
+  assert.equal(info.mock.callCount(), 1);
+  process.env.ALFRED_PROVIDER = "anthropic";
+  withMode("shadow", () => checkAutoMode());
+  assert.equal(info.mock.callCount(), 2);
+  assert.doesNotMatch(String(info.mock.calls[1]?.arguments[0]), /overridden/);
 });

@@ -22,6 +22,7 @@ import type { Question } from "../api/schema.ts";
 import { describeError, log } from "../log.ts";
 import { WORKBENCH_STATE_DIR } from "../runs.ts";
 import { shadowGroupOfGrant } from "./computer-access-tools.ts";
+import { activeProvider } from "./config.ts";
 import { denyPermissionPrompts } from "./questions.ts";
 import type { AskOwner } from "./questions.ts";
 import { confirmationTap, readConfirmation } from "./task-tools.ts";
@@ -63,8 +64,8 @@ export const SHADOW_TOOL_NAMES: readonly string[] = Object.keys(SHADOW_TOOLS);
 const GROUP_HEADERS: ReadonlySet<string> = new Set(["新任务", "改任务", "新 bot", "改 bot", "问助手", "电脑权限"]);
 
 let refused: string | undefined;
-/** The setting, read at each run so a change applies to the next one: unset or `off` is off, `shadow` is shadow, anything else is refused and is off. */
-export function autoMode(): AutoMode {
+/** The setting as ALFRED_AUTO_MODE names it: unset or `off` is off, `shadow` is shadow, anything else is refused and is off. */
+function configuredAutoMode(): AutoMode {
   const raw = process.env[AUTO_MODE_VAR]?.trim() ?? "";
   if (raw === "" || raw === "off") return "off";
   if (raw === "shadow") return "shadow";
@@ -73,6 +74,16 @@ export function autoMode(): AutoMode {
     log.error(`${AUTO_MODE_VAR}=${JSON.stringify(raw.slice(0, 40))} is refused: only off and shadow are known, so auto mode stays off`);
   }
   return "off";
+}
+
+/**
+ * The mode Alfred's chat runs in, read at each run so a change applies to the next one: the setting, except that on a provider
+ * whose profile has `autoClassifier` false it is `off` whatever the setting says (#586). The classifier would run on that
+ * provider's model, which nobody has checked, and it decides what runs without the owner's tap; every tool asks on its card.
+ */
+export function autoMode(): AutoMode {
+  const mode = configuredAutoMode();
+  return mode === "shadow" && !activeProvider().autoClassifier ? "off" : mode;
 }
 
 export const CLASSIFIER_VAR = "ALFRED_AUTO_CLASSIFIER";
@@ -89,6 +100,8 @@ let refusedGroups: string | undefined;
  * on its card. It applies only in a shadow run (agentOptions).
  */
 export function classifierGroups(): ReadonlySet<ClassifierGroup> {
+  // A provider without a checked classifier has no group on it (autoMode).
+  if (!activeProvider().autoClassifier) return new Set();
   const raw = process.env[CLASSIFIER_VAR]?.trim() ?? "";
   const names = raw.split(/[\s,]+/).filter(Boolean);
   const known = new Set(names.filter((name): name is ClassifierGroup => (CLASSIFIER_GROUPS as readonly string[]).includes(name)));
@@ -100,8 +113,16 @@ export function classifierGroups(): ReadonlySet<ClassifierGroup> {
   return known;
 }
 
-/** At startup: says which mode Alfred's chat runs in, and refuses an unknown value with a clear line (it stays off). */
+/** At startup: says which mode Alfred's chat runs in, refuses an unknown value with a clear line (it stays off), and says when the provider overrides the setting. */
 export function checkAutoMode(): void {
+  const provider = activeProvider();
+  if (!provider.autoClassifier) {
+    const named = process.env[CLASSIFIER_VAR]?.trim();
+    if (configuredAutoMode() === "shadow" || named) {
+      log.info(`${AUTO_MODE_VAR} and ${CLASSIFIER_VAR} are overridden: auto mode's classifier is not checked on provider ${provider.name}, so auto mode is off and every tool asks on its card`);
+    }
+    return;
+  }
   const groups = classifierGroups();
   if (autoMode() === "shadow") {
     log.info(`${AUTO_MODE_VAR}=shadow: Alfred's attended chat runs in auto mode for ${SHADOW_TOOL_NAMES.join(", ")}; their cards still decide${groups.size ? `, except for the groups on the classifier: ${[...groups].join(", ")}` : ""}`);

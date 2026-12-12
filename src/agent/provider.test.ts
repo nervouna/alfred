@@ -525,3 +525,37 @@ test("deepseek: a run's record and the owner's spend take the SDK's per-search c
   assert.ok(Math.abs((file?.modelCostUsd?.[FLASH] ?? NaN) - 0.0024) < 1e-12, String(file?.modelCostUsd?.[FLASH]));
   assert.ok(Math.abs(Number(t.state().owner?.totalCostUsd) - 0.0024) < 1e-12, String(t.state().owner?.totalCostUsd));
 });
+
+// --- PDFs (#586) -----------------------------------------------------------------------------------------------------
+
+/** The PreToolUse hooks' denial of a Read, as the main thread's call or a subagent's (with its agent id), or undefined when none denies it. */
+async function readDenial(options: Options, input: Record<string, unknown>, subagent: boolean): Promise<string | undefined> {
+  const call = { hook_event_name: "PreToolUse", session_id: "s", transcript_path: "", cwd: "", tool_name: "Read", tool_input: input, tool_use_id: "toolu_1", ...(subagent ? { agent_id: "a1", agent_type: "general-purpose" } : {}) };
+  for (const matcher of options.hooks?.PreToolUse ?? []) {
+    for (const hook of matcher.hooks) {
+      const out = await hook(call as never, "toolu_1", { signal: new AbortController().signal });
+      const decision = "hookSpecificOutput" in out ? out.hookSpecificOutput : undefined;
+      if (decision && "permissionDecision" in decision && decision.permissionDecision === "deny") return decision.permissionDecisionReason ?? "";
+    }
+  }
+  return undefined;
+}
+
+test("deepseek: a Read of a whole PDF is denied for the main agent and a subagent, telling it to read pages; Read with pages and of other files passes", async () => {
+  const pdf = path.join(tmp, "workspace", "inbox", "report.pdf");
+  for (const options of [agentOptions({ out: quietOut(), model: "sonnet" }), agentOptions({ out: quietOut(), model: "sonnet", task: { budgetUsd: 1 } })]) {
+    for (const subagent of [false, true]) {
+      const reason = await readDenial(options, { file_path: pdf }, subagent);
+      assert.match(reason ?? "", /in page ranges with `pages`.*at most 20 pages per call: the pages come back as images.*Never rename, move, copy or convert the owner's file/, `subagent ${subagent}`);
+      assert.equal(await readDenial(options, { file_path: pdf, pages: "1-20" }, subagent), undefined);
+      assert.equal(await readDenial(options, { file_path: path.join(tmp, "workspace", "inbox", "notes.md") }, subagent), undefined);
+    }
+  }
+});
+
+test("anthropic: a Read of a whole PDF passes for the main agent and a subagent", async () => {
+  await withEnv({ ALFRED_PROVIDER: "anthropic" }, async () => {
+    const options = agentOptions({ out: quietOut(), model: "sonnet" });
+    for (const subagent of [false, true]) assert.equal(await readDenial(options, { file_path: path.join(tmp, "workspace", "inbox", "report.pdf") }, subagent), undefined);
+  });
+});

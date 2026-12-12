@@ -1,5 +1,6 @@
 # Alfred on Debian: Node 24, Chrome Headless Shell for render_pdf, CJK fonts so
-# Chinese PDFs do not render as boxes, and the mmx CLI for generate_image.
+# Chinese PDFs do not render as boxes, the mmx CLI for generate_image, and poppler-utils
+# (pdftoppm), which Read with `pages` uses to return PDF pages as images.
 # State and workspace are volumes; credentials come in as podman secrets.
 FROM docker.io/library/node:24-bookworm-slim
 
@@ -9,7 +10,7 @@ ENV ALFRED_STATE_DIR=/data/state \
     ALFRED_MMX_BIN=/usr/local/bin/mmx
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates git tzdata fonts-noto-cjk fonts-noto-color-emoji \
+ && apt-get install -y --no-install-recommends ca-certificates git tzdata fonts-noto-cjk fonts-noto-color-emoji poppler-utils \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

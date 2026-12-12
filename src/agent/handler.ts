@@ -940,7 +940,7 @@ export function agentOptions(params: {
     mcpServersDelivery: "initialize",
     hooks: {
       PreToolUse: [
-        workspaceGuard(WORKSPACE_DIR, writeScope({ botId: bot?.id, unattended: Boolean(unattended) })),
+        workspaceGuard(WORKSPACE_DIR, { ...writeScope({ botId: bot?.id, unattended: Boolean(unattended) }), pdfDocuments: activeProvider().pdfDocuments }),
         externalToolGuard(external, { unattended: Boolean(unattended), runId, ask: params.ask }),
         subagentGuard(WORKSPACE_DIR, admission),
         ...(params.ask ? [questionHook(params.ask)] : []),
