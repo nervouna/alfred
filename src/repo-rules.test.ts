@@ -29,6 +29,14 @@ test("every module that calls the SDK's query passes env: agentEnv()", () => {
   }
 });
 
+test("no module names a Claude model ID: a tier becomes an ID only through the active provider's profile in config.ts", () => {
+  const files = tracked("src/*.ts", "scripts/*.ts").filter((file) => !file.endsWith(".test.ts") && file !== "src/agent/config.ts" && file !== "scripts/auto-mode-probe.ts");
+  assert.ok(files.length > 10, `found only ${files.join(", ")}`);
+  for (const file of files) {
+    assert.doesNotMatch(read(file), /["'`]claude-(sonnet|opus|haiku)-/, `${file} names a Claude model ID. Use MODELS from src/agent/config.ts, which follows ALFRED_PROVIDER.`);
+  }
+});
+
 test("a view both apps draw has no #if on the platform", () => {
   const files = tracked("ios/SharedUI/*.swift");
   assert.ok(files.length > 0, "ios/SharedUI has Swift files");

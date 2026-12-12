@@ -64,6 +64,7 @@ export interface SessionSnapshot {
   sessionModelTokens?: Record<string, ModelTokens>;
   sessionBooked?: SessionBooked;
   sessionStartedAt?: string;
+  sessionProvider?: string;
 }
 
 export interface AgentUserState {
@@ -71,6 +72,8 @@ export interface AgentUserState {
   sessionId?: string;
   /** When the current session started; unknown for sessions created before this field existed. */
   sessionStartedAt?: string;
+  /** The provider the current session was started on (config.ts, PROVIDERS); a session without one was started on anthropic. */
+  sessionProvider?: string;
   model: ModelKey;
   /** Running cost total the SDK reported for the current session. */
   sessionCostUsd: number;

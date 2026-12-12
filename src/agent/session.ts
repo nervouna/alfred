@@ -17,7 +17,9 @@ export type RetireReason =
   /** The user sent /resume, which swapped it out for the previous session. */
   | "resume"
   /** Claude Code could not resume it; it is dropped, not kept for /resume. */
-  | "resume-failed";
+  | "resume-failed"
+  /** It was started on another provider than the one Alfred runs on now. */
+  | "provider";
 
 /** When an idle session will rotate (epoch ms), or undefined if it will not. */
 export function rotationDueAt(state: AgentUserState, idleHours: number): number | undefined {
@@ -32,6 +34,11 @@ export function shouldRotate(state: AgentUserState, now: number, idleHours: numb
   return due !== undefined && now > due;
 }
 
+/** True when the stored session was started on another provider than `provider`; a session with no recorded provider was started on anthropic. */
+export function providerChanged(state: AgentUserState, provider: string): boolean {
+  return Boolean(state.sessionId) && (state.sessionProvider ?? "anthropic") !== provider;
+}
+
 /** Fields that clear the active session; the next task starts a new one. */
 export const NO_SESSION = {
   sessionId: undefined,
@@ -40,13 +47,14 @@ export const NO_SESSION = {
   sessionModelTokens: undefined,
   sessionBooked: undefined,
   sessionStartedAt: undefined,
+  sessionProvider: undefined,
 } as const;
 
 /** Patch that retires the active session and keeps it as the one /resume returns to. */
 export function retire(state: AgentUserState): Partial<AgentUserState> {
   if (!state.sessionId) return {};
-  const { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionBooked, sessionStartedAt } = state;
-  return { ...NO_SESSION, previousSession: { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionBooked, sessionStartedAt } };
+  const { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionBooked, sessionStartedAt, sessionProvider } = state;
+  return { ...NO_SESSION, previousSession: { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionBooked, sessionStartedAt, sessionProvider } };
 }
 
 /**
@@ -57,7 +65,7 @@ export function retire(state: AgentUserState): Partial<AgentUserState> {
 export function resumePrevious(state: AgentUserState, now: number): Partial<AgentUserState> | undefined {
   const prev = state.previousSession;
   if (!prev) return undefined;
-  const { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionBooked, sessionStartedAt } = state;
+  const { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionBooked, sessionStartedAt, sessionProvider } = state;
   return {
     sessionId: prev.sessionId,
     sessionCostUsd: prev.sessionCostUsd,
@@ -65,7 +73,8 @@ export function resumePrevious(state: AgentUserState, now: number): Partial<Agen
     sessionModelTokens: prev.sessionModelTokens,
     sessionBooked: prev.sessionBooked,
     sessionStartedAt: prev.sessionStartedAt,
-    previousSession: sessionId ? { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionBooked, sessionStartedAt } : undefined,
+    sessionProvider: prev.sessionProvider,
+    previousSession: sessionId ? { sessionId, sessionCostUsd, sessionModelCostUsd, sessionModelTokens, sessionBooked, sessionStartedAt, sessionProvider } : undefined,
     lastRunAt: new Date(now).toISOString(),
   };
 }
