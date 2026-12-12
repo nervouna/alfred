@@ -1,9 +1,11 @@
 import XCTest
 
 /// Pairs the app with a running `scripts/app-dev.ts --seed-bot` (the bot 助手, on Haiku) and goes through the list of
-/// chats: 对话 lists Alfred and 助手, a message sent in 助手's chat is answered there and not in Alfred's, and back on the
-/// list Alfred's row has not changed. The second step calls the model once: a fraction of a cent. The bot's page, opened
-/// from its chat's header, shows its settings and calls no model. The pairing comes from
+/// chats: 对话 lists Alfred and one row 「Bots」, which opens the bots' list with 助手 in it, a message sent in 助手's chat
+/// is answered there and not in Alfred's, and back on the list Alfred's row has not changed. A reply that arrives in 助手's
+/// chat while the owner is elsewhere is counted on the 「Bots」 row and not on Alfred's. The second step and the unread
+/// test call the model once each: a fraction of a cent. The bot's page, opened from its chat's header, shows its
+/// settings and calls no model. The pairing comes from
 /// `ALFRED_PAIRING` (pass `TEST_RUNNER_ALFRED_PAIRING` to xcodebuild); without it the test skips itself.
 ///
 /// When `ALFRED_SHOTS` names a directory (pass `TEST_RUNNER_ALFRED_SHOTS`), the test saves screenshots of the list and of
@@ -16,13 +18,19 @@ final class BotsUITests: XCTestCase {
     func testTheListHoldsAlfredAndTheBotAndTheBotsChatIsItsOwn() throws {
         let app = try launchPaired()
         let alfredRow = element("chats.row.alfred", in: app)
-        let botRow = element("chats.row.helper", in: app)
+        let botsRow = element("chats.bots", in: app)
         XCTAssertTrue(alfredRow.waitForExistence(timeout: patience), "no row for Alfred\n\(app.debugDescription)")
-        XCTAssertTrue(botRow.waitForExistence(timeout: patience), "no row for 助手\n\(app.debugDescription)")
+        XCTAssertTrue(botsRow.waitForExistence(timeout: patience), "no Bots row\n\(app.debugDescription)")
         XCTAssertTrue(alfredRow.label.contains("Alfred"), alfredRow.label)
-        XCTAssertTrue(botRow.label.contains("助手"), botRow.label)
-        XCTAssertLessThan(alfredRow.frame.minY, botRow.frame.minY, "Alfred is not the first row")
+        XCTAssertLessThan(alfredRow.frame.minY, botsRow.frame.minY, "Alfred is not the first row")
         let alfredBefore = alfredRow.label
+        snapshot("chats-root")
+
+        botsRow.tap()
+        let botRow = element("chats.row.helper", in: app)
+        XCTAssertTrue(botRow.waitForExistence(timeout: patience), "no row for 助手\n\(app.debugDescription)")
+        XCTAssertTrue(botRow.label.contains("助手"), botRow.label)
+        XCTAssertTrue(app.navigationBars["Bots"].exists, "the bots' list has no title\n\(app.debugDescription)")
         snapshot("bots-list")
 
         // 助手's chat: its own header, composer and nothing said yet.
@@ -43,14 +51,17 @@ final class BotsUITests: XCTestCase {
         let replyId = reply.identifier
         snapshot("bots-chat")
 
-        // Back on the list, Alfred's row is as it was, and the chat that was on screen has nothing unread.
+        // Back on the bots' list, and back again on the list of chats, Alfred's row is as it was, and the chat that was
+        // on screen has nothing unread.
         let back = element("chat.header.back", in: app)
         XCTAssertTrue(back.waitForExistence(timeout: patience), "no back button\n\(app.debugDescription)")
         back.tap()
+        XCTAssertTrue(botRow.waitForExistence(timeout: patience), "the bots' list did not come back\n\(app.debugDescription)")
+        XCTAssertFalse(element("chats.unread.helper", in: app).exists, "the open chat is unread")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
         XCTAssertTrue(alfredRow.waitForExistence(timeout: patience), "the list did not come back\n\(app.debugDescription)")
         XCTAssertEqual(alfredRow.label, alfredBefore, "Alfred's row changed")
-        XCTAssertTrue(botRow.label.contains("助手"), botRow.label)
-        snapshot("bots-list-after")
+        XCTAssertFalse(element("chats.bots.unread", in: app).exists, "the bot's reply was seen in its chat")
 
         // Alfred's chat does not hold the reply.
         alfredRow.tap()
@@ -60,10 +71,42 @@ final class BotsUITests: XCTestCase {
         XCTAssertFalse(messageIds(in: app).contains(replyId), "the bot's reply is in Alfred's chat")
     }
 
+    /// The root of 对话 holds Alfred's row and 「Bots」 and no bot's row. A reply that arrives in 助手's chat while the owner
+    /// is on the lists, with nothing sent to Alfred, is a 1 on 「Bots」 and nothing on Alfred's row. One model call.
+    @MainActor
+    func testABotsUnreadReplyShowsOnTheBotsRowAndNotOnAlfreds() throws {
+        let app = try launchPaired()
+        XCTAssertTrue(element("chats.row.alfred", in: app).exists)
+        XCTAssertTrue(element("chats.bots", in: app).waitForExistence(timeout: patience), "no Bots row\n\(app.debugDescription)")
+        XCTAssertFalse(element("chats.row.helper", in: app).exists, "a bot's row is on the root")
+        XCTAssertFalse(element("chats.bots.unread", in: app).exists)
+
+        // Ask 助手 and leave its chat at once, before the reply: it arrives while the owner is on the lists.
+        element("chats.bots", in: app).tap()
+        element("chats.row.helper", in: app).tap()
+        XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience))
+        XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
+        send("只回复一个字：好", in: app)
+        let back = element("chat.header.back", in: app)
+        back.tap()
+        XCTAssertTrue(element("chats.row.helper", in: app).waitForExistence(timeout: patience))
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+
+        let unread = element("chats.bots.unread", in: app)
+        XCTAssertTrue(unread.waitForExistence(timeout: modelPatience), "no badge on Bots\n\(app.debugDescription)")
+        XCTAssertEqual(unread.label, "1", unread.label)
+        XCTAssertFalse(element("chats.unread.alfred", in: app).exists, "Alfred's row has a badge")
+        XCTAssertFalse(element("chats.row.helper", in: app).exists, "a bot's row is on the root")
+        snapshot("chats-root-unread")
+    }
+
     /// 助手's page opens from its chat's header and shows its settings, read-only; back returns to the chat. No model call.
     @MainActor
     func testTheBotsPageShowsItsSettings() throws {
         let app = try launchPaired()
+        let botsRow = element("chats.bots", in: app)
+        XCTAssertTrue(botsRow.waitForExistence(timeout: patience), "no Bots row\n\(app.debugDescription)")
+        botsRow.tap()
         let botRow = element("chats.row.helper", in: app)
         XCTAssertTrue(botRow.waitForExistence(timeout: patience), "no row for 助手\n\(app.debugDescription)")
         botRow.tap()

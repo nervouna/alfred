@@ -81,7 +81,10 @@ final class ChatSearchUITests: XCTestCase {
 
         replaceQuery("", in: app)
         XCTAssertTrue(element("chats.row.alfred", in: app).waitForExistence(timeout: patience), "the chats did not come back\n\(app.debugDescription)")
-        XCTAssertTrue(element("chats.row.helper", in: app).exists)
+        XCTAssertTrue(element("chats.bots", in: app).exists)
+        XCTAssertFalse(element("chats.row.helper", in: app).exists, "a bot's row is on the root")
+        element("chats.bots", in: app).tap()
+        XCTAssertTrue(element("chats.row.helper", in: app).waitForExistence(timeout: patience), "the bots' list has no 助手\n\(app.debugDescription)")
     }
 
     // MARK: Helpers

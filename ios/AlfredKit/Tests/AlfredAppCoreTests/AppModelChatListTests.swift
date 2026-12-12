@@ -31,8 +31,12 @@ final class AppModelChatListTests: XCTestCase {
     private let helperJSON =
         #"{"id":"helper","name":"助手","description":"d","instructions":"i","model":"haiku","runBudgetUsd":0.5,"tools":[],"createdAt":"2026-11-28T02:00:00.000Z","updatedAt":"2026-11-28T02:00:00.000Z"}"#
 
-    private func makeBed(withBot: Bool = true, seen: SeenChats = SeenChats()) throws -> Bed {
-        let list = StubReply(chunks: [Data(#"{"bots":[\#(withBot ? helperJSON : "")]}"#.utf8)])
+    private let writerJSON =
+        #"{"id":"writer","name":"写手","description":"d","instructions":"i","model":"haiku","runBudgetUsd":0.5,"tools":[],"createdAt":"2026-11-28T02:30:00.000Z","updatedAt":"2026-11-28T02:30:00.000Z"}"#
+
+    private func makeBed(withBot: Bool = true, secondBot: Bool = false, seen: SeenChats = SeenChats()) throws -> Bed {
+        let bots = [withBot ? helperJSON : nil, secondBot ? writerJSON : nil].compactMap { $0 }.joined(separator: ",")
+        let list = StubReply(chunks: [Data(#"{"bots":[\#(bots)]}"#.utf8)])
         let streams = Streams()
         let server = StubServer { request in
             switch request.url?.path ?? "" {
@@ -514,5 +518,87 @@ final class AppModelChatListTests: XCTestCase {
         stream.yield(.received(try message(2, bot: nil)))
         await eventually { bed.model.revealRequest != nil }
         XCTAssertEqual(bed.model.revealRequest?.chatId, Bot.alfredId)
+    }
+
+    // MARK: The Bots row
+
+    func testTheBotsRowCountsEveryBotsUnreadAndNotAlfreds() async throws {
+        let bed = try makeBed(secondBot: true)
+        let stream = await start(bed)
+        stream.yield(.backlog([try message(1, bot: "helper"), try message(2, bot: nil)]))
+        await bed.model.refreshBots()
+        await eventually { bed.model.bots.count == 2 && bed.model.seenChats.eventId(of: "writer") != nil }
+        XCTAssertEqual(bed.model.botsUnreadCount, 0)
+
+        stream.yield(.received(try message(3, bot: "helper")))
+        stream.yield(.received(try message(4, bot: "writer")))
+        stream.yield(.received(try message(5, bot: "writer")))
+        stream.yield(.received(try message(6, bot: "writer", direction: "in")))
+        await eventually { bed.model.chats.lastEventId == 6 }
+        XCTAssertEqual(bed.model.unreadCount(botId: nil), 0, "nothing arrived in Alfred's chat")
+        XCTAssertEqual(bed.model.botsUnreadCount, 3)
+        XCTAssertEqual(
+            bed.model.botsUnreadCount, bed.model.bots.map { bed.model.unreadCount(botId: $0.id) }.reduce(0, +))
+
+        // A chat read from the bots' list leaves the sum of the others.
+        bed.model.selectedTab = .chat
+        bed.model.chatAppeared("writer")
+        XCTAssertEqual(bed.model.botsUnreadCount, 1)
+        stream.yield(.received(try message(7, bot: "writer")))
+        stream.yield(.received(try message(8, bot: "helper")))
+        await eventually { bed.model.chats.lastEventId == 8 }
+        XCTAssertEqual(bed.model.botsUnreadCount, 2, "writer's reply is seen as it arrives, helper's is not")
+        bed.model.chatDisappeared("writer")
+        stream.yield(.received(try message(9, bot: "writer")))
+        await eventually { bed.model.chats.lastEventId == 9 }
+        XCTAssertEqual(bed.model.botsUnreadCount, 3)
+    }
+
+    func testTheSumOfBotCountsAndTheEmptyList() {
+        XCTAssertEqual(ChatRoute.botsUnread([]), 0)
+        XCTAssertEqual(ChatRoute.botsUnread([2, 0, 5]), 7)
+    }
+
+    func testTheBotsListIsCutOffFromThePathWhenNoBotIsListed() {
+        let helper = ChatRoute(chatId: "helper")
+        XCTAssertEqual(ChatRoute.withoutAnEmptyBotsList([.bots, helper], botCount: 0), [])
+        XCTAssertEqual(ChatRoute.withoutAnEmptyBotsList([.bots], botCount: 0), [])
+        XCTAssertEqual(ChatRoute.withoutAnEmptyBotsList([.alfred], botCount: 0), [.alfred])
+        XCTAssertEqual(ChatRoute.withoutAnEmptyBotsList([.bots, helper], botCount: 1), [.bots, helper])
+        XCTAssertNotEqual(ChatRoute.bots, ChatRoute(chatId: ""))
+        XCTAssertFalse(ChatRoute(chatId: "helper").isBotsList)
+    }
+
+    func testTheBotsListOnThePathIsNotAChatOnScreen() async throws {
+        let bed = try makeBed()
+        _ = await start(bed)
+        await bed.model.refreshBots()
+        bed.model.selectedTab = .chat
+        bed.model.chatPath = [.bots]
+        XCTAssertFalse(bed.model.isChatVisible(botId: nil))
+        XCTAssertFalse(bed.model.isChatVisible(botId: "helper"))
+
+        // A notification or a search result for a bot's chat replaces the bots' list on the stack: back goes to 对话.
+        bed.model.openChat(for: NotificationTarget(eventId: nil, runId: nil, botId: "helper"))
+        XCTAssertEqual(bed.model.chatPath, [ChatRoute(chatId: "helper")])
+        bed.model.chatPath = [.bots, ChatRoute(chatId: "helper")]
+        bed.model.discuss(try TestData.idea("aaaaaa", title: "追踪价格", brief: "每周看一次定价页。"))
+        XCTAssertEqual(bed.model.chatPath, [.alfred])
+    }
+
+    func testAnEmptiedBotListTakesTheBotsListOffTheStack() async throws {
+        // The bots are read after the path was set (a path restored before the list arrives): the list is valid once a bot is there.
+        let bed = try makeBed()
+        _ = await start(bed)
+        bed.model.chatPath = [.bots]
+        await bed.model.refreshBots()
+        XCTAssertEqual(bed.model.chatPath, [.bots])
+
+        // With no bot listed, any change to the chats drops it.
+        let none = try makeBed(withBot: false)
+        _ = await start(none)
+        none.model.chatPath = [.bots, ChatRoute(chatId: "helper")]
+        await none.model.refreshBots()
+        XCTAssertEqual(none.model.chatPath, [])
     }
 }

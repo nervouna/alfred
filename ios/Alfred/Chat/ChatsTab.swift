@@ -2,8 +2,8 @@ import AlfredAppCore
 import AlfredKit
 import SwiftUI
 
-/// The 对话 tab: a navigation stack whose root lists the chats, Alfred's first, bots or not, and which pushes the one the
-/// owner taps. The stack's path is the model's (`chatPath`), so that a tapped notification can push a chat.
+/// The 对话 tab: a navigation stack whose root lists Alfred's chat and, when there are bots, one row 「Bots」 that pushes
+/// the list of their chats, and which pushes the chat the owner taps. The stack's path is the model's (`chatPath`), so that a tapped notification can push a chat.
 struct ChatsTab: View {
     @Bindable var model: AppModel
 
@@ -11,14 +11,18 @@ struct ChatsTab: View {
         NavigationStack(path: $model.chatPath) {
             ChatList(model: model)
             .navigationDestination(for: ChatRoute.self) { route in
-                ChatView(model: model, botId: route.botId, canGoBack: true)
+                if route.isBotsList {
+                    BotsList(model: model)
+                } else {
+                    ChatView(model: model, botId: route.botId, canGoBack: true)
+                }
             }
         }
     }
 }
 
-/// The chats: Alfred first, then the bots in the order of `bots`. A query in the search field puts the messages that match
-/// it in their place.
+/// The chats: Alfred's, then the 「Bots」 row when there are bots. A query in the search field puts the messages that match
+/// it in their place, from every chat, the bots' included.
 private struct ChatList: View {
     let model: AppModel
     @State private var query = ""
@@ -38,11 +42,15 @@ private struct ChatList: View {
                     .accessibilityIdentifier("chats.result." + result.chatId + "." + result.itemId)
                 }
             } else {
-                ForEach([ChatRoute.alfred] + model.bots.map { ChatRoute(chatId: $0.id) }, id: \.chatId) { route in
-                    NavigationLink(value: route) {
-                        ChatRow(model: model, route: route)
+                NavigationLink(value: ChatRoute.alfred) {
+                    ChatRow(model: model, route: .alfred)
+                }
+                .accessibilityIdentifier("chats.row.alfred")
+                if !model.bots.isEmpty {
+                    NavigationLink(value: ChatRoute.bots) {
+                        BotsRow(unread: model.botsUnreadCount)
                     }
-                    .accessibilityIdentifier("chats.row." + route.chatId)
+                    .accessibilityIdentifier("chats.bots")
                 }
             }
         }
@@ -56,6 +64,60 @@ private struct ChatList: View {
         .searchToolbarBehavior(.minimize)
         .navigationTitle("对话")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// The bots' chats, one row each in the order of `bots`.
+private struct BotsList: View {
+    let model: AppModel
+
+    var body: some View {
+        List {
+            ForEach(model.bots.map { ChatRoute(chatId: $0.id) }, id: \.chatId) { route in
+                NavigationLink(value: route) {
+                    ChatRow(model: model, route: route)
+                }
+                .accessibilityIdentifier("chats.row." + route.chatId)
+            }
+        }
+        .listStyle(.plain)
+        .navigationTitle("Bots")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// The row that opens the bots' list, with the bots' unread messages together.
+private struct BotsRow: View {
+    let unread: Int
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "person.2.fill")
+                .foregroundStyle(.white)
+                .frame(width: 48, height: 48)
+                .background(Color.accentColor, in: .circle)
+            Text("Bots")
+                .font(.headline)
+            Spacer(minLength: 8)
+            if unread > 0 {
+                UnreadBadge(count: unread)
+                    .accessibilityIdentifier("chats.bots.unread")
+            }
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+private struct UnreadBadge: View {
+    let count: Int
+
+    var body: some View {
+        Text("\(count)")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(Color.accentColor, in: .capsule)
     }
 }
 
@@ -125,12 +187,7 @@ private struct ChatRow: View {
                         .accessibilityIdentifier("chats.last." + route.chatId)
                     Spacer(minLength: 8)
                     if unread > 0 {
-                        Text("\(unread)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.accentColor, in: .capsule)
+                        UnreadBadge(count: unread)
                             .accessibilityIdentifier("chats.unread." + route.chatId)
                     }
                 }
