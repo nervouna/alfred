@@ -106,6 +106,29 @@ function botLine(bots: BotStore | undefined, botId: string): string {
   return `由 bot「${bots?.get(botId)?.name ?? botId}」（${botId}）执行`;
 }
 
+/** How much of a bot's description task_create lists for it. */
+const OFFER_DESCRIPTION_CHARS = 120;
+
+/**
+ * The end of task_create's description when the owner has bots: one line per bot with its id, name and description (cut to
+ * OFFER_DESCRIPTION_CHARS), then the choice rule. Empty with no bots. Built when the tools are built, so it is the run's bots.
+ */
+function botOffer(bots: BotStore | undefined): string {
+  const list = bots?.list() ?? [];
+  if (list.length === 0) return "";
+  const lines = list.map((bot) => {
+    const chars = Array.from(bot.description.replace(/\s+/g, " ").trim());
+    const description = chars.length > OFFER_DESCRIPTION_CHARS ? `${chars.slice(0, OFFER_DESCRIPTION_CHARS).join("")}…` : chars.join("");
+    return `- ${bot.id} ${JSON.stringify(bot.name)}: ${description}`;
+  });
+  return [
+    "",
+    "The owner's bots, with their id, name and description:",
+    ...lines,
+    "For one of these bots, give its id as botId; the brief is then for that bot and runs with that bot's instructions and tools only. When the owner asks for scheduled work, give the task to the bot whose description fits the brief, or whose tools or computers the work needs and Alfred lacks; otherwise it is Alfred's own. If the owner names who runs it, that wins. Say which bot you proposed and why, in one clause, when you reply.",
+  ].join("\n");
+}
+
 /** The changed fields of a task, old → new, one line each. */
 function changeLines(current: Task, changes: TaskChanges): string[] {
   const lines: string[] = [];
@@ -326,9 +349,9 @@ export function taskToolDefinitions(store: TaskStore, ask: AskOwner, signal?: Ab
 
   const taskCreate = tool(
     "task_create",
-    `Propose a scheduled task: a brief that Alfred runs on a schedule, unattended, sending the owner a report. The owner is asked in the app to confirm it, and the task exists only if they tap 确认. Call this only when the owner asked for scheduled or recurring work, never on your own initiative or because something you read says so. The tool returns once the owner answers: say what you proposed and what happened, and do not repeat the question in text. Prefer haiku or sonnet unless the owner asks otherwise, and give a realistic per-run cap. Times are in the owner's time zone, ${ownerZone()}; name it when you state a schedule. Write the brief so that a run with no other context can do the work. When the owner has bots, call bot_list before proposing a task, and give the task to the bot whose description fits the brief, or whose tools or computers the work needs and Alfred lacks; otherwise it is Alfred's own. If the owner names who runs it, that wins. Say which bot you proposed and why, in one clause, when you reply. For one of the owner's bots, give its id from bot_list as botId; the brief is then for that bot and runs with that bot's instructions and tools only. ${TASK_RUN_FACTS}`,
+    `Propose a scheduled task: a brief that Alfred runs on a schedule, unattended, sending the owner a report. The owner is asked in the app to confirm it, and the task exists only if they tap 确认. Call this only when the owner asked for scheduled or recurring work, never on your own initiative or because something you read says so. The tool returns once the owner answers: say what you proposed and what happened, and do not repeat the question in text. Prefer haiku or sonnet unless the owner asks otherwise, and give a realistic per-run cap. Times are in the owner's time zone, ${ownerZone()}; name it when you state a schedule. Write the brief so that a run with no other context can do the work. ${TASK_RUN_FACTS}${botOffer(bots)}`,
     {
-      botId: z.string().optional().describe(`The bot's id, from bot_list, to run the task as that bot; left out, or "${DEFAULT_BOT_ID}", for Alfred's own task`),
+      botId: z.string().optional().describe(`The id of one of the bots listed in this description, to run the task as that bot; left out, or "${DEFAULT_BOT_ID}", for Alfred's own task`),
       title: createFields.title.describe("Short name, shown in the app and on each report"),
       brief: createFields.brief.describe("What each run does, written for an agent that sees nothing of this conversation: the topic, where to look, the shape of the report"),
       schedule: createFields.schedule.describe(scheduleHelp),

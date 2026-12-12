@@ -96,6 +96,16 @@ function stack(answers: Answer[], withBots: boolean) {
   return { store, bots, tools, asked, call, taskEvents: events_, remaining: () => script.length };
 }
 
+/** The task tools with a bot store holding exactly `bots`, for the description tests (no question is asked in them). */
+function stackWith(bots: BotInput[]) {
+  const dir = path.join(tmp, `stack-${stacks++}`);
+  const events = new EventLog(path.join(dir, "events.jsonl"));
+  const store = new TaskStore({ file: path.join(dir, "tasks.json"), events, now: () => clock });
+  const botStore = new BotStore({ file: path.join(dir, "bots.json"), events, now: () => clock });
+  for (const bot of bots) botStore.create(bot);
+  return { tools: taskToolDefinitions(store, async () => ({ cancelled: true }), undefined, botStore) };
+}
+
 const textOf = (result: Result) => result.content.map((c) => c.text).join("\n");
 
 const daily = { kind: "daily", time: "08:00" } as const;
@@ -125,13 +135,33 @@ test("the descriptions say what a task's run can do, and what its cap covers", (
   }
 });
 
-test("task_create's description tells Alfred to look at bot_list first and when a bot runs the task", () => {
+test("task_create's description ends with one line per bot (id, name, description) and the choice rule, when there are bots", () => {
   const create = setup().tools.find((def) => def.name === "task_create");
-  assert.match(create?.description ?? "", /call bot_list before proposing a task/);
-  assert.match(create?.description ?? "", /bot whose description fits the brief, or whose tools or computers the work needs and Alfred lacks/);
-  assert.match(create?.description ?? "", /otherwise it is Alfred's own/);
-  assert.match(create?.description ?? "", /If the owner names who runs it, that wins/);
-  assert.match(create?.description ?? "", /Say which bot you proposed and why, in one clause/);
+  const description = create?.description ?? "";
+  assert.match(description, /\n- tax "报税助手": Helps the owner with tax filing\n/);
+  assert.ok(description.endsWith("Say which bot you proposed and why, in one clause, when you reply."), description);
+  assert.ok(description.indexOf('- tax "报税助手"') < description.indexOf("otherwise it is Alfred's own"), description);
+  assert.match(description, /give the task to the bot whose description fits the brief, or whose tools or computers the work needs and Alfred lacks; otherwise it is Alfred's own/);
+  assert.match(description, /If the owner names who runs it, that wins/);
+  assert.match(description, /Say which bot you proposed and why, in one clause/);
+  assert.doesNotMatch(description, /bot_list/);
+});
+
+test("task_create's description cuts a bot's description to 120 characters", () => {
+  const long = "a".repeat(150);
+  const s = stackWith([{ ...TAX, id: "long", name: "长", description: long }]);
+  const description = s.tools.find((def) => def.name === "task_create")?.description ?? "";
+  assert.match(description, /- long "长": a{120}…\n/);
+  assert.doesNotMatch(description, /a{121}/);
+});
+
+test("task_create's description has no bot lines and no choice rule when the owner has no bots", () => {
+  for (const s of [setupWithoutBots(), stackWith([])]) {
+    const description = s.tools.find((def) => def.name === "task_create")?.description ?? "";
+    assert.doesNotMatch(description, /\n- /);
+    assert.doesNotMatch(description, /otherwise it is Alfred's own/);
+    assert.doesNotMatch(description, /bot_list/);
+  }
 });
 
 test("task_create asks once, with one single-select question the owner can confirm or refuse, and creates on 确认 with the origin chat", async () => {
