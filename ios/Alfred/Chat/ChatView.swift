@@ -1154,11 +1154,16 @@ private struct Composer: View {
                             .frame(maxWidth: .infinity, minHeight: Self.rowHeight, alignment: .leading)
                             .accessibilityIdentifier("composer.transcript")
                     }
-                    // Over the empty field without a keyboard: a tap focuses it, a long press talks until released.
+                }
+                // Over the empty field without a keyboard: a tap focuses it, a long press talks until released. An
+                // overlay, not a view in the ZStack: it takes the text's size instead of proposing its own, so the
+                // field stays one row high (#598).
+                .overlay {
                     if fieldTalks {
                         Color.clear
                             .contentShape(.rect)
-                            .gesture(fieldGesture)
+                            .onTapGesture { isFocused = true }
+                            .simultaneousGesture(fieldHold)
                             .accessibilityHidden(true)
                     }
                 }
@@ -1203,16 +1208,16 @@ private struct Composer: View {
         return finalized + volatile
     }
 
-    /// One gesture for the field, so one touch does one thing: a long press of `dictationHold` holds the microphone on
-    /// until it ends; a touch released sooner focuses the field.
-    private var fieldGesture: some Gesture {
+    /// The field's long press: held for `dictationHold`, it holds the microphone on until it ends. It runs beside the
+    /// field's tap, which focuses the field; a touch held that long is no tap. Composed as `exclusively(before:)` with
+    /// the tap, the tap never focused the field (#598).
+    private var fieldHold: some Gesture {
         let hold = model.dictationHold.components
         return LongPressGesture(minimumDuration: Double(hold.seconds) + Double(hold.attoseconds) / 1e18)
             .sequenced(before: DragGesture(minimumDistance: 0))
             .updating($isHoldingField) { value, holding, _ in
                 if case .second(true, _) = value { holding = true }
             }
-            .exclusively(before: TapGesture().onEnded { isFocused = true })
     }
 
     /// The microphone, if the phone can recognise speech, then the send button's place at the trailing edge. While the
