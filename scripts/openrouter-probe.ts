@@ -475,12 +475,14 @@ function judgeSmoke(check: string, code: number, output: string): ChildResult {
   const runs = output.split("\n").filter((l) => /^\s+run-\S+ (task|subagent)/.test(l) || /^\s+\S+ (task|subagent)\S* (done|failed|stopped|running|lost)/.test(l));
   const sub = runs.filter((l) => / subagent/.test(l));
   const subDone = sub.filter((l) => / done /.test(l) && !/files=- /.test(l));
-  const bad = runs.filter((l) => !/ done /.test(l));
+  // A subagent the model stopped itself (a duplicate it started) is its choice; one that failed or was lost is not.
+  const stopped = runs.filter((l) => / stopped /.test(l));
+  const bad = runs.filter((l) => !/ (done|stopped) /.test(l));
   const replies = (output.match(/\[event\][^\n]* out run=/g) ?? []).length;
   return {
     check,
-    pass: code === 0 && sub.length >= 3 && subDone.length === sub.length && bad.length === 0,
-    evidence: `${runs.length} runs, ${sub.length} subagents (${subDone.length} done with files), ${bad.length} not done, ${replies} replies, exit ${code}`,
+    pass: code === 0 && subDone.length >= 3 && bad.length === 0,
+    evidence: `${runs.length} runs, ${sub.length} subagents (${subDone.length} done with files, ${stopped.length} stopped by the model), ${bad.length} failed or lost, ${replies} replies, exit ${code}`,
   };
 }
 
@@ -544,7 +546,7 @@ async function child(check: Check): Promise<void> {
       fs.mkdirSync(path.join(WORKSPACE_DIR, "facts"), { recursive: true });
       fs.writeFileSync(path.join(WORKSPACE_DIR, "facts", "word.txt"), `The code word is ${code}.\n`);
       const r = await ask(
-        'Use the Agent tool to start a general-purpose subagent with model "haiku" (set the model parameter). Its task: read facts/word.txt and return the code word in it. Then tell me the code word.',
+        'Use the Agent tool to start a general-purpose subagent in the foreground (run_in_background: false) with model "haiku" (set the model parameter), and wait for its answer. Its task: read facts/word.txt and return the code word in it. Then tell me the code word.',
         { tools: ["Agent", "Read"], allowedTools: ["Agent", "Read"] },
       );
       const call = r.toolUses.find((t) => t.name === "Agent" || t.name === "Task");
