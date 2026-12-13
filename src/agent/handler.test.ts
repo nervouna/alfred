@@ -939,7 +939,7 @@ test("the note about a run a restart cut short comes with the next message, is r
 });
 
 
-test("the main agent's text is published as message.delta, with one stream id for each text block", async () => {
+test("the main agent's text is published as message.delta, one event for the deltas of a block that come together, with one stream id for each text block", async () => {
   const t = setup({
     turn: async (_prompt, _signal, turn) => {
       turn.emit(messageStart("msg_a"));
@@ -968,16 +968,39 @@ test("the main agent's text is published as message.delta, with one stream id fo
   assert.deepEqual(
     t.live.map((e) => (e.type === "message.delta" ? [e.data.runId, e.data.streamId, e.data.text] : [e.type])),
     [
-      [runId, "msg_a.1", "你"],
-      [runId, "msg_a.1", "好，"],
-      [runId, "msg_b.0", "再"],
-      [runId, "msg_b.0", "见"],
+      [runId, "msg_a.1", "你好，"],
+      [runId, "msg_b.0", "再见"],
       [runId, "msg_b.1", "。"],
     ],
     "thinking, tool input and empty deltas are not streamed; a block keeps its id and the next one has another",
   );
   assert.deepEqual(t.app.texts, ["你好，再见。"], "the reply is sent as before");
   assert.ok(t.events.readSince(0).every((e) => e.type === "message.created" || e.type === "run.updated"), "no delta is stored");
+});
+
+test("a block's text goes out when the delta window ends, while the block goes on, and before the step of a tool call after it", async () => {
+  let deltasBefore = -1;
+  const t = setup({
+    turn: async (_prompt, _signal, turn) => {
+      turn.emit(messageStart("msg_a"));
+      turn.emit(blockStart(0, "text"));
+      turn.emit(textDelta(0, "先"));
+      turn.emit(textDelta(0, "查"));
+      await until("the window to publish the text so far", () => t.live.some((e) => e.type === "message.delta"));
+      deltasBefore = t.live.filter((e) => e.type === "message.delta").length;
+      turn.emit(textDelta(0, "一下"));
+      turn.emit(toolCalls([{ name: "WebSearch", input: { query: "天气" } }]));
+      return "先查一下";
+    },
+  });
+  await t.send("天气");
+  await until("the run to finish", () => t.finished());
+
+  assert.equal(deltasBefore, 1, "the first two deltas went out together, with no block end");
+  assert.deepEqual(
+    t.live.flatMap((e) => (e.type === "message.delta" ? [["delta", e.data.text]] : e.type === "run.step" ? [["step"]] : [])),
+    [["delta", "先查"], ["delta", "一下"], ["step"]],
+  );
 });
 
 test("a subagent's stream events publish nothing, and do not disturb the main agent's stream id", async () => {
