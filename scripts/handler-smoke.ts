@@ -62,10 +62,11 @@
 //                over HTTP only, on haiku: a message to that bot asks for a bot with a given id; a
 //                question.asked card carrying the maker's botId appears and is answered 确认, bots.json holds
 //                the new bot and GET /api/bots lists it; ends with one pass or fail line per check and the spend
-//   compact      the real handler on haiku, with the SDK's query watched: a 4000-line workspace file is read to
-//                its end, then a short question; ends with one pass or fail line per check: the first turn's
-//                usage writes the prompt cache for an hour, a compaction is reported and logged, the reply names
-//                the file's last line and the short question is answered; then the spend
+//   compact      the real handler on haiku, with the SDK's query watched: a 5000-line workspace file is read to
+//                its end, then a short question; ends with one pass or fail line per check: the reply names
+//                the file's last line, the short question is answered, a compaction is reported and logged
+//                on both providers, and on anthropic the first turn's usage writes the prompt cache for an hour;
+//                then the spend
 //   documents    the real handler on haiku with the workspace's history and the document store, as `run`
 //                opens them: a three-line Markdown note is delivered, then one line of it is changed and it is
 //                delivered again; ends with one pass or fail line per check: one document with two delivered
@@ -137,11 +138,12 @@ import type { SDKAssistantMessage, SDKMessage } from "@anthropic-ai/claude-agent
 
 import { LiveEventSchema, RevisionAcceptedSchema } from "../src/api/schema.ts";
 import type { Event, LiveEvent, Message, Schedule } from "../src/api/schema.ts";
-import { AGENT_CONFIG_DIR, MODELS } from "../src/agent/config.ts";
+import { AGENT_CONFIG_DIR, MODELS, activeProvider } from "../src/agent/config.ts";
 import { BROWSE_LAUNCHER } from "../src/agent/computer-browse-tool.ts";
 import { EXTERNAL_SERVERS_FILE } from "../src/agent/external.ts";
 import { unescapeMarkdown } from "../src/agent/literal-text.ts";
 import { OAUTH_DIR } from "../src/agent/mcp-oauth.ts";
+import { splitReply } from "../src/agent/reply.ts";
 import { EXTERNAL_SPEND_LOG, readExternalSpend } from "../src/spend.ts";
 import { BotStore } from "../src/bots/store.ts";
 import { ComputerAccess } from "../src/computers/access.ts";
@@ -611,19 +613,22 @@ async function stream(): Promise<number> {
     const reply = questionRun ? await waitFor(() => messageOf((m) => m.direction === "out" && m.runId === questionRun && m.text !== ""), 180_000) : undefined;
     await sleep(500);
     const deltas = questionRun ? deltasOf(questionRun) : [];
-    const lastStream = deltas.at(-1)?.streamId;
-    const streamed = deltas.filter((d) => d.streamId === lastStream).map((d) => d.text).join("");
-    const streams = new Set(deltas.map((d) => d.streamId));
-    console.log(`[stream] ${deltas.length} delta(s) in ${streams.size} stream(s); the last stream ${lastStream ?? "-"} has ${streamed.length} of the reply's ${reply?.text.length ?? 0} characters`);
+    // Each stream is one text block of the run (src/agent/handler.ts, publishDelta); text before a tool call gets a stream of its
+    // own, and the answer is the last one. A split reply is that one block, cut at its markers into one message per part.
+    const streamIds = [...new Set(deltas.map((d) => d.streamId))];
+    const lastStream = streamIds.at(-1);
+    const streamedParts = splitReply(deltas.filter((d) => d.streamId === lastStream).map((d) => d.text).join(""));
+    const replyParts = followed.flatMap((e) => (e.type === "message.created" && e.data.direction === "out" && e.data.runId === questionRun && e.data.text !== "" ? [e.data.text] : []));
+    console.log(`[stream] ${deltas.length} delta(s) in ${streamIds.length} stream(s); ${streamedParts.length} streamed part(s) against ${replyParts.length} reply message(s)`);
     check(
-      "a question gets message.delta events, and the deltas of the run's last stream, concatenated, equal the start of the reply text",
+      "a question gets message.delta events, and each streamed part, in order, is the start of the reply message it belongs to",
       !questionRun || !reply
         ? [`no run (${questionRun ?? "none"}) or no reply`]
         : deltas.length === 0
           ? ["no message.delta events"]
-          : streamed !== "" && reply.text.startsWith(streamed)
-            ? []
-            : [`the last stream's text ${JSON.stringify(streamed.slice(0, 60))} is not the start of the reply ${JSON.stringify(reply.text.slice(0, 60))}`],
+          : streamedParts.length === 0
+            ? ["the streams carry no text"]
+            : streamedParts.flatMap((p, i) => (replyParts[i]?.startsWith(p) ? [] : [`streamed part ${i + 1} ${JSON.stringify(p.slice(0, 60))} is not the start of reply message ${i + 1} ${JSON.stringify((replyParts[i] ?? "-").slice(0, 60))}`])),
     );
     await idle();
 
@@ -1999,19 +2004,24 @@ async function compact(): Promise<number> {
     console.log(`[${problems.length ? "fail" : "pass"}] ${name}${problems.length ? `: ${problems.join("; ")}` : ""}`);
   };
 
-  const lines = Array.from({ length: 4000 }, (_, i) => `Entry ${i + 1}: the harbour gauge held steady at the usual level, and the tide turned on schedule.`);
+  const lines = Array.from({ length: 5000 }, (_, i) => `Entry ${i + 1}: the harbour gauge held steady at the usual level, and the tide turned on schedule.`);
   lines.push("END OF LOG. The code on this last line is LAST-LINE-OK-7319.");
   const file = path.join(WORKSPACE_DIR, "notes", "compact-log.txt");
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `${lines.join("\n")}\n`);
   console.log(`[file] ${at()} notes/compact-log.txt: ${lines.length} lines, ${fs.statSync(file).size} bytes`);
 
-  const seen = { compactions: 0, firstUsage: undefined as SDKAssistantMessage["message"]["usage"] | undefined };
+  const seen = { compactions: 0, preTokens: [] as number[], largestPrompt: 0, firstUsage: undefined as SDKAssistantMessage["message"]["usage"] | undefined };
   const handler = createLocalHandler({
     runQuery: observed((m) => {
       if (m.type === "assistant" && !seen.firstUsage) seen.firstUsage = m.message.usage;
+      if (m.type === "assistant") {
+        const u = m.message.usage;
+        seen.largestPrompt = Math.max(seen.largestPrompt, u.input_tokens + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0));
+      }
       if (m.type === "system" && m.subtype === "compact_boundary") {
         seen.compactions++;
+        seen.preTokens.push(m.compact_metadata.pre_tokens);
         console.log(`[sdk] ${at()} compact_boundary trigger=${m.compact_metadata.trigger} pre_tokens=${m.compact_metadata.pre_tokens} post_tokens=${m.compact_metadata.post_tokens ?? "-"}`);
       }
     }),
@@ -2027,7 +2037,7 @@ async function compact(): Promise<number> {
   const stack = await startStack(handler);
   try {
     await stack.send("/model haiku");
-    await stack.send("用 Read 工具把 notes/compact-log.txt 从头读到尾（文件很长，分段读，直到读完最后一行），然后只回一句：最后一行里的代码是什么。");
+    await stack.send("用 Read 工具按顺序把 notes/compact-log.txt 从第一行读到最后一行：每次 Read 接着上一次读到的行往下读，不跳读，不用 Grep 查找。读完后只回一句：最后一行里的代码是什么。");
     await idle();
     await stack.send("6 乘以 7 等于几？只回数字。");
     await idle();
@@ -2050,7 +2060,11 @@ async function compact(): Promise<number> {
     `[usage] first turn: input=${usage?.input_tokens ?? "-"} cache_write=${usage?.cache_creation_input_tokens ?? "-"} ` +
       `(1h=${hour}, 5m=${usage?.cache_creation?.ephemeral_5m_input_tokens ?? "-"}) cache_read=${usage?.cache_read_input_tokens ?? "-"} output=${usage?.output_tokens ?? "-"}`,
   );
-  check("the first turn's usage writes the prompt cache for an hour", hour > 0 ? [] : [`ephemeral_1h_input_tokens=${hour}`]);
+  const provider = activeProvider().name;
+  // Anthropic's cache_control writes a one-hour cache; DeepSeek ignores cache_control and caches by itself.
+  if (provider === "anthropic") check("the first turn's usage writes the prompt cache for an hour", hour > 0 ? [] : [`ephemeral_1h_input_tokens=${hour}`]);
+  else console.log(`[skip] the one-hour cache write is not checked on ${provider}: it ignores cache_control and caches by itself`);
+  console.log(`[context] largest prompt ${seen.largestPrompt} tokens; ${seen.compactions} compact_boundary message(s) at pre_tokens ${seen.preTokens.join(", ") || "-"}`);
   check(
     "the query reports a compaction and the handler logs it",
     seen.compactions > 0 && logged.length > 0 ? [] : [`${seen.compactions} compact_boundary message(s), ${logged.length} logged line(s)`],
