@@ -231,6 +231,8 @@ async function parent(): Promise<void> {
           return;
         }
         const upHeaders = { ...extra, "content-type": "application/json", "accept-encoding": "identity" };
+        // The translated answer so far, kept outside the handler so that a stream cut short is still accounted for.
+        let text = "";
         fetch(`${base}/responses`, { method: "POST", headers: upHeaders, body: JSON.stringify(toResponsesRequest(body)) })
           .then(async (up) => {
             entry.status = up.status;
@@ -245,14 +247,13 @@ async function parent(): Promise<void> {
             if (!entry.stream) {
               const message = toMessage((await up.json()) as Record<string, unknown>, entry.model);
               res.writeHead(200, { "content-type": "application/json" });
-              const text = JSON.stringify(message);
+              text = JSON.stringify(message);
               res.end(text);
               finish(text);
               record(entry);
               return;
             }
             res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
-            let text = "";
             const translator = streamTranslator(entry.model, (frame) => {
               if (entry.ttftMs === undefined && frame.includes('"text_delta"')) entry.ttftMs = Date.now() - started;
               res.write(frame);
@@ -285,6 +286,8 @@ async function parent(): Promise<void> {
             record(entry);
           })
           .catch((err: unknown) => {
+            // Responses reports usage only when it completes, so a stream cut before that leaves none to count.
+            if (text) finish(text);
             entry.error = redact(String(err));
             record(entry);
             if (!res.headersSent) res.writeHead(502);
@@ -292,6 +295,8 @@ async function parent(): Promise<void> {
           });
         return;
       }
+      // The answer so far, kept outside the handler so that a stream cut short is still accounted for.
+      let text = "";
       fetch(`${base}${url}`, { method: req.method, headers, body: raw.length ? raw : undefined })
         .then(async (up) => {
           entry.status = up.status;
@@ -300,7 +305,6 @@ async function parent(): Promise<void> {
             if (!["content-encoding", "content-length", "transfer-encoding", "connection"].includes(k)) out[k] = v;
           });
           res.writeHead(up.status, out);
-          let text = "";
           if (up.body) {
             const decoder = new TextDecoder();
             for await (const chunk of up.body as unknown as AsyncIterable<Uint8Array>) {
@@ -316,6 +320,7 @@ async function parent(): Promise<void> {
           record(entry);
         })
         .catch((err: unknown) => {
+          if (text && /^\/v1\/messages(\?|$)/.test(url)) finish(text);
           entry.error = redact(String(err));
           record(entry);
           if (!res.headersSent) res.writeHead(502);
@@ -447,18 +452,34 @@ function run(args: string[], env: NodeJS.ProcessEnv, redact: (t: string) => stri
   return new Promise((resolve) => {
     const proc = spawn(process.execPath, args, { env, stdio: ["ignore", "pipe", "pipe"] });
     let output = "";
-    const onData = (d: Buffer) => {
-      const text = redact(d.toString("utf8"));
-      output += text;
-      process.stdout.write(text.replace(/^(?=.)/gm, "  "));
+    const emit = (text: string) => {
+      const clean = redact(text);
+      output += clean;
+      process.stdout.write(clean.replace(/^(?=.)/gm, "  "));
     };
-    proc.stdout.on("data", onData);
-    proc.stderr.on("data", onData);
+    // Redacted a whole line at a time: a pipe's chunks can split a secret, and no secret holds a newline.
+    const follow = (stream: NodeJS.ReadableStream) => {
+      let pending = "";
+      stream.on("data", (d: Buffer) => {
+        pending += d.toString("utf8");
+        const cut = pending.lastIndexOf("\n");
+        if (cut < 0) return;
+        emit(pending.slice(0, cut + 1));
+        pending = pending.slice(cut + 1);
+      });
+      stream.on("end", () => {
+        if (pending) emit(`${pending}\n`);
+        pending = "";
+      });
+    };
+    follow(proc.stdout);
+    follow(proc.stderr);
     const timer = setTimeout(() => {
       output += "\n[probe] deadline reached, killed\n";
       proc.kill("SIGKILL");
     }, CHILD_DEADLINE_MS);
-    proc.on("exit", (code) => {
+    // close, not exit: it comes after both streams have ended, so the last partial lines are in.
+    proc.on("close", (code) => {
       clearTimeout(timer);
       resolve({ code: code ?? 1, output });
     });
