@@ -62,10 +62,11 @@
 //                over HTTP only, on haiku: a message to that bot asks for a bot with a given id; a
 //                question.asked card carrying the maker's botId appears and is answered 确认, bots.json holds
 //                the new bot and GET /api/bots lists it; ends with one pass or fail line per check and the spend
-//   compact      the real handler on haiku, with the SDK's query watched: a 4000-line workspace file is read to
-//                its end, then a short question; ends with one pass or fail line per check: the first turn's
-//                usage writes the prompt cache for an hour, a compaction is reported and logged, the reply names
-//                the file's last line and the short question is answered; then the spend
+//   compact      the real handler on haiku, with the SDK's query watched: a 5000-line workspace file is read to
+//                its end, then a short question; ends with one pass or fail line per check: the reply names
+//                the file's last line, the short question is answered, a compaction is reported and logged
+//                (on deepseek a run that never reached the compaction size prints a skip with the numbers), and
+//                on anthropic the first turn's usage writes the prompt cache for an hour; then the spend
 //   documents    the real handler on haiku with the workspace's history and the document store, as `run`
 //                opens them: a three-line Markdown note is delivered, then one line of it is changed and it is
 //                delivered again; ends with one pass or fail line per check: one document with two delivered
@@ -1994,7 +1995,7 @@ function observed(observe: (m: SDKMessage) => void): typeof query {
   };
 }
 
-/** Alfred's default CLAUDE_CODE_AUTO_COMPACT_WINDOW (src/agent/config.ts): the context size at which the CLI compacts. */
+/** Alfred's default CLAUDE_CODE_AUTO_COMPACT_WINDOW (src/agent/config.ts): a run whose largest prompt stays below it never compacts. */
 const COMPACT_WINDOW = 100_000;
 
 /** The compact scenario: a long workspace file is read to its end, which fills the context past the compaction size, then a short question. Returns the number of checks that failed. */
@@ -2005,14 +2006,14 @@ async function compact(): Promise<number> {
     console.log(`[${problems.length ? "fail" : "pass"}] ${name}${problems.length ? `: ${problems.join("; ")}` : ""}`);
   };
 
-  const lines = Array.from({ length: 4000 }, (_, i) => `Entry ${i + 1}: the harbour gauge held steady at the usual level, and the tide turned on schedule.`);
+  const lines = Array.from({ length: 5000 }, (_, i) => `Entry ${i + 1}: the harbour gauge held steady at the usual level, and the tide turned on schedule.`);
   lines.push("END OF LOG. The code on this last line is LAST-LINE-OK-7319.");
   const file = path.join(WORKSPACE_DIR, "notes", "compact-log.txt");
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `${lines.join("\n")}\n`);
   console.log(`[file] ${at()} notes/compact-log.txt: ${lines.length} lines, ${fs.statSync(file).size} bytes`);
 
-  const seen = { compactions: 0, largestPrompt: 0, firstUsage: undefined as SDKAssistantMessage["message"]["usage"] | undefined };
+  const seen = { compactions: 0, preTokens: [] as number[], largestPrompt: 0, firstUsage: undefined as SDKAssistantMessage["message"]["usage"] | undefined };
   const handler = createLocalHandler({
     runQuery: observed((m) => {
       if (m.type === "assistant" && !seen.firstUsage) seen.firstUsage = m.message.usage;
@@ -2022,6 +2023,7 @@ async function compact(): Promise<number> {
       }
       if (m.type === "system" && m.subtype === "compact_boundary") {
         seen.compactions++;
+        seen.preTokens.push(m.compact_metadata.pre_tokens);
         console.log(`[sdk] ${at()} compact_boundary trigger=${m.compact_metadata.trigger} pre_tokens=${m.compact_metadata.pre_tokens} post_tokens=${m.compact_metadata.post_tokens ?? "-"}`);
       }
     }),
@@ -2037,7 +2039,7 @@ async function compact(): Promise<number> {
   const stack = await startStack(handler);
   try {
     await stack.send("/model haiku");
-    await stack.send("用 Read 工具把 notes/compact-log.txt 从头读到尾（文件很长，分段读，直到读完最后一行），然后只回一句：最后一行里的代码是什么。");
+    await stack.send("用 Read 工具按顺序把 notes/compact-log.txt 从第一行读到最后一行：每次 Read 接着上一次读到的行往下读，不跳读，不用 Grep 查找。读完后只回一句：最后一行里的代码是什么。");
     await idle();
     await stack.send("6 乘以 7 等于几？只回数字。");
     await idle();
@@ -2064,7 +2066,7 @@ async function compact(): Promise<number> {
   // Anthropic's cache_control writes a one-hour cache; DeepSeek ignores cache_control and caches by itself.
   if (provider === "anthropic") check("the first turn's usage writes the prompt cache for an hour", hour > 0 ? [] : [`ephemeral_1h_input_tokens=${hour}`]);
   else console.log(`[skip] the one-hour cache write is not checked on ${provider}: it ignores cache_control and caches by itself`);
-  console.log(`[context] largest prompt ${seen.largestPrompt} tokens, compaction at ${COMPACT_WINDOW} (${seen.compactions} compact_boundary message(s))`);
+  console.log(`[context] largest prompt ${seen.largestPrompt} tokens; ${seen.compactions} compact_boundary message(s) at pre_tokens ${seen.preTokens.join(", ") || "-"}`);
   if (seen.compactions === 0 && provider !== "anthropic" && seen.largestPrompt < COMPACT_WINDOW) {
     console.log(`[skip] no compaction is checked on ${provider}: the largest prompt was ${seen.largestPrompt} tokens, below the ${COMPACT_WINDOW}-token compaction size, so the model never filled the context`);
   } else {
