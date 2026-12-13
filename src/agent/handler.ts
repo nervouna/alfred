@@ -177,6 +177,8 @@ const SHUTDOWN_STOP_MS = 10_000;
 /** After a stop interrupts a turn, how long the turn gets to end before the whole run is aborted. */
 const INTERRUPT_GRACE_MS = 10_000;
 const RUN_TITLE_CHARS = 60;
+/** How long publishDelta joins the text deltas of a block into one message.delta. */
+const DELTA_WINDOW_MS = 100;
 /** The title of the run record of a generation of ideas. */
 const IDEAS_RUN_TITLE = "想法";
 /** The title of the run record of a reading for friction. */
@@ -260,6 +262,8 @@ interface Run {
   interrupted: boolean;
   /** The API message the main agent is writing, for the stream ids of its text blocks. */
   streamMessageId?: string;
+  /** Text of the main agent's stream not yet published, and the timer that publishes it (see publishDelta). */
+  pendingDelta?: { streamId: string; text: string; timer: NodeJS.Timeout };
   stopped: boolean;
   /** Stopped because Alfred is shutting down: the run and its subagents are lost, not stopped. */
   shutdown: boolean;
@@ -1368,6 +1372,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       for await (const message of q) {
         // A result's web searches at the provider's own price, before anything reads its cost (cost.ts).
         const m = message.type === "result" ? atProviderSearchPrice(message) : message;
+        // What the stream held goes out before anything this message publishes, so the order of events is the stream's.
+        if (m.type !== "stream_event" || m.parent_tool_use_id) flushDelta(run);
         if (run.stopped) break;
         run.subagents.observe(m);
         if (run.shadow) {
@@ -1457,6 +1463,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       // After an error result the CLI exits non-zero once its input closes; by then everything was answered.
       if (results > 0 && run.input.pending === 0) return { kind: "done" };
       throw err;
+    } finally {
+      flushDelta(run);
     }
     if (run.stopped) return { kind: "stopped" };
     if (run.input.pending) throw new Error(`agent ended with ${run.input.pending} unanswered message(s)`);
@@ -1464,19 +1472,39 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
   }
 
   /**
-   * Publishes the text the main agent is writing, as it is written: one message.delta per text delta,
-   * with a stream id made of the API message's id and the index of the block, the same for all deltas
-   * of a block. A subagent's text, thinking and the input of tool calls are not streamed.
+   * Publishes the text the main agent is writing, as it is written, with a stream id made of the API message's id and
+   * the index of the block, the same for all deltas of a block. The text deltas of a block are joined over
+   * DELTA_WINDOW_MS into one message.delta: some providers stream a token or two per delta, over a hundred a second,
+   * and each event costs the app a pass over the chat. The text goes out when the window ends, when its block or
+   * message ends, before another block's text, and before anything a later SDK message publishes (flushDelta). A
+   * subagent's text, thinking and the input of tool calls are not streamed.
    */
   function publishDelta(run: Run, m: SDKPartialAssistantMessage): void {
     if (m.parent_tool_use_id) return;
     const { event } = m;
     if (event.type === "message_start") {
+      flushDelta(run);
       run.streamMessageId = event.message.id;
     } else if (event.type === "content_block_delta" && event.delta.type === "text_delta" && event.delta.text) {
       const streamId = `${run.streamMessageId ?? run.recorder.id}.${event.index}`;
-      events.publish("message.delta", { runId: run.recorder.id, streamId, text: event.delta.text, ...(run.bot ? { botId: run.bot.id } : {}) });
+      if (run.pendingDelta?.streamId === streamId) {
+        run.pendingDelta.text += event.delta.text;
+      } else {
+        flushDelta(run);
+        run.pendingDelta = { streamId, text: event.delta.text, timer: setTimeout(() => flushDelta(run), DELTA_WINDOW_MS) };
+      }
+    } else if (event.type === "content_block_stop" || event.type === "message_stop") {
+      flushDelta(run);
     }
+  }
+
+  /** Publishes the text publishDelta holds for the run, if any. */
+  function flushDelta(run: Run): void {
+    const pending = run.pendingDelta;
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    run.pendingDelta = undefined;
+    events.publish("message.delta", { runId: run.recorder.id, streamId: pending.streamId, text: pending.text, ...(run.bot ? { botId: run.bot.id } : {}) });
   }
 
   /** The main agent starts working on a turn, which lasts until the turn's result. */
