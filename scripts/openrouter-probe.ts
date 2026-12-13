@@ -3,13 +3,17 @@
 // through agentEnv() and managedPricingArgs() of src/agent/config.ts on an `openrouter` profile that
 // openrouter-profile.ts registers at runtime. Nothing under src/ changes.
 //
-// usage: PROBE_BASE_URL=<base> PROBE_HEADERS=<headers> node scripts/openrouter-probe.ts --model <id> [--sub-model <id>]
-//          [--check <name>]... [--cap <usd>] [--ledger <file>]
-//   PROBE_BASE_URL   the Anthropic-compatible base URL (OpenRouter's, or a gateway's prefix for it)
+// usage: PROBE_BASE_URL=<base> PROBE_HEADERS=<headers> node scripts/openrouter-probe.ts --model <id> [--api anthropic|openai]
+//          [--sub-model <id>] [--check <name>]... [--cap <usd>] [--ledger <file>]
+//   PROBE_BASE_URL   --api anthropic (default): an Anthropic-compatible base URL (OpenRouter's, or a gateway's prefix for it).
+//                    --api openai: OpenAI's own API (https://api.openai.com/v1, or a gateway's prefix for it); OpenAI serves no
+//                    Messages endpoint, so the proxy turns each Messages request into a /responses request and the answer back
+//                    (openai-translate.ts), and prices the models at OpenRouter's public list, which passes OpenAI's through
 //   PROBE_HEADERS    optional: extra request headers as newline-separated `Name: value` pairs, as ANTHROPIC_CUSTOM_HEADERS
 //                    takes them; CF_ID and CF_SECRET, when set, become Cloudflare Access's two headers
-//   PROBE_API_KEY    optional: sent as x-api-key; without it the upstream is expected to add the key itself
-//   --model          the OpenRouter model ID under test; every tier runs on it
+//   PROBE_API_KEY    optional: sent as x-api-key (anthropic) or a bearer token (openai); without it the upstream is expected
+//                    to add the key itself
+//   --model          the model ID under test (OpenRouter's, or OpenAI's with --api openai); every tier runs on it
 //   --sub-model      the model the haiku tier maps to in the subagent check (default: --model)
 //   --check          smoke-attach, smoke-ask, smoke-background, subagent, websearch, toolsearch, image, structured,
 //                    resume, cost, ttft (default: all, in that order)
@@ -36,12 +40,15 @@ import zlib from "node:zlib";
 import { z } from "zod";
 
 import { createSdkMcpServer, query, tool } from "@anthropic-ai/claude-agent-sdk";
+
+import { streamTranslator, toMessage, toResponsesRequest } from "./openai-translate.ts";
 import type { ModelUsage, Options, SDKMessage, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
 
 const CHECKS = ["smoke-attach", "smoke-ask", "smoke-background", "subagent", "websearch", "toolsearch", "image", "structured", "resume", "cost", "ttft"] as const;
 type Check = (typeof CHECKS)[number];
 const CHILD_DEADLINE_MS = 15 * 60_000;
 const QUERY_BUDGET_USD = 1;
+const OPENROUTER_PUBLIC = "https://openrouter.ai/api";
 
 const argv = process.argv.slice(2);
 const flag = (name: string) => {
@@ -104,7 +111,9 @@ else await parent();
 
 async function parent(): Promise<void> {
   const model = flag("--model");
-  if (!model) throw new Error("--model <OpenRouter model ID> is required");
+  if (!model) throw new Error("--model <model ID> is required");
+  const api = flag("--api") ?? "anthropic";
+  if (api !== "anthropic" && api !== "openai") throw new Error("--api is anthropic or openai");
   const subModel = flag("--sub-model") ?? model;
   const checks = (flags("--check").length ? flags("--check") : [...CHECKS]) as Check[];
   for (const c of checks) if (!CHECKS.includes(c)) throw new Error(`unknown check ${c}; one of ${CHECKS.join(", ")}`);
@@ -124,12 +133,19 @@ async function parent(): Promise<void> {
     extra["CF-Access-Client-Id"] = process.env.CF_ID;
     extra["CF-Access-Client-Secret"] = process.env.CF_SECRET;
   }
-  if (process.env.PROBE_API_KEY) extra["x-api-key"] = process.env.PROBE_API_KEY;
+  if (process.env.PROBE_API_KEY) {
+    if (api === "openai") extra.authorization = `Bearer ${process.env.PROBE_API_KEY}`;
+    else extra["x-api-key"] = process.env.PROBE_API_KEY;
+  }
   const secrets = [base, new URL(base).host, ...Object.values(extra)].filter((s) => s.length >= 6);
   const redact = (text: string) => secrets.reduce((t, s) => t.split(s).join("<redacted>"), text);
   for (const v of ["PROBE_BASE_URL", "PROBE_HEADERS", "PROBE_API_KEY", "CF_ID", "CF_SECRET"]) delete process.env[v];
 
-  const prices = await listPrices(base, extra, [model, subModel]);
+  // OpenAI's model list has no prices: its models' list prices come from OpenRouter's public list, which passes them through.
+  const prices =
+    api === "openai"
+      ? Object.fromEntries(Object.entries(await listPrices(OPENROUTER_PUBLIC, {}, [model, subModel].map((m) => `openai/${m}`))).map(([id, p]) => [id.slice("openai/".length), p]))
+      : await listPrices(base, extra, [model, subModel]);
   const ledger: Entry[] = fs.existsSync(ledgerPath)
     ? fs.readFileSync(ledgerPath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Entry)
     : [];
@@ -193,7 +209,90 @@ async function parent(): Promise<void> {
         headers[k] = Array.isArray(v) ? v.join(", ") : v;
       }
       Object.assign(headers, extra, { "accept-encoding": "identity" });
-      fetch(`${base}${req.url}`, { method: req.method, headers, body: raw.length ? raw : undefined })
+      const url = req.url ?? "";
+      const finish = (text: string) => {
+        readUsage(entry, text);
+        const p = prices[entry.model];
+        if (p) entry.listUsd = entry.input * p.prompt + entry.cacheRead * p.cacheRead + entry.cacheWrite * p.cacheWrite + entry.output * p.completion + entry.webSearches * p.webSearch;
+        else if (entry.status === 200) entry.error = `no list price for ${entry.model}`;
+        // What the upstream charged when it says so (OpenRouter does, and may route to a provider dearer than the listed price); else the list price.
+        entry.usd = entry.upstreamCost ?? entry.listUsd ?? 0;
+      };
+      if (api === "openai") {
+        // OpenAI's own API: a Messages request goes to /responses through the translator; nothing else is forwarded.
+        if (/^\/v1\/messages\/count_tokens/.test(url)) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ input_tokens: Math.ceil(raw.length / 4) }));
+          return;
+        }
+        if (!/^\/v1\/messages(\?|$)/.test(url)) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        const upHeaders = { ...extra, "content-type": "application/json", "accept-encoding": "identity" };
+        fetch(`${base}/responses`, { method: "POST", headers: upHeaders, body: JSON.stringify(toResponsesRequest(body)) })
+          .then(async (up) => {
+            entry.status = up.status;
+            if (!up.ok) {
+              const message = redact((await up.text()).slice(0, 500)).replace(/\s+/g, " ");
+              entry.error = message.slice(0, 300);
+              record(entry);
+              res.writeHead(up.status, { "content-type": "application/json" });
+              res.end(JSON.stringify({ type: "error", error: { type: up.status === 429 ? "rate_limit_error" : up.status >= 500 ? "api_error" : "invalid_request_error", message } }));
+              return;
+            }
+            if (!entry.stream) {
+              const message = toMessage((await up.json()) as Record<string, unknown>, entry.model);
+              res.writeHead(200, { "content-type": "application/json" });
+              const text = JSON.stringify(message);
+              res.end(text);
+              finish(text);
+              record(entry);
+              return;
+            }
+            res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+            let text = "";
+            const translator = streamTranslator(entry.model, (frame) => {
+              if (entry.ttftMs === undefined && frame.includes('"text_delta"')) entry.ttftMs = Date.now() - started;
+              res.write(frame);
+              text += frame;
+            });
+            const decoder = new TextDecoder();
+            let buffer = "";
+            const feed = (frame: string) => {
+              const data = frame.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).join("");
+              if (!data || data === "[DONE]") return;
+              try {
+                translator.event(JSON.parse(data) as Record<string, unknown>);
+              } catch (err) {
+                entry.error = `translate: ${String(err).slice(0, 200)}`;
+              }
+            };
+            for await (const chunk of up.body as unknown as AsyncIterable<Uint8Array>) {
+              buffer += decoder.decode(chunk, { stream: true });
+              let cut: number;
+              while ((cut = buffer.indexOf("\n\n")) >= 0) {
+                feed(buffer.slice(0, cut));
+                buffer = buffer.slice(cut + 2);
+              }
+            }
+            if (buffer.trim()) feed(buffer);
+            res.end();
+            finish(text);
+            const failed = /"type":"error"/.exec(text);
+            if (failed && !entry.error) entry.error = redact(text.slice(failed.index, failed.index + 300));
+            record(entry);
+          })
+          .catch((err: unknown) => {
+            entry.error = redact(String(err));
+            record(entry);
+            if (!res.headersSent) res.writeHead(502);
+            res.end();
+          });
+        return;
+      }
+      fetch(`${base}${url}`, { method: req.method, headers, body: raw.length ? raw : undefined })
         .then(async (up) => {
           entry.status = up.status;
           const out: Record<string, string> = {};
@@ -212,14 +311,7 @@ async function parent(): Promise<void> {
             }
           }
           res.end();
-          if (/\/v1\/messages(\?|$)/.test(req.url ?? "") && !/count_tokens/.test(req.url ?? "")) {
-            readUsage(entry, text);
-            const p = prices[entry.model];
-            if (p) entry.listUsd = entry.input * p.prompt + entry.cacheRead * p.cacheRead + entry.cacheWrite * p.cacheWrite + entry.output * p.completion + entry.webSearches * p.webSearch;
-            else if (entry.status === 200) entry.error = `no list price for ${entry.model}`;
-            // What the upstream charged when it says so (OpenRouter does, and may route to a provider dearer than the listed price); else the list price.
-            entry.usd = entry.upstreamCost ?? entry.listUsd ?? 0;
-          }
+          if (/^\/v1\/messages(\?|$)/.test(url)) finish(text);
           if (up.status >= 400) entry.error = redact(text.slice(0, 300)).replace(/\s+/g, " ");
           record(entry);
         })
