@@ -65,8 +65,8 @@
 //   compact      the real handler on haiku, with the SDK's query watched: a 5000-line workspace file is read to
 //                its end, then a short question; ends with one pass or fail line per check: the reply names
 //                the file's last line, the short question is answered, a compaction is reported and logged
-//                (on deepseek a run that never reached the compaction size prints a skip with the numbers), and
-//                on anthropic the first turn's usage writes the prompt cache for an hour; then the spend
+//                on both providers, and on anthropic the first turn's usage writes the prompt cache for an hour;
+//                then the spend
 //   documents    the real handler on haiku with the workspace's history and the document store, as `run`
 //                opens them: a three-line Markdown note is delivered, then one line of it is changed and it is
 //                delivered again; ends with one pass or fail line per check: one document with two delivered
@@ -613,10 +613,11 @@ async function stream(): Promise<number> {
     const reply = questionRun ? await waitFor(() => messageOf((m) => m.direction === "out" && m.runId === questionRun && m.text !== ""), 180_000) : undefined;
     await sleep(500);
     const deltas = questionRun ? deltasOf(questionRun) : [];
-    // Each stream is one block of text; a split reply streams one stream per message, so its parts come in stream order.
+    // Each stream is one text block of the run (src/agent/handler.ts, publishDelta); text before a tool call gets a stream of its
+    // own, and the answer is the last one. A split reply is that one block, cut at its markers into one message per part.
     const streamIds = [...new Set(deltas.map((d) => d.streamId))];
-    const streamTexts = streamIds.map((id) => deltas.filter((d) => d.streamId === id).map((d) => d.text).join(""));
-    const streamedParts = streamTexts.flatMap((text) => splitReply(text));
+    const lastStream = streamIds.at(-1);
+    const streamedParts = splitReply(deltas.filter((d) => d.streamId === lastStream).map((d) => d.text).join(""));
     const replyParts = followed.flatMap((e) => (e.type === "message.created" && e.data.direction === "out" && e.data.runId === questionRun && e.data.text !== "" ? [e.data.text] : []));
     console.log(`[stream] ${deltas.length} delta(s) in ${streamIds.length} stream(s); ${streamedParts.length} streamed part(s) against ${replyParts.length} reply message(s)`);
     check(
@@ -1995,9 +1996,6 @@ function observed(observe: (m: SDKMessage) => void): typeof query {
   };
 }
 
-/** Alfred's default CLAUDE_CODE_AUTO_COMPACT_WINDOW (src/agent/config.ts): a run whose largest prompt stays below it never compacts. */
-const COMPACT_WINDOW = 100_000;
-
 /** The compact scenario: a long workspace file is read to its end, which fills the context past the compaction size, then a short question. Returns the number of checks that failed. */
 async function compact(): Promise<number> {
   let failed = 0;
@@ -2067,14 +2065,10 @@ async function compact(): Promise<number> {
   if (provider === "anthropic") check("the first turn's usage writes the prompt cache for an hour", hour > 0 ? [] : [`ephemeral_1h_input_tokens=${hour}`]);
   else console.log(`[skip] the one-hour cache write is not checked on ${provider}: it ignores cache_control and caches by itself`);
   console.log(`[context] largest prompt ${seen.largestPrompt} tokens; ${seen.compactions} compact_boundary message(s) at pre_tokens ${seen.preTokens.join(", ") || "-"}`);
-  if (seen.compactions === 0 && provider !== "anthropic" && seen.largestPrompt < COMPACT_WINDOW) {
-    console.log(`[skip] no compaction is checked on ${provider}: the largest prompt was ${seen.largestPrompt} tokens, below the ${COMPACT_WINDOW}-token compaction size, so the model never filled the context`);
-  } else {
-    check(
-      "the query reports a compaction and the handler logs it",
-      seen.compactions > 0 && logged.length > 0 ? [] : [`${seen.compactions} compact_boundary message(s), ${logged.length} logged line(s)`],
-    );
-  }
+  check(
+    "the query reports a compaction and the handler logs it",
+    seen.compactions > 0 && logged.length > 0 ? [] : [`${seen.compactions} compact_boundary message(s), ${logged.length} logged line(s)`],
+  );
   for (const line of logged) console.log(`[logged] ${line}`);
 
   summary();
