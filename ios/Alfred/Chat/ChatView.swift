@@ -1154,7 +1154,11 @@ private struct Composer: View {
                             .frame(maxWidth: .infinity, minHeight: Self.rowHeight, alignment: .leading)
                             .accessibilityIdentifier("composer.transcript")
                     }
-                    // Over the empty field without a keyboard: a tap focuses it, a long press talks until released.
+                }
+                // Over the empty field without a keyboard: a tap focuses it, a long press talks until released. An
+                // overlay, not a view in the ZStack: it takes the text's size instead of proposing its own, so the
+                // field stays one row high (#598).
+                .overlay {
                     if fieldTalks {
                         Color.clear
                             .contentShape(.rect)
