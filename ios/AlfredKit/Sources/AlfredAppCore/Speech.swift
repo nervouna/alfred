@@ -42,8 +42,15 @@ public enum SpeechEnd: Hashable, Sendable {
     case cancelled
 }
 
+/// How playing a reply's audio from the server went: it ended as an utterance does, or the audio could not be played
+/// at all (not decodable), in which case the reply is still unread.
+public enum SpeechPlayback: Hashable, Sendable {
+    case ended(SpeechEnd)
+    case unplayable
+}
+
 /// What the app asks of the system to read text aloud on the phone, behind a protocol so tests can drive it. The speech
-/// is made on the device; nothing is sent anywhere.
+/// is made on the device, or comes from the server as MP3 and is played through `play`.
 @MainActor
 public protocol SpeechSystem {
     /// The voices installed on the phone.
@@ -51,6 +58,9 @@ public protocol SpeechSystem {
     /// Says `text` in the voice `voiceId` (nil: the system's voice for `language`) and returns once it is said or was cut
     /// off. The audio is the system's for playback while it speaks.
     func speak(_ text: String, voiceId: String?, language: SpeechLanguage) async -> SpeechEnd
+    /// Plays the MP3 `audio` the server made for a reply and returns once it is over or was cut off, under the same
+    /// audio-session handling as `speak`. `.unplayable` when the bytes cannot be played; nothing was heard then.
+    func play(_ audio: Data) async -> SpeechPlayback
     /// Cuts off what is being said, which then returns `.cancelled`, and gives the audio back. The model also calls it
     /// once it has nothing more to say. Calling it when nothing is said does nothing beyond that.
     func stop()
@@ -62,6 +72,7 @@ public struct NoSpeech: SpeechSystem {
     public init() {}
     public func voices() -> [SpeechVoice] { [] }
     public func speak(_ text: String, voiceId: String?, language: SpeechLanguage) async -> SpeechEnd { .cancelled }
+    public func play(_ audio: Data) async -> SpeechPlayback { .ended(.cancelled) }
     public func stop() {}
 }
 

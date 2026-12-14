@@ -90,6 +90,8 @@ public final class AppModel {
 
     /// Opens the event stream of a client from an event id. The app opens an `EventStream`; tests open streams they script.
     /// It is not async: an async opener reached through the default argument crashed on its first resume under Swift 6.2.
+    /// Fetches a reply's audio from the server by message id. The app calls the client; tests script it.
+    public typealias SpeechAudioFetcher = @Sendable (AlfredClient, String) async throws -> Data
     public typealias StreamOpener = @Sendable (AlfredClient, Int64) -> AsyncStream<EventStreamUpdate>
 
     /// The device's credentials; `nil` until it is paired.
@@ -268,6 +270,7 @@ public final class AppModel {
     @ObservationIgnored private var dictationTask: Task<Void, Never>?
     @ObservationIgnored private var dictationTimer: Task<Void, Never>?
     @ObservationIgnored private let speech: any SpeechSystem
+    @ObservationIgnored private let fetchSpeechAudio: SpeechAudioFetcher
     /// The client ids of the voice messages this launch sent whose echo has not come yet.
     @ObservationIgnored private var sentVoiceClientIds: Set<String> = []
     /// The runs whose replies are read aloud: a voice message of this launch started or steered them, and they have not
@@ -276,7 +279,7 @@ public final class AppModel {
     /// Every reply of a spoken run that was considered, read or not, so that none is read twice or later.
     @ObservationIgnored private var consideredReplies: Set<String> = []
     /// The replies waiting to be read, in order, with the chat each is in.
-    @ObservationIgnored private var speechQueue: [(botId: String?, utterance: Utterance)] = []
+    @ObservationIgnored private var speechQueue: [(messageId: String, botId: String?, utterance: Utterance)] = []
     /// The reply being read.
     @ObservationIgnored private var speechTask: Task<Void, Never>?
     /// Counts the stops, so an utterance that ends after one is not taken for the current one.
@@ -334,7 +337,8 @@ public final class AppModel {
         settingsCoalescing: Duration = .milliseconds(500),
         answerWaitLimit: Duration = .seconds(15),
         makeClientId: @escaping () -> String = { "c-" + UUID().uuidString.lowercased() },
-        openStream: @escaping StreamOpener = AppModel.openEventStream
+        openStream: @escaping StreamOpener = AppModel.openEventStream,
+        fetchSpeechAudio: @escaping SpeechAudioFetcher = AppModel.fetchSpeechAudio
     ) {
         self.store = store
         annotationDrafts = DraftStore(file: draftFile)
@@ -350,6 +354,7 @@ public final class AppModel {
         self.dictation = dictation
         self.dictationTiming = dictationTiming
         self.speech = speech
+        self.fetchSpeechAudio = fetchSpeechAudio
         self.speechPreferences = speechPreferences
         self.makeClientId = makeClientId
         self.openStream = openStream
@@ -374,6 +379,11 @@ public final class AppModel {
         }
         lastStoredId = last.frame.id
         cacheCheck = last.frame
+    }
+
+    /// Fetches the server's MP3 of a reply by its message id.
+    nonisolated public static func fetchSpeechAudio(_ client: AlfredClient, messageId: String) async throws -> Data {
+        try await client.speechAudio(messageId: messageId)
     }
 
     nonisolated public static func openEventStream(_ client: AlfredClient, after lastEventId: Int64) -> AsyncStream<EventStreamUpdate> {
@@ -1806,7 +1816,7 @@ public final class AppModel {
                   maySpeak(in: message.botId),
                   let utterance = SpokenText.utterance(for: message)
             else { return }
-            speechQueue.append((message.botId, utterance))
+            speechQueue.append((message.id, message.botId, utterance))
             isSpeaking = true
             speakNext()
         case let .runUpdated(run) where RunPresentation.isEnded(run.status):
@@ -1834,11 +1844,28 @@ public final class AppModel {
         speechQueue.removeFirst()
         let generation = speechGeneration
         let voice = voiceId(for: next.utterance.language)
+        let client = client
+        let fetch = fetchSpeechAudio
         speechTask = Task {
             // A stop between scheduling this read and its start: say nothing.
             guard generation == speechGeneration, !Task.isCancelled else { return }
-            let end = await speech.speak(next.utterance.text, voiceId: voice, language: next.utterance.language)
-            guard generation == speechGeneration else { return }
+            // The server's audio first; any failure, or none, falls back to the on-device voice. A stop while it is
+            // fetched cancels this task, and whatever arrives after it is dropped here, never played.
+            var audio: Data?
+            if let client { audio = try? await fetch(client, next.messageId) }
+            guard generation == speechGeneration, !Task.isCancelled else { return }
+            var end: SpeechEnd?
+            if let audio, !audio.isEmpty {
+                switch await speech.play(audio) {
+                case let .ended(how): end = how
+                case .unplayable: end = nil
+                }
+                guard generation == speechGeneration else { return }
+            }
+            if end == nil {
+                end = await speech.speak(next.utterance.text, voiceId: voice, language: next.utterance.language)
+                guard generation == speechGeneration else { return }
+            }
             speechTask = nil
             // Cut off by something the model did not ask for (an interruption, a route lost): stop.
             if end == .finished { speakNext() } else { stopSpeaking() }

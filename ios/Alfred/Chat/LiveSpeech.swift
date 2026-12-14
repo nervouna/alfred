@@ -8,6 +8,8 @@ import AVFoundation
 final class LiveSpeech: NSObject, SpeechSystem {
     private let synthesizer = AVSpeechSynthesizer()
     private var current: (utterance: AVSpeechUtterance, done: CheckedContinuation<SpeechEnd, Never>)?
+    private var player: AVAudioPlayer?
+    private var playing: CheckedContinuation<SpeechEnd, Never>?
     private var observers: [any NSObjectProtocol] = []
 
     override init() {
@@ -40,10 +42,36 @@ final class LiveSpeech: NSObject, SpeechSystem {
         }
     }
 
+    /// Plays the server's MP3 with an `AVAudioPlayer` under the same audio session as `speak`.
+    func play(_ audio: Data) async -> SpeechPlayback {
+        end(.cancelled)
+        endPlayer(.cancelled)
+        guard let player = try? AVAudioPlayer(data: audio) else { return .unplayable }
+        guard AudioSessionOwner.shared.beginSpeaking() else { return .ended(.cancelled) }
+        player.delegate = self
+        guard player.prepareToPlay(), player.play() else {
+            AudioSessionOwner.shared.endSpeaking()
+            return .unplayable
+        }
+        self.player = player
+        return .ended(await withCheckedContinuation { playing = $0 })
+    }
+
     func stop() {
+        endPlayer(.cancelled)
         end(.cancelled)
         if synthesizer.isSpeaking { synthesizer.stopSpeaking(at: .immediate) }
         AudioSessionOwner.shared.endSpeaking()
+    }
+
+    /// Ends the audio being played.
+    private func endPlayer(_ how: SpeechEnd, player ended: ObjectIdentifier? = nil) {
+        guard ended == nil || player.map(ObjectIdentifier.init) == ended else { return }
+        player?.stop()
+        player = nil
+        let continuation = playing
+        playing = nil
+        continuation?.resume(returning: how)
     }
 
     /// Ends the utterance being said; with `utterance`, only when it is that one.
@@ -71,7 +99,7 @@ final class LiveSpeech: NSObject, SpeechSystem {
 
     /// The system took the audio away: stop, if anything is being said.
     private func cutOff() {
-        guard current != nil else { return }
+        guard current != nil || playing != nil else { return }
         stop()
     }
 }
@@ -85,5 +113,17 @@ extension LiveSpeech: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         let id = ObjectIdentifier(utterance)
         Task { @MainActor in self.end(.cancelled, utterance: id) }
+    }
+}
+
+extension LiveSpeech: AVAudioPlayerDelegate {
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let id = ObjectIdentifier(player)
+        Task { @MainActor in self.endPlayer(flag ? .finished : .cancelled, player: id) }
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+        let id = ObjectIdentifier(player)
+        Task { @MainActor in self.endPlayer(.cancelled, player: id) }
     }
 }
