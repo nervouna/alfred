@@ -99,7 +99,7 @@ final class ChatLiveEventCostTests: XCTestCase {
     /// Streams `count` one-character deltas and returns the main thread's CPU time for each, in milliseconds.
     private func stream(_ bed: Bed, count: Int, finishing: Set<Int> = []) async throws -> [Double] {
         var costs: [Double] = []
-        var length = 0
+        var length = bed.model.timeline.drafts["live"]?.text.count ?? 0
         for index in 0..<count {
             let text = finishing.contains(index) ? "\n<!-- split -->\n" : "字"
             length += text.count

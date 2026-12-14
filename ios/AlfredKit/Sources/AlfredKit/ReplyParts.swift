@@ -28,7 +28,7 @@ public enum ReplyParts {
                 if open.isClosed(by: line) { fence = nil }
             } else if let opened = Fence(opening: line) {
                 fence = opened
-            } else if line.trimmingCharacters(in: .whitespacesAndNewlines) == separator {
+            } else if isSeparator(line) {
                 parts.append([])
                 continue
             }
@@ -37,6 +37,79 @@ public enum ReplyParts {
         return parts.enumerated().map { index, lines in
             (lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines), index < parts.count - 1)
         }
+    }
+
+    /// `split` and `finished` of a text that grows by appending, without reading it all again: a delta costs the work of
+    /// its own lines. The lines it completes are folded into the parts closed so far, and the line still being typed is
+    /// weighed when the parts are asked for. `finished` and `split` give what `ReplyParts` gives for the whole text.
+    public struct Scanner: Sendable {
+        /// The parts a separator line has closed, trimmed, empty ones included.
+        private var closed: [String] = []
+        /// The part still open, from its completed lines, and whether it has one.
+        private var open = ""
+        private var hasOpenLine = false
+        private var fence: Fence?
+        /// The text after the last newline: a line that may still grow.
+        private var tail = ""
+
+        public init() {}
+
+        public mutating func append(_ text: String) {
+            guard !text.isEmpty else { return }
+            tail += text
+            // Foundation splits on the UTF-16 newline, so the "\r" of a CRLF stays on its line (a Swift `Character` joins them).
+            while let newline = tail.utf8.firstIndex(of: 10) {
+                let line = String(decoding: tail.utf8[..<newline], as: UTF8.self)
+                let rest = String(decoding: tail.utf8[tail.utf8.index(after: newline)...], as: UTF8.self)
+                consume(Substring(line))
+                tail = rest
+            }
+        }
+
+        /// Takes one completed line.
+        private mutating func consume(_ line: Substring) {
+            if let current = fence {
+                if current.isClosed(by: line) { fence = nil }
+            } else if let opened = Fence(opening: line) {
+                fence = opened
+            } else if ReplyParts.isSeparator(line) {
+                closed.append(open.trimmingCharacters(in: .whitespacesAndNewlines))
+                open = ""
+                hasOpenLine = false
+                return
+            }
+            if hasOpenLine { open += "\n" }
+            open += line
+            hasOpenLine = true
+        }
+
+        /// Whether the line still being typed is a separator, which closes the part before it.
+        private var tailCloses: Bool {
+            fence == nil && Fence(opening: Substring(tail)) == nil && ReplyParts.isSeparator(Substring(tail))
+        }
+
+        /// The parts a separator line has closed, as `ReplyParts.finished` gives them.
+        public var finished: [String] {
+            var parts = closed
+            if tailCloses { parts.append(open.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            return parts.filter { !$0.isEmpty }
+        }
+
+        /// Every part, as `ReplyParts.split` gives them.
+        public var split: [String] {
+            var parts = closed
+            if tailCloses {
+                parts.append(open.trimmingCharacters(in: .whitespacesAndNewlines))
+                parts.append("")
+            } else {
+                parts.append(((hasOpenLine ? open + "\n" : "") + tail).trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            return parts.filter { !$0.isEmpty }
+        }
+    }
+
+    private static func isSeparator(_ line: Substring) -> Bool {
+        line.trimmingCharacters(in: .whitespacesAndNewlines) == separator
     }
 
     /// A code fence: its character and the length of its run.
