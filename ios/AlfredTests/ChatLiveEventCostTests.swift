@@ -180,4 +180,29 @@ final class ChatLiveEventCostTests: XCTestCase {
         XCTAssertEqual(finished.rows.count, 501, "the finished part is a row after the 500 messages")
         XCTAssertEqual(finished.senders.count, 501)
     }
+
+    /// The time changes the rows only when a bubble comes due: a later time before that is the same content.
+    func testTheRowsHoldUntilTheNextBubbleIsDue() async throws {
+        let bed = try await makeBed(messages: 20)
+        let cache = ChatContentCache()
+        var pacing = ReplyPacing()
+        let time = Date(timeIntervalSince1970: 1_800_000_000)
+        pacing.follow("x", existing: 0)
+        pacing.see(ReplyPacing.Key(runId: "x", index: 0), length: 10, now: time)
+        pacing.see(ReplyPacing.Key(runId: "x", index: 1), length: 10, now: time)
+        let due = try XCTUnwrap(pacing.nextShow(after: time))
+        func build(at when: Date) {
+            _ = cache.content(model: bed.model, botId: nil, live: bed.model.liveReplies(botId: nil), pacing: pacing, heldSteps: [], at: when)
+        }
+
+        build(at: time)
+        build(at: time.addingTimeInterval(0.1))
+        XCTAssertEqual(cache.contentBuilds, 1, "nothing came due in between")
+        build(at: due.addingTimeInterval(-0.001))
+        XCTAssertEqual(cache.contentBuilds, 1)
+        build(at: due)
+        XCTAssertEqual(cache.contentBuilds, 2, "the bubble is due")
+        build(at: time)
+        XCTAssertEqual(cache.contentBuilds, 3, "an earlier time is not the later one's")
+    }
 }

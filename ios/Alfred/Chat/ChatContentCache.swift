@@ -34,13 +34,16 @@ final class ChatContentCache {
         let history: HistoryKey
         let live: [AppModel.LiveReply]
         let pacing: Int
-        let time: Date
         let heldSteps: [String]
     }
 
     private var historyKey: HistoryKey?
     private var history: History?
     private var contentKey: ContentKey?
+    /// The times the kept content holds for: from the time it was built at until the next bubble comes due. The time
+    /// changes the rows only through what has shown (`ReplyPacing.shows`, `isWaiting`), which changes at those moments.
+    private var contentFrom = Date.distantPast
+    private var contentUntil: Date?
     private var cached: ListContent?
 
     /// How many times each layer has been built, for the tests and for Instruments.
@@ -100,13 +103,15 @@ final class ChatContentCache {
     ) -> ListContent {
         let history = history(model, botId)
         guard let historyKey else { preconditionFailure("the history was just built") }
-        let key = ContentKey(history: historyKey, live: live, pacing: pacing.revision, time: time, heldSteps: heldSteps)
-        if key == contentKey, let cached { return cached }
+        let key = ContentKey(history: historyKey, live: live, pacing: pacing.revision, heldSteps: heldSteps)
+        if key == contentKey, let cached, time >= contentFrom, contentUntil.map({ time < $0 }) ?? true { return cached }
         let state = Self.signposter.beginInterval("content")
         defer { Self.signposter.endInterval("content", state) }
         contentBuilds += 1
         let built = Self.build(history, live: live, pacing: pacing, heldSteps: heldSteps, at: time)
         contentKey = key
+        contentFrom = time
+        contentUntil = pacing.nextShow(after: time)
         cached = built
         return built
     }
