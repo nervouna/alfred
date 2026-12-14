@@ -103,6 +103,15 @@ public final class AppModel {
     }
     @ObservationIgnored private var storedChats = Chats()
     private var chatsVersion = 0
+    /// Changes whenever a stored event, or a live event that creates a chat, changes the chats: not for a live event
+    /// that only grows a draft or moves a step, which tells the views that read `liveReplies(botId:)` and no others.
+    /// What a view derives from the chats can be kept for as long as this stays.
+    public var chatsRevision: Int { chatsVersion }
+    /// One signal for each chat, told when what `liveReplies(botId:)` returns for it changes between two changes of the
+    /// chats. It is told after the cache is written, for the reason `chats` is.
+    @ObservationIgnored private var liveSignals: [String: LiveSignal] = [:]
+    /// What `liveReplies(botId:)` last computed for each chat, and what it was computed from.
+    @ObservationIgnored private var liveCaches: [String: LiveCache] = [:]
     /// What the chat shows: Alfred's own timeline.
     public var timeline: Timeline {
         chats.alfred
@@ -646,7 +655,11 @@ public final class AppModel {
     /// What one stream event changes. The work that only needs doing once per update is left to `handle`. A cached event
     /// (`replaying`) asks the server for nothing.
     private func apply(_ event: StreamEvent, replaying: Bool = false) {
-        changeChats { $0.apply(event) }
+        if case let .live(live) = event {
+            applyLive(live)
+        } else {
+            changeChats { $0.apply(event) }
+        }
         taskCatalog.apply(event)
         documentCatalog.apply(event)
         ideaCatalog.apply(event)
@@ -661,6 +674,20 @@ public final class AppModel {
                 AttachmentStaging.discard(sent)
             }
         }
+    }
+
+    /// Applies a live event. It does not tell every view that reads the chats: a draft and a step are read through
+    /// `liveReplies(botId:)`, which is updated for the run alone and tells its readers only when the reply changed.
+    private func applyLive(_ live: LiveEvent) {
+        guard let change = storedChats.applyLive(live) else { return }
+        if change.createdChat {
+            // A chat that had no timeline has one now: a structural change.
+            changeChats { _ in }
+            return
+        }
+        var isStep = false
+        if case .runStep = live.payload { isStep = true }
+        refreshLiveReply(of: change.runId, in: change.chat, isStep: isStep)
     }
 
     /// Changes the chats, then tells the views.
@@ -1988,6 +2015,8 @@ public final class AppModel {
     }
 
     public func taskRunBanners(botId: String?) -> [TaskRunBanner] {
+        // A step of a task's run moves the banner and is not told with the chats.
+        _ = liveSignal(of: Bot.chatId(of: botId)).version
         let timeline = timeline(botId: botId)
         return timeline.runs.values
             .filter { $0.kind == .task && $0.taskId != nil && $0.status == .running }
@@ -2004,24 +2033,79 @@ public final class AppModel {
         liveReplies(botId: nil)
     }
 
+    /// What a chat's replies are, kept for as long as the chats and the stream's state are as they were, and moved on by a
+    /// live event for its run alone. A view that reads it is told when this changes, not on every delta.
     public func liveReplies(botId: String?) -> [LiveReply] {
-        let timeline = timeline(botId: botId)
+        let chat = Bot.chatId(of: botId)
+        _ = chatsVersion
+        _ = liveSignal(of: chat).version
+        if let cache = liveCaches[chat], cache.isCurrent(revision: chatsVersion, caughtUp: hasCaughtUp) {
+            return cache.replies
+        }
+        let cache = buildLiveCache(of: chat)
+        liveCaches[chat] = cache
+        return cache.replies
+    }
+
+    private func liveSignal(of chat: String) -> LiveSignal {
+        if let signal = liveSignals[chat] { return signal }
+        let signal = LiveSignal()
+        liveSignals[chat] = signal
+        return signal
+    }
+
+    private func buildLiveCache(of chat: String) -> LiveCache {
+        let timeline = timeline(botId: chat)
         let runIds = Set(timeline.drafts.keys).union(
             timeline.runs.values.filter { $0.kind == .task && $0.status == .running }.map(\.id)
         )
-        return runIds
+        var facts: [String: LiveFacts] = [:]
+        let replies = runIds
             .filter { timeline.runs[$0]?.taskId == nil }
             .compactMap { runId -> (Date, LiveReply)? in
                 let isRunning = timeline.runs[runId]?.status == .running
-                let draft = timeline.drafts[runId]?.text
-                let parts = isRunning ? ReplyParts.finished(draft ?? "") : ReplyParts.split(draft ?? "")
+                let draft = timeline.drafts[runId]
+                let parts = isRunning ? draft?.finishedParts ?? [] : draft?.parts ?? []
                 guard isRunning || !parts.isEmpty else { return nil }
                 let started = timeline.runs[runId]?.startedAt ?? .distantPast
-                let isTyping = isRunning && (draft != nil || !hasAnswered(runId, in: timeline)) && !asksTheOwner(runId, in: timeline)
-                return (started, LiveReply(runId: runId, parts: parts, isWhole: !isRunning, isTyping: isTyping, isConfirmed: hasCaughtUp, stepText: stepText(of: runId, in: timeline)))
+                let run = LiveFacts(isRunning: isRunning, hasAnswered: hasAnswered(runId, in: timeline), asks: asksTheOwner(runId, in: timeline))
+                facts[runId] = run
+                return (started, LiveReply(runId: runId, parts: parts, isWhole: !isRunning, isTyping: run.isTyping(hasDraft: draft != nil), isConfirmed: hasCaughtUp, stepText: stepText(of: runId, in: timeline)))
             }
             .sorted { ($0.0, $0.1.runId) < ($1.0, $1.1.runId) }
             .map(\.1)
+        return LiveCache(revision: chatsVersion, caughtUp: hasCaughtUp, replies: replies, facts: facts)
+    }
+
+    /// A live event changed a run's draft or step: moves the cached reply of that run on, and tells the readers of the
+    /// chat's replies only when the reply is different. A run the cache does not hold (its first delta) drops the cache.
+    private func refreshLiveReply(of runId: String, in chat: String, isStep: Bool) {
+        let signal = liveSignal(of: chat)
+        // A scheduled task's run shows only its step (in the banner); its draft is shown nowhere.
+        if !isStep, storedChats.timeline(botId: chat)?.runs[runId]?.taskId != nil { return }
+        guard var cache = liveCaches[chat], cache.isCurrent(revision: chatsVersion, caughtUp: hasCaughtUp),
+              let index = cache.replies.firstIndex(where: { $0.runId == runId }),
+              let facts = cache.facts[runId],
+              let timeline = storedChats.timeline(botId: chat)
+        else {
+            liveCaches[chat] = nil
+            signal.version += 1
+            return
+        }
+        let old = cache.replies[index]
+        let draft = timeline.drafts[runId]
+        let new = LiveReply(
+            runId: runId,
+            parts: facts.isRunning ? draft?.finishedParts ?? [] : draft?.parts ?? [],
+            isWhole: !facts.isRunning,
+            isTyping: facts.isTyping(hasDraft: draft != nil),
+            isConfirmed: old.isConfirmed,
+            stepText: stepText(of: runId, in: timeline)
+        )
+        guard new != old else { return }
+        cache.replies[index] = new
+        liveCaches[chat] = cache
+        signal.version += 1
     }
 
     /// Whether the newest message is the run's own reply: a run that stays on after it answered (its background
@@ -2039,5 +2123,36 @@ public final class AppModel {
     /// A run's latest step as the chat shows it: `WebFetch：https://…`.
     private func stepText(of runId: String, in timeline: Timeline) -> String? {
         timeline.latestStep[runId].map { "\($0.tool)：\($0.detail)" }
+    }
+}
+
+/// Tells the views that read a chat's live replies that they changed.
+@MainActor
+@Observable
+private final class LiveSignal {
+    var version = 0
+}
+
+/// What the live replies of a chat are, and what they came from.
+private struct LiveCache {
+    let revision: Int
+    let caughtUp: Bool
+    var replies: [AppModel.LiveReply]
+    /// What a live event does not change about each run in `replies`.
+    let facts: [String: LiveFacts]
+
+    func isCurrent(revision: Int, caughtUp: Bool) -> Bool {
+        self.revision == revision && self.caughtUp == caughtUp
+    }
+}
+
+/// What a run's reply depends on besides its draft and step.
+private struct LiveFacts {
+    let isRunning: Bool
+    let hasAnswered: Bool
+    let asks: Bool
+
+    func isTyping(hasDraft: Bool) -> Bool {
+        isRunning && (hasDraft || !hasAnswered) && !asks
     }
 }

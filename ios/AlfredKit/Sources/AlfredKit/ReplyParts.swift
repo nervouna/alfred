@@ -42,7 +42,7 @@ public enum ReplyParts {
     /// `split` and `finished` of a text that grows by appending, without reading it all again: a delta costs the work of
     /// its own lines. The lines it completes are folded into the parts closed so far, and the line still being typed is
     /// weighed when the parts are asked for. `finished` and `split` give what `ReplyParts` gives for the whole text.
-    public struct Scanner: Sendable {
+    public struct Scanner: Hashable, Sendable {
         /// The parts a separator line has closed, trimmed, empty ones included.
         private var closed: [String] = []
         /// The part still open, from its completed lines, and whether it has one.
@@ -113,7 +113,7 @@ public enum ReplyParts {
     }
 
     /// A code fence: its character and the length of its run.
-    private struct Fence {
+    private struct Fence: Hashable, Sendable {
         let character: Character
         let length: Int
 

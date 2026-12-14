@@ -88,18 +88,31 @@ public struct Chats: Hashable, Sendable {
         }
     }
 
-    private mutating func applyLive(_ live: LiveEvent) {
+    /// What a live event changed: the chat and the run it is about, and whether it created the chat's timeline.
+    public struct LiveChange: Hashable, Sendable {
+        public let chat: String
+        public let runId: String
+        public let createdChat: Bool
+    }
+
+    /// Applies a live event, and tells what it changed; nil when it changed nothing. A live event touches only a
+    /// draft or a step, so a caller that tells views about changes can tell them apart from a stored event's.
+    @discardableResult
+    public mutating func applyLive(_ live: LiveEvent) -> LiveChange? {
         switch live.payload {
         case let .messageDelta(runId, _, _, botId):
             let chat = Bot.chatId(of: botId)
             runChats[runId] = chat
+            let created = chat != Bot.alfredId && botTimelines[chat] == nil
             update(chat, resumingAfter: lastEventId) { $0.apply(.live(live)) }
+            return LiveChange(chat: chat, runId: runId, createdChat: created)
         case let .runStep(runId, _):
             // A step names only its run, so it goes to the chat that run belongs to; a run no chat has seen is dropped.
-            guard let chat = runChats[runId] else { return }
+            guard let chat = runChats[runId] else { return nil }
             update(chat, resumingAfter: lastEventId) { $0.apply(.live(live)) }
+            return LiveChange(chat: chat, runId: runId, createdChat: false)
         case .unknown:
-            break
+            return nil
         }
     }
 
@@ -120,9 +133,9 @@ public struct Chats: Hashable, Sendable {
             body(&alfred)
             return
         }
-        var timeline = botTimelines[chat] ?? Timeline(botId: chat, lastEventId: eventId)
-        body(&timeline)
-        botTimelines[chat] = timeline
+        // In place: a copy of the timeline taken out of the dictionary would make the first write to each of its
+        // collections copy it, a draft's text included.
+        body(&botTimelines[chat, default: Timeline(botId: chat, lastEventId: eventId)])
     }
 
     /// A known bot is replaced when the new version is not older; a new bot goes in creation order.
