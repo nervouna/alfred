@@ -39,6 +39,7 @@ import { BROWSERS_PATH, renderPdf } from "./pdf.ts";
 import { replyLines, sinceOf } from "./replies.ts";
 import { decisionLines, readDecisions } from "./agent/auto-mode.ts";
 import { LOG_FILE, readRunLog, startHeartbeat } from "./runs.ts";
+import { createSpeech } from "./speech.ts";
 import { settingsCommands } from "./settings/commands.ts";
 import { SettingsStore } from "./settings/store.ts";
 import { STATE_DIR, WORKSPACE_DIR } from "./store.ts";
@@ -150,6 +151,7 @@ async function cmdRun(args: string[]): Promise<void> {
       socket,
       handler: agent,
       events: sharedEventLog(),
+      speech: createSpeech({ events: sharedEventLog() }),
       bots,
       computers,
       settings: settingsCommands(settings, agent),

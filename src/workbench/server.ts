@@ -42,7 +42,7 @@ import {
   tailLog,
 } from "./data.ts";
 import { DeviceStore } from "./devices.ts";
-import { COMPUTER_REFUSAL, RUNNER_REFUSAL, TRIGGER_REFUSAL, forwardCommand, forwardEvents, forwardRunnerResults, forwardRunnerStream, forwardUpload, jsonError, jsonReply, readBody } from "./forward.ts";
+import { COMPUTER_REFUSAL, RUNNER_REFUSAL, TRIGGER_REFUSAL, forwardCommand, forwardEvents, forwardRunnerResults, forwardRunnerStream, forwardSpeech, forwardUpload, jsonError, jsonReply, readBody } from "./forward.ts";
 import { html, trusted } from "./html.ts";
 import type { Html } from "./html.ts";
 import { renderMarkdown } from "./markdown.ts";
@@ -249,6 +249,16 @@ const DOCUMENT_ID = /^[2-9a-hjkmnp-z]{6}$/;
 /** A version is a commit id: 40 lowercase hex characters. */
 const COMMIT_ID = /^[0-9a-f]{40}$/;
 const FILE_PATH = "/api/files/";
+const SPEECH_PATH = "/api/speech/";
+
+/** A path segment as its text; empty when it is not valid percent-encoding. */
+function decodeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return "";
+  }
+}
 /** How many runs GET /api/runs lists, newest first. */
 const LISTED_RUNS = 100;
 /** How many of a task's runs GET /api/tasks/<id> lists, newest first. */
@@ -630,6 +640,7 @@ async function apiRoute(req: http.IncomingMessage, url: URL, ctx: ApiContext): P
   if (p === "/api/commands") return only("POST", () => forwardCommand(req, ctx.alfred, ctx.gone, device.role === "trigger" ? "trigger" : undefined));
   if (p === "/api/uploads") return only("POST", () => forwardUpload(req, url.searchParams.get("name"), ctx.alfred, ctx.gone));
   if (p === "/api/events") return only("GET", () => forwardEvents(req, url, ctx.alfred, ctx.gone));
+  if (p.startsWith(SPEECH_PATH)) return only("GET", () => forwardSpeech(decodeSegment(p.slice(SPEECH_PATH.length)), ctx.alfred, ctx.gone));
   if (p === RUNNER_STREAM) {
     return only("GET", async () => {
       const reply = await forwardRunnerStream(ctx.alfred, device.id, device.name, ctx.gone);
