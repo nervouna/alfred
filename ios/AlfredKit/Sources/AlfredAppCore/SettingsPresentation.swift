@@ -13,6 +13,52 @@ public struct SettingsRange: Hashable, Sendable {
     }
 }
 
+/// What came of an amount the owner typed into a cap's field.
+public enum AmountEntry: Hashable, Sendable {
+    /// The amount, rounded to the cent and inside the range.
+    case amount(Double)
+    /// Why it was refused, for the field to show: it names the range.
+    case refused(String)
+}
+
+extension SettingsRange {
+    /// The amount a typed text stands for. The decimal mark is the locale's (`٫` on `ar_EG`), and either of `.` and `,` is taken too
+    /// when it is the only mark (a hardware keyboard types a point where the pad types a comma), unless exactly three
+    /// digits follow it, which reads as a grouped thousand (`1,000`) and is refused rather than read as 1. The amount is
+    /// rounded to the cent first and then held to the range, so 100.004 is 100 and 0.996 is 1.
+    public func entry(_ text: String, locale: Locale = .current) -> AmountEntry {
+        let notANumber = AmountEntry.refused("请输入 \(SettingsPresentation.cap(bounds.lowerBound)) 到 \(SettingsPresentation.cap(bounds.upperBound)) 之间的数字")
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        let own = Character(locale.decimalSeparator ?? ".")
+        let isMark: (Character) -> Bool = { $0 == "." || $0 == "," || $0 == own }
+        let marks = trimmed.filter(isMark)
+        guard marks.count <= 1, trimmed.allSatisfy({ ($0 >= "0" && $0 <= "9") || isMark($0) }) else { return notANumber }
+        var number = trimmed
+        if let mark = marks.first {
+            let after = trimmed[trimmed.index(after: trimmed.firstIndex(of: mark)!)...]
+            if mark != own, after.count == 3 { return notANumber }
+            number = trimmed.replacingOccurrences(of: String(mark), with: ".")
+        }
+        guard number.contains(where: { $0 >= "0" && $0 <= "9" }), let value = Double(number) else { return notANumber }
+        let rounded = (value * 100).rounded() / 100
+        guard bounds.contains(rounded) else {
+            return .refused("须在 \(SettingsPresentation.cap(bounds.lowerBound)) 到 \(SettingsPresentation.cap(bounds.upperBound)) 之间")
+        }
+        return .amount(rounded)
+    }
+
+    /// The text an edit of `value` starts from: the plain number with the locale's decimal mark and no grouping, so what
+    /// the owner sees is what `entry` reads back.
+    public func editText(_ value: Double, locale: Locale = .current) -> String {
+        let mark = locale.decimalSeparator ?? "."
+        let cents = (value * 100).rounded() / 100
+        var text = String(format: "%.2f", cents)
+        while text.hasSuffix("0") { text.removeLast() }
+        if text.hasSuffix(".") { text.removeLast() }
+        return text.replacingOccurrences(of: ".", with: mark)
+    }
+}
+
 /// How the settings read in the app: the words for the models and the units, the ranges and tiers the controls offer,
 /// and the strings of the device and the version.
 public enum SettingsPresentation {

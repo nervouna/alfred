@@ -1,7 +1,7 @@
 import XCTest
 
 /// Pairs the app with a running `node scripts/app-dev.ts` and works the 设置 tab: it is the fifth tab and shows every row;
-/// a change of the model and of the daily cap is shown at once, again after leaving the tab and after pulling to refresh,
+/// a change of the model and the typed daily and monthly caps is shown at once, again after leaving the tab and after pulling to refresh,
 /// and after the app is started again, and 全部恢复默认 returns them; a model changed in the tab shows in the chat's
 /// `/status` and one changed by `/model` in the chat shows in the tab; 取消配对 asks first and, confirmed, returns to the
 /// pairing screen; the 朗读 section has its switch, on, and its voice picker. The pairing comes from the environment variable `ALFRED_PAIRING` (pass `TEST_RUNNER_ALFRED_PAIRING` to
@@ -93,20 +93,18 @@ final class SettingsUITests: XCTestCase {
         resetAllSettings(in: app)
         XCTAssertTrue(wait(timeout: patience) { text(of: element("settings.model", in: app)).contains("Sonnet") }, "the model did not return to Sonnet")
         let before = try XCTUnwrap(dollars(daily), "the daily cap shows no amount: \(text(of: daily))")
-        XCTAssertLessThanOrEqual(before, 90, "this test raises the cap by $10, and the contract stops at $100")
+        XCTAssertNotEqual(before, 3, "this test types $3 and needs the default to be something else")
         let monthly = element("settings.monthlyBudget", in: app)
         XCTAssertTrue(find(monthly, in: app, timeout: patience), "no monthly cap row\n\(app.debugDescription)")
         let monthlyBefore = try XCTUnwrap(dollars(monthly), "the monthly cap shows no amount: \(text(of: monthly))")
-        XCTAssertLessThanOrEqual(monthlyBefore, 900, "this test raises the cap by $100, and the contract stops at $1000")
+        XCTAssertNotEqual(monthlyBefore, 40, "this test types $40 and needs the default to be something else")
 
-        // The model and the daily cap change. The cap takes two taps, which are one save.
+        // The model and the caps change: the caps are typed, a value no step of the old steppers reached.
         choose("Opus", from: "settings.model", in: app)
-        step("settings.dailyBudget", up: true, in: app)
-        step("settings.dailyBudget", up: true, in: app)
-        XCTAssertTrue(wait(timeout: patience) { dollars(daily) == before + 10 }, "the cap does not show \(before + 10): \(text(of: daily))\n\(app.debugDescription)")
-        step("settings.monthlyBudget", up: true, in: app)
-        step("settings.monthlyBudget", up: true, in: app)
-        XCTAssertTrue(wait(timeout: patience) { dollars(monthly) == monthlyBefore + 100 }, "the monthly cap does not show \(monthlyBefore + 100): \(text(of: monthly))\n\(app.debugDescription)")
+        type("3", into: "settings.dailyBudget", in: app)
+        XCTAssertTrue(wait(timeout: patience) { dollars(daily) == 3 }, "the cap does not show $3: \(text(of: daily))\n\(app.debugDescription)")
+        type("40", into: "settings.monthlyBudget", in: app)
+        XCTAssertTrue(wait(timeout: patience) { dollars(monthly) == 40 }, "the monthly cap does not show $40: \(text(of: monthly))\n\(app.debugDescription)")
         XCTAssertTrue(wait(timeout: patience) { text(of: element("settings.model", in: app)).contains("Opus") }, "the model does not show Opus")
         snapshot("2a-changed")
 
@@ -114,14 +112,14 @@ final class SettingsUITests: XCTestCase {
         openTab("对话", in: app)
         openTab("设置", in: app)
         XCTAssertTrue(element("settings.dailyBudget", in: app).waitForExistence(timeout: patience), "the tab came back empty\n\(app.debugDescription)")
-        XCTAssertEqual(dollars(element("settings.dailyBudget", in: app)), before + 10, "the cap is gone after leaving the tab")
+        XCTAssertEqual(dollars(element("settings.dailyBudget", in: app)), 3, "the cap is gone after leaving the tab")
         XCTAssertTrue(text(of: element("settings.model", in: app)).contains("Opus"), "the model is gone after leaving the tab")
 
         // So does pulling to refresh, once the save has reached Alfred.
         settle(seconds: 3)
         pullToRefresh(in: app)
-        XCTAssertEqual(dollars(element("settings.dailyBudget", in: app)), before + 10, "the cap is gone after refreshing")
-        XCTAssertTrue(wait(timeout: patience) { dollars(element("settings.monthlyBudget", in: app)) == monthlyBefore + 100 }, "the monthly cap is gone after refreshing: \(text(of: element("settings.monthlyBudget", in: app)))")
+        XCTAssertEqual(dollars(element("settings.dailyBudget", in: app)), 3, "the cap is gone after refreshing")
+        XCTAssertTrue(wait(timeout: patience) { dollars(element("settings.monthlyBudget", in: app)) == 40 }, "the monthly cap is gone after refreshing: \(text(of: element("settings.monthlyBudget", in: app)))")
         XCTAssertTrue(text(of: element("settings.model", in: app)).contains("Opus"), "the model is gone after refreshing")
 
         // And the app started again reads them from Alfred, which kept them.
@@ -129,7 +127,7 @@ final class SettingsUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.tabBars.buttons["设置"].waitForExistence(timeout: patience), "the app did not come back paired\n\(app.debugDescription)")
         openTab("设置", in: app)
-        XCTAssertTrue(wait(timeout: patience) { dollars(element("settings.dailyBudget", in: app)) == before + 10 }, "Alfred did not keep the cap: \(text(of: element("settings.dailyBudget", in: app)))\n\(app.debugDescription)")
+        XCTAssertTrue(wait(timeout: patience) { dollars(element("settings.dailyBudget", in: app)) == 3 }, "Alfred did not keep the cap: \(text(of: element("settings.dailyBudget", in: app)))\n\(app.debugDescription)")
         XCTAssertTrue(text(of: element("settings.model", in: app)).contains("Opus"), "Alfred did not keep the model")
 
         // 全部恢复默认 asks first. Declining changes nothing.
@@ -140,7 +138,7 @@ final class SettingsUITests: XCTestCase {
         XCTAssertTrue(confirm.waitForExistence(timeout: patience), "no confirmation\n\(app.debugDescription)")
         dismissDialog(in: app)
         XCTAssertTrue(confirm.waitForNonExistence(timeout: patience), "the confirmation stayed")
-        XCTAssertEqual(dollars(element("settings.dailyBudget", in: app)), before + 10, "declining reset something")
+        XCTAssertEqual(dollars(element("settings.dailyBudget", in: app)), 3, "declining reset something")
 
         // Confirming returns every setting to its default.
         tapWhenSettled(menuItem("全部恢复默认", id: "settings.resetAll", in: app), in: app)
@@ -230,6 +228,27 @@ final class SettingsUITests: XCTestCase {
         snapshot("5-speech")
     }
 
+    @MainActor
+    func test6ATypedCapOutOfRangeIsRefusedInPlaceAndChangesNothing() throws {
+        let app = try launchPaired()
+        openTab("设置", in: app)
+        let daily = element("settings.dailyBudget", in: app)
+        XCTAssertTrue(daily.waitForExistence(timeout: patience), "the settings did not load\n\(app.debugDescription)")
+        let before = try XCTUnwrap(dollars(daily), "the daily cap shows no amount: \(text(of: daily))")
+
+        type("101", into: "settings.dailyBudget", in: app)
+        let refusal = element("settings.dailyBudget.refusal", in: app)
+        XCTAssertTrue(refusal.waitForExistence(timeout: patience), "no refusal under the cap\n\(app.debugDescription)")
+        XCTAssertTrue(refusal.label.contains("$1.00") && refusal.label.contains("$100.00"), "the refusal does not say the range: \(refusal.label)")
+        XCTAssertEqual(dollars(daily), before, "the field shows another cap than Alfred's: \(text(of: daily))")
+        snapshot("6-refused")
+
+        // Nothing was sent: Alfred still has the cap after the list is read again.
+        settle(seconds: 3)
+        pullToRefresh(in: app)
+        XCTAssertEqual(dollars(element("settings.dailyBudget", in: app)), before, "the cap changed after refreshing")
+    }
+
     // MARK: Controls
 
     /// Picks `option` in the menu of the picker `id`.
@@ -244,19 +263,18 @@ final class SettingsUITests: XCTestCase {
         XCTAssertTrue(item.waitForNonExistence(timeout: patience), "the menu of \(id) stayed open")
     }
 
-    /// One tap on a stepper's plus or minus.
+    /// Types `amount` into the cap field `id`, replacing what it holds, and leaves the field with 完成.
     @MainActor
-    private func step(_ id: String, up: Bool, in app: XCUIApplication) {
-        let stepper = element(id, in: app)
-        scrollBetweenBars(stepper, in: app)
-        let button = stepper.buttons[up ? "Increment" : "Decrement"]
-        if button.exists {
-            button.tap()
-        } else if stepper.buttons.count >= 2 {
-            stepper.buttons.element(boundBy: up ? 1 : 0).tap()
-        } else {
-            stepper.coordinate(withNormalizedOffset: CGVector(dx: up ? 0.94 : 0.82, dy: 0.5)).tap()
-        }
+    private func type(_ amount: String, into id: String, in app: XCUIApplication) {
+        let field = element(id, in: app)
+        scrollBetweenBars(field, in: app)
+        tapWhenSettled(field, in: app)
+        let done = app.buttons["完成"].firstMatch
+        XCTAssertTrue(done.waitForExistence(timeout: patience), "the field \(id) opened no decimal keyboard\n\(app.debugDescription)")
+        // The field starts from the plain number; the cursor lands at its end.
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 12) + amount)
+        tapWhenSettled(done, in: app)
+        XCTAssertTrue(done.waitForNonExistence(timeout: patience), "the keyboard of \(id) stayed up")
     }
 
     /// A row scrolled between the bars, with what it says and its value. The list builds a row only once it is scrolled to,

@@ -99,6 +99,66 @@ final class SettingsPresentationTests: XCTestCase {
         XCTAssertEqual(SettingsPresentation.dailyBudget.normalized(7.5 + 5), 12.5, "an odd value from the deployment keeps its fraction")
     }
 
+    // MARK: Typed amounts
+
+    private let dot = Locale(identifier: "en_US")
+    private let comma = Locale(identifier: "de_DE")
+
+    func testATypedAmountIsParsedAndRoundedToCents() {
+        let daily = SettingsPresentation.dailyBudget
+        XCTAssertEqual(daily.entry("3", locale: dot), .amount(3))
+        XCTAssertEqual(daily.entry("3.5", locale: dot), .amount(3.5))
+        XCTAssertEqual(daily.entry("  3.5 ", locale: dot), .amount(3.5), "the spaces around it are not part of it")
+        XCTAssertEqual(daily.entry("3.456", locale: dot), .amount(3.46))
+        XCTAssertEqual(daily.entry("3.", locale: dot), .amount(3))
+        XCTAssertEqual(daily.entry(".5", locale: dot), .refused("须在 $1.00 到 $100.00 之间"), "0.5 is read as 0.5 and is below the range")
+    }
+
+    func testACommaIsTheDecimalMarkOnALocaleThatHasOne() {
+        let daily = SettingsPresentation.dailyBudget
+        XCTAssertEqual(daily.entry("3,5", locale: comma), .amount(3.5))
+        XCTAssertEqual(daily.entry("3.5", locale: comma), .amount(3.5), "a hardware keyboard types a point")
+        XCTAssertEqual(daily.entry("3,5", locale: dot), .amount(3.5), "the other mark is taken when the locale's own is not there")
+        let notANumber = AmountEntry.refused("请输入 $1.00 到 $100.00 之间的数字")
+        XCTAssertEqual(daily.entry("3,5.5", locale: dot), notANumber, "two marks are no amount")
+        XCTAssertEqual(daily.entry("1,000", locale: dot), notANumber, "a grouped thousand is not read as 1")
+    }
+
+    func testWhatIsNotAnAmountIsRefusedWithTheRange() {
+        let daily = SettingsPresentation.dailyBudget
+        for text in ["", "  ", "abc", "3a", "-3", "+3", "1e2", "inf", "nan", "3.5.5", ",", "$3", "٣"] {
+            XCTAssertEqual(daily.entry(text, locale: dot), .refused("请输入 $1.00 到 $100.00 之间的数字"), "\(text)")
+        }
+    }
+
+    func testTheRangeIsCheckedAfterRoundingAndIsInclusive() {
+        let daily = SettingsPresentation.dailyBudget
+        let refused = AmountEntry.refused("须在 $1.00 到 $100.00 之间")
+        XCTAssertEqual(daily.entry("0.99", locale: dot), refused)
+        XCTAssertEqual(daily.entry("101", locale: dot), refused)
+        XCTAssertEqual(daily.entry("0", locale: dot), refused)
+        XCTAssertEqual(daily.entry("1", locale: dot), .amount(1))
+        XCTAssertEqual(daily.entry("100", locale: dot), .amount(100))
+        XCTAssertEqual(daily.entry("100.004", locale: dot), .amount(100), "it rounds to the cent first")
+        XCTAssertEqual(daily.entry("0.996", locale: dot), .amount(1))
+        XCTAssertEqual(daily.entry("100.01", locale: dot), refused)
+        let monthly = SettingsPresentation.monthlyBudget
+        XCTAssertEqual(monthly.entry("40", locale: dot), .amount(40))
+        XCTAssertEqual(monthly.entry("1000", locale: dot), .amount(1000))
+        XCTAssertEqual(monthly.entry("1001", locale: dot), .refused("须在 $1.00 到 $1000.00 之间"))
+    }
+
+    func testTheTextAnEditStartsFromIsThePlainNumberInTheLocale() {
+        XCTAssertEqual(SettingsPresentation.dailyBudget.editText(3, locale: dot), "3")
+        XCTAssertEqual(SettingsPresentation.dailyBudget.editText(3.5, locale: dot), "3.5")
+        XCTAssertEqual(SettingsPresentation.dailyBudget.editText(3.5, locale: comma), "3,5")
+        XCTAssertEqual(SettingsPresentation.dailyBudget.editText(1000, locale: dot), "1000", "no grouping")
+        XCTAssertEqual(SettingsPresentation.dailyBudget.entry(SettingsPresentation.dailyBudget.editText(12.34, locale: comma), locale: comma), .amount(12.34))
+        let arabic = Locale(identifier: "ar_EG")
+        XCTAssertEqual(SettingsPresentation.dailyBudget.entry(SettingsPresentation.dailyBudget.editText(3.5, locale: arabic), locale: arabic), .amount(3.5), "a locale whose mark is neither . nor , reads back its own edit text")
+        XCTAssertEqual(SettingsPresentation.dailyBudget.entry("3.5", locale: arabic), .amount(3.5))
+    }
+
     func testEveryStepStaysInsideItsRange() {
         for range in [
             SettingsPresentation.dailyBudget, SettingsPresentation.monthlyBudget, SettingsPresentation.runBudget, SettingsPresentation.sessionIdleHours,
