@@ -19,12 +19,16 @@ struct ReplyPacing {
     /// The text of each draft part seen, kept after the draft goes: the first stored message of a reply takes the draft
     /// away, and the parts after it would otherwise leave the screen until their own messages land.
     private var drafts: [Key: String] = [:]
+    /// Changes whenever something that `shows` or `isWaiting` read changes, so that what a view derived from the pacing
+    /// can be kept while it holds.
+    private(set) var revision = 0
 
     /// Starts pacing a run's new bubbles. The first `existing` bubbles are those it has now, its stored messages and the
     /// parts of its draft: the list shows them already (a run is followed only once it is seen), so they show at once.
     /// A chat that opens on a run Alfred is typing in shows what the run has written, and paces only what comes after.
     mutating func follow(_ runId: String, existing: Int) {
         guard runs.insert(runId).inserted else { return }
+        revision += 1
         for index in 0..<existing { showAt[Key(runId: runId, index: index)] = .distantPast }
     }
 
@@ -34,13 +38,15 @@ struct ReplyPacing {
         guard runs.contains(key.runId), showAt[key] == nil else { return }
         let earliest = latest[key.runId].map { $0.addingTimeInterval(Self.typingTime(length())) } ?? now
         let at = max(now, earliest)
+        revision += 1
         showAt[key] = at
         latest[key.runId] = at
     }
 
     /// Keeps the text of a draft part: the latest draft's, when a new stream writes the part again.
     mutating func remember(_ key: Key, text: String) {
-        guard runs.contains(key.runId) else { return }
+        guard runs.contains(key.runId), drafts[key] != text else { return }
+        revision += 1
         drafts[key] = text
     }
 

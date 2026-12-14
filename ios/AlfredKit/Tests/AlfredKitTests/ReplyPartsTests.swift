@@ -76,3 +76,65 @@ final class ReplyPartsTests: XCTestCase {
         XCTAssertEqual(ReplyParts.finished("a\n```\ncode\n\(split)\nmore"), [])
     }
 }
+
+/// The incremental scanner gives what `split` and `finished` give for the whole text, however the text is cut into deltas.
+final class ReplyPartsScannerTests: XCTestCase {
+    private let split = ReplyParts.separator
+
+    private func scan(_ chunks: [String]) -> ReplyParts.Scanner {
+        var scanner = ReplyParts.Scanner()
+        for chunk in chunks { scanner.append(chunk) }
+        return scanner
+    }
+
+    private func assertSame(_ text: String, cuts: [Int], file: StaticString = #filePath, line: UInt = #line) {
+        let characters = Array(text)
+        var chunks: [String] = []
+        var from = 0
+        for cut in cuts.sorted() + [characters.count] where cut > from && cut <= characters.count {
+            chunks.append(String(characters[from..<cut]))
+            from = cut
+        }
+        var scanner = ReplyParts.Scanner()
+        var soFar = ""
+        for chunk in chunks {
+            scanner.append(chunk)
+            soFar += chunk
+            XCTAssertEqual(scanner.finished, ReplyParts.finished(soFar), "finished of \(soFar.debugDescription)", file: file, line: line)
+            XCTAssertEqual(scanner.split, ReplyParts.split(soFar), "split of \(soFar.debugDescription)", file: file, line: line)
+        }
+    }
+
+    func testEveryPrefixOfEveryTextAgreesWithTheWholeTextFunctions() {
+        let texts = [
+            "第一行\n第二行",
+            "one\n\(split)\ntwo",
+            "one\nmore\n\(split)\ntwo\n\n\(split)\n\nthree",
+            "one\r\n\(split)\r\ntwo",
+            "one \(split) two\n\(split) after\nbefore \(split)",
+            "before\n```\n\(split)\n```\nafter\n\(split)\nlast",
+            "a\n\(split)\n```\ncode\n\(split)\nmore",
+            "~~~swift\n\(split)\n~~~\n\(split)\nx",
+            "````\n```\n\(split)\n~~~~\n````\n\(split)\nx",
+            "```code``` inline\n\(split)\nx",
+            "\(split)\none\n\(split)\n\(split)\ntwo\n\(split)",
+            "  \(split)\t\n\n",
+            "",
+        ]
+        for text in texts {
+            let count = text.count
+            // One character at a time, as DeepSeek streams, and in a few coarser cuts.
+            assertSame(text, cuts: Array(0...count))
+            assertSame(text, cuts: [count / 2])
+            assertSame(text, cuts: [count / 3, 2 * count / 3])
+        }
+    }
+
+    func testASeparatorLineThatGrowsIsNoLongerOne() {
+        var scanner = scan(["one\n\(split)"])
+        XCTAssertEqual(scanner.finished, ["one"], "a separator with no newline yet closes the part before it")
+        scanner.append("x")
+        XCTAssertEqual(scanner.finished, [], "then it is a line of text")
+        XCTAssertEqual(scanner.split, ["one\n\(split)x"])
+    }
+}

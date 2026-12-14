@@ -12,7 +12,26 @@ public struct PendingMessage: Hashable, Sendable {
 public struct Draft: Hashable, Sendable {
     public let runId: String
     public let streamId: String
-    public let text: String
+    public private(set) var text: String
+    /// The text's parts, kept as the text grows: a delta costs the work of its own lines, not of the whole draft.
+    private var scanner = ReplyParts.Scanner()
+
+    init(runId: String, streamId: String, text: String) {
+        self.runId = runId
+        self.streamId = streamId
+        self.text = text
+        scanner.append(text)
+    }
+
+    /// The parts a separator line has closed (`ReplyParts.finished` of `text`).
+    public var finishedParts: [String] { scanner.finished }
+    /// Every part (`ReplyParts.split` of `text`).
+    public var parts: [String] { scanner.split }
+
+    mutating func append(_ delta: String) {
+        text += delta
+        scanner.append(delta)
+    }
 }
 
 /// One row of the conversation: a stored message, or a question where it was asked.
@@ -168,8 +187,9 @@ public struct Timeline: Hashable, Sendable {
         switch payload {
         case let .messageDelta(runId, streamId, text, botId):
             guard isInChat(botId) else { return }
-            if let draft = drafts[runId], draft.streamId == streamId {
-                drafts[runId] = Draft(runId: runId, streamId: streamId, text: draft.text + text)
+            if drafts[runId]?.streamId == streamId {
+                // In place: a copy of the draft's text for each delta would cost the length of the draft.
+                drafts[runId]?.append(text)
             } else {
                 drafts[runId] = Draft(runId: runId, streamId: streamId, text: text)
             }
