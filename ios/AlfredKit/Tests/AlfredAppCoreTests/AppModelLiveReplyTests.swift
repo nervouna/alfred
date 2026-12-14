@@ -96,6 +96,15 @@ final class AppModelLiveReplyTests: XCTestCase {
             await send(bed, try! delta("着"), until: { model.timeline.drafts["cccccc"]?.text.hasSuffix("着") == true })
         }
         XCTAssertFalse(chatsTold, "a view that reads the chats and no replies is not told")
+        let cataloguesTold = await isTold({
+            _ = model.taskCatalog
+            _ = model.documentCatalog
+            _ = model.ideaCatalog
+            _ = model.settingsCatalog
+        }) {
+            await send(bed, try! delta("了"), until: { model.timeline.drafts["cccccc"]?.text.hasSuffix("了") == true })
+        }
+        XCTAssertFalse(cataloguesTold, "a delta changes no catalog, and says so to no one")
         XCTAssertEqual(model.chatsRevision, revision)
         XCTAssertEqual(model.liveReplies.map(\.parts), [[]])
     }

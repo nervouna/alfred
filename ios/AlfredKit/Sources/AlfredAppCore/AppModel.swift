@@ -656,10 +656,12 @@ public final class AppModel {
     /// (`replaying`) asks the server for nothing.
     private func apply(_ event: StreamEvent, replaying: Bool = false) {
         if case let .live(live) = event {
+            // The catalogs, the reveal and the speech take stored events only. Calling a mutating method on them would
+            // tell their observers (every row that reads a task's label) of a change, with a delta every few milliseconds.
             applyLive(live)
-        } else {
-            changeChats { $0.apply(event) }
+            return
         }
+        changeChats { $0.apply(event) }
         taskCatalog.apply(event)
         documentCatalog.apply(event)
         ideaCatalog.apply(event)

@@ -142,4 +142,42 @@ final class ChatLiveEventCostTests: XCTestCase {
         report("170 deltas, a part finishes every 40th", try await stream(bed, count: 170, finishing: Set(stride(from: 0, to: 170, by: 40))))
         XCTAssertEqual(bed.model.timeline.messages.count, 500)
     }
+
+    /// What the list derives from the chats is built again for a change of the chats or of a reply, and for a delta that
+    /// changes neither it is not: the history is not walked for it.
+    func testADeltaThatChangesNoReplyBuildsNothingAndAFinishedPartBuildsTheRowsOnce() async throws {
+        let bed = try await makeBed(messages: 500)
+        let cache = ChatContentCache()
+        let pacing = ReplyPacing()
+        let time = Date(timeIntervalSince1970: 1_800_000_000)
+        func content() -> ListContent {
+            cache.content(model: bed.model, botId: nil, live: bed.model.liveReplies(botId: nil), pacing: pacing, heldSteps: [], at: time)
+        }
+
+        let first = content()
+        XCTAssertEqual(first.rows.count, 500)
+        XCTAssertEqual(first.senders.count, 500)
+        XCTAssertEqual(cache.historyBuilds, 1)
+        XCTAssertEqual(cache.contentBuilds, 1)
+        _ = content()
+        XCTAssertEqual(cache.contentBuilds, 1, "nothing changed")
+
+        // The first delta of the run, and then 170 that finish no part.
+        _ = try await stream(bed, count: 1)
+        _ = content()
+        let builds = cache.contentBuilds
+        _ = try await stream(bed, count: 170)
+        _ = content()
+        XCTAssertEqual(cache.contentBuilds, builds, "170 deltas that finish no part build no rows")
+        XCTAssertEqual(cache.historyBuilds, 1, "the history was built once")
+
+        // A part finishes: the rows are built once, the history not at all.
+        _ = try await stream(bed, count: 1, finishing: [0])
+        let finished = content()
+        _ = content()
+        XCTAssertEqual(cache.contentBuilds, builds + 1)
+        XCTAssertEqual(cache.historyBuilds, 1)
+        XCTAssertEqual(finished.rows.count, 501, "the finished part is a row after the 500 messages")
+        XCTAssertEqual(finished.senders.count, 501)
+    }
 }

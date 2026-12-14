@@ -119,6 +119,8 @@ private struct MessageList: View {
     @State private var heldSteps: [String] = []
     /// What the list showed when it last followed its end: it follows again only when that changes.
     @State private var followedLayout: ListContent.Layout?
+    /// What the list derives from the chats, kept until they change: not state, so that keeping it redraws nothing.
+    @State private var contentCache = ChatContentCache()
     private let bottom = "bottom"
 
     /// The row a reveal has shown, tinted for a moment. Its own state, not the request's: the request ends when the row
@@ -144,13 +146,13 @@ private struct MessageList: View {
                     let rows = content.rows
                     let pending = timeline.pending
                     let steps = content.steps
-                    let senders = rows.map(sender) + pending.map { _ in RowSender.owner }
+                    let senders = content.senders + pending.map { _ in RowSender.owner }
                         + steps.map { _ in RowSender.alfred } + [RowSender.alfred]
-                    let revealRowId = revealRequest.map { ReplyKeys(timeline.messages).rowId(forItem: $0.itemId) }
+                    let revealRowId = revealRequest.map { contentCache.replyKeys(model: model, botId: botId).rowId(forItem: $0.itemId) }
                     // Alfred's bubbles that wait are in the list already, folded to nothing, and unfold when they show:
                     // the lazy stack animates a row it inserts or removes unreliably (a removed row can go at once, and
                     // an update during an insertion can cut it short), and a property it animates reliably.
-                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                    ForEach(content.indexedRows, id: \.element.id) { index, row in
                         // A stack, not a `Group`, which would hand its modifiers to the view inside: a draft part that its
                         // stored message replaces is the same row, unfolding on.
                         VStack(spacing: 0) {
@@ -185,8 +187,10 @@ private struct MessageList: View {
                     }
                     // Always in the list, folded away when Alfred is not typing. When the last bubble of a reply shows, the
                     // bubble unfolds as this folds, in one animation: the list's height goes from one to the other.
-                    let typingGap = RowSender.typingGap(above: rows.map { (sender($0), $0.isShown) }
-                        + pending.map { _ in (RowSender.owner, true) } + steps.map { _ in (RowSender.alfred, true) })
+                    // The pending messages and the steps, when there are any, are the last rows and always shown.
+                    let tail = pending.map { _ in (sender: RowSender.owner, isShown: true) }
+                        + steps.map { _ in (sender: RowSender.alfred, isShown: true) }
+                    let typingGap = RowSender.typingGap(above: tail.isEmpty ? content.shownSenders : tail)
                     TypingRow(steps: content.typingSteps, isTyping: content.isTyping)
                         .padding(.top, typingGap)
                         .modifier(Unfolding(isShown: content.isTyping, keepsContent: true))
@@ -297,54 +301,9 @@ private struct MessageList: View {
     }
 
     /// What the list shows at `time`: the timeline without Alfred's messages still being typed, the parts of the drafts
-    /// that have shown, and whether Alfred is typing.
+    /// that have shown, and whether Alfred is typing. Kept while what it is made of holds (`ChatContentCache`).
     private func content(at time: Date) -> ListContent {
-        let replies = ReplyKeys(timeline.messages)
-        var hidden = false
-        var paced = 0
-        // Each draft's parts after the run's stored messages, with those the draft no longer holds (a stored message took
-        // it away) until their own messages land.
-        var drafts: [(reply: AppModel.LiveReply, offset: Int, texts: [String])] = []
-        for reply in liveReplies {
-            let offset = replies.counts[reply.runId] ?? 0
-            var texts: [String] = []
-            while let text = texts.count < reply.parts.count
-                ? reply.parts[texts.count]
-                : pacing.draftText(ReplyPacing.Key(runId: reply.runId, index: offset + texts.count)) {
-                texts.append(text)
-            }
-            drafts.append((reply, offset, texts))
-        }
-        var rows: [ListRow] = timeline.items.map { item in
-            guard case let .message(message) = item, let key = replies.keys[message.id] else {
-                return .item(item, id: item.id, isShown: true)
-            }
-            let isShown = pacing.shows(key, at: time)
-            if isShown { paced += 1 } else { hidden = true }
-            return .item(item, id: key.rowId, isShown: isShown)
-        }
-        // The draft parts, and the prefix of them that shows.
-        for (reply, offset, texts) in drafts {
-            for (index, text) in texts.enumerated() {
-                let key = ReplyPacing.Key(runId: reply.runId, index: offset + index)
-                let isShown = pacing.shows(key, at: time)
-                if isShown { paced += 1 } else { hidden = true }
-                rows.append(.part(text, id: key.rowId, index: index, isShown: isShown))
-            }
-        }
-        // Alfred types until every bubble of the reply has shown: the bubble stays between them, so the list does not jump
-        // as each one comes.
-        let isTyping = hidden || pacing.isWaiting(at: time) || liveReplies.contains(where: \.isTyping)
-        let steps = liveReplies.compactMap(\.stepText)
-        return ListContent(
-            rows: rows,
-            // A run's step under its parts when the typing bubble does not carry it.
-            steps: isTyping ? [] : steps,
-            isTyping: isTyping,
-            typingSteps: steps.isEmpty ? heldSteps : steps,
-            pending: timeline.pending.count,
-            pacedRows: paced
-        )
+        contentCache.content(model: model, botId: botId, live: liveReplies, pacing: pacing, heldSteps: heldSteps, at: time)
     }
 
     /// Takes the list to its end, when it follows and no tapped notification's row is being shown.
@@ -381,7 +340,7 @@ private struct MessageList: View {
     /// stream's backlog confirms it: the replies the backlog brings for it are stored already and show at once.
     private func pace(using proxy: ScrollViewProxy) {
         let current = Date()
-        let replies = ReplyKeys(timeline.messages)
+        let replies = contentCache.replyKeys(model: model, botId: botId)
         let live = liveReplies
         for reply in live where reply.isTyping && reply.isConfirmed {
             // Everything the run has when it is first followed is on screen already, the draft's parts included.
@@ -410,7 +369,7 @@ private struct MessageList: View {
     private func reveal(_ request: AppModel.RevealRequest?, using proxy: ScrollViewProxy) async {
         guard let request else { return }
         // The list's row of the item: a stored message of a run is not `m-<id>` there.
-        let rowId = ReplyKeys(timeline.messages).rowId(forItem: request.itemId)
+        let rowId = contentCache.replyKeys(model: model, botId: botId).rowId(forItem: request.itemId)
         var seen = 0
         revealFrame = nil
         defer { revealFrame = nil }
@@ -449,19 +408,6 @@ private struct MessageList: View {
         }
     }
 
-    /// Who a row of the timeline is from. A message under a task's label starts a group of its own.
-    private func sender(_ row: ListRow) -> RowSender {
-        switch row {
-        case let .item(.message(message), _, _):
-            if model.taskLabel(for: message) != nil { return .other }
-            return message.direction == .inbound ? .owner : .alfred
-        case .item(.question, _, _):
-            return .other
-        case .part:
-            return .alfred
-        }
-    }
-
     /// Changes whenever something is added to the list or grows.
     private var contentSignature: ContentSignature {
         let live = liveReplies
@@ -470,7 +416,7 @@ private struct MessageList: View {
             rest: [
                 timeline.messages.count,
                 timeline.questions.count,
-                timeline.openQuestions.count,
+                contentCache.openQuestionCount(model: model, botId: botId),
                 model.answerFailures.count,
                 live.count,
                 live.reduce(0) { $0 + $1.parts.count + ($1.isTyping ? 1 : 0) + ($1.stepText?.utf8.count ?? 0) },
@@ -513,8 +459,14 @@ struct ReplyKeys {
 }
 
 /// What the chat's list shows.
-private struct ListContent {
+struct ListContent {
     let rows: [ListRow]
+    /// The rows with their places, for the list's `ForEach`.
+    let indexedRows: [(offset: Int, element: ListRow)]
+    /// Who each row is from, for the gap above it.
+    let senders: [RowSender]
+    /// The same, with whether the row shows, for the gap above the typing bubble.
+    let shownSenders: [(sender: RowSender, isShown: Bool)]
     let steps: [String]
     let isTyping: Bool
     let typingSteps: [String]
@@ -538,7 +490,7 @@ private struct ListContent {
 /// A row of the chat's list: an item of the timeline, or a part of a reply Alfred is writing. A part and the stored
 /// message that later takes its place have one id, from their place in the run's reply, so that the list sees a row
 /// whose content changes: a row that went and another that came would be laid out anew, first at a guessed height.
-private enum ListRow: Identifiable {
+enum ListRow: Identifiable {
     case item(TimelineItem, id: String, isShown: Bool)
     /// The text of a draft part, its id, its place among the draft's parts, and whether it shows.
     case part(String, id: String, index: Int, isShown: Bool)
