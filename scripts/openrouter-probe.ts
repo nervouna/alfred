@@ -8,7 +8,7 @@
 //   PROBE_BASE_URL   --api anthropic (default): an Anthropic-compatible base URL (OpenRouter's, or a gateway's prefix for it).
 //                    --api openai: OpenAI's own API (https://api.openai.com/v1, or a gateway's prefix for it); OpenAI serves no
 //                    Messages endpoint, so the proxy turns each Messages request into a /responses request and the answer back
-//                    (openai-translate.ts), and prices the models at OpenRouter's public list, which passes OpenAI's through
+//                    (src/agent/openai/translate.ts), and prices the models at OpenRouter's public list, which passes OpenAI's through
 //   PROBE_HEADERS    optional: extra request headers as newline-separated `Name: value` pairs, as ANTHROPIC_CUSTOM_HEADERS
 //                    takes them; CF_ID and CF_SECRET, when set, become Cloudflare Access's two headers
 //   PROBE_API_KEY    optional: sent as x-api-key (anthropic) or a bearer token (openai); without it the upstream is expected
@@ -41,7 +41,7 @@ import { z } from "zod";
 
 import { createSdkMcpServer, query, tool } from "@anthropic-ai/claude-agent-sdk";
 
-import { streamTranslator, toMessage, toResponsesRequest } from "./openai-translate.ts";
+import { streamTranslator, toMessage, toResponsesRequest } from "../src/agent/openai/translate.ts";
 import type { ModelUsage, Options, SDKMessage, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
 
 const CHECKS = ["smoke-attach", "smoke-ask", "smoke-background", "subagent", "websearch", "toolsearch", "image", "structured", "resume", "cost", "ttft"] as const;
