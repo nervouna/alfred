@@ -60,6 +60,27 @@ test("a cache write costs 2× the input price, so a result's unit price is the i
   assert.ok(Math.abs(replay.estimate(prices).usd - 0.0057) < 1e-12);
 });
 
+test("a ledger takes input and cache counts that come only with message_delta, as the openai translator sends them, and counts a repeat once", () => {
+  // The translator's shape: zeros at the start, the response's counts at its end. 1000 + 5×100 + 0.1×2000 + 1.25×400 = 2200.
+  const late = new ResponseLedger();
+  late.observe(stream({ type: "message_start", message: { id: "o1", model: "gpt", usage: { input_tokens: 0, output_tokens: 0 } } }));
+  late.observe(
+    stream({
+      type: "message_delta",
+      delta: {},
+      usage: { input_tokens: 1000, output_tokens: 100, cache_read_input_tokens: 2000, cache_creation_input_tokens: 400, cache_creation: { ephemeral_5m_input_tokens: 400, ephemeral_1h_input_tokens: 0 } },
+    }),
+  );
+  assert.ok(Math.abs(late.estimate({ gpt: 1e-6 }).usd - 0.0022) < 1e-12, "a response cut before message_stop still counts its input");
+
+  // A delta that repeats the start's cumulative counts adds nothing to them: 100 + 5×50 + 0.1×1000 = 450.
+  const repeat = new ResponseLedger();
+  repeat.observe(stream({ type: "message_start", message: { id: "a1", model: "sonnet", usage: { input_tokens: 100, output_tokens: 1, cache_read_input_tokens: 1000 } } }));
+  repeat.observe(stream({ type: "message_delta", delta: {}, usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 1000 } }));
+  repeat.observe(stream({ type: "message_stop" }));
+  assert.ok(Math.abs(repeat.estimate({ sonnet: 1e-6 }).usd - 0.00045) < 1e-12);
+});
+
 test("a transcript's usage counts each response once, at its last line, and only whole lines", () => {
   const file = subagentTranscript(tmp, "session-1", "a1");
   assert.equal(file, path.join(tmp, "session-1", "subagents", "agent-a1.jsonl"));
