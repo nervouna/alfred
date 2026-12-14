@@ -373,6 +373,13 @@ export class ResponseLedger {
       if (!response) return;
       // A stream event never throws here: a message without its usage counts nothing.
       response.usage.output = count(event.usage?.output_tokens);
+      // Input and cache counts are cumulative where a delta carries them: the openai translator gives them only here, with
+      // zeros at the start, so each takes the larger of the two and a delta without them keeps the start's.
+      const end = usageOf(event.usage as ApiUsage | undefined);
+      response.usage.input = Math.max(response.usage.input, end.input);
+      response.usage.cacheRead = Math.max(response.usage.cacheRead, end.cacheRead);
+      response.usage.cacheWrite = Math.max(response.usage.cacheWrite, end.cacheWrite);
+      response.usage.cacheWrite1h = Math.max(response.usage.cacheWrite1h, end.cacheWrite1h);
       const tools = event.usage?.server_tool_use;
       if (tools) response.usage.webSearches = count(tools.web_search_requests);
     } else if (event.type === "message_stop") {

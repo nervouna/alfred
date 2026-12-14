@@ -9,9 +9,11 @@ import { SPLIT } from "./reply.ts";
 import { rulesPromptSection } from "./rules.ts";
 import type { RulesFile } from "./rules.ts";
 import type { PromptIndex } from "./memory.ts";
-import { DEEPSEEK_PRICING, pricingOverrides } from "./pricing.ts";
+import { DEEPSEEK_PRICING, OPENAI_PRICING, pricingOverrides } from "./pricing.ts";
 import type { ProviderPricing } from "./pricing.ts";
 import type { ClassifierGroup } from "./auto-mode.ts";
+import { startTranslator } from "./openai/server.ts";
+import type { Translator } from "./openai/server.ts";
 
 /** The model tiers a run, a task, a bot or a subagent role names; the active provider's profile turns each into a model ID. */
 export type ModelKey = "sonnet" | "opus" | "haiku";
@@ -19,8 +21,13 @@ export type ModelKey = "sonnet" | "opus" | "haiku";
 /** A provider of the Anthropic Messages API that Alfred's models run on. */
 export interface ProviderProfile {
   name: string;
-  /** ANTHROPIC_BASE_URL for Claude Code; none for Anthropic's own API. */
+  /** ANTHROPIC_BASE_URL for Claude Code; none for Anthropic's own API, nor for a provider reached through the translator. */
   baseUrl?: string;
+  /**
+   * Reached through Alfred's in-process translator (openai/server.ts): the CLI's base URL is the translator's loopback URL and
+   * its key a placeholder, and the provider's real key stays in this process.
+   */
+  translator?: true;
   /** The environment variable that holds the provider's key. */
   keyVar: string;
   /** The model ID of each tier. */
@@ -53,6 +60,18 @@ export const PROVIDERS = {
     pdfDocuments: false,
     classifierGroups: ["tasks"],  // the owner's decision of 2026-12-15 (#256 item 41, #617)
     pricing: DEEPSEEK_PRICING,
+  },
+  // OpenAI serves no Messages endpoint: the translator turns each request into one to its Responses API (#602). The strongest
+  // model on sonnet and opus, the cheapest of the GPT-6 line on haiku and the helper calls (WebFetch's summaries), as
+  // OpenAI's pricing page lists its models on 2026-12-14 (pricing.ts).
+  openai: {
+    name: "openai",
+    translator: true,
+    keyVar: "ALFRED_OPENAI_API_KEY",
+    models: { sonnet: "gpt-6.3-astra", opus: "gpt-6.3-astra", haiku: "gpt-6-luna" },
+    pdfDocuments: false,
+    classifierGroups: [],
+    pricing: OPENAI_PRICING,
   },
 } as const satisfies Record<string, ProviderProfile>;
 export type ProviderName = keyof typeof PROVIDERS;
@@ -433,6 +452,47 @@ export function subagentDefinitions(options: { external?: readonly string[]; gen
 /** Every provider's key variable: none of them reaches the subprocess under its own name. */
 const KEY_VARS: ReadonlySet<string> = new Set(Object.values(PROVIDERS).map((p) => p.keyVar));
 
+/** The active provider's key. Missing or empty, it throws naming the variable: no run starts, and no other key is sent instead. */
+export function providerKey(provider: ProviderProfile = activeProvider()): string {
+  const key = process.env[provider.keyVar];
+  if (!key) throw new Error(`${provider.keyVar} must be set`);
+  return key;
+}
+
+/** The translator of this process, once ensureProvider has started it. */
+let translator: { started: Promise<Translator>; running?: Translator } | undefined;
+
+/**
+ * Starts the translator when the active provider needs one and it is not running yet; nothing on any other provider. Every
+ * path that starts a query awaits it first (the handler's runs, the memory scan, ideas, friction). It reads the key itself,
+ * so a missing key fails here and no server starts. The server holds no process open; stopProvider closes it.
+ */
+export async function ensureProvider(): Promise<void> {
+  const provider = activeProvider();
+  if (!provider.translator) return;
+  const apiKey = providerKey(provider);
+  if (!translator) {
+    const entry: { started: Promise<Translator>; running?: Translator } = { started: startTranslator({ apiKey, models: Object.values(provider.models) }) };
+    translator = entry;
+    entry.started.then(
+      (t) => (entry.running = t),
+      () => {
+        if (translator === entry) translator = undefined;
+      },
+    );
+  }
+  await translator.started;
+}
+
+/** Closes the translator, when one runs: Alfred stops. The next ensureProvider starts a new one. */
+export async function stopProvider(): Promise<void> {
+  const entry = translator;
+  translator = undefined;
+  if (!entry) return;
+  const t = await entry.started.catch(() => undefined);
+  await t?.close();
+}
+
 /**
  * Environment for the Claude Code subprocess. Inherited CLAUDE* and ANTHROPIC*
  * variables are dropped: an inherited CLAUDE_CODE_ENTRYPOINT (e.g. when started
@@ -442,12 +502,16 @@ const KEY_VARS: ReadonlySet<string> = new Set(Object.values(PROVIDERS).map((p) =
  * provider's own variable so that a shell's ANTHROPIC_API_KEY is never picked
  * up by accident. A provider other than Anthropic also gets its base URL and
  * its model IDs for Claude Code's tier aliases and its own helper calls; with
- * Anthropic none of those is set.
+ * Anthropic none of those is set. A provider behind the translator gets the
+ * translator's URL and its placeholder token instead of the key, and throws
+ * when the translator is not running (ensureProvider was not awaited).
  */
 export function agentEnv(): Record<string, string> {
   const provider = activeProvider();
-  const apiKey = process.env[provider.keyVar];
-  if (!apiKey) throw new Error(`${provider.keyVar} must be set`);
+  const apiKey = providerKey(provider);
+  const local = provider.translator ? translator?.running : undefined;
+  if (provider.translator && !local) throw new Error(`the ${provider.name} translator is not running`);
+  const baseUrl = local?.url ?? provider.baseUrl;
   const compactTokens = setting("compactTokens");
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
@@ -456,10 +520,10 @@ export function agentEnv(): Record<string, string> {
   }
   return {
     ...env,
-    ANTHROPIC_API_KEY: apiKey,
-    ...(provider.baseUrl
+    ANTHROPIC_API_KEY: local ? local.token : apiKey,
+    ...(baseUrl
       ? {
-          ANTHROPIC_BASE_URL: provider.baseUrl,
+          ANTHROPIC_BASE_URL: baseUrl,
           ANTHROPIC_DEFAULT_OPUS_MODEL: provider.models.opus,
           ANTHROPIC_DEFAULT_SONNET_MODEL: provider.models.sonnet,
           ANTHROPIC_DEFAULT_HAIKU_MODEL: provider.models.haiku,

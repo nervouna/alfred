@@ -8,7 +8,7 @@ import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { Options, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 
-import { AGENT_SETTINGS, IDEAS_BUDGET_USD, MODELS, agentEnv, managedPricingArgs } from "../agent/config.ts";
+import { AGENT_SETTINGS, IDEAS_BUDGET_USD, MODELS, agentEnv, ensureProvider, managedPricingArgs } from "../agent/config.ts";
 import type { ModelKey } from "../agent/config.ts";
 import { atProviderSearchPrice, costBases, modelSpend } from "../agent/cost.ts";
 import type { ModelSpend } from "../agent/cost.ts";
@@ -534,6 +534,7 @@ export interface GenerateOptions {
  */
 export async function generateIdeas(inputs: IdeaInputs, { runId, trigger, abortController, runQuery = query }: GenerateOptions): Promise<Generation> {
   let result: SDKResultMessage | undefined;
+  await ensureProvider();
   for await (const message of runQuery({ prompt: ideasPrompt(inputs, trigger), options: ideasOptions(abortController, trigger) })) {
     if (message.type === "result") result = atProviderSearchPrice(message);
   }
