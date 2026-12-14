@@ -46,10 +46,6 @@ final class ChatContentCache {
     private var contentUntil: Date?
     private var cached: ListContent?
 
-    /// How many times each layer has been built, for the tests and for Instruments.
-    private(set) var historyBuilds = 0
-    private(set) var contentBuilds = 0
-
     private static let signposter = OSSignposter(subsystem: "io.damao.alfred", category: "chat")
 
     private func history(_ model: AppModel, _ botId: String?) -> History {
@@ -57,7 +53,6 @@ final class ChatContentCache {
         if key == historyKey, let history { return history }
         let state = Self.signposter.beginInterval("history")
         defer { Self.signposter.endInterval("history", state) }
-        historyBuilds += 1
         let timeline = model.timeline(botId: botId)
         let items = timeline.items
         let built = History(
@@ -107,7 +102,6 @@ final class ChatContentCache {
         if key == contentKey, let cached, time >= contentFrom, contentUntil.map({ time < $0 }) ?? true { return cached }
         let state = Self.signposter.beginInterval("content")
         defer { Self.signposter.endInterval("content", state) }
-        contentBuilds += 1
         let built = Self.build(history, live: live, pacing: pacing, heldSteps: heldSteps, at: time)
         contentKey = key
         contentFrom = time

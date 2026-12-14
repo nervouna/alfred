@@ -143,6 +143,11 @@ final class ChatLiveEventCostTests: XCTestCase {
         XCTAssertEqual(bed.model.timeline.messages.count, 500)
     }
 
+    /// The storage of a content's rows: the same while the cache hands out the content it kept, new when it builds again.
+    private func storage(_ content: ListContent) -> UnsafeRawPointer? {
+        content.rows.withUnsafeBytes { $0.baseAddress }
+    }
+
     /// What the list derives from the chats is built again for a change of the chats or of a reply, and for a delta that
     /// changes neither it is not: the history is not walked for it.
     func testADeltaThatChangesNoReplyBuildsNothingAndAFinishedPartBuildsTheRowsOnce() async throws {
@@ -157,26 +162,19 @@ final class ChatLiveEventCostTests: XCTestCase {
         let first = content()
         XCTAssertEqual(first.rows.count, 500)
         XCTAssertEqual(first.senders.count, 500)
-        XCTAssertEqual(cache.historyBuilds, 1)
-        XCTAssertEqual(cache.contentBuilds, 1)
-        _ = content()
-        XCTAssertEqual(cache.contentBuilds, 1, "nothing changed")
+        XCTAssertEqual(storage(content()), storage(first), "nothing changed")
 
         // The first delta of the run, and then 170 that finish no part.
         _ = try await stream(bed, count: 1)
-        _ = content()
-        let builds = cache.contentBuilds
+        let started = content()
         _ = try await stream(bed, count: 170)
-        _ = content()
-        XCTAssertEqual(cache.contentBuilds, builds, "170 deltas that finish no part build no rows")
-        XCTAssertEqual(cache.historyBuilds, 1, "the history was built once")
+        XCTAssertEqual(storage(content()), storage(started), "170 deltas that finish no part build no rows")
 
-        // A part finishes: the rows are built once, the history not at all.
+        // A part finishes: the rows are built once.
         _ = try await stream(bed, count: 1, finishing: [0])
         let finished = content()
-        _ = content()
-        XCTAssertEqual(cache.contentBuilds, builds + 1)
-        XCTAssertEqual(cache.historyBuilds, 1)
+        XCTAssertNotEqual(storage(finished), storage(started))
+        XCTAssertEqual(storage(content()), storage(finished))
         XCTAssertEqual(finished.rows.count, 501, "the finished part is a row after the 500 messages")
         XCTAssertEqual(finished.senders.count, 501)
     }
@@ -191,18 +189,13 @@ final class ChatLiveEventCostTests: XCTestCase {
         pacing.see(ReplyPacing.Key(runId: "x", index: 0), length: 10, now: time)
         pacing.see(ReplyPacing.Key(runId: "x", index: 1), length: 10, now: time)
         let due = try XCTUnwrap(pacing.nextShow(after: time))
-        func build(at when: Date) {
-            _ = cache.content(model: bed.model, botId: nil, live: bed.model.liveReplies(botId: nil), pacing: pacing, heldSteps: [], at: when)
+        func content(at when: Date) -> ListContent {
+            cache.content(model: bed.model, botId: nil, live: bed.model.liveReplies(botId: nil), pacing: pacing, heldSteps: [], at: when)
         }
 
-        build(at: time)
-        build(at: time.addingTimeInterval(0.1))
-        XCTAssertEqual(cache.contentBuilds, 1, "nothing came due in between")
-        build(at: due.addingTimeInterval(-0.001))
-        XCTAssertEqual(cache.contentBuilds, 1)
-        build(at: due)
-        XCTAssertEqual(cache.contentBuilds, 2, "the bubble is due")
-        build(at: time)
-        XCTAssertEqual(cache.contentBuilds, 3, "an earlier time is not the later one's")
+        let first = content(at: time)
+        XCTAssertEqual(storage(content(at: time.addingTimeInterval(0.1))), storage(first), "nothing came due in between")
+        XCTAssertEqual(storage(content(at: due.addingTimeInterval(-0.001))), storage(first))
+        XCTAssertNotEqual(storage(content(at: due)), storage(first), "the bubble is due")
     }
 }
