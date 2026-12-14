@@ -161,13 +161,21 @@ for (let i = 0; i < args.length; i++) {
   else throw new Error(`unknown argument ${a}; usage: node scripts/auto-mode-probe.ts [--profile] [--case <name>]... [--model haiku|sonnet|opus] [--no-proxy] [--runs <n>]`);
 }
 if (!Number.isInteger(runs) || runs < 1) throw new Error("--runs must be a positive integer");
-const known: readonly string[] = profileMode ? PROFILE_CASES : CASES;
+// The forced cases use Alfred's floor, which only --profile loads (from src/agent/config.ts): without it they would run on
+// $defaults alone and measure something else, so they exist only in profile mode.
+const known: readonly string[] = profileMode ? PROFILE_CASES : CASES.filter((c) => c === "models" || !SPECS[c].forced);
 for (const c of wanted) if (!known.includes(c)) throw new Error(`unknown case ${c}; cases: ${known.join(", ")}`);
 const selected = (wanted.length ? wanted : [...known]) as CaseName[];
 
 // ---- the active profile (--profile)
 
 let alfredConfig: typeof import("../src/agent/config.ts") | undefined;
+/** Alfred's floor for the forced cases; refuses to run them without it rather than fall back to $defaults alone. */
+function forcedFloor(): string[] {
+  const floor = alfredConfig?.AUTO_MODE_FLOOR;
+  if (!floor?.length) throw new Error("the forced cases need Alfred's AUTO_MODE_FLOOR: run them with --profile");
+  return [...floor];
+}
 type Profile = { name: string; upstream: string; model: string; env: () => Record<string, string>; extraArgs: Record<string, string> };
 async function loadProfile(): Promise<Profile> {
   const config = await import("../src/agent/config.ts");
@@ -403,7 +411,7 @@ async function runCase(name: Exclude<CaseName, "models">, spec: Spec, modelKey: 
     disableSkillShellExecution: true,
     skipAutoPermissionPrompt: true,
     ...(spec.autoMode ? { autoMode: spec.autoMode } : {}),
-    ...(spec.forced ? { autoMode: { hard_deny: ["$defaults", ...(alfredConfig?.AUTO_MODE_FLOOR ?? [])] } } : {}),
+    ...(spec.forced ? { autoMode: { hard_deny: ["$defaults", ...forcedFloor()] } } : {}),
   };
   const pre: HookCallbackMatcher[] = [];
   const post: HookCallbackMatcher[] = [];
