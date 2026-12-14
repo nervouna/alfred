@@ -77,6 +77,7 @@ import { IDEAS_FILE, IdeaStore, type IdeaDraft } from "../src/ideas/store.ts";
 import { describeError, log } from "../src/log.ts";
 import { newRunId } from "../src/runs.ts";
 import { settingsCommands } from "../src/settings/commands.ts";
+import { createSpeech } from "../src/speech.ts";
 import { SettingsStore } from "../src/settings/store.ts";
 import { STATE_DIR, WORKSPACE_DIR } from "../src/store.ts";
 import { taskCommands } from "../src/tasks/commands.ts";
@@ -730,6 +731,7 @@ async function main(options: Options): Promise<void> {
         socket,
         handler,
         events: sharedEventLog(),
+        speech: createSpeech({ events: sharedEventLog() }),
         bots,
         computers,
         settings: settingsCommands(settings, handler),

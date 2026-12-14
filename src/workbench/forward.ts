@@ -160,6 +160,15 @@ export function forwardEvents(req: http.IncomingMessage, url: URL, socket: strin
 }
 
 /**
+ * GET /api/speech/<message id>. Alfred's answer is relayed as it arrives: the MP3 on 200, its error as it is
+ * otherwise. The id is the only thing that goes on, and Alfred looks the reply's text up itself.
+ */
+export function forwardSpeech(messageId: string, socket: string | undefined, gone: AbortSignal): Promise<Reply> {
+  if (messageId === "" || messageId.length > 64 || messageId.includes("/")) return Promise.resolve(jsonError(404, "There is no such reply."));
+  return relayStream(socket, `/speech/${encodeURIComponent(messageId)}`, {}, "audio/mpeg", gone);
+}
+
+/**
  * GET /api/runner/stream, for a computer device. Alfred's request stream is relayed
  * as the event stream is. The role and the device id are the workbench's own: nothing
  * the client sent goes on.
