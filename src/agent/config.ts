@@ -58,8 +58,8 @@ export const PROVIDERS = {
     pricing: DEEPSEEK_PRICING,
   },
   // OpenAI serves no Messages endpoint: the translator turns each request into one to its Responses API (#602). The strongest
-  // model on sonnet and opus, the cheapest of the GPT-6 line on haiku and the helper calls (WebFetch's summaries), from
-  // OpenAI's model list of 2026-12-14.
+  // model on sonnet and opus, the cheapest of the GPT-6 line on haiku and the helper calls (WebFetch's summaries), as
+  // OpenAI's pricing page lists its models on 2026-12-14 (pricing.ts).
   openai: {
     name: "openai",
     translator: true,

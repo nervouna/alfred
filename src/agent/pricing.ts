@@ -87,7 +87,8 @@ export function pricingOverrides(pricing: ProviderPricing, at: Date): Record<str
 
 /**
  * OpenAI's standard-tier list prices for the openai profile's two models, from https://developers.openai.com/api/docs/pricing
- * (checked 2026-12-14; the prompts up to 272K tokens, the only ones a compacting session sends). Since GPT-5.6 a write to the
+ * (checked 2026-12-14; the page's rates for prompts up to 272K tokens, which are the only rates it lists for these two models:
+ * Alfred compacts long before that, ALFRED_COMPACT_TOKENS, 100K by default). Since GPT-5.6 a write to the
  * prompt cache is billed instead of the uncached input: the 30-minute write (the default, priced here as cacheWrite5m) at
  * 1.25× the input rate, the 12-hour one (cacheWrite1h) at 2.5×, per https://developers.openai.com/api/docs/guides/prompt-caching.
  * The web search tool is $10 per 1,000 calls, its content tokens billed at the model's rates inside the usage.

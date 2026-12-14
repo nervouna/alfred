@@ -223,10 +223,6 @@ export function streamTranslator(model: string, write: (frame: string) => void, 
     send("content_block_stop", { index });
   };
   return {
-    /** Whether the stream has ended, with message_stop or an error. */
-    get done(): boolean {
-      return done;
-    },
     /** The upstream stream is over: an error event if the response never completed. */
     end(): void {
       if (!done) fail("the upstream stream ended before the response completed");

@@ -71,6 +71,11 @@ const openai = await fakeServer((s, res) => {
     res.write(sse([{ type: "response.created", response: { id: "resp_slow" } }, { type: "response.output_text.delta", item_id: "m", content_index: 0, delta: "…" }]));
     return; // Never completes: the test stops the client.
   }
+  if (instructions === "redirect") {
+    res.writeHead(307, { location: `${elsewhereUrl()}/v1/responses` });
+    res.end();
+    return;
+  }
   if (instructions === "fail") {
     res.writeHead(401, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: { message: `Incorrect API key provided: ${KEY.slice(0, 12)}*****cdef.` } }));
@@ -102,6 +107,9 @@ const openai = await fakeServer((s, res) => {
 
 /** Another server on loopback, which a request names as a destination: nothing may ever reach it. */
 const elsewhere = await fakeServer((_s, res) => res.end("{}"));
+function elsewhereUrl(): string {
+  return elsewhere.url;
+}
 
 const translator: Translator = await startTranslator({ apiKey: KEY, models: MODELS, upstream: `${openai.url}/v1/responses` });
 const port = Number(new URL(translator.url).port);
@@ -244,6 +252,8 @@ test("adversarial: whatever a request says (body, headers, path, an absolute URL
   // An absolute-form target naming the other server: no route, nothing forwarded.
   const absolute = await raw([`POST ${elsewhere.url}/v1/messages HTTP/1.1`, `host: ${new URL(elsewhere.url).host}`, `x-api-key: ${translator.token}`, "content-type: application/json"], JSON.stringify(first));
   assert.match(absolute, /^HTTP\/1\.1 404/);
+  // A redirect from the Responses endpoint to the other server is not followed: the body (and the key) never go there.
+  for (const stream of [false, true]) assert.equal((await call("/v1/messages", { ...first, stream, system: "redirect" })).status, 502, `redirect, stream ${stream}`);
   // count_tokens is answered here.
   const count = await call("/v1/messages/count_tokens", first);
   assert.equal(count.status, 200);
@@ -251,7 +261,7 @@ test("adversarial: whatever a request says (body, headers, path, an absolute URL
 
   assert.equal(elsewhere.seen.length, 0, "nothing reached the other server");
   const upstream = openai.seen.slice(before);
-  assert.deepEqual(upstream.map((s) => `${s.method} ${s.url}`), ["POST /v1/responses", "POST /v1/responses"]);
+  assert.deepEqual(upstream.map((s) => `${s.method} ${s.url}`), ["POST /v1/responses", "POST /v1/responses", "POST /v1/responses", "POST /v1/responses"]);
   for (const s of upstream) {
     assert.equal(s.headers.authorization, `Bearer ${KEY}`);
     for (const name of ["x-api-key", "x-forwarded-host", "anthropic-base-url", "anthropic-version", "x-evil"]) assert.equal(s.headers[name], undefined, name);

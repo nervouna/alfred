@@ -136,6 +136,8 @@ export async function startTranslator(options: TranslatorOptions): Promise<Trans
       headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json", "accept-encoding": "identity" },
       body: JSON.stringify(toResponsesRequest(body)),
       signal: abort.signal,
+      // A redirect would send the body, and with it the key, to whatever host it names: it fails instead.
+      redirect: "error",
     });
     if (!up.ok) {
       const text = redact((await up.text()).slice(0, 2000));
