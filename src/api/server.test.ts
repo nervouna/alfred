@@ -121,7 +121,7 @@ let fixtures = 0;
 /** An API on a socket of its own, with a stub handler and an event log of its own. */
 async function start(
   t: TestContext,
-  opts: { heartbeatMs?: number; pageSize?: number; bots?: Parameters<typeof startApi>[0]["bots"]; tasks?: TaskCommands; documents?: DocumentCommands; ideas?: IdeaCommands; rules?: RulesCommands; memory?: MemoryCommands; settings?: SettingsCommands } = {},
+  opts: { heartbeatMs?: number; pageSize?: number; bots?: Parameters<typeof startApi>[0]["bots"]; tasks?: TaskCommands; documents?: DocumentCommands; ideas?: IdeaCommands; rules?: RulesCommands; memory?: MemoryCommands; settings?: SettingsCommands; speech?: Parameters<typeof startApi>[0]["speech"] } = {},
 ) {
   const dir = path.join(tmp, `t${fixtures++}`);
   const socket = path.join(dir, "api", "a.sock");
@@ -1733,4 +1733,44 @@ test("the webhook flag on task.create and task.update reaches the task store", a
   assert.equal((await post(socket, fixture("commands", "task-update-webhook.json"))).status, 200);
   assert.equal(tasks.created[0]?.webhook, true);
   assert.equal(tasks.updated[0]?.webhook, true);
+});
+
+test("GET /speech/<id> answers the reply's audio, and the speech service's refusals with their status", async (t) => {
+  const asked: string[] = [];
+  const audio = Buffer.from([0x49, 0x44, 0x33, 0x04, 0x00, 0xff, 0xfb]);
+  const { socket } = await start(t, {
+    speech: async (id) => {
+      asked.push(id);
+      if (id === "m 1") return { status: 200, audio };
+      if (id === "inbound") return { status: 404, error: "There is no such reply." };
+      if (id === "errored") return { status: 422, error: "A reply that failed is not read." };
+      return { status: 503, error: "Speech synthesis failed." };
+    },
+  });
+  const ok = await new Promise<{ status: number; type: string | undefined; body: Buffer }>((resolve, reject) => {
+    http.get({ socketPath: socket, path: "/speech/m%201", agent: false }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c: Buffer) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, type: res.headers["content-type"], body: Buffer.concat(chunks) }));
+    }).on("error", reject);
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.type, "audio/mpeg");
+  assert.deepEqual(ok.body, audio);
+  assert.equal((await call(socket, "GET", "/speech/inbound")).status, 404);
+  assert.equal((await call(socket, "GET", "/speech/errored")).status, 422);
+  const failed = await call(socket, "GET", "/speech/other");
+  assert.equal(failed.status, 503);
+  assert.deepEqual(failed.json(), { error: "Speech synthesis failed." });
+  assert.deepEqual(asked, ["m 1", "inbound", "errored", "other"]);
+  assert.equal((await call(socket, "POST", "/speech/m%201")).status, 405);
+  assert.equal((await call(socket, "GET", "/speech/")).status, 404);
+  assert.equal((await call(socket, "GET", `/speech/${"x".repeat(65)}`)).status, 404);
+  assert.equal(asked.length, 4, "an id that is empty, too long or a bad method never reaches the service");
+});
+
+test("GET /speech/<id> answers 503 when no speech service is wired in", async (t) => {
+  const { socket } = await start(t);
+  const reply = await call(socket, "GET", "/speech/m1");
+  assert.equal(reply.status, 503);
 });

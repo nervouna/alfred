@@ -94,3 +94,23 @@ final class SpokenTextTests: XCTestCase {
         XCTAssertEqual(SpokenText.language(of: "Das Wetter ist heute schön."), .chinese)
     }
 }
+
+/// The cases the server's port of the rules (src/speech.ts) is checked against, from fixtures/speech/spoken-text.json.
+final class SpokenTextFixtureTests: XCTestCase {
+    private struct Case: Decodable {
+        let markdown: String
+        let text: String?
+    }
+
+    func testEveryFixtureCaseIsReadAsTheFixtureSays() throws {
+        var url = URL(fileURLWithPath: #filePath)
+        // SpokenTextTests.swift -> AlfredAppCoreTests -> Tests -> AlfredKit -> ios -> repository root.
+        for _ in 0..<5 { url.deleteLastPathComponent() }
+        let data = try Data(contentsOf: url.appending(path: "fixtures/speech/spoken-text.json"))
+        let cases = try JSONDecoder().decode([Case].self, from: data)
+        XCTAssertGreaterThanOrEqual(cases.count, 12)
+        for (index, item) in cases.enumerated() {
+            XCTAssertEqual(SpokenText.utterance(markdown: item.markdown)?.text, item.text, "case \(index)")
+        }
+    }
+}

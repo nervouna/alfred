@@ -20,6 +20,7 @@ import { localDate, localTime, sanitizeFileName, uniquePath } from "../files.ts"
 import { describeError, log } from "../log.ts";
 import type { JobHub } from "../computers/hub.ts";
 import { MAX_RESULTS_BYTES } from "../computers/protocol.ts";
+import type { SpeechResult } from "../speech.ts";
 import { STATE_DIR, WORKSPACE_DIR } from "../store.ts";
 import { DEFAULT_BOT_ID, MAX_COMMAND_BYTES, MAX_COMPUTER_NAME_CHARS, MAX_UPLOAD_BYTES, parseCommand } from "./schema.ts";
 import type {
@@ -94,6 +95,9 @@ const DEVICE_ROLE_HEADER = "alfred-device-role";
 const DEVICE_ID_HEADER = "alfred-device-id";
 /** Set by the workbench on a runner stream: the device's name from its own store, percent-encoded. */
 const DEVICE_NAME_HEADER = "alfred-device-name";
+const SPEECH_PREFIX = "/speech/";
+/** The longest a message id is, as MessageSchema has it. */
+const MAX_MESSAGE_ID_CHARS = 64;
 const RUNNER_ROUTES = new Set(["/runner/stream", "/runner/results"]);
 const DEVICE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -169,6 +173,8 @@ export interface ApiOptions {
   settings?: SettingsCommands;
   /** The computer channel's job hub; without it the runner routes answer 503. */
   computers?: Pick<JobHub, "attach" | "receive">;
+  /** Speech for a stored reply (GET /speech/<message id>); without it that route answers 503. */
+  speech?: (messageId: string) => Promise<SpeechResult>;
   /** Interval between pings on an event stream; 30 s by default. */
   heartbeatMs?: number;
   /** Events read per page of a stream's backlog. */
@@ -321,7 +327,7 @@ function receiveUpload(req: http.IncomingMessage, file: string): Promise<number 
 
 /** Start the API; resolves to a function that closes it. */
 export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
-  const { socket, handler, events, bots, tasks, documents, ideas, rules, memory, settings, computers } = opts;
+  const { socket, handler, events, bots, tasks, documents, ideas, rules, memory, settings, computers, speech } = opts;
   const heartbeatMs = opts.heartbeatMs ?? HEARTBEAT_MS;
   const pageSize = opts.pageSize ?? BACKLOG_PAGE;
 
@@ -605,6 +611,22 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
     write(CAUGHT_UP);
   }
 
+  /** GET /speech/<message id>: the reply as MP3. The text is the stored reply's, never the request's. */
+  async function getSpeech(res: http.ServerResponse, rawId: string): Promise<void> {
+    let id: string;
+    try {
+      id = decodeURIComponent(rawId);
+    } catch {
+      return sendJson(res, 404, { error: "There is no such reply." });
+    }
+    if (id === "" || id.length > MAX_MESSAGE_ID_CHARS) return sendJson(res, 404, { error: "There is no such reply." });
+    if (!speech) return sendJson(res, 503, { error: "Speech is not available." });
+    const reply = await speech(id);
+    if (reply.status !== 200) return sendJson(res, reply.status, { error: reply.error });
+    res.writeHead(200, { "Content-Type": "audio/mpeg", "Cache-Control": "no-store", "Content-Length": reply.audio.length });
+    res.end(reply.audio);
+  }
+
   /** GET /runner/stream: the computer's request stream, held by the hub. */
   function getRunnerStream(req: http.IncomingMessage, res: http.ServerResponse, computerId: string): void {
     if (!computers) return sendJson(res, 503, { error: "computers are not available" });
@@ -646,6 +668,7 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
       return method === "POST" ? postRunnerResults(req, res, id) : methodNotAllowed(res, "POST");
     }
     if (computer) return sendJson(res, 403, { error: "a computer device may only use the runner routes" });
+    if (pathname.startsWith(SPEECH_PREFIX)) return method === "GET" ? getSpeech(res, pathname.slice(SPEECH_PREFIX.length)) : methodNotAllowed(res, "GET");
     switch (pathname) {
       case "/commands":
         return method === "POST" ? postCommand(req, res) : methodNotAllowed(res, "POST");
