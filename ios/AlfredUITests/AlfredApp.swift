@@ -45,16 +45,19 @@ func pairAlfred(_ app: XCUIApplication, pairing: String, opening: Bool = true, p
     XCTAssertTrue(alfredElement("composer", in: app).waitForExistence(timeout: patience), "Alfred's chat did not open\n\(app.debugDescription)")
 }
 
-/// Taps `element` by the centre of its frame, taken from one snapshot, and returns whether it was there to be taken.
-/// `XCUIElement.tap()` resolves the element again when it runs and fails the test when the element is gone, and the
-/// app can replace the list with the revoked screen at any moment, so a check that the element exists and a `tap()`
-/// after it leave a window for that. A snapshot that cannot be taken only throws, and a tap at a coordinate of the app
-/// does not resolve anything: when the screen has changed meanwhile, the tap lands on the new screen and the next
-/// look finds out.
+/// Taps `element` by the centre of its frame, once the frame holds still, and returns whether it did. The frame comes
+/// from two snapshots 0.15 s apart that agree: one taken as the element first exists can be mid-push, mid-scale or
+/// mid-slide. `XCUIElement.tap()` resolves the element again when it runs and fails the test when the element is gone,
+/// and the app can replace the list with the revoked screen at any moment, so a check that the element exists and a
+/// `tap()` after it leave a window for that. A snapshot that cannot be taken only throws, and a tap at a coordinate of
+/// the app does not resolve anything: when the screen has changed meanwhile, the tap lands on the new screen and the
+/// next look finds out. False means the element is not there or still moving: look again.
 @MainActor
 private func tapIfThere(_ element: XCUIElement, in app: XCUIApplication) -> Bool {
-    guard let frame = (try? element.snapshot())?.frame else { return false }
-    app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
+    guard let first = (try? element.snapshot())?.frame else { return false }
+    usleep(150_000)
+    guard let second = (try? element.snapshot())?.frame, second == first else { return false }
+    app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: second.midX, dy: second.midY)).tap()
     return true
 }
 
@@ -63,7 +66,13 @@ private func tapIfThere(_ element: XCUIElement, in app: XCUIApplication) -> Bool
 @MainActor
 private func tapRepair(_ repair: XCUIElement, paste: XCUIElement, taps: inout Int, in app: XCUIApplication) {
     while taps < 3 {
-        guard tapIfThere(repair, in: app) else { return }
+        // A button still moving is looked at again for up to 5 s; one that is gone ends it.
+        let ready = Date().addingTimeInterval(5)
+        var tapped = false
+        while !tapped, Date() < ready, repair.exists {
+            tapped = tapIfThere(repair, in: app)
+        }
+        guard tapped else { return }
         taps += 1
         let deadline = Date().addingTimeInterval(5)
         while Date() < deadline, !paste.exists, repair.exists {
