@@ -116,6 +116,7 @@ import {
   WORKBENCH_URL,
   activeProvider,
   agentEnv,
+  chatProvider,
   checkCompactTokens,
   checkDailyBudget,
   checkMemoryScanSettings,
@@ -125,16 +126,17 @@ import {
   ensureProvider,
   installSettings,
   isModelKey,
+  checkProviders,
   managedPricingArgs,
-  providerKey,
   runCardUrl,
+  runProvider,
   runIdNote,
   setting,
   stopProvider,
   subagentDefinitions,
   systemPrompt,
 } from "./config.ts";
-import type { ModelKey } from "./config.ts";
+import type { ModelKey, ProviderProfile } from "./config.ts";
 import { BackgroundRuns } from "./background.ts";
 import { botToolOffer } from "./bot-tools.ts";
 import { BOT_ASK_TOOL_NAMES, ASK_REFUSALS, MAX_ASK_BRIEF_CHARS, askCard, botAskToolDefinitions } from "./bot-ask-tool.ts";
@@ -234,6 +236,8 @@ function help(): string {
 interface Run {
   /** Everything the run says to the owner goes through this: recorded, with the run's id. */
   out: Outbound;
+  /** The profile the run's query is on, resolved once when the run is made: the chat's for Alfred's chat, the instance's for every other (#603). */
+  provider: ProviderProfile;
   /** Alfred's chat run: the auto mode decisions of the run (auto-mode.ts), whether or not its query runs in shadow. */
   decisions?: ShadowDecisions;
   /** Set when the run's query runs in auto mode's shadow: the same as `decisions`. */
@@ -820,6 +824,12 @@ export function agentOptions(params: {
   /** Gets the names in the bot's `tools` that match no tool; by default they are logged. */
   onIgnoredTools?: (names: string[]) => void;
   /**
+   * The run's provider profile (#603). Left out, it is resolved from the run's kind: the chat's for Alfred's own attended run (no
+   * bot, not a task, revision or asked run), the instance's for every other. Its key or placeholder, base URL, models and prices
+   * are the only ones the options carry.
+   */
+  provider?: ProviderProfile;
+  /**
    * Records the auto mode decisions of the run when it runs in shadow (auto-mode.ts): only Alfred's own attended chat, and only with
    * ALFRED_AUTO_MODE=shadow. Without it such a run records under its run id with no notice.
    */
@@ -846,6 +856,7 @@ export function agentOptions(params: {
   const postToolUse = params.run ? [disclosure, runFilesHook(params.run, params.subagentRun)] : [disclosure];
   if (params.subagentRunId) postToolUse.push(runIdHook(params.subagentRunId));
   const unattended = params.task ?? params.revision ?? params.asked;
+  const provider = params.provider ?? runProvider(!unattended && !bot);
   const replying = Boolean(params.revision && params.documents && params.run);
   const admission = unattended ? unattendedAdmission : params.admission;
   // Calls of priced external tools count in the run they belong to; a run with no record of its own (a bare query) gets a fresh id.
@@ -902,12 +913,12 @@ export function agentOptions(params: {
   const asking = [...(taskTools ?? []), ...(frictionTools ?? []), ...(computerTools ?? []), ...(execTools ?? []), ...(botTools ?? []), ...(botAskTools ?? []), ...xFollowing.tools];
   return {
     // A bot's chat has the bot's model; its task or revision run has the task's or the revision's, which `params.model` already is.
-    model: MODELS[unattended ? params.model : (bot?.model ?? params.model)],
+    model: provider.models[unattended ? params.model : (bot?.model ?? params.model)],
     cwd: WORKSPACE_DIR,
     // A shadow run denies a call the classifier gave no verdict on, and goes on, instead of throwing auto_mode_unchecked.
-    ...(decisions ? { env: { ...agentEnv(), ...UNCHECKED_ACTIONS_ENV } } : { env: agentEnv() }),
+    ...(decisions ? { env: { ...agentEnv(provider), ...UNCHECKED_ACTIONS_ENV } } : { env: agentEnv(provider) }),
     // The provider's prices at the rate in force now, on a provider that has them (pricing.ts).
-    ...managedPricingArgs(),
+    ...managedPricingArgs(new Date(), provider),
     settingSources: [],
     settings: decisions ? SHADOW_SETTINGS : AGENT_SETTINGS,
     systemPrompt: systemPrompt(new Date(), {
@@ -933,7 +944,7 @@ export function agentOptions(params: {
     allowedTools: decisions ? allowed.filter((name) => !cut.includes(name)) : allowed,
     plugins: skillPlugins(),
     skills: "all",
-    agents: subagents ? subagentDefinitions({ external: subagentExternalTools(external, Boolean(unattended)), generateImage, unattended: Boolean(unattended) }) : undefined,
+    agents: subagents ? subagentDefinitions({ external: subagentExternalTools(external, Boolean(unattended)), generateImage, unattended: Boolean(unattended), provider }) : undefined,
     permissionMode: decisions ? "auto" : "dontAsk",
     // Second line behind CLAUDE_CODE_FORK_SUBAGENT=0 in agentEnv: the fork type is denied even if the switch is ignored.
     disallowedTools: ["Agent(fork)"],
@@ -949,7 +960,7 @@ export function agentOptions(params: {
     mcpServersDelivery: "initialize",
     hooks: {
       PreToolUse: [
-        workspaceGuard(WORKSPACE_DIR, { ...writeScope({ botId: bot?.id, unattended: Boolean(unattended) }), pdfDocuments: activeProvider().pdfDocuments }),
+        workspaceGuard(WORKSPACE_DIR, { ...writeScope({ botId: bot?.id, unattended: Boolean(unattended) }), pdfDocuments: provider.pdfDocuments }),
         externalToolGuard(external, { unattended: Boolean(unattended), runId, ask: params.ask }),
         subagentGuard(WORKSPACE_DIR, admission),
         ...(params.ask ? [questionHook(params.ask)] : []),
@@ -1042,7 +1053,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
   const events = opts.events ?? sharedEventLog();
   const runQuery = opts.runQuery ?? query;
   const interruptMs = opts.interruptMs ?? INTERRUPT_GRACE_MS;
-  providerKey(); // Fail at startup, not on the first message, if the API key is missing.
+  checkProviders(); // Fail at startup, not on the first message, if a provider in use is unknown or its API key is missing.
   checkAutoMode();
   checkSessionIdleHours();
   checkCompactTokens();
@@ -1337,8 +1348,9 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     // The line is Alfred's code's message, no run's words: sent without the run's id, as the friction gap list is, so the readers skip it.
     const decisions = unattended || run.bot ? undefined : (run.decisions ??= new ShadowDecisions(run.recorder.id, (text) => void outbound().text(text).catch((err) => log.warn(`auto mode notice failed run=${run.recorder.id}: ${describeError(err)}`)), (id) => Boolean(bots?.get(id))));
     // On a provider behind the translator, its loopback server runs before the options name it (config.ts).
-    await ensureProvider();
+    await ensureProvider(run.provider);
     const options = agentOptions({
+      provider: run.provider,
       decisions,
       out: run.out,
       model: unattended?.model ?? run.bot?.model ?? user.model,
@@ -1394,7 +1406,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
           // The session of an unattended run is not kept: it is neither the chat's nor on the run's card.
           if (!unattended && run.recorder.record.sessionId !== sessionId) run.recorder.update({ sessionId });
           if (!unattended && sessionId !== store.get(userId).sessionId) {
-            store.update(userId, { ...NO_SESSION, sessionId, sessionStartedAt: new Date().toISOString(), sessionProvider: activeProvider().name });
+            store.update(userId, { ...NO_SESSION, sessionId, sessionStartedAt: new Date().toISOString(), sessionProvider: run.provider.name });
           }
         } else if (m.type === "system" && m.subtype === "compact_boundary") {
           // Claude Code compacted the session; its metadata has the token counts, when the CLI sends them.
@@ -1633,11 +1645,14 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     }
     // A run that finds every slot taken is recorded queued, and starts when waitForSlot admits it.
     const waits = liveRuns >= MAX_LIVE_RUNS;
-    const recorder = new RunRecorder({ kind: "task", title: runTitle(prompt), model: MODELS[bot?.model ?? store.get(userId).model], ...(bot ? { botId: bot.id } : {}), queued: waits, events });
+    // Alfred's chat on the chat's provider, a bot's chat on the instance's (#603); an unknown provider throws here, before anything starts.
+    const provider = runProvider(!bot);
+    const recorder = new RunRecorder({ kind: "task", title: runTitle(prompt), model: provider.models[bot?.model ?? store.get(userId).model], ...(bot ? { botId: bot.id } : {}), queued: waits, events });
     start.recordInbound?.(recorder.id);
     const background: BackgroundRuns = new BackgroundRuns({
       parentRunId: recorder.id,
       events,
+      models: provider.models,
       max: MAX_BACKGROUND_RUNS,
       overBudget: () => overBudget(owner),
       ...(bot ? { botId: bot.id } : {}),
@@ -1654,6 +1669,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     });
     const run: Run = {
       out: outbound(recorder.id, undefined, bot?.id),
+      provider,
       bot,
       abort: new AbortController(),
       // The run id rides with the first message, not the system prompt, which then stays cacheable across runs.
@@ -1767,7 +1783,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       let before = store.get(userId);
       const idleSession = before.sessionId;
       const idleHours = setting("sessionIdleHours");
-      const provider = activeProvider().name;
+      const provider = run.provider.name;
       if (idleSession && providerChanged(before, provider)) {
         // A transcript of another provider is not resumed: its thinking blocks cannot be replayed to this one. This is checked
         // before idle rotation, so a session both old and of another provider is retired once, with this one notice.
@@ -2041,6 +2057,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     const home = bot ? botHome(bot.id) : undefined;
     const prompt = taskPrompt(task, item.scheduledAt, previousReport(task.id, home), home, item.payload, item.source);
     const run: Run = {
+      // A task's run is on the instance's provider (#603).
+      provider: activeProvider(),
       out: {
         channel: out.channel,
         text: out.text,
@@ -2160,6 +2178,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     }
     const prompt = revisionPrompt({ id: documentId, path: document?.path ?? "", title, kind: document?.kind ?? "other" }, item.version, item.annotations);
     const run: Run = {
+      provider: activeProvider(),
       out: outbound(recorder.id, taskId, bot?.id),
       abort: new AbortController(),
       input: new TaskInput(WORKBENCH_ON ? `${runIdNote(recorder.id)}\n\n${prompt}` : prompt),
@@ -2539,6 +2558,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     }
     const prompt = askedPrompt({ id: caller.bot?.id ?? DEFAULT_BOT_ID, name: caller.bot?.name ?? "Alfred" }, item.brief, botHome(bot.id));
     const run: Run = {
+      provider: activeProvider(),
       out: mute(),
       abort: new AbortController(),
       input: new TaskInput(WORKBENCH_ON ? `${runIdNote(recorder.id)}\n\n${prompt}` : prompt),
@@ -2967,8 +2987,9 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     store.update(owner, { model: key });
     const run = runtime(owner).run;
     if (!run?.query) return false;
-    await run.query.setModel(MODELS[key]);
-    run.recorder.update({ model: MODELS[key] });
+    // The owner's run is on the chat's provider: the key turns into an ID on the run's own profile.
+    await run.query.setModel(run.provider.models[key]);
+    run.recorder.update({ model: run.provider.models[key] });
     return true;
   }
 
@@ -3012,7 +3033,9 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
 
       case "/model": {
         if (bot) return out.text(`${bot.name} 的模型由它自己的设置决定（现在是 ${bot.model}），/model 在这里不会改动它。`);
-        if (!arg) return out.text(`当前模型：${user.model}（${MODELS[user.model]}）\n可选：sonnet、opus、haiku`);
+        // The owner's chat runs on the chat's provider (#603), so its IDs are named there.
+        const models = chatProvider().models;
+        if (!arg) return out.text(`当前模型：${user.model}（${models[user.model]}）\n可选：sonnet、opus、haiku`);
         const key = arg.toLowerCase();
         if (!isModelKey(key)) return out.text("可选模型：sonnet、opus、haiku");
         let live: boolean;
@@ -3022,7 +3045,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
           // The settings store compares what it announced with the model now, so this is harmless when nothing changed.
           settings?.refresh();
         }
-        return out.text(live ? `已切换到 ${key}（${MODELS[key]}），当前运行的下一轮起生效。` : `已切换到 ${key}（${MODELS[key]}）。`);
+        return out.text(live ? `已切换到 ${key}（${models[key]}），当前运行的下一轮起生效。` : `已切换到 ${key}（${models[key]}）。`);
       }
 
       case "/memory": {
@@ -3039,7 +3062,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
         // The caps and the totals are the owner's, whichever chat asks; the model and the session are the chat's own.
         const model = bot?.model ?? user.model;
         const spend = store.get(owner);
-        const lines = [`模型：${model}（${MODELS[model]}）`, `会话：${sessionStatus(user, now)}`];
+        // A bot's chat is on the instance's provider, Alfred's on the chat's (#603).
+        const lines = [`模型：${model}（${runProvider(!bot).models[model]}）`, `会话：${sessionStatus(user, now)}`];
         if (user.sessionId && !rt.run) lines.push(`空闲：${idleStatus(user, now)}`);
         if (user.previousSession) lines.push(`上一个会话：${user.previousSession.sessionId.slice(0, 8)}，发 /resume 接回`);
         lines.push(

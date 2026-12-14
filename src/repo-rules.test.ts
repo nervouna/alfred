@@ -15,14 +15,15 @@ function tracked(...pathspecs: string[]): string[] {
 
 const read = (file: string) => fs.readFileSync(path.join(ROOT, file), "utf8");
 
-test("every module that calls the SDK's query passes env: agentEnv()", () => {
+test("every module that calls the SDK's query passes env: agentEnv(), for the run's provider or the instance's", () => {
   const importsQuery = /import\s*\{[^}]*\bquery\b[^}]*\}\s*from\s*"@anthropic-ai\/claude-agent-sdk"/;
   const callers = tracked("src/*.ts").filter((file) => !file.endsWith(".test.ts") && importsQuery.test(read(file)));
   assert.ok(callers.length >= 4, `found only ${callers.join(", ")}`);
   for (const file of callers) {
     assert.match(
       read(file),
-      /\benv: agentEnv\(\)/,
+      // agentEnv(provider) for a run whose profile is resolved apart (#603), agentEnv() for the instance's.
+      /\benv: agentEnv\((provider)?\)/,
       `${file} calls query without env: agentEnv(). Without it the SDK hands the Claude Code subprocess this process's environment, ` +
         "and a CLAUDE_CODE_ENTRYPOINT inherited from a Claude Code session makes the API refuse the key.",
     );
@@ -33,7 +34,7 @@ test("no module names a Claude model ID: a tier becomes an ID only through the a
   const files = tracked("src/*.ts", "scripts/*.ts").filter((file) => !file.endsWith(".test.ts") && file !== "src/agent/config.ts" && file !== "scripts/auto-mode-probe.ts");
   assert.ok(files.length > 10, `found only ${files.join(", ")}`);
   for (const file of files) {
-    assert.doesNotMatch(read(file), /["'`]claude-(sonnet|opus|haiku)-/, `${file} names a Claude model ID. Use MODELS from src/agent/config.ts, which follows ALFRED_PROVIDER.`);
+    assert.doesNotMatch(read(file), /["'`]claude-(sonnet|opus|haiku)-/, `${file} names a Claude model ID. Use MODELS from src/agent/config.ts, which follows ALFRED_PROVIDER, or the run's profile's models.`);
   }
 });
 

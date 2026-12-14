@@ -8,6 +8,7 @@ import type { ModelUsage } from "@anthropic-ai/claude-agent-sdk";
 
 import { TranscriptUsage, unitPrices } from "./cost.ts";
 import { MODELS, SUBAGENT_ROLES, isModelKey, isSubagentRole } from "./config.ts";
+import type { ModelKey } from "./config.ts";
 import type { EventLog } from "../events.ts";
 import { RunRecorder } from "../runs.ts";
 import type { RunStatus } from "../runs.ts";
@@ -49,9 +50,9 @@ const prices: Record<string, number> = {};
  * the one the call asks for, else its role's. Other types (general-purpose,
  * plugin agents) say theirs in their first message (see handler.ts).
  */
-function expectedModel(call: AgentCall): string | undefined {
-  if (call.model) return isModelKey(call.model) ? MODELS[call.model] : call.model;
-  return isSubagentRole(call.role) ? MODELS[SUBAGENT_ROLES[call.role].model] : undefined;
+function expectedModel(call: AgentCall, models: Readonly<Record<ModelKey, string>>): string | undefined {
+  if (call.model) return isModelKey(call.model) ? models[call.model] : call.model;
+  return isSubagentRole(call.role) ? models[SUBAGENT_ROLES[call.role].model] : undefined;
 }
 
 const NOTIFICATION_STATUS: Record<string, Ended["status"]> = { completed: "done", failed: "failed", stopped: "stopped" };
@@ -65,6 +66,7 @@ export class BackgroundRuns implements AgentAdmission {
   private readonly transcriptOf: (agentId: string) => string | undefined;
   private readonly onEnd?: (recorder: RunRecorder) => void;
   private readonly events?: EventLog;
+  private readonly models: Readonly<Record<ModelKey, string>>;
   /** Admitted Agent calls whose subagent has not started yet, by tool_use id. */
   private readonly launching = new Map<string, BackgroundRun>();
   /** Running subagents, by the SDK's agent (task) id. */
@@ -92,6 +94,8 @@ export class BackgroundRuns implements AgentAdmission {
     onEnd?: (recorder: RunRecorder) => void;
     /** Where the subagents' runs publish their events; the shared event log by default. */
     events?: EventLog;
+    /** The model ID of each tier on the parent run's provider, whose query the subagents run in; the instance's by default. */
+    models?: Readonly<Record<ModelKey, string>>;
   }) {
     this.parentRunId = opts.parentRunId;
     this.botId = opts.botId;
@@ -101,6 +105,7 @@ export class BackgroundRuns implements AgentAdmission {
     this.transcriptOf = opts.transcriptOf;
     this.onEnd = opts.onEnd;
     this.events = opts.events;
+    this.models = opts.models ?? MODELS;
   }
 
   /** Nothing running, starting, queued or handed back: the task's query may end. */
@@ -120,7 +125,7 @@ export class BackgroundRuns implements AgentAdmission {
     return new RunRecorder({
       kind: "subagent",
       title: call.description || call.role,
-      model: expectedModel(call),
+      model: expectedModel(call, this.models),
       role: call.role,
       parentRunId: this.parentRunId,
       ...(this.botId ? { botId: this.botId } : {}),
@@ -141,7 +146,7 @@ export class BackgroundRuns implements AgentAdmission {
     this.released = undefined;
     const recorder = released?.recorder ?? this.recorder(call, false);
     if (released) {
-      recorder.update({ title: call.description || released.description, role: call.role, model: expectedModel(call) });
+      recorder.update({ title: call.description || released.description, role: call.role, model: expectedModel(call, this.models) });
       recorder.start();
     }
     this.launching.set(call.toolUseId, { recorder, role: call.role, description: call.description, toolUseId: call.toolUseId, startedAt: Date.now() });

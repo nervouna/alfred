@@ -29,8 +29,9 @@ Object.assign(process.env, {
   ALFRED_WORKBENCH_URL: "",
 });
 delete process.env.ALFRED_COMPACT_TOKENS;
+delete process.env.ALFRED_CHAT_PROVIDER;
 
-const { MODELS, PROVIDERS, activeProvider, agentEnv, ensureProvider, managedPricingArgs, stopProvider, subagentDefinitions } = await import("./config.ts");
+const { MODELS, PROVIDERS, activeProvider, agentEnv, chatProvider, ensureProvider, managedPricingArgs, stopProvider, subagentDefinitions } = await import("./config.ts");
 const { DEEPSEEK_PRICING, OPENAI_PRICING, pricingOverrides } = await import("./pricing.ts");
 const { OPENAI_RESPONSES_URL } = await import("./openai/server.ts");
 const { agentOptions, createAgentHandler, recordScan } = await import("./handler.ts");
@@ -718,5 +719,207 @@ test("openai: a chat run's query gets the translator, its record names astra, no
     await t.handler.shutdown();
     assert.throws(() => agentEnv(), /the openai translator is not running/);
     await assert.rejects(post(base, "x", {}), /ECONNREFUSED/);
+  });
+});
+
+// --- the owner's chat on its own provider (#603) ------------------------------------------------------------------------
+
+/** The instance on deepseek and the owner's chat on openai, both keys set. */
+const SPLIT = { ALFRED_PROVIDER: "deepseek", ALFRED_CHAT_PROVIDER: "openai", ALFRED_OPENAI_API_KEY: OPENAI_KEY };
+const DEEPSEEK_URL = "https://api.deepseek.com/anthropic";
+const DEEPSEEK_KEY = "sk-deepseek-test";
+const LOOPBACK = /^http:\/\/127\.0\.0\.1:\d+$/;
+const PLACEHOLDER = /^alfred-local-[0-9a-f]{48}$/;
+
+/** The names whose value holds a piece of another provider's identity: its key, its URL or the translator's. Names only. */
+function foreign(env: Readonly<Record<string, string | null | undefined>>, pieces: (string | RegExp)[]): string[] {
+  return Object.entries(env)
+    .filter(([, value]) => typeof value === "string" && pieces.some((piece) => (typeof piece === "string" ? value.includes(piece) : piece.test(value))))
+    .map(([name]) => name);
+}
+
+/** Problems with an environment that must be on the openai chat: the translator's URL and placeholder, nothing of DeepSeek's. */
+function chatEnvProblems(env: Readonly<Record<string, string | undefined>> | undefined): string[] {
+  const problems: string[] = [];
+  if (!LOOPBACK.test(env?.ANTHROPIC_BASE_URL ?? "")) problems.push("the base URL is not the translator's");
+  if (!PLACEHOLDER.test(env?.ANTHROPIC_API_KEY ?? "")) problems.push("the key is not the translator's placeholder");
+  if (env?.ANTHROPIC_DEFAULT_SONNET_MODEL !== ASTRA) problems.push("the sonnet tier is not astra");
+  problems.push(...foreign(env ?? {}, [DEEPSEEK_KEY, "api.deepseek.com", OPENAI_KEY, FLASH]).map((name) => `${name} holds DeepSeek's key, URL or model, or the real OpenAI key`));
+  return problems;
+}
+
+/** Problems with an environment that must be on deepseek: its URL and key, nothing of the translator's. */
+function taskEnvProblems(env: Readonly<Record<string, string | undefined>> | undefined): string[] {
+  const problems: string[] = [];
+  if (env?.ANTHROPIC_BASE_URL !== DEEPSEEK_URL) problems.push("the base URL is not DeepSeek's");
+  if (env?.ANTHROPIC_API_KEY !== DEEPSEEK_KEY) problems.push("the key is not ALFRED_DEEPSEEK_API_KEY's");
+  if (env?.ANTHROPIC_DEFAULT_SONNET_MODEL !== FLASH) problems.push("the sonnet tier is not Flash");
+  problems.push(...foreign(env ?? {}, [/alfred-local-/, /127\.0\.0\.1/, OPENAI_KEY, ASTRA, LUNA]).map((name) => `${name} holds the translator's placeholder or URL, or OpenAI's key or model`));
+  return problems;
+}
+
+test("ALFRED_CHAT_PROVIDER: unset or empty is ALFRED_PROVIDER's profile; an unknown name throws, naming the variable", async () => {
+  await withEnv({ ALFRED_CHAT_PROVIDER: undefined }, () => assert.equal(chatProvider().name, "deepseek"));
+  await withEnv({ ALFRED_CHAT_PROVIDER: "" }, () => assert.equal(chatProvider().name, "deepseek"));
+  await withEnv({ ALFRED_CHAT_PROVIDER: "openai" }, () => {
+    assert.equal(chatProvider().name, "openai");
+    assert.equal(activeProvider().name, "deepseek", "the instance's stays");
+  });
+  await withEnv({ ALFRED_CHAT_PROVIDER: "gpt" }, () => assert.throws(() => chatProvider(), /ALFRED_CHAT_PROVIDER must be one of anthropic, deepseek, openai, not "gpt"/));
+});
+
+test("invariant: a chat run's and a task run's options, built in one process, each hold only their own provider's key or placeholder and base URL", async () => {
+  await withEnv({ ...INHERITED, ...SPLIT }, async () => {
+    await ensureProvider(chatProvider());
+    try {
+      // Side by side, interleaved: chat, task, chat, task.
+      const chatEnv = agentEnv(chatProvider());
+      const taskEnv = agentEnv(activeProvider());
+      assert.deepEqual(chatEnvProblems(chatEnv), [], "agentEnv of the chat");
+      assert.deepEqual(taskEnvProblems(taskEnv), [], "agentEnv of the instance");
+      assert.deepEqual(taskEnvProblems(agentEnv()), [], "agentEnv with no profile is the instance's");
+      const ask = async () => ({ cancelled: true as const });
+      const chat = agentOptions({ out: quietOut(), model: "sonnet", ask });
+      const task = agentOptions({ out: quietOut(), model: "sonnet", task: { budgetUsd: 1 } });
+      const chat2 = agentOptions({ out: quietOut(), model: "haiku", ask });
+      const others: Record<string, Options> = {
+        task,
+        revision: agentOptions({ out: quietOut(), model: "sonnet", revision: { budgetUsd: 1 } }),
+        "bot chat": agentOptions({ out: quietOut(), model: "sonnet", ask, bot: { id: "echo", name: "回声", description: "d", instructions: "i", model: "haiku", runBudgetUsd: 0.3, tools: [], createdAt: "2026-12-01T00:00:00.000Z", updatedAt: "2026-12-01T00:00:00.000Z" } }),
+        ...Object.fromEntries(Object.entries(optionBuilders()).filter(([name]) => name !== "agentOptions").map(([name, build]) => [name, build()])),
+      };
+      for (const [name, options] of Object.entries({ chat, chat2 })) {
+        assert.deepEqual(chatEnvProblems(options.env), [], `${name}: env`);
+        assert.deepEqual(foreign(options.extraArgs ?? {}, [OPENAI_KEY, FLASH]), [], `${name}: arguments price OpenAI's models only`);
+        assert.ok([ASTRA, LUNA].includes(options.model ?? ""), `${name}: model`);
+        for (const [role, agent] of Object.entries(options.agents ?? {})) assert.ok([ASTRA, LUNA].includes(agent.model ?? ""), `${name}: subagent ${role}`);
+      }
+      assert.equal(chat2.model, LUNA);
+      for (const [name, options] of Object.entries(others)) {
+        assert.deepEqual(taskEnvProblems(options.env), [], `${name}: env`);
+        assert.deepEqual(foreign(options.extraArgs ?? {}, [OPENAI_KEY, ASTRA, LUNA]), [], `${name}: arguments price DeepSeek's models only`);
+        assert.equal(options.model, FLASH, `${name}: model`);
+        for (const [role, agent] of Object.entries(options.agents ?? {})) assert.equal(agent.model, FLASH, `${name}: subagent ${role}`);
+      }
+      assert.equal(extractModel(), FLASH, "the memory scan's model");
+    } finally {
+      await stopProvider();
+    }
+  });
+});
+
+test("the translator runs only for a provider in use that needs it: none with the chat on deepseek, and a chat on openai fails closed without it", async () => {
+  await withEnv({ ALFRED_CHAT_PROVIDER: undefined, ALFRED_OPENAI_API_KEY: OPENAI_KEY }, async () => {
+    const t = setup();
+    await t.send("你好");
+    await until("the run to end", () => t.finished(1));
+    assert.deepEqual(taskEnvProblems(t.agent.queries[0]?.options.env), []);
+    assert.throws(() => agentEnv(PROVIDERS.openai), /the openai translator is not running/, "no translator started");
+  });
+  await withEnv(SPLIT, () => {
+    assert.throws(() => agentOptions({ out: quietOut(), model: "sonnet", ask: async () => ({ cancelled: true as const }) }), /the openai translator is not running/);
+  });
+});
+
+/** A handler on the fake agent with a task store and a bot store, the instance on deepseek and the chat on openai. */
+async function splitSetup(stateFile?: string) {
+  const { TaskStore } = await import("../tasks/store.ts");
+  const { BotStore } = await import("../bots/store.ts");
+  const dir = path.join(tmp, `split-${handlers}`);
+  const storeEvents = new EventLog(path.join(dir, "stores.jsonl"));
+  const tasks = new TaskStore({ file: path.join(dir, "tasks.json"), events: storeEvents });
+  const bots = new BotStore({ file: path.join(dir, "bots.json"), events: storeEvents });
+  bots.create({ id: "echo", name: "回声", description: "Echoes.", instructions: "Echo.", model: "haiku", runBudgetUsd: 0.3, tools: [] });
+  const texts: string[] = [];
+  const agent = fakeAgent();
+  const events = new EventLog(path.join(tmp, `events-${handlers}`, "events.jsonl"));
+  const file = stateFile ?? path.join(tmp, `state-${handlers}`, "agent-state.json");
+  handlers++;
+  const out: Outbound = { channel: "app", text: async (text) => void texts.push(text), file: async () => "file" };
+  const handler = createAgentHandler({ out, events, stateFile: file, runQuery: agent.runQuery, tasks, bots });
+  cleanups.push(() => handler.shutdown());
+  const runs = (): Run[] => [...new Map(events.readSince(0).flatMap((e) => (e.type === "run.updated" ? [[e.data.id, e.data] as const] : []))).values()];
+  const done = (pick: (r: Run) => boolean) => runs().some((r) => pick(r) && r.status !== "running" && r.status !== "queued");
+  const state = () => JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, Record<string, unknown>>;
+  return { handler, agent, texts, runs, done, state, tasks };
+}
+
+test("a chat run on the chat provider; a task run and a bot's chat run on the instance provider, in one handler", async () => {
+  await withEnv(SPLIT, async () => {
+    const t = await splitSetup();
+    await t.handler.submit({ text: "你好", files: [] });
+    await until("the chat run", () => t.done((r) => r.kind === "task" && !r.taskId && !r.botId));
+    const task = t.tasks.create({ title: "日报", brief: "Write the brief.", schedule: { kind: "daily", time: "23:00" }, model: "haiku" }, "manual");
+    assert.equal(t.handler.runTask(task.id), true);
+    await until("the task run", () => t.done((r) => r.taskId === task.id));
+    await t.handler.submit({ text: "在吗", files: [], botId: "echo" });
+    await until("the bot's run", () => t.done((r) => r.botId === "echo"));
+
+    const byEnv = (pick: (env: Readonly<Record<string, string | undefined>>) => boolean) => t.agent.queries.filter((q) => pick(q.options.env ?? {}));
+    assert.equal(t.agent.queries.length, 3);
+    const [chat, taskQuery, botQuery] = t.agent.queries;
+    assert.deepEqual(chatEnvProblems(chat?.options.env), [], "the chat");
+    assert.equal(chat?.options.model, ASTRA);
+    assert.deepEqual(taskEnvProblems(taskQuery?.options.env), [], "the task");
+    assert.equal(taskQuery?.options.model, FLASH);
+    assert.deepEqual(taskEnvProblems(botQuery?.options.env), [], "the bot's chat");
+    assert.equal(botQuery?.options.model, FLASH);
+    assert.equal(byEnv((env) => LOOPBACK.test(env.ANTHROPIC_BASE_URL ?? "")).length, 1);
+
+    const records = t.runs();
+    assert.deepEqual(records.filter((r) => r.kind === "task" && !r.taskId && !r.botId).map((r) => r.model), [ASTRA], "the chat's record");
+    assert.deepEqual(records.filter((r) => r.taskId === task.id).map((r) => r.model), [FLASH], "the task's record");
+    assert.deepEqual(records.filter((r) => r.botId === "echo").map((r) => r.model), [FLASH], "the bot's record");
+    assert.equal(t.state().owner?.sessionProvider, "openai");
+    assert.equal(t.state()["bot:echo"]?.sessionProvider, "deepseek");
+    assert.deepEqual(filesHoldingKey(tmp), [], "nothing on disk holds the OpenAI key");
+  });
+});
+
+test("the owner's /model and /status name the chat provider's IDs, and a live chat run moves to its tier there", async () => {
+  await withEnv(SPLIT, async () => {
+    const t = await splitSetup();
+    await t.handler.submit({ text: "/model opus", files: [] });
+    assert.ok(t.texts.includes(`已切换到 opus（${ASTRA}）。`), t.texts.join("|"));
+    await t.handler.submit({ text: "/status", files: [] });
+    assert.ok(t.texts.some((text) => text.includes(`模型：opus（${ASTRA}）`)), t.texts.join("|"));
+    const release = t.agent.hold();
+    await t.handler.submit({ text: "你好", files: [] });
+    await until("the live turn", () => t.agent.waiting() === 1);
+    await t.handler.submit({ text: "/model haiku", files: [] });
+    release();
+    await until("the run to end", () => t.done((r) => r.kind === "task" && !r.taskId && !r.botId));
+    assert.deepEqual(t.agent.queries[0]?.models, [LUNA], "setModel");
+    assert.ok(t.texts.includes(`已切换到 haiku（${LUNA}），当前运行的下一轮起生效。`), t.texts.join("|"));
+  });
+});
+
+test("a chat session started on deepseek is retired with the notice when the chat moves to openai; a bot's deepseek session is resumed", async () => {
+  const file = storedSession("deepseek");
+  const stored = JSON.parse(fs.readFileSync(file, "utf8"));
+  stored["bot:echo"] = { ...stored.owner, sessionId: "sess-bot" };
+  fs.writeFileSync(file, JSON.stringify(stored));
+  await withEnv(SPLIT, async () => {
+    const t = await splitSetup(file);
+    await t.handler.submit({ text: "还在吗", files: [] });
+    await until("the chat run", () => t.done((r) => r.kind === "task" && !r.taskId && !r.botId));
+    await t.handler.submit({ text: "在吗", files: [], botId: "echo" });
+    await until("the bot's run", () => t.done((r) => r.botId === "echo"));
+    assert.equal(t.agent.queries[0]?.options.resume, undefined, "the chat's deepseek session is not resumed on openai");
+    assert.deepEqual(t.texts.filter((text) => text.includes("新会话")), ["模型服务已从 deepseek 换成 openai，已开始新会话。"]);
+    assert.equal(t.state().owner?.sessionProvider, "openai");
+    assert.equal(t.agent.queries[1]?.options.resume, "sess-bot", "the bot's stays on the instance provider");
+  });
+});
+
+test("a missing key of either provider stops Alfred at start, naming its variable", async () => {
+  await withEnv({ ...SPLIT, ALFRED_OPENAI_API_KEY: undefined }, () => {
+    assert.throws(() => newHandler(), /ALFRED_OPENAI_API_KEY must be set/);
+  });
+  await withEnv({ ...SPLIT, ALFRED_DEEPSEEK_API_KEY: undefined }, () => {
+    assert.throws(() => newHandler(), /ALFRED_DEEPSEEK_API_KEY must be set/);
+  });
+  await withEnv({ ...SPLIT, ALFRED_CHAT_PROVIDER: "gpt" }, () => {
+    assert.throws(() => newHandler(), /ALFRED_CHAT_PROVIDER must be one of/);
   });
 });

@@ -161,6 +161,7 @@ The variables are defaults. The app can override `ALFRED_MAX_BUDGET_USD`, `ALFRE
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `ALFRED_PROVIDER` | `anthropic` | the provider every model call goes to: `anthropic`, `deepseek` or `openai` ([Provider](#provider)); any other value stops Alfred at start |
+| `ALFRED_CHAT_PROVIDER` | `ALFRED_PROVIDER`'s | the provider of the owner's chat with Alfred (its main agent and the subagents it starts); everything else stays on `ALFRED_PROVIDER` ([Provider](#provider)); any other value than the three stops Alfred at start |
 | `ALFRED_ANTHROPIC_API_KEY` | required with `anthropic` | Anthropic API key; inherited `ANTHROPIC_*` variables are ignored |
 | `ALFRED_DEEPSEEK_API_KEY` | required with `deepseek` | DeepSeek API key |
 | `ALFRED_OPENAI_API_KEY` | required with `openai` | OpenAI API key; only Alfred's own process holds it ([Provider](#provider)) |
@@ -270,7 +271,7 @@ A server that wants an OAuth 2.0 user token (authorization code with PKCE) takes
 
 ### Provider
 
-Every model call (chats, tasks, revisions, asks, subagents, the memory scan, the friction and ideas runs, and Claude Code's own helper calls) goes to the provider `ALFRED_PROVIDER` names. Its profile is in `src/agent/config.ts` (`PROVIDERS`): the key variable, a base URL and a model ID for each tier.
+Every model call (chats, tasks, revisions, asks, subagents, the memory scan, the friction and ideas runs, and Claude Code's own helper calls) goes to the provider `ALFRED_PROVIDER` names, except the owner's chat with Alfred when `ALFRED_CHAT_PROVIDER` names another: then that chat's runs, the subagents they start and their helper calls go there, and a bot's chat stays on `ALFRED_PROVIDER`. Each query is on one provider and carries only that one's key and address. Its profile is in `src/agent/config.ts` (`PROVIDERS`): the key variable, a base URL and a model ID for each tier.
 
 | Provider | Key | Endpoint | `opus`, `sonnet`, `haiku` |
 | --- | --- | --- | --- |
@@ -280,7 +281,7 @@ Every model call (chats, tasks, revisions, asks, subagents, the memory scan, the
 
 OpenAI serves no Messages endpoint, so with `openai` Alfred translates: its own process runs a server on `127.0.0.1` that turns each of Claude Code's requests into one to OpenAI's Responses API and the answer back, adding the key itself; Claude Code is given the server's address and a placeholder key ([docs/agent.md](docs/agent.md#agent-sandbox)). Claude Code's helper calls (WebFetch's summaries among them) run on the `haiku` tier's model. Auto mode's classifier does not run on it, and a whole PDF is read as page images, as on `deepseek`.
 
-The tiers keep their names in `/model`, tasks and bots; replies and run records name the real ID. A missing key of the chosen provider stops Alfred at start. To switch, set `ALFRED_PROVIDER` (and the provider's key) and restart Alfred; to switch back, unset it or set it to `anthropic` and restart. The first message of each chat after a switch starts a new session ([docs/agent.md](docs/agent.md#sessions-and-context)).
+The tiers keep their names in `/model`, tasks and bots; replies and run records name the real ID. A missing key of either chosen provider stops Alfred at start. To switch, set `ALFRED_PROVIDER` (and the provider's key) and restart Alfred; to switch back, unset it or set it to `anthropic` and restart. The first message of each chat after a switch starts a new session ([docs/agent.md](docs/agent.md#sessions-and-context)).
 
 Spend is model spend: what the provider charges for model calls, which run cards, `/status`, the run log, `spend_query`, the per-run cap and the daily and monthly caps count. Spend outside model calls (X, media) is recorded apart. Anthropic's models are priced at Claude Code's list prices. A provider whose models Claude Code has no price for has price rows in its profile (`src/agent/pricing.ts`): per model, USD per million input, output, cache-read and cache-write tokens, with peak rates and the UTC weekdays and hours they apply to. Every query on that provider hands the rows to the SDK as host-managed `modelPricing` (`CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST=1` and `--managed-settings`), each at the rate in force when the query starts, and the SDK prices the query at them. A query that starts within 60 minutes before a peak window is priced at peak rates (`PEAK_LEAD_MINUTES`), since the SDK takes one price document per query and cannot switch at the boundary: Alfred over-records a few cents near the start of a window rather than under-record. A query that runs past the end of a window keeps its peak rate, and Chinese public holidays count as ordinary days, so DeepSeek's figures can differ from its bill by that much. Claude Code adds $0.01 for each web search even on a provider's row, and DeepSeek bills none: Alfred puts the profile's per-search price in its place in every result before it records the cost, but the per-run cap, which the SDK enforces, still counts the $0.01.
 
