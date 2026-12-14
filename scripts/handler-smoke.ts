@@ -138,7 +138,7 @@ import type { SDKAssistantMessage, SDKMessage } from "@anthropic-ai/claude-agent
 
 import { LiveEventSchema, RevisionAcceptedSchema } from "../src/api/schema.ts";
 import type { Event, LiveEvent, Message, Schedule } from "../src/api/schema.ts";
-import { AGENT_CONFIG_DIR, MODELS, activeProvider } from "../src/agent/config.ts";
+import { AGENT_CONFIG_DIR, MODELS, chatProvider } from "../src/agent/config.ts";
 import { BROWSE_LAUNCHER } from "../src/agent/computer-browse-tool.ts";
 import { EXTERNAL_SERVERS_FILE } from "../src/agent/external.ts";
 import { unescapeMarkdown } from "../src/agent/literal-text.ts";
@@ -2060,7 +2060,8 @@ async function compact(): Promise<number> {
     `[usage] first turn: input=${usage?.input_tokens ?? "-"} cache_write=${usage?.cache_creation_input_tokens ?? "-"} ` +
       `(1h=${hour}, 5m=${usage?.cache_creation?.ephemeral_5m_input_tokens ?? "-"}) cache_read=${usage?.cache_read_input_tokens ?? "-"} output=${usage?.output_tokens ?? "-"}`,
   );
-  const provider = activeProvider().name;
+  // The compacted session is the owner's chat's, on the chat's provider (#603).
+  const provider = chatProvider().name;
   // Anthropic's cache_control writes a one-hour cache; DeepSeek ignores cache_control and caches by itself.
   if (provider === "anthropic") check("the first turn's usage writes the prompt cache for an hour", hour > 0 ? [] : [`ephemeral_1h_input_tokens=${hour}`]);
   else console.log(`[skip] the one-hour cache write is not checked on ${provider}: it ignores cache_control and caches by itself`);

@@ -18,7 +18,7 @@ import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { ModelUsage } from "@anthropic-ai/claude-agent-sdk";
 
 import { agentOptions, prepareWorkspace, runTitle } from "../src/agent/handler.ts";
-import { DEFAULT_MODEL, MODELS, WORKBENCH_ON, ensureProvider, isModelKey, runIdNote } from "../src/agent/config.ts";
+import { DEFAULT_MODEL, WORKBENCH_ON, chatProvider, ensureProvider, isModelKey, runIdNote } from "../src/agent/config.ts";
 import { TaskInput, answeredBy } from "../src/agent/input.ts";
 import { rulesChangeNotice, snapshotRules } from "../src/agent/rules.ts";
 import { SubagentTracker } from "../src/agent/subagents.ts";
@@ -62,7 +62,9 @@ const out: Outbound = { channel: "app", text: unavailable, file: unavailable };
 
 prepareWorkspace();
 const rulesBefore = snapshotRules(WORKSPACE_DIR);
-const run = new RunRecorder({ kind: "task", title: runTitle(prompt), model: MODELS[model] });
+// The run is built as Alfred's chat is, so it is on the chat's provider (#603).
+const provider = chatProvider();
+const run = new RunRecorder({ kind: "task", title: runTitle(prompt), model: provider.models[model] });
 console.log(`[run] ${run.id}`);
 const startedAt = Date.now();
 const elapsed = () => `+${((Date.now() - startedAt) / 1000).toFixed(1)}s`;
@@ -83,8 +85,8 @@ let results = 0;
 let firstRequest = true;
 let modelUsage: Record<string, ModelUsage> = {};
 // On a provider behind the translator (openai), its loopback server runs before the options name it.
-await ensureProvider();
-const options = agentOptions({ out, model, resume, abortController: abort, subagents, run });
+await ensureProvider(provider);
+const options = agentOptions({ provider, out, model, resume, abortController: abort, subagents, run });
 const q = query({ prompt: input, options });
 try {
   for await (const m of q) {

@@ -77,16 +77,49 @@ export const PROVIDERS = {
 export type ProviderName = keyof typeof PROVIDERS;
 
 export const PROVIDER_VAR = "ALFRED_PROVIDER";
+/** The provider of the owner's chat (#603): the main agent's runs in the owner's chat and the subagents they start. */
+export const CHAT_PROVIDER_VAR = "ALFRED_CHAT_PROVIDER";
 export const DEFAULT_PROVIDER: ProviderName = "anthropic";
 
-/** The profile ALFRED_PROVIDER names, anthropic when it is unset. Read on each call; an unknown name throws, which stops Alfred at start (agentEnv). */
-export function activeProvider(): ProviderProfile {
-  const name = process.env[PROVIDER_VAR] || DEFAULT_PROVIDER;
-  if (!Object.hasOwn(PROVIDERS, name)) throw new Error(`${PROVIDER_VAR} must be one of ${Object.keys(PROVIDERS).join(", ")}, not ${JSON.stringify(name)}`);
+/** The profile `name` names; an unknown one throws naming `variable`, so a run whose provider cannot be resolved does not start. */
+function profileNamed(variable: string, name: string): ProviderProfile {
+  if (!Object.hasOwn(PROVIDERS, name)) throw new Error(`${variable} must be one of ${Object.keys(PROVIDERS).join(", ")}, not ${JSON.stringify(name)}`);
   return PROVIDERS[name as ProviderName];
 }
 
-/** The model ID of each tier on the active provider: every place that turns a tier into an ID reads it here. */
+/**
+ * The instance's profile, which ALFRED_PROVIDER names, anthropic when it is unset: every run but the owner's chat (tasks, revisions,
+ * asks, bots, memory scans, ideas, friction). Read on each call; an unknown name throws, which stops Alfred at start.
+ */
+export function activeProvider(): ProviderProfile {
+  return profileNamed(PROVIDER_VAR, process.env[PROVIDER_VAR] || DEFAULT_PROVIDER);
+}
+
+/** The owner's chat's profile, which ALFRED_CHAT_PROVIDER names; unset or empty, the instance's. Read on each call; an unknown name throws. */
+export function chatProvider(): ProviderProfile {
+  const name = process.env[CHAT_PROVIDER_VAR];
+  return name ? profileNamed(CHAT_PROVIDER_VAR, name) : activeProvider();
+}
+
+/** The profile of a run: the chat's for the main agent's run in the owner's chat, the instance's for every other. */
+export function runProvider(chat: boolean): ProviderProfile {
+  return chat ? chatProvider() : activeProvider();
+}
+
+/** Every profile a run may be on, each once: the instance's and the chat's. */
+export function providersInUse(): ProviderProfile[] {
+  return [...new Set([activeProvider(), chatProvider()])];
+}
+
+/** At start: throws when a provider in use is unknown or has no key, naming the variable, so Alfred does not start. */
+export function checkProviders(): void {
+  for (const provider of providersInUse()) providerKey(provider);
+}
+
+/**
+ * The model ID of each tier on the instance's provider. A run of the owner's chat turns its tiers into IDs on its own profile
+ * (`runProvider(true).models`), never here.
+ */
 export const MODELS: Readonly<Record<ModelKey, string>> = {
   get sonnet() {
     return activeProvider().models.sonnet;
@@ -429,15 +462,16 @@ export const SUBAGENT_RULES = `You are a subagent of Alfred, a personal research
 - Name every file you wrote by its workspace path, and cite every source you rely on as a link.`;
 
 /** Subagent definitions for the SDK's `agents` option, one per role; the shared rules come from the SubagentStart hook. */
-export function subagentDefinitions(options: { external?: readonly string[]; generateImage?: boolean; unattended?: boolean } = {}): Record<SubagentRoleName, AgentDefinition> {
-  const { external = [], generateImage = true, unattended = false } = options;
+export function subagentDefinitions(options: { external?: readonly string[]; generateImage?: boolean; unattended?: boolean; provider?: ProviderProfile } = {}): Record<SubagentRoleName, AgentDefinition> {
+  const { external = [], generateImage = true, unattended = false, provider = activeProvider() } = options;
   const entries = Object.entries(SUBAGENT_ROLES).map(([name, role]): [string, AgentDefinition] => [
     name,
     {
       description: role.description,
       prompt: role.focus,
       // An unattended run (a task's, a revision's) has its roles on their unattended model where the role names one.
-      model: MODELS[unattended && "unattendedModel" in role ? role.unattendedModel : role.model],
+      // On the profile of the run that starts them: one query, one provider.
+      model: provider.models[unattended && "unattendedModel" in role ? role.unattendedModel : role.model],
       // An external tool is listed only when the owner's file names it for subagents; Alfred's own image tool is left out when a configured server offers one.
       // A role that may call an external tool also gets ToolSearch to load it; one that may not has none, since `tools` is its whole list.
       tools: [...role.tools.filter((t) => generateImage || t !== "mcp__alfred__generate_image"), ...(external.length ? [SEARCH_TOOL] : []), ...external],
@@ -452,45 +486,48 @@ export function subagentDefinitions(options: { external?: readonly string[]; gen
 /** Every provider's key variable: none of them reaches the subprocess under its own name. */
 const KEY_VARS: ReadonlySet<string> = new Set(Object.values(PROVIDERS).map((p) => p.keyVar));
 
-/** The active provider's key. Missing or empty, it throws naming the variable: no run starts, and no other key is sent instead. */
+/** A provider's key, the instance's by default. Missing or empty, it throws naming the variable: no run starts, and no other key is sent instead. */
 export function providerKey(provider: ProviderProfile = activeProvider()): string {
   const key = process.env[provider.keyVar];
   if (!key) throw new Error(`${provider.keyVar} must be set`);
   return key;
 }
 
-/** The translator of this process, once ensureProvider has started it. */
-let translator: { started: Promise<Translator>; running?: Translator } | undefined;
+/** The translators of this process by provider name, each once ensureProvider has started it. */
+const translators = new Map<string, { started: Promise<Translator>; running?: Translator }>();
 
 /**
- * Starts the translator when the active provider needs one and it is not running yet; nothing on any other provider. Every
- * path that starts a query awaits it first (the handler's runs, the memory scan, ideas, friction). It reads the key itself,
- * so a missing key fails here and no server starts. The server holds no process open; stopProvider closes it.
+ * Starts the translator of `provider` (the instance's by default) when it needs one and it is not running yet; nothing on any
+ * other provider. Every path that starts a query awaits it first with the run's provider (the handler's runs, the memory scan,
+ * ideas, friction). It reads the key itself, so a missing key fails here and no server starts. The server holds no process
+ * open; stopProvider closes it.
  */
-export async function ensureProvider(): Promise<void> {
-  const provider = activeProvider();
+export async function ensureProvider(provider: ProviderProfile = activeProvider()): Promise<void> {
   if (!provider.translator) return;
   const apiKey = providerKey(provider);
-  if (!translator) {
-    const entry: { started: Promise<Translator>; running?: Translator } = { started: startTranslator({ apiKey, models: Object.values(provider.models) }) };
-    translator = entry;
-    entry.started.then(
-      (t) => (entry.running = t),
+  let entry = translators.get(provider.name);
+  if (!entry) {
+    const started: { started: Promise<Translator>; running?: Translator } = { started: startTranslator({ apiKey, models: Object.values(provider.models) }) };
+    translators.set(provider.name, started);
+    started.started.then(
+      (t) => (started.running = t),
       () => {
-        if (translator === entry) translator = undefined;
+        if (translators.get(provider.name) === started) translators.delete(provider.name);
       },
     );
+    entry = started;
   }
-  await translator.started;
+  await entry.started;
 }
 
-/** Closes the translator, when one runs: Alfred stops. The next ensureProvider starts a new one. */
+/** Closes every translator that runs: Alfred stops. The next ensureProvider starts a new one. */
 export async function stopProvider(): Promise<void> {
-  const entry = translator;
-  translator = undefined;
-  if (!entry) return;
-  const t = await entry.started.catch(() => undefined);
-  await t?.close();
+  const entries = [...translators.values()];
+  translators.clear();
+  for (const entry of entries) {
+    const t = await entry.started.catch(() => undefined);
+    await t?.close();
+  }
 }
 
 /**
@@ -505,11 +542,12 @@ export async function stopProvider(): Promise<void> {
  * Anthropic none of those is set. A provider behind the translator gets the
  * translator's URL and its placeholder token instead of the key, and throws
  * when the translator is not running (ensureProvider was not awaited).
+ * `provider` is the run's, the instance's by default: the environment holds that one provider's key (or placeholder), base URL
+ * and models, and nothing of any other's.
  */
-export function agentEnv(): Record<string, string> {
-  const provider = activeProvider();
+export function agentEnv(provider: ProviderProfile = activeProvider()): Record<string, string> {
   const apiKey = providerKey(provider);
-  const local = provider.translator ? translator?.running : undefined;
+  const local = provider.translator ? translators.get(provider.name)?.running : undefined;
   if (provider.translator && !local) throw new Error(`the ${provider.name} translator is not running`);
   const baseUrl = local?.url ?? provider.baseUrl;
   const compactTokens = setting("compactTokens");
@@ -544,13 +582,13 @@ export function agentEnv(): Record<string, string> {
 }
 
 /**
- * The CLI arguments that hand the active provider's prices to the SDK, for a query that starts at `at`: `--managed-settings`
+ * The CLI arguments that hand the prices of `provider` (the run's, the instance's by default) to the SDK, for a query that starts at `at`: `--managed-settings`
  * with `modelPricing.overrides`, each row at the rate in force then (a query that runs past a peak boundary keeps it). With
  * agentEnv()'s CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST, the SDK prices the query at them and reports `costBasis: "managed"`.
  * Nothing on a provider without prices, so the query's options are today's.
  */
-export function managedPricingArgs(at: Date = new Date()): { extraArgs?: Record<string, string> } {
-  const { pricing } = activeProvider();
+export function managedPricingArgs(at: Date = new Date(), provider: ProviderProfile = activeProvider()): { extraArgs?: Record<string, string> } {
+  const { pricing } = provider;
   if (!pricing) return {};
   return { extraArgs: { "managed-settings": JSON.stringify({ modelPricing: { overrides: pricingOverrides(pricing, at) } }) } };
 }

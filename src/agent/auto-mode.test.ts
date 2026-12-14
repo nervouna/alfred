@@ -23,15 +23,17 @@ process.env.ALFRED_DEEPSEEK_API_KEY = "sk-deepseek-test";
 delete process.env.ALFRED_AUTO_MODE;
 delete process.env.ALFRED_AUTO_CLASSIFIER;
 delete process.env.ALFRED_PROVIDER;
+delete process.env.ALFRED_CHAT_PROVIDER;
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 afterEach(() => {
   delete process.env.ALFRED_AUTO_MODE;
   delete process.env.ALFRED_AUTO_CLASSIFIER;
   delete process.env.ALFRED_PROVIDER;
+  delete process.env.ALFRED_CHAT_PROVIDER;
 });
 
 const { agentOptions, prepareWorkspace } = await import("./handler.ts");
-const { AGENT_SETTINGS, AUTO_MODE_FLOOR, SHADOW_SETTINGS, PROVIDERS, agentEnv } = await import("./config.ts");
+const { AGENT_SETTINGS, AUTO_MODE_FLOOR, SHADOW_SETTINGS, PROVIDERS, agentEnv, ensureProvider, stopProvider } = await import("./config.ts");
 const { ShadowDecisions, SHADOW_TOOL_NAMES, appendDecisions, autoMode, checkAutoMode, classifierGroups, countDecisions, decisionLines, denialNotice, readDecisions } = await import("./auto-mode.ts");
 const { log } = await import("../log.ts");
 const { denyPermissionPrompts } = await import("./questions.ts");
@@ -459,5 +461,41 @@ test("a profile with no group allowed (an openrouter probe profile) is off whate
     assert.match(String(info.mock.calls[0]?.arguments[0]), /probe.*card/);
   } finally {
     delete (PROVIDERS as Record<string, unknown>).probe;
+  }
+});
+
+test("auto mode follows the chat's provider (#603): with the chat on openai the chat is dontAsk with every tool listed; with ALFRED_CHAT_PROVIDER unset it is as on deepseek", async (t) => {
+  t.mock.method(log, "info", () => {});
+  const s = stores();
+  process.env.ALFRED_PROVIDER = "deepseek";
+  process.env.ALFRED_OPENAI_API_KEY = "sk-openai-test";
+  process.env.ALFRED_AUTO_CLASSIFIER = "tasks";
+  // Unset: the chat is on deepseek, in auto mode with the two task tools off allowedTools, as on main.
+  const off = withMode("off", () => everyKind(s));
+  const unset = withMode("shadow", () => everyKind(s));
+  assert.equal(unset.chat.permissionMode, "auto");
+  assert.deepEqual(unset.chat.allowedTools, off.chat.allowedTools?.filter((name) => !TASK_TOOLS.includes(name)));
+  // The chat on openai, whose profile allows no group: dontAsk with every card, whatever the settings say.
+  process.env.ALFRED_CHAT_PROVIDER = "openai";
+  await ensureProvider(PROVIDERS.openai);
+  try {
+    assert.equal(withMode("shadow", () => autoMode()), "off");
+    assert.equal(classifierGroups().size, 0);
+    const shadow = withMode("shadow", () => everyKind(s));
+    const plain = withMode("off", () => everyKind(s));
+    assert.equal(shadow.chat.permissionMode, "dontAsk");
+    assert.equal(shadow.chat.settings, AGENT_SETTINGS);
+    for (const name of FIVE) assert.ok(shadow.chat.allowedTools?.includes(name), name);
+    assert.deepEqual(shadow.chat.allowedTools, plain.chat.allowedTools);
+    assert.equal(shadow.chat.env?.[UNCHECKED_VAR], undefined);
+    // The runs on the instance's provider are dontAsk as ever.
+    for (const kind of ["bot chat", "task", "revision", "asked", "ideas"] as const) assert.equal(shadow[kind].permissionMode, "dontAsk", kind);
+    // The start line describes the chat's provider.
+    const info = t.mock.method(log, "info", () => {});
+    withMode("shadow", () => checkAutoMode());
+    assert.match(String(info.mock.calls[0]?.arguments[0]), /provider openai/);
+  } finally {
+    await stopProvider();
+    delete process.env.ALFRED_OPENAI_API_KEY;
   }
 });
