@@ -120,14 +120,14 @@ private struct MacGeneralSettings: View {
 
     private var spendSection: some View {
         Section("花费") {
-            stepper(
-                "每日上限", id: "settings.dailyBudget", range: SettingsPresentation.dailyBudget,
-                value: \.dailyBudgetUsd, text: SettingsPresentation.cap
-            ) { SettingsChanges(dailyBudgetUsd: $0) }
-            stepper(
-                "每月上限", id: "settings.monthlyBudget", range: SettingsPresentation.monthlyBudget,
-                value: \.monthlyBudgetUsd, text: SettingsPresentation.cap
-            ) { SettingsChanges(monthlyBudgetUsd: $0) }
+            CapField(
+                title: "每日上限", id: "settings.dailyBudget", range: SettingsPresentation.dailyBudget,
+                current: catalog.dailyBudgetUsd
+            ) { model.adjustSettings(SettingsChanges(dailyBudgetUsd: $0)) }
+            CapField(
+                title: "每月上限", id: "settings.monthlyBudget", range: SettingsPresentation.monthlyBudget,
+                current: catalog.monthlyBudgetUsd
+            ) { model.adjustSettings(SettingsChanges(monthlyBudgetUsd: $0)) }
             stepper(
                 "单次运行上限", id: "settings.runBudget", range: SettingsPresentation.runBudget,
                 value: \.runBudgetUsd, text: SettingsPresentation.cap

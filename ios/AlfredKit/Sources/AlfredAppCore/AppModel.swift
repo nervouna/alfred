@@ -90,6 +90,8 @@ public final class AppModel {
 
     /// Opens the event stream of a client from an event id. The app opens an `EventStream`; tests open streams they script.
     /// It is not async: an async opener reached through the default argument crashed on its first resume under Swift 6.2.
+    /// Fetches a reply's audio from the server by message id. The app calls the client; tests script it.
+    public typealias SpeechAudioFetcher = @Sendable (AlfredClient, String) async throws -> Data
     public typealias StreamOpener = @Sendable (AlfredClient, Int64) -> AsyncStream<EventStreamUpdate>
 
     /// The device's credentials; `nil` until it is paired.
@@ -103,6 +105,15 @@ public final class AppModel {
     }
     @ObservationIgnored private var storedChats = Chats()
     private var chatsVersion = 0
+    /// Changes whenever a stored event, or a live event that creates a chat, changes the chats: not for a live event
+    /// that only grows a draft or moves a step, which tells the views that read `liveReplies(botId:)` and no others.
+    /// What a view derives from the chats can be kept for as long as this stays.
+    public var chatsRevision: Int { chatsVersion }
+    /// One signal for each chat, told when what `liveReplies(botId:)` returns for it changes between two changes of the
+    /// chats. It is told after the cache is written, for the reason `chats` is.
+    @ObservationIgnored private var liveSignals: [String: LiveSignal] = [:]
+    /// What `liveReplies(botId:)` last computed for each chat, and what it was computed from.
+    @ObservationIgnored private var liveCaches: [String: LiveCache] = [:]
     /// What the chat shows: Alfred's own timeline.
     public var timeline: Timeline {
         chats.alfred
@@ -259,6 +270,7 @@ public final class AppModel {
     @ObservationIgnored private var dictationTask: Task<Void, Never>?
     @ObservationIgnored private var dictationTimer: Task<Void, Never>?
     @ObservationIgnored private let speech: any SpeechSystem
+    @ObservationIgnored private let fetchSpeechAudio: SpeechAudioFetcher
     /// The client ids of the voice messages this launch sent whose echo has not come yet.
     @ObservationIgnored private var sentVoiceClientIds: Set<String> = []
     /// The runs whose replies are read aloud: a voice message of this launch started or steered them, and they have not
@@ -267,7 +279,7 @@ public final class AppModel {
     /// Every reply of a spoken run that was considered, read or not, so that none is read twice or later.
     @ObservationIgnored private var consideredReplies: Set<String> = []
     /// The replies waiting to be read, in order, with the chat each is in.
-    @ObservationIgnored private var speechQueue: [(botId: String?, utterance: Utterance)] = []
+    @ObservationIgnored private var speechQueue: [(messageId: String, botId: String?, utterance: Utterance)] = []
     /// The reply being read.
     @ObservationIgnored private var speechTask: Task<Void, Never>?
     /// Counts the stops, so an utterance that ends after one is not taken for the current one.
@@ -325,7 +337,8 @@ public final class AppModel {
         settingsCoalescing: Duration = .milliseconds(500),
         answerWaitLimit: Duration = .seconds(15),
         makeClientId: @escaping () -> String = { "c-" + UUID().uuidString.lowercased() },
-        openStream: @escaping StreamOpener = AppModel.openEventStream
+        openStream: @escaping StreamOpener = AppModel.openEventStream,
+        fetchSpeechAudio: @escaping SpeechAudioFetcher = AppModel.fetchSpeechAudio
     ) {
         self.store = store
         annotationDrafts = DraftStore(file: draftFile)
@@ -341,6 +354,7 @@ public final class AppModel {
         self.dictation = dictation
         self.dictationTiming = dictationTiming
         self.speech = speech
+        self.fetchSpeechAudio = fetchSpeechAudio
         self.speechPreferences = speechPreferences
         self.makeClientId = makeClientId
         self.openStream = openStream
@@ -365,6 +379,11 @@ public final class AppModel {
         }
         lastStoredId = last.frame.id
         cacheCheck = last.frame
+    }
+
+    /// Fetches the server's MP3 of a reply by its message id.
+    nonisolated public static func fetchSpeechAudio(_ client: AlfredClient, messageId: String) async throws -> Data {
+        try await client.speechAudio(messageId: messageId)
     }
 
     nonisolated public static func openEventStream(_ client: AlfredClient, after lastEventId: Int64) -> AsyncStream<EventStreamUpdate> {
@@ -646,6 +665,12 @@ public final class AppModel {
     /// What one stream event changes. The work that only needs doing once per update is left to `handle`. A cached event
     /// (`replaying`) asks the server for nothing.
     private func apply(_ event: StreamEvent, replaying: Bool = false) {
+        if case let .live(live) = event {
+            // The catalogs, the reveal and the speech take stored events only. Calling a mutating method on them would
+            // tell their observers (every row that reads a task's label) of a change, with a delta every few milliseconds.
+            applyLive(live)
+            return
+        }
         changeChats { $0.apply(event) }
         taskCatalog.apply(event)
         documentCatalog.apply(event)
@@ -661,6 +686,20 @@ public final class AppModel {
                 AttachmentStaging.discard(sent)
             }
         }
+    }
+
+    /// Applies a live event. It does not tell every view that reads the chats: a draft and a step are read through
+    /// `liveReplies(botId:)`, which is updated for the run alone and tells its readers only when the reply changed.
+    private func applyLive(_ live: LiveEvent) {
+        guard let change = storedChats.applyLive(live) else { return }
+        if change.createdChat {
+            // A chat that had no timeline has one now: a structural change.
+            changeChats { _ in }
+            return
+        }
+        var isStep = false
+        if case .runStep = live.payload { isStep = true }
+        refreshLiveReply(of: change.runId, in: change.chat, isStep: isStep)
     }
 
     /// Changes the chats, then tells the views.
@@ -1777,7 +1816,7 @@ public final class AppModel {
                   maySpeak(in: message.botId),
                   let utterance = SpokenText.utterance(for: message)
             else { return }
-            speechQueue.append((message.botId, utterance))
+            speechQueue.append((message.id, message.botId, utterance))
             isSpeaking = true
             speakNext()
         case let .runUpdated(run) where RunPresentation.isEnded(run.status):
@@ -1805,11 +1844,28 @@ public final class AppModel {
         speechQueue.removeFirst()
         let generation = speechGeneration
         let voice = voiceId(for: next.utterance.language)
+        let client = client
+        let fetch = fetchSpeechAudio
         speechTask = Task {
             // A stop between scheduling this read and its start: say nothing.
             guard generation == speechGeneration, !Task.isCancelled else { return }
-            let end = await speech.speak(next.utterance.text, voiceId: voice, language: next.utterance.language)
-            guard generation == speechGeneration else { return }
+            // The server's audio first; any failure, or none, falls back to the on-device voice. A stop while it is
+            // fetched cancels this task, and whatever arrives after it is dropped here, never played.
+            var audio: Data?
+            if let client { audio = try? await fetch(client, next.messageId) }
+            guard generation == speechGeneration, !Task.isCancelled else { return }
+            var end: SpeechEnd?
+            if let audio, !audio.isEmpty {
+                switch await speech.play(audio) {
+                case let .ended(how): end = how
+                case .unplayable: end = nil
+                }
+                guard generation == speechGeneration else { return }
+            }
+            if end == nil {
+                end = await speech.speak(next.utterance.text, voiceId: voice, language: next.utterance.language)
+                guard generation == speechGeneration else { return }
+            }
             speechTask = nil
             // Cut off by something the model did not ask for (an interruption, a route lost): stop.
             if end == .finished { speakNext() } else { stopSpeaking() }
@@ -1988,6 +2044,8 @@ public final class AppModel {
     }
 
     public func taskRunBanners(botId: String?) -> [TaskRunBanner] {
+        // A step of a task's run moves the banner and is not told with the chats.
+        _ = liveSignal(of: Bot.chatId(of: botId)).version
         let timeline = timeline(botId: botId)
         return timeline.runs.values
             .filter { $0.kind == .task && $0.taskId != nil && $0.status == .running }
@@ -2004,24 +2062,79 @@ public final class AppModel {
         liveReplies(botId: nil)
     }
 
+    /// What a chat's replies are, kept for as long as the chats and the stream's state are as they were, and moved on by a
+    /// live event for its run alone. A view that reads it is told when this changes, not on every delta.
     public func liveReplies(botId: String?) -> [LiveReply] {
-        let timeline = timeline(botId: botId)
+        let chat = Bot.chatId(of: botId)
+        _ = chatsVersion
+        _ = liveSignal(of: chat).version
+        if let cache = liveCaches[chat], cache.isCurrent(revision: chatsVersion, caughtUp: hasCaughtUp) {
+            return cache.replies
+        }
+        let cache = buildLiveCache(of: chat)
+        liveCaches[chat] = cache
+        return cache.replies
+    }
+
+    private func liveSignal(of chat: String) -> LiveSignal {
+        if let signal = liveSignals[chat] { return signal }
+        let signal = LiveSignal()
+        liveSignals[chat] = signal
+        return signal
+    }
+
+    private func buildLiveCache(of chat: String) -> LiveCache {
+        let timeline = timeline(botId: chat)
         let runIds = Set(timeline.drafts.keys).union(
             timeline.runs.values.filter { $0.kind == .task && $0.status == .running }.map(\.id)
         )
-        return runIds
+        var facts: [String: LiveFacts] = [:]
+        let replies = runIds
             .filter { timeline.runs[$0]?.taskId == nil }
             .compactMap { runId -> (Date, LiveReply)? in
                 let isRunning = timeline.runs[runId]?.status == .running
-                let draft = timeline.drafts[runId]?.text
-                let parts = isRunning ? ReplyParts.finished(draft ?? "") : ReplyParts.split(draft ?? "")
+                let draft = timeline.drafts[runId]
+                let parts = isRunning ? draft?.finishedParts ?? [] : draft?.parts ?? []
                 guard isRunning || !parts.isEmpty else { return nil }
                 let started = timeline.runs[runId]?.startedAt ?? .distantPast
-                let isTyping = isRunning && (draft != nil || !hasAnswered(runId, in: timeline)) && !asksTheOwner(runId, in: timeline)
-                return (started, LiveReply(runId: runId, parts: parts, isWhole: !isRunning, isTyping: isTyping, isConfirmed: hasCaughtUp, stepText: stepText(of: runId, in: timeline)))
+                let run = LiveFacts(isRunning: isRunning, hasAnswered: hasAnswered(runId, in: timeline), asks: asksTheOwner(runId, in: timeline))
+                facts[runId] = run
+                return (started, LiveReply(runId: runId, parts: parts, isWhole: !isRunning, isTyping: run.isTyping(hasDraft: draft != nil), isConfirmed: hasCaughtUp, stepText: stepText(of: runId, in: timeline)))
             }
             .sorted { ($0.0, $0.1.runId) < ($1.0, $1.1.runId) }
             .map(\.1)
+        return LiveCache(revision: chatsVersion, caughtUp: hasCaughtUp, replies: replies, facts: facts)
+    }
+
+    /// A live event changed a run's draft or step: moves the cached reply of that run on, and tells the readers of the
+    /// chat's replies only when the reply is different. A run the cache does not hold (its first delta) drops the cache.
+    private func refreshLiveReply(of runId: String, in chat: String, isStep: Bool) {
+        let signal = liveSignal(of: chat)
+        // A scheduled task's run shows only its step (in the banner); its draft is shown nowhere.
+        if !isStep, storedChats.timeline(botId: chat)?.runs[runId]?.taskId != nil { return }
+        guard var cache = liveCaches[chat], cache.isCurrent(revision: chatsVersion, caughtUp: hasCaughtUp),
+              let index = cache.replies.firstIndex(where: { $0.runId == runId }),
+              let facts = cache.facts[runId],
+              let timeline = storedChats.timeline(botId: chat)
+        else {
+            liveCaches[chat] = nil
+            signal.version += 1
+            return
+        }
+        let old = cache.replies[index]
+        let draft = timeline.drafts[runId]
+        let new = LiveReply(
+            runId: runId,
+            parts: facts.isRunning ? draft?.finishedParts ?? [] : draft?.parts ?? [],
+            isWhole: !facts.isRunning,
+            isTyping: facts.isTyping(hasDraft: draft != nil),
+            isConfirmed: old.isConfirmed,
+            stepText: stepText(of: runId, in: timeline)
+        )
+        guard new != old else { return }
+        cache.replies[index] = new
+        liveCaches[chat] = cache
+        signal.version += 1
     }
 
     /// Whether the newest message is the run's own reply: a run that stays on after it answered (its background
@@ -2039,5 +2152,36 @@ public final class AppModel {
     /// A run's latest step as the chat shows it: `WebFetch：https://…`.
     private func stepText(of runId: String, in timeline: Timeline) -> String? {
         timeline.latestStep[runId].map { "\($0.tool)：\($0.detail)" }
+    }
+}
+
+/// Tells the views that read a chat's live replies that they changed.
+@MainActor
+@Observable
+private final class LiveSignal {
+    var version = 0
+}
+
+/// What the live replies of a chat are, and what they came from.
+private struct LiveCache {
+    let revision: Int
+    let caughtUp: Bool
+    var replies: [AppModel.LiveReply]
+    /// What a live event does not change about each run in `replies`.
+    let facts: [String: LiveFacts]
+
+    func isCurrent(revision: Int, caughtUp: Bool) -> Bool {
+        self.revision == revision && self.caughtUp == caughtUp
+    }
+}
+
+/// What a run's reply depends on besides its draft and step.
+private struct LiveFacts {
+    let isRunning: Bool
+    let hasAnswered: Bool
+    let asks: Bool
+
+    func isTyping(hasDraft: Bool) -> Bool {
+        isRunning && (hasDraft || !hasAnswered) && !asks
     }
 }

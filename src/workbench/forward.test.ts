@@ -42,6 +42,9 @@ const taskResultBody: unknown = JSON.parse(fs.readFileSync(new URL("../../fixtur
 const ideaAcceptedBody: unknown = JSON.parse(fs.readFileSync(new URL("../../fixtures/api/responses/idea-accepted.json", import.meta.url), "utf8"));
 const ideaGenerationBody: unknown = JSON.parse(fs.readFileSync(new URL("../../fixtures/api/responses/idea-generation-accepted.json", import.meta.url), "utf8"));
 
+/** The bytes the fake answers /speech/m-7 with. */
+const MP3 = Buffer.from([0x49, 0x44, 0x33, 0x04, 0x00, 0xff, 0xfb, 0x90, 0x00, 0x01, 0x02, 0x03]);
+
 /** The frames the fake sends on /events: one with an id, a ping, and a live event without one. */
 const FRAMES =
   'id: 7\nevent: message.created\ndata: {"id":7,"at":"2026-10-26T01:00:00.000Z","type":"message.created","data":{"id":"m-7","channel":"app","direction":"out","text":"好","files":[],"at":"2026-10-26T01:00:00.000Z","runId":"abcdef"}}\n\n' +
@@ -83,6 +86,14 @@ const upstream = http.createServer((req, res) => {
       res.on("close", () => eventsClosed.add(after));
       if (eventsMode === "end") return res.end();
       return undefined; // held open until the client or the workbench goes
+    }
+    if (req.method === "GET" && url.pathname.startsWith("/speech/")) {
+      const id = decodeURIComponent(url.pathname.slice("/speech/".length));
+      if (id === "m-7") {
+        res.writeHead(200, { "Content-Type": "audio/mpeg" });
+        return res.end(MP3);
+      }
+      return sendJson(res, id === "m-error" ? 422 : 404, { error: "no speech for that" });
     }
     sendJson(res, 404, { error: "not found" });
   });
@@ -442,6 +453,7 @@ test("a trigger device is refused 403 everywhere but a task.run, and nothing rea
   const json = { ...triggerBearer, "Content-Type": "application/json" };
   const attempts: [string, string, string | undefined, Record<string, string>][] = [
     ["GET", "/api/events", undefined, triggerBearer],
+    ["GET", "/api/speech/m-7", undefined, triggerBearer],
     ["GET", "/api/tasks", undefined, triggerBearer],
     ["GET", "/api/runs", undefined, triggerBearer],
     ["GET", "/api/ping", undefined, triggerBearer],
@@ -507,4 +519,41 @@ test("a revoked trigger device is refused 401", async () => {
     body: JSON.stringify({ type: "task.run", taskId: "p3r8vx" }),
   });
   assert.equal(res.status, 401);
+});
+
+// --- Speech -------------------------------------------------------------------
+
+test("GET /api/speech/<id> relays Alfred's MP3 and asks for that id only", async () => {
+  const before = reached("/speech/m-7").length;
+  const res = await fetch(`${open}/api/speech/m-7?text=ignored`, { headers: bearer });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("content-type"), "audio/mpeg");
+  assert.deepEqual(Buffer.from(await res.arrayBuffer()), MP3);
+  const seen = reached("/speech/m-7").slice(before);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]?.url, "/speech/m-7", "no query or header of the client went on");
+});
+
+test("an error of Alfred's for a speech request is relayed with its status", async () => {
+  const unknown = await fetch(`${open}/api/speech/nope`, { headers: bearer });
+  assert.equal(unknown.status, 404);
+  assert.deepEqual(await unknown.json(), { error: "no speech for that" });
+  const failed = await fetch(`${open}/api/speech/m-error`, { headers: bearer });
+  assert.equal(failed.status, 422);
+});
+
+test("a speech request needs a paired device, only GET, and an id that is one path segment", async () => {
+  const before = upstreamSeen.length;
+  assert.equal((await fetch(`${open}/api/speech/m-7`)).status, 401);
+  assert.equal((await fetch(`${open}/api/speech/m-7`, { method: "POST", headers: bearer, body: "{}" })).status, 405);
+  assert.equal((await fetch(`${open}/api/speech/`, { headers: bearer })).status, 404);
+  assert.equal((await fetch(`${open}/api/speech/a%2Fb`, { headers: bearer })).status, 404);
+  assert.equal((await fetch(`${open}/api/speech/${"x".repeat(65)}`, { headers: bearer })).status, 404);
+  assert.equal(upstreamSeen.length, before, "nothing was forwarded");
+});
+
+test("with Alfred's socket unreachable, a speech request answers 503", async () => {
+  const res = await fetch(`${down}/api/speech/m-7`, { headers: bearer });
+  assert.equal(res.status, 503);
+  assert.deepEqual(await res.json(), { error: "Alfred is not reachable; try again." });
 });

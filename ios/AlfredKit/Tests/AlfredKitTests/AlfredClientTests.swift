@@ -594,3 +594,64 @@ final class AlfredClientTests: XCTestCase {
         await assertFails(with: .unauthorized) { _ = try await unauthorized.memories() }
     }
 }
+
+/// The audio of a reply from the server (#612): a GET carrying only the message id, and each way it can fail as a typed
+/// failure.
+final class AlfredClientSpeechTests: XCTestCase {
+    private let mp3 = Data("ID3 audio".utf8)
+
+    func testSpeechAudioSendsOnlyTheMessageIdAndReturnsTheBytes() async throws {
+        let log = RequestLog()
+        let mp3 = self.mp3
+        let client = try stubbedClient { request in
+            log.record(request)
+            return StubReply(headers: ["Content-Type": "audio/mpeg"], chunks: [mp3])
+        }
+        let audio = try await client.speechAudio(messageId: "m a/b")
+        XCTAssertEqual(audio, mp3)
+        let entry = try XCTUnwrap(log.entries.first)
+        XCTAssertEqual(log.entries.count, 1)
+        XCTAssertEqual(entry.request.httpMethod, "GET")
+        XCTAssertEqual(try encodedPath(entry.request), "/api/speech/m%20a%2Fb")
+        XCTAssertNil(entry.request.url?.query)
+        XCTAssertTrue(entry.body.isEmpty, "the app sends no text for speech")
+        assertCredentials(entry.request)
+    }
+
+    private func failure(of reply: StubReply, timeout: TimeInterval = 5) async throws -> SpeechAudioFailure? {
+        let client = try stubbedClient { _ in reply }
+        do {
+            _ = try await client.speechAudio(messageId: "m1", timeout: timeout)
+            return nil
+        } catch {
+            return error as? SpeechAudioFailure
+        }
+    }
+
+    func testEachStatusAndTransportFailureIsATypedFailure() async throws {
+        let json = ["Content-Type": "application/json"]
+        let cases: [(StubReply, SpeechAudioFailure)] = [
+            (StubReply(status: 404, headers: json, chunks: [Data(#"{"error":"no such message"}"#.utf8)]), .notFound),
+            (StubReply(status: 422, headers: json), .unreadable),
+            (StubReply(status: 503, headers: json), .unavailable),
+            (StubReply(status: 401, headers: json), .refused),
+            (StubReply(status: 403, headers: json), .refused),
+            (StubReply(status: 500, headers: json), .http(status: 500)),
+            (StubReply(status: 204, headers: json), .http(status: 204)),
+            (StubReply(headers: ["Content-Type": "audio/mpeg"]), .notAudio),
+            (StubReply(failure: .notConnectedToInternet), .network(.notConnectedToInternet)),
+            (StubReply(failure: .networkConnectionLost), .network(.networkConnectionLost)),
+            (StubReply(failure: .timedOut), .timedOut),
+        ]
+        for (reply, expected) in cases {
+            let got = try await failure(of: reply)
+            XCTAssertEqual(got, expected, "status \(reply.status) failure \(String(describing: reply.failure))")
+        }
+    }
+
+    func testNoAnswerWithinTheTimeLimitIsATimeout() async throws {
+        let got = try await failure(of: StubReply(headers: ["Content-Type": "audio/mpeg"], finish: false), timeout: 0.1)
+        XCTAssertEqual(got, .timedOut)
+        XCTAssertEqual(AlfredClient.speechTimeout, 25)
+    }
+}

@@ -45,8 +45,69 @@ func pairAlfred(_ app: XCUIApplication, pairing: String, opening: Bool = true, p
     XCTAssertTrue(alfredElement("composer", in: app).waitForExistence(timeout: patience), "Alfred's chat did not open\n\(app.debugDescription)")
 }
 
+/// Taps `element` by the centre of its frame, once the frame holds still, and returns whether it did. The frame comes
+/// from two snapshots 0.15 s apart that agree: one taken as the element first exists can be mid-push, mid-scale or
+/// mid-slide. `XCUIElement.tap()` resolves the element again when it runs and fails the test when the element is gone,
+/// and the app can replace the list with the revoked screen at any moment, so a check that the element exists and a
+/// `tap()` after it leave a window for that. A snapshot that cannot be taken only throws, and a tap at a coordinate of
+/// the app does not resolve anything: when the screen has changed meanwhile, the tap lands on the new screen and the
+/// next look finds out. False means the element is not there or still moving: look again.
+@MainActor
+private func tapIfThere(_ element: XCUIElement, in app: XCUIApplication) -> Bool {
+    guard let first = (try? element.snapshot())?.frame else { return false }
+    usleep(150_000)
+    guard let second = (try? element.snapshot())?.frame, second == first else { return false }
+    app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: second.midX, dy: second.midY)).tap()
+    return true
+}
+
+/// Taps 重新配对 until the pairing screen shows: after each tap it waits up to 5 s for 粘贴配对信息 and taps again while
+/// 重新配对 is still on screen, at most 3 taps in all. `taps` counts the taps made, for the failure message.
+@MainActor
+private func tapRepair(_ repair: XCUIElement, paste: XCUIElement, taps: inout Int, in app: XCUIApplication) {
+    while taps < 3 {
+        // A button still moving is looked at again for up to 5 s; one that is gone ends it.
+        let ready = Date().addingTimeInterval(5)
+        var tapped = false
+        while !tapped, Date() < ready, repair.exists {
+            tapped = tapIfThere(repair, in: app)
+        }
+        guard tapped else { return }
+        taps += 1
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline, !paste.exists, repair.exists {
+            usleep(100_000)
+        }
+        if paste.exists || !repair.exists { return }
+    }
+}
+
+/// One step of unpairing: waits for `element`, or 重新配对, whichever shows first, and taps it. The app turns to 重新配对
+/// at any point (its first request to the stack can fail after the list has appeared, and nothing on the list shows
+/// that the exchange is over), so every step checks for it, and every tap is made with `tapIfThere`, which cannot fail
+/// when the screen has changed since the look. It returns true when it tapped the element; when 重新配对 shows first it
+/// taps that (`tapRepair`) and returns false; when neither shows it records a failure naming the step and returns false.
+@MainActor
+private func unpairStep(_ name: String, _ element: XCUIElement, repair: XCUIElement, paste: XCUIElement, taps: inout Int,
+                        in app: XCUIApplication, patience: TimeInterval) -> Bool {
+    let deadline = Date().addingTimeInterval(patience)
+    while Date() < deadline {
+        if tapIfThere(element, in: app) { return true }
+        if repair.exists {
+            XCTContext.runActivity(named: "unpair: 重新配对 shown at \(name)") { _ in
+                tapRepair(repair, paste: paste, taps: &taps, in: app)
+            }
+            return false
+        }
+        usleep(100_000)
+    }
+    XCTFail("no \(name) and no 重新配对\n\(app.debugDescription)")
+    return false
+}
+
 /// Leaves the app on the pairing screen: a paired app unpairs through the menu of Alfred's chat, opened from the list,
 /// and one whose device the server no longer knows (the stack was restarted) pairs again from the failure screen.
+/// Every step of the menu path also accepts 重新配对, which tapping finishes on the pairing screen.
 @MainActor
 func unpairIfPaired(_ app: XCUIApplication, patience: TimeInterval = 30) {
     let paste = app.buttons["粘贴配对信息"]
@@ -56,23 +117,26 @@ func unpairIfPaired(_ app: XCUIApplication, patience: TimeInterval = 30) {
     while Date() < deadline, !paste.exists, !tab.exists, !repair.exists {
         usleep(100_000)
     }
+    var taps = 0
     if repair.exists {
-        repair.tap()
+        XCTContext.runActivity(named: "unpair: 重新配对 shown on the first look") { _ in
+            tapRepair(repair, paste: paste, taps: &taps, in: app)
+        }
     } else if tab.exists {
-        let row = alfredElement("chats.row.alfred", in: app)
-        XCTAssertTrue(row.waitForExistence(timeout: patience), "no list of chats\n\(app.debugDescription)")
-        row.tap()
-        let more = app.buttons["更多"]
-        XCTAssertTrue(more.waitForExistence(timeout: patience), "no menu button\n\(app.debugDescription)")
-        more.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-        let item = app.buttons["取消配对"]
-        XCTAssertTrue(item.waitForExistence(timeout: patience), "no 取消配对 in the menu\n\(app.debugDescription)")
-        item.tap()
-        // The confirmation is a sheet with a button of the same name. Wait for that one: a tap on the first
-        // button of that name can land on the menu item while it is still fading out.
-        let confirm = app.sheets.buttons["取消配对"]
-        XCTAssertTrue(confirm.waitForExistence(timeout: patience), "no confirmation sheet\n\(app.debugDescription)")
-        confirm.tap()
+        XCTContext.runActivity(named: "unpair: menu path") { _ in
+            let row = alfredElement("chats.row.alfred", in: app)
+            guard unpairStep("the list's row (chats.row.alfred)", row, repair: repair, paste: paste, taps: &taps, in: app, patience: patience) else { return }
+            guard unpairStep("the menu button (更多)", app.buttons["更多"], repair: repair, paste: paste, taps: &taps, in: app, patience: patience) else { return }
+            guard unpairStep("the unpair item (取消配对) in the menu", app.buttons["取消配对"], repair: repair, paste: paste, taps: &taps, in: app, patience: patience) else { return }
+            // The confirmation is a sheet with a button of the same name. Wait for that one: a tap on the first
+            // button of that name can land on the menu item while it is still fading out.
+            _ = unpairStep("the unpair confirmation (取消配对 sheet)", app.sheets.buttons["取消配对"], repair: repair, paste: paste, taps: &taps, in: app, patience: patience)
+        }
     }
-    XCTAssertTrue(paste.waitForExistence(timeout: patience), "the app did not return to pairing\n\(app.debugDescription)")
+    finishUnpairing(paste, taps: taps, in: app, patience: patience)
+}
+
+@MainActor
+private func finishUnpairing(_ paste: XCUIElement, taps: Int, in app: XCUIApplication, patience: TimeInterval) {
+    XCTAssertTrue(paste.waitForExistence(timeout: patience), "the app did not return to pairing (重新配对 taps: \(taps))\n\(app.debugDescription)")
 }
