@@ -44,6 +44,7 @@ final class AppModelSpeechTests: XCTestCase {
     /// A paired model in the foreground with Alfred's chat on screen, its stream open.
     private func makeBed(
         speech: FakeSpeech = FakeSpeech(),
+        audio: FakeSpeechAudio = FakeSpeechAudio(),
         preferences: SpeechPreferences = SpeechPreferences(),
         eventCache: EventCache? = nil,
         visible: Bool = true
@@ -71,7 +72,8 @@ final class AppModelSpeechTests: XCTestCase {
                 counter += 1
                 return "c-test-\(counter)"
             },
-            openStream: streams.open
+            openStream: streams.open,
+            fetchSpeechAudio: audio.fetch
         )
         addTeardownBlock { @MainActor in
             model.background()
@@ -451,6 +453,165 @@ final class AppModelSpeechTests: XCTestCase {
 
     func testUnpairingStops() async throws {
         try await checkStops("unpairing") { $0.model.unpair() }
+    }
+
+    // MARK: The server's audio
+
+    private let mp3 = Data("ID3 not really an mp3".utf8)
+
+    /// A spoken run whose first reply `第一条` waits on the audio fetch (`audio.holds`), with `第二条` queued behind it.
+    private func fetchingBed(_ audio: FakeSpeechAudio, speech: FakeSpeech = FakeSpeech()) async throws -> Bed {
+        audio.holds = true
+        let bed = try await makeBed(speech: speech, audio: audio)
+        await sendVoice(bed)
+        try await deliver([echo(1, clientId: "c-test-1", runId: "r1"), reply(2, runId: "r1", text: "第一条"), reply(3, runId: "r1", text: "第二条")], to: bed)
+        await eventually { audio.pending == 1 }
+        XCTAssertEqual(audio.ids, ["m2"])
+        return bed
+    }
+
+    func testAReplyIsPlayedFromTheServersAudioAndNotSpokenOnTheDevice() async throws {
+        let audio = FakeSpeechAudio()
+        audio.answer = .success(mp3)
+        let bed = try await makeBed(audio: audio)
+        await sendVoice(bed)
+        try await deliver([echo(1, clientId: "c-test-1", runId: "r1"), reply(2, runId: "r1", text: "第一条"), reply(3, runId: "r1", text: "第二条")], to: bed)
+        await eventually { bed.speech.played.count == 2 && !bed.model.isSpeaking }
+        XCTAssertEqual(audio.ids, ["m2", "m3"], "the app asks for each reply by its message id")
+        XCTAssertEqual(bed.speech.texts, [], "audio from the server was also read by the device voice")
+    }
+
+    /// Invariant 2: whatever the server answers, the reply is read once on the device, and the queue goes on.
+    func testEveryFailureOfTheFetchFallsBackToTheDeviceVoiceOnce() async throws {
+        let kinds: [SpeechAudioFailure] = [
+            .notFound, .unreadable, .unavailable, .refused, .http(status: 500), .timedOut, .network(.notConnectedToInternet), .notAudio,
+        ]
+        let failures: [any Error] = kinds + [URLError(.cancelled), CancellationError()]
+        for failure in failures {
+            let audio = FakeSpeechAudio()
+            audio.answer = .failure(failure)
+            let bed = try await makeBed(audio: audio)
+            await sendVoice(bed)
+            try await deliver([echo(1, clientId: "c-test-1", runId: "r1"), reply(2, runId: "r1", text: "第一条"), reply(3, runId: "r1", text: "第二条")], to: bed)
+            await eventually { bed.speech.texts == ["第一条", "第二条"] && !bed.model.isSpeaking }
+            XCTAssertEqual(audio.ids, ["m2", "m3"], "\(failure): each reply is fetched once")
+            XCTAssertEqual(bed.speech.played, [], "\(failure)")
+            XCTAssertNil(bed.model.actionFailure, "\(failure): the fallback shows nothing")
+        }
+    }
+
+    func testEmptyOrUnplayableAudioFallsBackOnce() async throws {
+        let audio = FakeSpeechAudio()
+        audio.answer = .success(Data())
+        var bed = try await makeBed(audio: audio)
+        await sendVoice(bed)
+        try await deliver([echo(1, clientId: "c-test-1", runId: "r1"), reply(2, runId: "r1", text: "第一条")], to: bed)
+        await eventually { bed.speech.texts == ["第一条"] && !bed.model.isSpeaking }
+        XCTAssertEqual(bed.speech.played, [])
+
+        let other = FakeSpeechAudio()
+        other.answer = .success(mp3)
+        let speech = FakeSpeech()
+        speech.playsNothing = true
+        bed = try await makeBed(speech: speech, audio: other)
+        await sendVoice(bed)
+        try await deliver([echo(1, clientId: "c-test-1", runId: "r1"), reply(2, runId: "r1", text: "第一条")], to: bed)
+        await eventually { speech.texts == ["第一条"] && !bed.model.isSpeaking }
+        XCTAssertEqual(speech.played, [mp3], "the unplayable audio was tried once")
+        XCTAssertEqual(other.ids, ["m2"])
+    }
+
+    func testAnInterruptionOfThePlayedAudioStopsWithoutReadingItAgain() async throws {
+        let audio = FakeSpeechAudio()
+        audio.answer = .success(mp3)
+        let speech = FakeSpeech()
+        speech.holds = true
+        let bed = try await makeBed(speech: speech, audio: audio)
+        await sendVoice(bed)
+        try await deliver([echo(1, clientId: "c-test-1", runId: "r1"), reply(2, runId: "r1", text: "第一条"), reply(3, runId: "r1", text: "第二条")], to: bed)
+        await eventually { speech.isSaying }
+        speech.interrupt()
+        await eventually { !bed.model.isSpeaking }
+        for _ in 0..<5 { await Task.yield() }
+        XCTAssertEqual(speech.played, [mp3])
+        XCTAssertEqual(speech.texts, [])
+        XCTAssertEqual(audio.ids, ["m2"])
+    }
+
+    /// Invariant 1: each way of silencing a reply, while its audio is still being fetched, plays nothing when the audio
+    /// arrives afterwards, and the reply is not read on the device either.
+    func testAudioThatArrivesAfterAStopIsNeverPlayed() async throws {
+        let stops: [(String, (Bed) async -> Void)] = [
+            ("the stop control", { $0.model.stopSpeaking() }),
+            ("the switch", { $0.model.speaksReplies = false }),
+            ("the microphone", { bed in
+                bed.model.pressMicrophone()
+                await eventually { if case .listening = bed.model.dictationState { true } else { false } }
+            }),
+            ("leaving the chat", { $0.model.chatDisappeared(nil) }),
+            ("another tab", { $0.model.selectedTab = .tasks }),
+            ("the background", { $0.model.background() }),
+            ("unpairing", { $0.model.unpair() }),
+        ]
+        for (path, stop) in stops {
+            let audio = FakeSpeechAudio()
+            audio.answer = .success(mp3)
+            let bed = try await fetchingBed(audio)
+            await stop(bed)
+            XCTAssertFalse(bed.model.isSpeaking, path)
+            audio.release()
+            for _ in 0..<10 { await Task.yield() }
+            try? await Task.sleep(for: .milliseconds(20))
+            XCTAssertEqual(bed.speech.played, [], "\(path): audio that arrived after the stop was played")
+            XCTAssertEqual(bed.speech.texts, [], "\(path): the reply was read after the stop")
+            XCTAssertEqual(audio.ids, ["m2"], "\(path): the queued reply was fetched")
+        }
+    }
+
+    func testAFailureThatArrivesAfterAStopDoesNotFallBackToTheDeviceVoice() async throws {
+        let audio = FakeSpeechAudio()
+        audio.answer = .failure(SpeechAudioFailure.timedOut)
+        let bed = try await fetchingBed(audio)
+        bed.model.stopSpeaking()
+        audio.release()
+        for _ in 0..<10 { await Task.yield() }
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(bed.speech.texts, [])
+        XCTAssertEqual(bed.speech.played, [])
+    }
+
+    /// A stop, then a new spoken reply whose own fetch is under way: the old fetch's late audio is not played in its
+    /// place, only the new one's is.
+    func testLateAudioOfAStoppedReplyIsNotPlayedForALaterOne() async throws {
+        let audio = FakeSpeechAudio()
+        audio.answer = .success(mp3)
+        let bed = try await fetchingBed(audio)
+        bed.model.stopSpeaking()
+        bed.model.selectedTab = .chat
+        bed.model.chatAppeared(nil)
+        await sendVoice(bed)
+        try await deliver([echo(4, clientId: "c-test-2", runId: "r2"), reply(5, runId: "r2", text: "新的")], to: bed)
+        await eventually { audio.pending == 2 }
+        audio.release()
+        await eventually { bed.speech.played.count == 1 && !bed.model.isSpeaking }
+        XCTAssertEqual(audio.ids, ["m2", "m5"])
+        XCTAssertEqual(bed.speech.texts, [])
+    }
+
+    func testTheSwitchTurnedOffStopsAudioBeingPlayed() async throws {
+        let audio = FakeSpeechAudio()
+        audio.answer = .success(mp3)
+        let speech = FakeSpeech()
+        speech.holds = true
+        let bed = try await makeBed(speech: speech, audio: audio)
+        await sendVoice(bed)
+        try await deliver([echo(1, clientId: "c-test-1", runId: "r1"), reply(2, runId: "r1", text: "第一条")], to: bed)
+        await eventually { speech.isSaying }
+        let stops = speech.stops
+        bed.model.speaksReplies = false
+        XCTAssertGreaterThan(speech.stops, stops)
+        XCTAssertFalse(speech.isSaying)
+        XCTAssertFalse(bed.model.isSpeaking)
     }
 }
 
