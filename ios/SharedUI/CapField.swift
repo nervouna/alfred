@@ -38,9 +38,7 @@ struct CapField: View {
                 .foregroundStyle(.secondary)
                 .focused($focused)
                 .onSubmit { focused = false }
-                #if os(iOS)
-                .keyboardType(.decimalPad)
-                #endif
+                .capFieldKeyboard()
                 .accessibilityLabel(title)
                 .accessibilityIdentifier(id)
             }
@@ -59,16 +57,7 @@ struct CapField: View {
                 finish()
             }
         }
-        #if os(iOS)
-        .toolbar {
-            ToolbarItemGroup(placement: .keyboard) {
-                if focused {
-                    Spacer()
-                    Button("完成") { focused = false }
-                }
-            }
-        }
-        #endif
+        .capFieldDoneButton(focused: $focused)
     }
 
     private func finish() {

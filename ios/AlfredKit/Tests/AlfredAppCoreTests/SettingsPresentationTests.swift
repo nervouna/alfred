@@ -154,6 +154,9 @@ final class SettingsPresentationTests: XCTestCase {
         XCTAssertEqual(SettingsPresentation.dailyBudget.editText(3.5, locale: comma), "3,5")
         XCTAssertEqual(SettingsPresentation.dailyBudget.editText(1000, locale: dot), "1000", "no grouping")
         XCTAssertEqual(SettingsPresentation.dailyBudget.entry(SettingsPresentation.dailyBudget.editText(12.34, locale: comma), locale: comma), .amount(12.34))
+        let arabic = Locale(identifier: "ar_EG")
+        XCTAssertEqual(SettingsPresentation.dailyBudget.entry(SettingsPresentation.dailyBudget.editText(3.5, locale: arabic), locale: arabic), .amount(3.5), "a locale whose mark is neither . nor , reads back its own edit text")
+        XCTAssertEqual(SettingsPresentation.dailyBudget.entry("3.5", locale: arabic), .amount(3.5))
     }
 
     func testEveryStepStaysInsideItsRange() {

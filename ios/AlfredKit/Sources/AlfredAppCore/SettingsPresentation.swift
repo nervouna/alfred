@@ -22,7 +22,7 @@ public enum AmountEntry: Hashable, Sendable {
 }
 
 extension SettingsRange {
-    /// The amount a typed text stands for. The decimal mark is the locale's, and the other one of `.` and `,` is taken too
+    /// The amount a typed text stands for. The decimal mark is the locale's (`٫` on `ar_EG`), and either of `.` and `,` is taken too
     /// when it is the only mark (a hardware keyboard types a point where the pad types a comma), unless exactly three
     /// digits follow it, which reads as a grouped thousand (`1,000`) and is refused rather than read as 1. The amount is
     /// rounded to the cent first and then held to the range, so 100.004 is 100 and 0.996 is 1.
@@ -30,8 +30,9 @@ extension SettingsRange {
         let notANumber = AmountEntry.refused("请输入 \(SettingsPresentation.cap(bounds.lowerBound)) 到 \(SettingsPresentation.cap(bounds.upperBound)) 之间的数字")
         let trimmed = text.trimmingCharacters(in: .whitespaces)
         let own = Character(locale.decimalSeparator ?? ".")
-        let marks = trimmed.filter { $0 == "." || $0 == "," }
-        guard marks.count <= 1, trimmed.allSatisfy({ ($0 >= "0" && $0 <= "9") || $0 == "." || $0 == "," }) else { return notANumber }
+        let isMark: (Character) -> Bool = { $0 == "." || $0 == "," || $0 == own }
+        let marks = trimmed.filter(isMark)
+        guard marks.count <= 1, trimmed.allSatisfy({ ($0 >= "0" && $0 <= "9") || isMark($0) }) else { return notANumber }
         var number = trimmed
         if let mark = marks.first {
             let after = trimmed[trimmed.index(after: trimmed.firstIndex(of: mark)!)...]
