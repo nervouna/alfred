@@ -26,6 +26,7 @@ Most of the code is written by Claude Code agents: each issue is a spec, an impl
 - The Alfred app (`ios/`), paired with the workbench ([docs/workbench.md](docs/workbench.md)), to talk to it
 - An Anthropic API key in `ALFRED_ANTHROPIC_API_KEY`. Give Alfred a key of its own, in a Console workspace with a spend limit, so a leaked key costs at most that limit and can be revoked without touching anything else
   - or, with `ALFRED_PROVIDER=deepseek`, a DeepSeek API key in `ALFRED_DEEPSEEK_API_KEY` instead ([Provider](#provider))
+  - or, with `ALFRED_PROVIDER=openai`, an OpenAI API key in `ALFRED_OPENAI_API_KEY` instead
 - Optional, for image generation: the [`mmx`](https://www.npmjs.com/package/mmx-cli) CLI with a MiniMax Token Plan key in `~/.mmx/config.json` or `$MMX_CONFIG_DIR/config.json` (check with `mmx quota show`)
 
 ## Usage
@@ -153,15 +154,16 @@ The variables are defaults. The app can override `ALFRED_MAX_BUDGET_USD`, `ALFRE
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `ALFRED_PROVIDER` | `anthropic` | the provider every model call goes to: `anthropic` or `deepseek` ([Provider](#provider)); any other value stops Alfred at start |
+| `ALFRED_PROVIDER` | `anthropic` | the provider every model call goes to: `anthropic`, `deepseek` or `openai` ([Provider](#provider)); any other value stops Alfred at start |
 | `ALFRED_ANTHROPIC_API_KEY` | required with `anthropic` | Anthropic API key; inherited `ANTHROPIC_*` variables are ignored |
 | `ALFRED_DEEPSEEK_API_KEY` | required with `deepseek` | DeepSeek API key |
+| `ALFRED_OPENAI_API_KEY` | required with `openai` | OpenAI API key; only Alfred's own process holds it ([Provider](#provider)) |
 | `ALFRED_LOG` | `info` | `debug` logs the agent's stderr |
 | `ALFRED_MAX_BUDGET_USD` | `10` | spend cap per query, follow-ups and background subagents included |
 | `ALFRED_DAILY_BUDGET_USD` | `20` | spend per day (owner's time zone), scheduled runs and idea generations included; once reached, nothing new starts |
 | `ALFRED_MONTHLY_BUDGET_USD` | `200` | spend per calendar month: once reached, no new run starts this month |
 | `ALFRED_SESSION_IDLE_HOURS` | `4` | idle hours before the next task starts a new session; `0` disables |
-| `ALFRED_AUTO_MODE` | `off` | `shadow` runs Alfred's attended chat in the Agent SDK's auto mode for the task, bot, `bot_ask` and computer access proposals, with their cards still deciding ([docs/agent.md](docs/agent.md#auto-mode-in-shadow)); any other value is refused at start and stays `off`; with `ALFRED_PROVIDER=deepseek` it is always `off`, every tool asks on its card |
+| `ALFRED_AUTO_MODE` | `off` | `shadow` runs Alfred's attended chat in the Agent SDK's auto mode for the task, bot, `bot_ask` and computer access proposals, with their cards still deciding ([docs/agent.md](docs/agent.md#auto-mode-in-shadow)); any other value is refused at start and stays `off`; with `ALFRED_PROVIDER=deepseek` or `openai` it is always `off`, every tool asks on its card |
 | `ALFRED_AUTO_CLASSIFIER` | unset | With `ALFRED_AUTO_MODE=shadow`, the card groups that leave their card for the classifier, comma-separated; only `tasks` is known. The classifier's allow runs `task_create`/`task_update` with no card, and a call it is unsure of gets the tool's card ([docs/agent.md](docs/agent.md#auto-mode-in-shadow)); an unknown name is refused at start and ignored |
 | `ALFRED_COMPACT_TOKENS` | `100000` | context size at which Claude Code compacts; `0` keeps its own window, else at least 20000 |
 | `ALFRED_MMX_BIN` | `$CLAUDE_CONFIG_DIR/skills/mmx/bin/mmx` (`~/.claude/…` when unset) | `mmx` executable for `generate_image` |
@@ -268,6 +270,9 @@ Every model call (chats, tasks, revisions, asks, subagents, the memory scan, the
 | --- | --- | --- | --- |
 | `anthropic` (default) | `ALFRED_ANTHROPIC_API_KEY` | Anthropic's API | `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` |
 | `deepseek` | `ALFRED_DEEPSEEK_API_KEY` | `https://api.deepseek.com/anthropic` | `deepseek-flash` for all three |
+| `openai` | `ALFRED_OPENAI_API_KEY` | OpenAI's Responses API, through Alfred's translator | `gpt-6.3-astra`, `gpt-6.3-astra`, `gpt-6-luna` |
+
+OpenAI serves no Messages endpoint, so with `openai` Alfred translates: its own process runs a server on `127.0.0.1` that turns each of Claude Code's requests into one to OpenAI's Responses API and the answer back, adding the key itself; Claude Code is given the server's address and a placeholder key ([docs/agent.md](docs/agent.md#agent-sandbox)). Claude Code's helper calls (WebFetch's summaries among them) run on the `haiku` tier's model. Auto mode's classifier does not run on it, and a whole PDF is read as page images, as on `deepseek`.
 
 The tiers keep their names in `/model`, tasks and bots; replies and run records name the real ID. A missing key of the chosen provider stops Alfred at start. To switch, set `ALFRED_PROVIDER` (and the provider's key) and restart Alfred; to switch back, unset it or set it to `anthropic` and restart. The first message of each chat after a switch starts a new session ([docs/agent.md](docs/agent.md#sessions-and-context)).
 
@@ -282,7 +287,8 @@ src/daily.ts        the daily clock the idea generation and the friction reading
 src/events.ts       the append-only event log clients read
 src/runs.ts         run ids and records, the heartbeat the workbench reads
 src/api/            the client API: schema, the Unix-socket server, the client behind `api`
-src/agent/          the Agent SDK handler (intake queue, routing, stop), questions, guard, rules, skills, tools, sessions, memory
+src/agent/          the Agent SDK handler (intake queue, routing, stop), questions, guard, rules, skills, tools, sessions, memory;
+                    openai/ the Messages-to-Responses translator and its loopback server
 src/computers/      the computer channel: protocol, job hub, a fake runner for tests
 src/documents/      workspace versions in git, the document store, the document commands
 src/friction/       the friction ledger, what a reading reads, its prompt and checks, its daily schedule and the counts `friction` prints
