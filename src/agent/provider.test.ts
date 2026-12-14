@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
+import http from "node:http";
 import path from "node:path";
 import { after, test } from "node:test";
 
@@ -29,8 +30,9 @@ Object.assign(process.env, {
 });
 delete process.env.ALFRED_COMPACT_TOKENS;
 
-const { MODELS, PROVIDERS, activeProvider, agentEnv, subagentDefinitions } = await import("./config.ts");
-const { DEEPSEEK_PRICING, pricingOverrides } = await import("./pricing.ts");
+const { MODELS, PROVIDERS, activeProvider, agentEnv, ensureProvider, managedPricingArgs, stopProvider, subagentDefinitions } = await import("./config.ts");
+const { DEEPSEEK_PRICING, OPENAI_PRICING, pricingOverrides } = await import("./pricing.ts");
+const { OPENAI_RESPONSES_URL } = await import("./openai/server.ts");
 const { agentOptions, createAgentHandler, recordScan } = await import("./handler.ts");
 const { extractModel, extractionOptions } = await import("./memory-scan.ts");
 const { frictionOptions } = await import("../friction/generate.ts");
@@ -85,7 +87,11 @@ const INHERITED = { ANTHROPIC_API_KEY: "sk-shell", ANTHROPIC_BASE_URL: "https://
 /** The names agentEnv() is expected to pass through from this process: every one but the dropped families and the keys. */
 function passedThrough(): string[] {
   return Object.keys(process.env).filter(
-    (name) => process.env[name] !== undefined && !name.startsWith("ANTHROPIC_") && !name.startsWith("CLAUDE") && name !== "ALFRED_ANTHROPIC_API_KEY" && name !== "ALFRED_DEEPSEEK_API_KEY",
+    (name) =>
+      process.env[name] !== undefined &&
+      !name.startsWith("ANTHROPIC_") &&
+      !name.startsWith("CLAUDE") &&
+      !["ALFRED_ANTHROPIC_API_KEY", "ALFRED_DEEPSEEK_API_KEY", "ALFRED_OPENAI_API_KEY"].includes(name),
   );
 }
 
@@ -167,8 +173,8 @@ const newHandler = (runQuery?: typeof query, stateFile = path.join(tmp, `state-$
 };
 
 test("an unknown ALFRED_PROVIDER stops Alfred at start, naming the variable", async () => {
-  await withEnv({ ALFRED_PROVIDER: "openai" }, () => {
-    assert.throws(() => newHandler(), /ALFRED_PROVIDER must be one of anthropic, deepseek, not "openai"/);
+  await withEnv({ ALFRED_PROVIDER: "openrouter" }, () => {
+    assert.throws(() => newHandler(), /ALFRED_PROVIDER must be one of anthropic, deepseek, openai, not "openrouter"/);
   });
 });
 
@@ -557,5 +563,160 @@ test("anthropic: a Read of a whole PDF passes for the main agent and a subagent"
   await withEnv({ ALFRED_PROVIDER: "anthropic" }, async () => {
     const options = agentOptions({ out: quietOut(), model: "sonnet" });
     for (const subagent of [false, true]) assert.equal(await readDenial(options, { file_path: path.join(tmp, "workspace", "inbox", "report.pdf") }, subagent), undefined);
+  });
+});
+
+// --- openai, through the in-process translator (#602) ------------------------------------------------------------------
+
+const OPENAI_KEY = "sk-proj-real-openai-key-for-tests-0123456789";
+const OPENAI = { ALFRED_PROVIDER: "openai", ALFRED_OPENAI_API_KEY: OPENAI_KEY };
+const ASTRA = "gpt-6.3-astra";
+const LUNA = "gpt-6-luna";
+
+/** The names whose value holds the real key, anywhere in it: the answer must always be none. */
+function holdingKey(values: Record<string, string | null | undefined>): string[] {
+  return Object.entries(values)
+    .filter(([, value]) => value?.includes(OPENAI_KEY))
+    .map(([name]) => name);
+}
+
+/** Every file under `dir` whose content holds the real key, by path. */
+function filesHoldingKey(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  return (fs.readdirSync(dir, { recursive: true, withFileTypes: true }) as fs.Dirent[])
+    .filter((e) => e.isFile())
+    .map((e) => path.join(e.parentPath, e.name))
+    .filter((file) => fs.readFileSync(file).includes(OPENAI_KEY));
+}
+
+/** A POST of `body` to the translator at `base` with `token`, through http.request (fetch may be replaced in the test). */
+function post(base: string, token: string, body: unknown): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const url = new URL(base);
+    const req = http.request({ host: url.hostname, port: url.port, path: "/v1/messages", method: "POST", headers: { "content-type": "application/json", "x-api-key": token } }, (res) => {
+      res.resume();
+      res.on("end", () => resolve(res.statusCode ?? 0));
+    });
+    req.on("error", reject);
+    req.end(JSON.stringify(body));
+  });
+}
+
+test("the openai profile: astra on sonnet and opus, luna on haiku, no PDFs, no classifier, OpenAI's prices, behind the translator", () => {
+  assert.deepEqual(PROVIDERS.openai, {
+    name: "openai",
+    translator: true,
+    keyVar: "ALFRED_OPENAI_API_KEY",
+    models: { sonnet: ASTRA, opus: ASTRA, haiku: LUNA },
+    pdfDocuments: false,
+    autoClassifier: false,
+    pricing: OPENAI_PRICING,
+  });
+  assert.equal("baseUrl" in PROVIDERS.openai, false, "the base URL is the translator's, known only once it listens");
+});
+
+test("openai fails closed without its key: the handler refuses to start, no translator starts, agentEnv sends no other key", async () => {
+  await withEnv({ ...OPENAI, ALFRED_OPENAI_API_KEY: undefined, ANTHROPIC_API_KEY: "sk-shell" }, async () => {
+    assert.throws(() => newHandler(), /ALFRED_OPENAI_API_KEY must be set/);
+    await assert.rejects(ensureProvider(), /ALFRED_OPENAI_API_KEY must be set/);
+    assert.throws(() => agentEnv(), /ALFRED_OPENAI_API_KEY must be set/);
+  });
+  await withEnv({ ...OPENAI, ALFRED_OPENAI_API_KEY: "" }, async () => {
+    await assert.rejects(ensureProvider(), /ALFRED_OPENAI_API_KEY must be set/);
+  });
+  await withEnv(OPENAI, () => {
+    assert.throws(() => agentEnv(), /the openai translator is not running/, "no translator was left running by the refusals");
+  });
+});
+
+test("openai: the CLI's environment and arguments hold the translator's URL and a placeholder, never the real key", async () => {
+  await withEnv({ ...INHERITED, ...OPENAI }, async () => {
+    await ensureProvider();
+    try {
+      const env = agentEnv();
+      assert.deepEqual(inheritedProblems(env, [...PROVIDER_VARS, MANAGED]), []);
+      assert.deepEqual(holdingKey(env), [], "no variable holds the key");
+      assert.match(env.ANTHROPIC_API_KEY ?? "", /^alfred-local-[0-9a-f]{48}$/);
+      assert.match(env.ANTHROPIC_BASE_URL ?? "", /^http:\/\/127\.0\.0\.1:\d+$/);
+      assert.equal(env.ANTHROPIC_DEFAULT_OPUS_MODEL, ASTRA);
+      assert.equal(env.ANTHROPIC_DEFAULT_SONNET_MODEL, ASTRA);
+      assert.equal(env.ANTHROPIC_DEFAULT_HAIKU_MODEL, LUNA);
+      assert.equal(env.ANTHROPIC_SMALL_FAST_MODEL, LUNA);
+      assert.equal(env[MANAGED], "1");
+      for (const [name, build] of Object.entries(optionBuilders())) {
+        const options = build();
+        assert.deepEqual(holdingKey(options.env ?? {}), [], `${name}: env`);
+        assert.deepEqual(holdingKey(options.extraArgs ?? {}), [], `${name}: arguments`);
+      }
+    } finally {
+      await stopProvider();
+    }
+  });
+});
+
+test("openai: every query is priced at OpenAI's rows (costBasis managed), the scan, friction and ideas included", async () => {
+  await withEnv(OPENAI, async () => {
+    await ensureProvider();
+    try {
+      const rows = pricingOverrides(OPENAI_PRICING, new Date());
+      assert.deepEqual(rows, {
+        [ASTRA]: { input: 8, output: 40, cacheRead: 0.4, cacheWrite5m: 10, cacheWrite1h: 20 },
+        [LUNA]: { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite5m: 0.125, cacheWrite1h: 0.25 },
+      });
+      for (const [name, build] of Object.entries(optionBuilders())) {
+        const options = build();
+        assert.equal(options.env?.[MANAGED], "1", name);
+        assert.deepEqual(JSON.parse(options.extraArgs?.["managed-settings"] ?? "{}"), { modelPricing: { overrides: rows } }, name);
+      }
+      assert.deepEqual(Object.keys(managedPricingArgs().extraArgs ?? {}), ["managed-settings"]);
+      assert.equal(frictionOptions(new AbortController()).model, ASTRA);
+      assert.equal(extractModel(), LUNA);
+    } finally {
+      await stopProvider();
+    }
+  });
+});
+
+test("openai, the production path: the translator config.ts starts sends to OpenAI's own Responses endpoint with the real key", async () => {
+  const realFetch = globalThis.fetch;
+  const calls: { url: string; authorization: string | null }[] = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: String(input), authorization: new Headers(init?.headers).get("authorization") });
+    return new Response(JSON.stringify({ id: "resp_p", status: "completed", output: [], usage: { input_tokens: 1, output_tokens: 1 } }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    await withEnv(OPENAI, async () => {
+      await ensureProvider();
+      const env = agentEnv();
+      const status = await post(env.ANTHROPIC_BASE_URL ?? "", env.ANTHROPIC_API_KEY ?? "", { model: ASTRA, max_tokens: 16, messages: [{ role: "user", content: "hi" }] });
+      assert.equal(status, 200);
+      await stopProvider();
+      await assert.rejects(post(env.ANTHROPIC_BASE_URL ?? "", env.ANTHROPIC_API_KEY ?? "", {}), /ECONNREFUSED/, "stopped, it listens no more");
+    });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  assert.deepEqual(calls, [{ url: OPENAI_RESPONSES_URL, authorization: `Bearer ${OPENAI_KEY}` }]);
+  assert.equal(new URL(OPENAI_RESPONSES_URL).host, "api.openai.com");
+});
+
+test("openai: a chat run's query gets the translator, its record names astra, nothing in the state dir holds the key, and the handler's shutdown stops it", async () => {
+  await withEnv(OPENAI, async () => {
+    const t = setup();
+    await t.send("你好");
+    await until("the run to end", () => t.finished(1));
+    const [seen] = t.agent.queries;
+    assert.ok(seen);
+    assert.equal(seen.options.model, ASTRA);
+    assert.match(seen.options.env?.ANTHROPIC_BASE_URL ?? "", /^http:\/\/127\.0\.0\.1:\d+$/);
+    assert.deepEqual(holdingKey(seen.options.env ?? {}), []);
+    assert.deepEqual(holdingKey(seen.options.extraArgs ?? {}), []);
+    assert.equal(t.state().owner?.sessionProvider, "openai");
+    assert.ok(t.runs().filter((r) => r.kind === "task").every((r) => r.model === ASTRA));
+    assert.deepEqual(filesHoldingKey(tmp), [], "the state dir and the workspace");
+    const base = seen.options.env?.ANTHROPIC_BASE_URL ?? "";
+    await t.handler.shutdown();
+    assert.throws(() => agentEnv(), /the openai translator is not running/);
+    await assert.rejects(post(base, "x", {}), /ECONNREFUSED/);
   });
 });

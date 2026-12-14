@@ -84,3 +84,19 @@ export function ratesAt(row: PriceRow, at: Date): Rates {
 export function pricingOverrides(pricing: ProviderPricing, at: Date): Record<string, Rates> {
   return Object.fromEntries(Object.entries(pricing.models).map(([model, row]) => [model, ratesAt(row, at)]));
 }
+
+/**
+ * OpenAI's standard-tier list prices for the openai profile's two models, from https://developers.openai.com/api/docs/pricing
+ * (checked 2026-12-14; the page's rates for prompts up to 272K tokens, which are the only rates it lists for these two models:
+ * Alfred compacts long before that, ALFRED_COMPACT_TOKENS, 100K by default). Since GPT-5.6 a write to the
+ * prompt cache is billed instead of the uncached input: the 30-minute write (the default, priced here as cacheWrite5m) at
+ * 1.25× the input rate, the 12-hour one (cacheWrite1h) at 2.5×, per https://developers.openai.com/api/docs/guides/prompt-caching.
+ * The web search tool is $10 per 1,000 calls, its content tokens billed at the model's rates inside the usage.
+ */
+export const OPENAI_PRICING: ProviderPricing = {
+  models: {
+    "gpt-6.3-astra": { input: 8, output: 40, cacheRead: 0.4, cacheWrite5m: 10, cacheWrite1h: 20 },
+    "gpt-6-luna": { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite5m: 0.125, cacheWrite1h: 0.25 },
+  },
+  webSearchUsd: 0.01,
+};
