@@ -10,7 +10,6 @@ final class LiveSpeech: NSObject, SpeechSystem {
     private var current: (utterance: AVSpeechUtterance, done: CheckedContinuation<SpeechEnd, Never>)?
     private var player: AVAudioPlayer?
     private var playing: CheckedContinuation<SpeechEnd, Never>?
-    private var playerDelegate: PlayerDelegate?
     private var observers: [any NSObjectProtocol] = []
 
     override init() {
@@ -49,17 +48,12 @@ final class LiveSpeech: NSObject, SpeechSystem {
         endPlayer(.cancelled)
         guard let player = try? AVAudioPlayer(data: audio) else { return .unplayable }
         guard AudioSessionOwner.shared.beginSpeaking() else { return .ended(.cancelled) }
-        let delegate = PlayerDelegate { [weak self] id, finished in
-            guard let self, let current = self.player, ObjectIdentifier(current) == id else { return }
-            endPlayer(finished ? .finished : .cancelled)
-        }
-        player.delegate = delegate
+        player.delegate = self
         guard player.prepareToPlay(), player.play() else {
             AudioSessionOwner.shared.endSpeaking()
             return .unplayable
         }
         self.player = player
-        playerDelegate = delegate
         return .ended(await withCheckedContinuation { playing = $0 })
     }
 
@@ -71,10 +65,10 @@ final class LiveSpeech: NSObject, SpeechSystem {
     }
 
     /// Ends the audio being played.
-    private func endPlayer(_ how: SpeechEnd) {
+    private func endPlayer(_ how: SpeechEnd, player ended: ObjectIdentifier? = nil) {
+        guard ended == nil || player.map(ObjectIdentifier.init) == ended else { return }
         player?.stop()
         player = nil
-        playerDelegate = nil
         let continuation = playing
         playing = nil
         continuation?.resume(returning: how)
@@ -122,21 +116,14 @@ extension LiveSpeech: AVSpeechSynthesizerDelegate {
     }
 }
 
-/// Tells `LiveSpeech` that the player came to its end.
-private final class PlayerDelegate: NSObject, AVAudioPlayerDelegate {
-    private let done: @MainActor (ObjectIdentifier, Bool) -> Void
-
-    init(done: @escaping @MainActor (ObjectIdentifier, Bool) -> Void) {
-        self.done = done
+extension LiveSpeech: AVAudioPlayerDelegate {
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let id = ObjectIdentifier(player)
+        Task { @MainActor in self.endPlayer(flag ? .finished : .cancelled, player: id) }
     }
 
-    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
         let id = ObjectIdentifier(player)
-        Task { @MainActor in self.done(id, flag) }
-    }
-
-    func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
-        let id = ObjectIdentifier(player)
-        Task { @MainActor in self.done(id, false) }
+        Task { @MainActor in self.endPlayer(.cancelled, player: id) }
     }
 }
