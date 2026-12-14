@@ -225,6 +225,14 @@ public struct AlfredClient: Sendable {
         return destination
     }
 
+    /// The bytes of GET /api/speech/<message id>, with the status errors as `AlfredError`.
+    func fetchSpeech(messageId: String) async throws -> Data {
+        let request = authorized("GET", try endpoint("/api/speech/" + Self.encode(messageId)))
+        let data = try await fetch(request) { $0 == 200 }
+        guard !data.isEmpty else { throw SpeechAudioFailure.notAudio }
+        return data
+    }
+
     /// POST /api/push. Alfred answers 204.
     public func registerPush(_ registration: PushRegistration) async throws {
         var request = authorized("POST", try endpoint("/api/push"))
