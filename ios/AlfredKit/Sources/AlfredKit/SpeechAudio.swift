@@ -17,7 +17,7 @@ public enum SpeechAudioFailure: Error, Hashable, Sendable {
     case timedOut
     /// The request did not complete (no network, a lost connection).
     case network(URLError.Code)
-    /// A 200 with no bytes, or a body that is not audio.
+    /// A 200 with no bytes. (Bytes that are not audio fail later, when the app tries to play them.)
     case notAudio
 }
 

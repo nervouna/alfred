@@ -50,7 +50,7 @@ public enum SpeechPlayback: Hashable, Sendable {
 }
 
 /// What the app asks of the system to read text aloud on the phone, behind a protocol so tests can drive it. The speech
-/// is made on the device; nothing is sent anywhere. The server's audio for a reply is played through `play`.
+/// is made on the device, or comes from the server as MP3 and is played through `play`.
 @MainActor
 public protocol SpeechSystem {
     /// The voices installed on the phone.
