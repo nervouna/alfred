@@ -78,12 +78,15 @@ function configuredAutoMode(): AutoMode {
 
 /**
  * The mode Alfred's chat runs in, read at each run so a change applies to the next one: the setting, except that on a provider
- * whose profile has `autoClassifier` false it is `off` whatever the setting says (#586). The classifier would run on that
- * provider's model, which nobody has checked, and it decides what runs without the owner's tap; every tool asks on its card.
+ * whose profile allows no group on the classifier it is `off` whatever the setting says (#586), and on one that allows only some
+ * (#617) it is `shadow` only when ALFRED_AUTO_CLASSIFIER names at least one of them. The classifier would run on that provider's
+ * model and decides what runs without the owner's tap; every other tool asks on its card.
  */
 export function autoMode(): AutoMode {
   const mode = configuredAutoMode();
-  return mode === "shadow" && !activeProvider().autoClassifier ? "off" : mode;
+  if (mode !== "shadow") return mode;
+  const allowed = activeProvider().classifierGroups;
+  return allowed === "all" || classifierGroups().size > 0 ? "shadow" : "off";
 }
 
 export const CLASSIFIER_VAR = "ALFRED_AUTO_CLASSIFIER";
@@ -93,33 +96,63 @@ export type ClassifierGroup = (typeof CLASSIFIER_GROUPS)[number];
 /** The tools of each group on the classifier: only these may get a card through canUseTool. */
 const CLASSIFIER_TOOLS: Record<ClassifierGroup, readonly string[]> = { tasks: ["mcp__alfred__task_create", "mcp__alfred__task_update"] };
 
+/** The groups ALFRED_AUTO_CLASSIFIER names, split into those on the classifier and the names refused (unknown, or not allowed on the active provider). */
+function namedGroups(): { on: ReadonlySet<ClassifierGroup>; refused: string[]; raw: string } {
+  const allowed = activeProvider().classifierGroups;
+  const raw = process.env[CLASSIFIER_VAR]?.trim() ?? "";
+  const names = raw.split(/[\s,]+/).filter(Boolean);
+  const on = new Set<ClassifierGroup>();
+  const refused: string[] = [];
+  for (const name of names) {
+    const known = (CLASSIFIER_GROUPS as readonly string[]).includes(name);
+    if (known && (allowed === "all" || (allowed as readonly string[]).includes(name))) on.add(name as ClassifierGroup);
+    else refused.push(name);
+  }
+  return { on, refused, raw };
+}
+
 let refusedGroups: string | undefined;
 /**
  * The groups switched from their card to the classifier, read at each run: a comma- or space-separated list of names. Unset or
- * empty is none. A name that is not in CLASSIFIER_GROUPS is refused with a log line (once per value) and ignored; its group stays
- * on its card. It applies only in a shadow run (agentOptions).
+ * empty is none. A name that is not in CLASSIFIER_GROUPS, or that the active provider's profile does not allow (#617), is refused
+ * with a log line (once per value) and ignored; its group stays on its card. It applies only in a shadow run (agentOptions).
  */
 export function classifierGroups(): ReadonlySet<ClassifierGroup> {
-  // A provider without a checked classifier has no group on it (autoMode).
-  if (!activeProvider().autoClassifier) return new Set();
-  const raw = process.env[CLASSIFIER_VAR]?.trim() ?? "";
-  const names = raw.split(/[\s,]+/).filter(Boolean);
-  const known = new Set(names.filter((name): name is ClassifierGroup => (CLASSIFIER_GROUPS as readonly string[]).includes(name)));
-  const unknown = names.filter((name) => !(CLASSIFIER_GROUPS as readonly string[]).includes(name));
-  if (unknown.length && refusedGroups !== raw) {
-    refusedGroups = raw;
-    log.error(`${CLASSIFIER_VAR}: ${unknown.map((name) => JSON.stringify(name.slice(0, 40))).join(", ")} refused and ignored: only ${CLASSIFIER_GROUPS.join(", ")} can leave its card, so the group stays on its card`);
+  const { on, refused, raw } = namedGroups();
+  const key = `${activeProvider().name} ${raw}`;
+  if (refused.length && refusedGroups !== key) {
+    refusedGroups = key;
+    log.error(`${CLASSIFIER_VAR}: ${refused.map((name) => JSON.stringify(name.slice(0, 40))).join(", ")} refused and ignored on provider ${activeProvider().name}: only ${[...allowedGroups()].join(", ") || "no group"} can leave its card, so the group stays on its card`);
   }
-  return known;
+  return on;
+}
+
+/** The groups the active provider's profile allows on the classifier and that exist. */
+function allowedGroups(): readonly ClassifierGroup[] {
+  const allowed = activeProvider().classifierGroups;
+  return allowed === "all" ? CLASSIFIER_GROUPS : allowed;
+}
+
+/**
+ * The tools that come off allowedTools in a shadow run: all five on a provider that allows every group; otherwise only the tools
+ * of the groups both allowed and named, so every other tool keeps its card and the classifier never judges it.
+ */
+export function classifierTools(): readonly string[] {
+  return activeProvider().classifierGroups === "all" ? SHADOW_TOOL_NAMES : [...classifierGroups()].flatMap((group) => CLASSIFIER_TOOLS[group]);
 }
 
 /** At startup: says which mode Alfred's chat runs in, refuses an unknown value with a clear line (it stays off), and says when the provider overrides the setting. */
 export function checkAutoMode(): void {
   const provider = activeProvider();
-  if (!provider.autoClassifier) {
-    const named = process.env[CLASSIFIER_VAR]?.trim();
-    if (configuredAutoMode() === "shadow" || named) {
-      log.info(`${AUTO_MODE_VAR} and ${CLASSIFIER_VAR} are overridden: auto mode's classifier is not checked on provider ${provider.name}, so auto mode is off and every tool asks on its card`);
+  const { on, refused } = namedGroups();
+  if (provider.classifierGroups !== "all") {
+    const allowed = allowedGroups();
+    if (configuredAutoMode() !== "shadow" && !process.env[CLASSIFIER_VAR]?.trim()) return;
+    const refusedText = refused.length ? `; ${refused.join(", ")} ${refused.length === 1 ? "is" : "are"} not allowed there and ignored` : "";
+    if (autoMode() === "shadow") {
+      log.info(`${AUTO_MODE_VAR}=shadow on provider ${provider.name}: the classifier judges only ${[...on].join(", ")}; the other cards stay${refusedText}`);
+    } else {
+      log.info(`${AUTO_MODE_VAR} and ${CLASSIFIER_VAR} are overridden: on provider ${provider.name} the classifier may judge only ${allowed.join(", ") || "no group"}, and none is named in a shadow run, so auto mode is off and every tool asks on its card${refusedText}`);
     }
     return;
   }

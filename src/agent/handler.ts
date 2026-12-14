@@ -152,7 +152,7 @@ import { MEMORY_LOCK_FILE, MEMORY_SCAN_LOCK_FILE, MemoryScanScheduler, failedSca
 import type { ScanReport } from "./memory-scan.ts";
 import { type Locked, MemoryLock, capIndex, loadMemories, syncMemoryIndex } from "./memory.ts";
 import { QUESTION_TOOL, answersFromReply, denyPermissionPrompts, questionHook } from "./questions.ts";
-import { SHADOW_TOOL_NAMES, ShadowDecisions, autoMode, checkAutoMode, classifierCanUseTool, classifierGroups } from "./auto-mode.ts";
+import { ShadowDecisions, autoMode, checkAutoMode, classifierCanUseTool, classifierGroups, classifierTools } from "./auto-mode.ts";
 import type { ClassifierGroup } from "./auto-mode.ts";
 import type { AskOwner, QuestionOutcome } from "./questions.ts";
 import { revisionMessage, revisionPrompt, revisionSettings, revisionsSection } from "./revision.ts";
@@ -856,6 +856,8 @@ export function agentOptions(params: {
   const cardAsk = params.ask && decisions ? decisions.wrapAsk(params.ask) : params.ask;
   // The groups switched from their card to the classifier (#568), read now so a change applies to the next run: only in such a run.
   const classifier: ReadonlySet<ClassifierGroup> = decisions ? classifierGroups() : new Set();
+  // The tools that come off allowedTools: all five, or on a provider that allows only some groups just those groups' (#617).
+  const cut: readonly string[] = decisions ? classifierTools() : [];
   // The task tools confirm with the owner through `ask`, and only the chat has an owner to ask: an unattended run never gets them.
   // The bot store lets a task be made for one of the owner's bots (task-tools.ts); without it only Alfred's tasks.
   const taskTools = params.tasks && cardAsk && !unattended && !bot ? taskToolDefinitions(params.tasks, cardAsk, params.abortController?.signal, params.bots, { cardless: classifier.has("tasks") }) : undefined;
@@ -928,7 +930,7 @@ export function agentOptions(params: {
     }),
     tools,
     // In a shadow run the five tools are not listed, so the classifier decides whether a call reaches the tool; its card then decides.
-    allowedTools: decisions ? allowed.filter((name) => !SHADOW_TOOL_NAMES.includes(name)) : allowed,
+    allowedTools: decisions ? allowed.filter((name) => !cut.includes(name)) : allowed,
     plugins: skillPlugins(),
     skills: "all",
     agents: subagents ? subagentDefinitions({ external: subagentExternalTools(external, Boolean(unattended)), generateImage, unattended: Boolean(unattended) }) : undefined,
@@ -942,7 +944,7 @@ export function agentOptions(params: {
         ? classifierCanUseTool({ groups: classifier, cardOf: (name, input) => taskCallCard(params.tasks!, params.bots, name, input), ask: params.ask, decisions, signal: params.abortController?.signal })
         : denyPermissionPrompts
       : undefined,
-    mcpServers: { alfred: createAlfredTools(params.out, params.abortController?.signal, params.run, decisions ? asking.map((def) => decisions.wrapTool(def)) : asking, params.documents, replying, spendQuery, { mediaOrigins: media.main ? media.origins : [], generateImage }, quiet, deferring ? new Set(DEFERRED_TOOL_NAMES) : undefined), ...offer.mcpServers },
+    mcpServers: { alfred: createAlfredTools(params.out, params.abortController?.signal, params.run, decisions ? asking.map((def) => (cut.includes(`mcp__alfred__${def.name}`) ? decisions.wrapTool(def) : def)) : asking, params.documents, replying, spendQuery, { mediaOrigins: media.main ? media.origins : [], generateImage }, quiet, deferring ? new Set(DEFERRED_TOOL_NAMES) : undefined), ...offer.mcpServers },
     // A server's headers travel in the initialize request, never on the command line.
     mcpServersDelivery: "initialize",
     hooks: {

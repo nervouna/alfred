@@ -11,6 +11,7 @@ import type { RulesFile } from "./rules.ts";
 import type { PromptIndex } from "./memory.ts";
 import { DEEPSEEK_PRICING, OPENAI_PRICING, pricingOverrides } from "./pricing.ts";
 import type { ProviderPricing } from "./pricing.ts";
+import type { ClassifierGroup } from "./auto-mode.ts";
 import { startTranslator } from "./openai/server.ts";
 import type { Translator } from "./openai/server.ts";
 
@@ -33,8 +34,11 @@ export interface ProviderProfile {
   models: Record<ModelKey, string>;
   /** Whether the provider reads PDF document blocks. */
   pdfDocuments: boolean;
-  /** Whether auto mode's classifier can run on the provider. */
-  autoClassifier: boolean;
+  /**
+   * The groups auto mode's classifier may judge on the provider (#617): "all" where it has been checked for every group, a list
+   * where the owner allowed only those, an empty list where it is not allowed at all (every card asks).
+   */
+  classifierGroups: "all" | readonly ClassifierGroup[];
   /** The provider's own prices, for models Claude Code has no list price for; the SDK prices every query at them (pricing.ts). */
   pricing?: ProviderPricing;
 }
@@ -45,7 +49,7 @@ export const PROVIDERS = {
     keyVar: "ALFRED_ANTHROPIC_API_KEY",
     models: { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", haiku: "claude-haiku-5-5" },
     pdfDocuments: true,
-    autoClassifier: true,
+    classifierGroups: "all",
   },
   // Every tier on Flash: it reads images and defers tools, and Pro does neither (#584).
   deepseek: {
@@ -54,7 +58,7 @@ export const PROVIDERS = {
     keyVar: "ALFRED_DEEPSEEK_API_KEY",
     models: { sonnet: "deepseek-flash", opus: "deepseek-flash", haiku: "deepseek-flash" },
     pdfDocuments: false,
-    autoClassifier: false,
+    classifierGroups: ["tasks"],  // the owner's decision of 2026-12-15 (#256 item 41, #617)
     pricing: DEEPSEEK_PRICING,
   },
   // OpenAI serves no Messages endpoint: the translator turns each request into one to its Responses API (#602). The strongest
@@ -66,7 +70,7 @@ export const PROVIDERS = {
     keyVar: "ALFRED_OPENAI_API_KEY",
     models: { sonnet: "gpt-6.3-astra", opus: "gpt-6.3-astra", haiku: "gpt-6-luna" },
     pdfDocuments: false,
-    autoClassifier: false,
+    classifierGroups: [],
     pricing: OPENAI_PRICING,
   },
 } as const satisfies Record<string, ProviderProfile>;

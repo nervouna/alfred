@@ -21,6 +21,6 @@ const pricing = process.env.PROBE_PRICING ? (JSON.parse(process.env.PROBE_PRICIN
   keyVar: "ALFRED_OPENROUTER_API_KEY",
   models: { sonnet: model, opus: model, haiku: process.env.PROBE_SUB_MODEL || model },
   pdfDocuments: false,
-  autoClassifier: false,
+  classifierGroups: [],
   ...(pricing ? { pricing } : {}),
 };

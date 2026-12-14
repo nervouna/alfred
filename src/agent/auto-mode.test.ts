@@ -31,7 +31,7 @@ afterEach(() => {
 });
 
 const { agentOptions, prepareWorkspace } = await import("./handler.ts");
-const { AGENT_SETTINGS, AUTO_MODE_FLOOR, SHADOW_SETTINGS, agentEnv } = await import("./config.ts");
+const { AGENT_SETTINGS, AUTO_MODE_FLOOR, SHADOW_SETTINGS, PROVIDERS, agentEnv } = await import("./config.ts");
 const { ShadowDecisions, SHADOW_TOOL_NAMES, appendDecisions, autoMode, checkAutoMode, classifierGroups, countDecisions, decisionLines, denialNotice, readDecisions } = await import("./auto-mode.ts");
 const { log } = await import("../log.ts");
 const { denyPermissionPrompts } = await import("./questions.ts");
@@ -98,7 +98,7 @@ function normalized(options: Options): Record<string, unknown> {
       if (key === "abortController" || key === "ALFRED_AUTO_MODE") return undefined;
       // The environment by its names and a digest of its values, so a failure never prints what the machine holds.
       if (key === "env" && value && typeof value === "object") {
-        const { ALFRED_AUTO_MODE: _mode, ...env } = value as Record<string, string>;
+        const { ALFRED_AUTO_MODE: _mode, ALFRED_AUTO_CLASSIFIER: _groups, ...env } = value as Record<string, string>;
         return { names: Object.keys(env).sort(), digest: crypto.createHash("sha256").update(JSON.stringify(Object.entries(env).sort())).digest("hex") };
       }
       const server = value as { type?: string; name?: string; instance?: { _registeredTools: Record<string, { description?: string; _meta?: unknown }> } } | null;
@@ -353,20 +353,85 @@ test("the auto command's counts: per group the allow pairs by tap, the denials a
   assert.match(printed.find((l) => l.startsWith("ask")) ?? "", /no \(an allow was declined\)$/);
 });
 
-// --- a provider without a checked classifier (#586) ------------------------------------------------------------------
+// --- a provider that allows only some groups on its classifier (#586, #617) ----------------------------------------------
 
-test("on deepseek auto mode is off whatever ALFRED_AUTO_MODE says, no group is on the classifier, and the chat's options are those of off", () => {
+const TASK_TOOLS = ["mcp__alfred__task_create", "mcp__alfred__task_update"];
+const OTHER_THREE = ["mcp__alfred__bot_propose", "mcp__alfred__bot_ask", "mcp__alfred__computer_access_propose"];
+
+function withClassifier<T>(groups: string | undefined, build: () => T): T {
+  if (groups === undefined) delete process.env.ALFRED_AUTO_CLASSIFIER;
+  else process.env.ALFRED_AUTO_CLASSIFIER = groups;
+  return build();
+}
+
+test("on deepseek with the tasks group named, the chat runs in auto mode and only the two task tools leave allowedTools", () => {
   const s = stores();
   process.env.ALFRED_PROVIDER = "deepseek";
-  process.env.ALFRED_AUTO_CLASSIFIER = "tasks";
-  const off = withMode("off", () => normalized(everyKind(s).chat));
-  assert.equal(withMode("shadow", () => autoMode()), "off");
-  assert.equal(classifierGroups().size, 0);
-  const chat = withMode("shadow", () => everyKind(s).chat);
-  assert.equal(chat.permissionMode, "dontAsk");
-  assert.deepEqual(normalized(chat), off);
-  // The counts mark no group as on the classifier.
-  assert.doesNotMatch(decisionLines([]).join("\n"), /on the classifier/);
+  const off = withMode("off", () => everyKind(s));
+  const shadow = withClassifier("tasks", () => withMode("shadow", () => everyKind(s)));
+  assert.equal(withClassifier("tasks", () => withMode("shadow", () => autoMode())), "shadow");
+  assert.deepEqual([...withClassifier("tasks", classifierGroups)], ["tasks"]);
+  const chat = shadow.chat;
+  assert.equal(chat.permissionMode, "auto");
+  assert.deepEqual(chat.settings, { ...AGENT_SETTINGS, autoMode: { hard_deny: ["$defaults", ...AUTO_MODE_FLOOR] } });
+  for (const name of TASK_TOOLS) assert.ok(off.chat.allowedTools?.includes(name) && !chat.allowedTools?.includes(name), name);
+  for (const name of OTHER_THREE) assert.ok(chat.allowedTools?.includes(name), name);
+  assert.deepEqual(chat.allowedTools, off.chat.allowedTools?.filter((name) => !TASK_TOOLS.includes(name)));
+  // Unattended runs and a bot's chat are dontAsk, as today.
+  for (const kind of ["bot chat", "task", "revision", "asked", "ideas"] as const) {
+    assert.equal(shadow[kind].permissionMode, "dontAsk", kind);
+    assert.deepEqual(normalized(shadow[kind]), normalized(off[kind]), kind);
+  }
+});
+
+test("on deepseek, names the profile does not allow are ignored with a start line naming them; unset or empty is dontAsk with every tool listed", (t) => {
+  const s = stores();
+  const info = t.mock.method(log, "info", () => {});
+  const error = t.mock.method(log, "error", () => {});
+  process.env.ALFRED_PROVIDER = "deepseek";
+  const off = withMode("off", () => everyKind(s));
+  const chat = withClassifier("tasks bots ask computer", () => withMode("shadow", () => everyKind(s).chat));
+  assert.equal(chat.permissionMode, "auto");
+  assert.deepEqual(chat.allowedTools, off.chat.allowedTools?.filter((name) => !TASK_TOOLS.includes(name)));
+  withClassifier("tasks bots ask computer", () => withMode("shadow", () => checkAutoMode()));
+  const lines = [...info.mock.calls, ...error.mock.calls].map((c) => String(c.arguments[0])).join("\n");
+  assert.match(lines, /tasks/);
+  for (const name of ["bots", "ask", "computer"]) assert.match(lines, new RegExp(name));
+  assert.match(lines, /stay/);
+  for (const groups of [undefined, "", "bots ask computer", "bogus"]) {
+    const plain = withClassifier(groups, () => withMode("shadow", () => everyKind(s).chat));
+    assert.equal(plain.permissionMode, "dontAsk", String(groups));
+    assert.equal(plain.settings, AGENT_SETTINGS, String(groups));
+    assert.deepEqual(plain.allowedTools, off.chat.allowedTools, String(groups));
+    assert.equal(withClassifier(groups, () => withMode("shadow", () => autoMode())), "off", String(groups));
+  }
+});
+
+test("on deepseek only the tasks tools are decided: a bot_propose call logs no decision, a task_create call logs allow/none", async () => {
+  prepareWorkspace();
+  const s = stores();
+  process.env.ALFRED_PROVIDER = "deepseek";
+  const file = path.join(s.dir, "auto-decisions.jsonl");
+  const decisions = new ShadowDecisions("run-ds", () => {}, () => false, file);
+  const { ask } = owner([{ tap: "确认" }]);
+  const chat = withClassifier("tasks", () => withMode("shadow", () => agentOptions({ out: appOutbound(), model: "sonnet", ask, tasks: s.tasks, bots: s.bots, decisions })));
+  await callTool(chat, "bot_propose", { id: "x", name: "X", description: "d", instructions: "i" });
+  await callTool(chat, "task_create", { title: "简报", brief: "Write a one-line brief.", schedule: { kind: "daily", time: "08:00" }, model: "haiku", budgetUsd: 0.5 });
+  decisions.close();
+  assert.deepEqual(readDecisions(file).map((d) => d.group), ["tasks"]);
+});
+
+test("on anthropic the shadow chat's options are the same whether the classifier names tasks or nothing: the five tools off allowedTools", () => {
+  const s = stores();
+  for (const provider of [undefined, "anthropic"]) {
+    if (provider) process.env.ALFRED_PROVIDER = provider;
+    const off = withMode("off", () => everyKind(s).chat);
+    for (const groups of [undefined, "tasks"]) {
+      const chat = withClassifier(groups, () => withMode("shadow", () => everyKind(s).chat));
+      assert.equal(chat.permissionMode, "auto");
+      assert.deepEqual(chat.allowedTools, off.allowedTools?.filter((name) => !FIVE.includes(name)));
+    }
+  }
 });
 
 test("on anthropic auto mode and the classifier groups are as configured", () => {
@@ -377,23 +442,22 @@ test("on anthropic auto mode and the classifier groups are as configured", () =>
     assert.equal(withMode("shadow", () => autoMode()), "shadow");
     assert.equal(withMode("off", () => autoMode()), "off");
     assert.deepEqual([...classifierGroups()], ["tasks"]);
-    const chat = withMode("shadow", () => everyKind(s).chat);
-    assert.equal(chat.permissionMode, "auto");
+    assert.equal(withMode("shadow", () => everyKind(s).chat).permissionMode, "auto");
   }
 });
 
-test("at start on deepseek one line says the setting is overridden; none when nothing asked for auto mode, and none on anthropic", (t) => {
+test("a profile with no group allowed (an openrouter probe profile) is off whatever the setting says, with one start line", (t) => {
   const info = t.mock.method(log, "info", () => {});
-  process.env.ALFRED_PROVIDER = "deepseek";
-  process.env.ALFRED_AUTO_CLASSIFIER = "tasks";
-  withMode("shadow", () => checkAutoMode());
-  assert.equal(info.mock.callCount(), 1);
-  assert.match(String(info.mock.calls[0]?.arguments[0]), /overridden.*deepseek.*off.*card/);
-  delete process.env.ALFRED_AUTO_CLASSIFIER;
-  withMode(undefined, () => checkAutoMode());
-  assert.equal(info.mock.callCount(), 1);
-  process.env.ALFRED_PROVIDER = "anthropic";
-  withMode("shadow", () => checkAutoMode());
-  assert.equal(info.mock.callCount(), 2);
-  assert.doesNotMatch(String(info.mock.calls[1]?.arguments[0]), /overridden/);
+  (PROVIDERS as Record<string, unknown>).probe = { ...PROVIDERS.deepseek, name: "probe", classifierGroups: [] };
+  try {
+    process.env.ALFRED_PROVIDER = "probe";
+    process.env.ALFRED_AUTO_CLASSIFIER = "tasks";
+    assert.equal(withMode("shadow", () => autoMode()), "off");
+    assert.equal(classifierGroups().size, 0);
+    withMode("shadow", () => checkAutoMode());
+    assert.equal(info.mock.callCount(), 1);
+    assert.match(String(info.mock.calls[0]?.arguments[0]), /probe.*card/);
+  } finally {
+    delete (PROVIDERS as Record<string, unknown>).probe;
+  }
 });

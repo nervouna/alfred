@@ -147,7 +147,7 @@ test("the profiles: anthropic has today's IDs and both capabilities, deepseek ha
     keyVar: "ALFRED_ANTHROPIC_API_KEY",
     models: { sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", haiku: "claude-haiku-5-5" },
     pdfDocuments: true,
-    autoClassifier: true,
+    classifierGroups: "all",
   });
   assert.deepEqual(PROVIDERS.deepseek, {
     name: "deepseek",
@@ -155,7 +155,7 @@ test("the profiles: anthropic has today's IDs and both capabilities, deepseek ha
     keyVar: "ALFRED_DEEPSEEK_API_KEY",
     models: { sonnet: FLASH, opus: FLASH, haiku: FLASH },
     pdfDocuments: false,
-    autoClassifier: false,
+    classifierGroups: ["tasks"],
     pricing: DEEPSEEK_PRICING,
   });
 });
@@ -609,7 +609,7 @@ test("the openai profile: astra on sonnet and opus, luna on haiku, no PDFs, no c
     keyVar: "ALFRED_OPENAI_API_KEY",
     models: { sonnet: ASTRA, opus: ASTRA, haiku: LUNA },
     pdfDocuments: false,
-    autoClassifier: false,
+    classifierGroups: [],
     pricing: OPENAI_PRICING,
   });
   assert.equal("baseUrl" in PROVIDERS.openai, false, "the base URL is the translator's, known only once it listens");
