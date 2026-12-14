@@ -1,7 +1,7 @@
 import XCTest
 
 /// Pairs the app with a running `node scripts/app-dev.ts` and works the 设置 tab: it is the fifth tab and shows every row;
-/// a change of the model and of the daily cap is shown at once, again after leaving the tab and after pulling to refresh,
+/// a change of the model and the typed daily and monthly caps is shown at once, again after leaving the tab and after pulling to refresh,
 /// and after the app is started again, and 全部恢复默认 returns them; a model changed in the tab shows in the chat's
 /// `/status` and one changed by `/model` in the chat shows in the tab; 取消配对 asks first and, confirmed, returns to the
 /// pairing screen; the 朗读 section has its switch, on, and its voice picker. The pairing comes from the environment variable `ALFRED_PAIRING` (pass `TEST_RUNNER_ALFRED_PAIRING` to
