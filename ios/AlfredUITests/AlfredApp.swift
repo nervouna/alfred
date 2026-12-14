@@ -59,20 +59,30 @@ func unpairIfPaired(_ app: XCUIApplication, patience: TimeInterval = 30) {
     if repair.exists {
         repair.tap()
     } else if tab.exists {
+        // The app shows the revoked screen only after its first request to the stack fails, which can be after the
+        // tab has appeared. Wait for whichever comes first: the list's row (unpair through the menu) or 重新配对.
         let row = alfredElement("chats.row.alfred", in: app)
-        XCTAssertTrue(row.waitForExistence(timeout: patience), "no list of chats\n\(app.debugDescription)")
-        row.tap()
-        let more = app.buttons["更多"]
-        XCTAssertTrue(more.waitForExistence(timeout: patience), "no menu button\n\(app.debugDescription)")
-        more.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-        let item = app.buttons["取消配对"]
-        XCTAssertTrue(item.waitForExistence(timeout: patience), "no 取消配对 in the menu\n\(app.debugDescription)")
-        item.tap()
-        // The confirmation is a sheet with a button of the same name. Wait for that one: a tap on the first
-        // button of that name can land on the menu item while it is still fading out.
-        let confirm = app.sheets.buttons["取消配对"]
-        XCTAssertTrue(confirm.waitForExistence(timeout: patience), "no confirmation sheet\n\(app.debugDescription)")
-        confirm.tap()
+        let rowOrRepair = Date().addingTimeInterval(patience)
+        while Date() < rowOrRepair, !row.exists, !repair.exists {
+            usleep(100_000)
+        }
+        if repair.exists {
+            repair.tap()
+        } else {
+            XCTAssertTrue(row.exists, "no list of chats\n\(app.debugDescription)")
+            row.tap()
+            let more = app.buttons["更多"]
+            XCTAssertTrue(more.waitForExistence(timeout: patience), "no menu button\n\(app.debugDescription)")
+            more.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            let item = app.buttons["取消配对"]
+            XCTAssertTrue(item.waitForExistence(timeout: patience), "no 取消配对 in the menu\n\(app.debugDescription)")
+            item.tap()
+            // The confirmation is a sheet with a button of the same name. Wait for that one: a tap on the first
+            // button of that name can land on the menu item while it is still fading out.
+            let confirm = app.sheets.buttons["取消配对"]
+            XCTAssertTrue(confirm.waitForExistence(timeout: patience), "no confirmation sheet\n\(app.debugDescription)")
+            confirm.tap()
+        }
     }
     XCTAssertTrue(paste.waitForExistence(timeout: patience), "the app did not return to pairing\n\(app.debugDescription)")
 }
