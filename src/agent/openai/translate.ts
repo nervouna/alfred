@@ -32,8 +32,10 @@ export function toResponsesRequest(body: Json): Json {
           flush();
           input.push({ type: "function_call", call_id: String(b.id), name: String(b.name), arguments: JSON.stringify(b.input ?? {}) });
         } else if (b.type === "thinking" && typeof b.signature === "string" && b.signature.startsWith(SIGNATURE_PREFIX)) {
+          const item = carriedReasoning(b.signature);
+          if (!item) continue;
           flush();
-          input.push(JSON.parse(Buffer.from(b.signature.slice(SIGNATURE_PREFIX.length), "base64").toString("utf8")) as Json);
+          input.push(item);
         }
       }
       flush();
@@ -85,6 +87,17 @@ export function toResponsesRequest(body: Json): Json {
     store: false,
     stream: body.stream === true,
   };
+}
+
+/** The reasoning item a thinking block's signature carries, rebuilt with only a reasoning item's fields; undefined when it is no such item. */
+function carriedReasoning(signature: string): Json | undefined {
+  try {
+    const item = JSON.parse(Buffer.from(signature.slice(SIGNATURE_PREFIX.length), "base64").toString("utf8")) as Json;
+    if (item.type !== "reasoning" || typeof item.encrypted_content !== "string") return undefined;
+    return { type: "reasoning", ...(typeof item.id === "string" ? { id: item.id } : {}), encrypted_content: item.encrypted_content, summary: [] };
+  } catch {
+    return undefined;
+  }
 }
 
 function image(b: Block): Json {
