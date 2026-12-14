@@ -18,7 +18,7 @@ import { describeError, log } from "../log.ts";
 import { STATE_DIR, readJson, writeJson } from "../store.ts";
 import { atProviderSearchPrice, costBases, modelSpend } from "./cost.ts";
 import type { ModelSpend } from "./cost.ts";
-import { AGENT_CONFIG_DIR, AGENT_SETTINGS, MODELS, agentEnv, managedPricingArgs, setting } from "./config.ts";
+import { AGENT_CONFIG_DIR, AGENT_SETTINGS, MODELS, agentEnv, ensureProvider, managedPricingArgs, setting } from "./config.ts";
 import {
   MEMORY_DIR,
   MEMORY_FILE_RE,
@@ -462,6 +462,7 @@ async function extract(prompt: string, budgetUsd: number, signal: AbortSignal): 
   if (signal.aborted) abortController.abort();
   else signal.addEventListener("abort", () => abortController.abort(), { once: true });
   let result: SDKResultMessage | undefined;
+  await ensureProvider();
   for await (const m of query({ prompt, options: extractionOptions(budgetUsd, abortController) })) {
     if (m.type === "result") result = atProviderSearchPrice(m);
   }

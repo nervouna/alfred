@@ -122,12 +122,15 @@ import {
   checkRunBudget,
   checkSessionIdleHours,
   checkWorkbenchSettings,
+  ensureProvider,
   installSettings,
   isModelKey,
   managedPricingArgs,
+  providerKey,
   runCardUrl,
   runIdNote,
   setting,
+  stopProvider,
   subagentDefinitions,
   systemPrompt,
 } from "./config.ts";
@@ -1037,7 +1040,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
   const events = opts.events ?? sharedEventLog();
   const runQuery = opts.runQuery ?? query;
   const interruptMs = opts.interruptMs ?? INTERRUPT_GRACE_MS;
-  agentEnv(); // Fail at startup, not on the first message, if the API key is missing.
+  providerKey(); // Fail at startup, not on the first message, if the API key is missing.
   checkAutoMode();
   checkSessionIdleHours();
   checkCompactTokens();
@@ -1331,6 +1334,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     // Alfred's own chat run records the auto mode decisions when its query runs in shadow; a denial is told to the owner in one line.
     // The line is Alfred's code's message, no run's words: sent without the run's id, as the friction gap list is, so the readers skip it.
     const decisions = unattended || run.bot ? undefined : (run.decisions ??= new ShadowDecisions(run.recorder.id, (text) => void outbound().text(text).catch((err) => log.warn(`auto mode notice failed run=${run.recorder.id}: ${describeError(err)}`)), (id) => Boolean(bots?.get(id))));
+    // On a provider behind the translator, its loopback server runs before the options name it (config.ts).
+    await ensureProvider();
     const options = agentOptions({
       decisions,
       out: run.out,
@@ -3220,6 +3225,8 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
     await Promise.race([Promise.allSettled([...inFlight]), timeout]);
     // The runs that were stopping have written their records under the owner's settings; nothing reads them after.
     uninstallSettings();
+    // The translator, when one runs, stops with Alfred.
+    await stopProvider();
   }
 
   // The tasks that fell due while Alfred was down are taken once the runs it lost are marked, and then every so often.

@@ -1,9 +1,11 @@
 // Turns an Anthropic Messages request into an OpenAI Responses request, and the Responses answer (streamed or whole) back
-// into a Messages answer, for openrouter-probe.ts's --api openai (#587): OpenAI serves no Messages endpoint, so GPT reaches
-// the Agent SDK only through a layer like this one. It covers what Alfred's loop sends: text, images (in a message or in a
-// tool result), client tools (deferred ones only once a tool_reference has loaded them), tool calls and results, the
-// server-side web search, and reasoning, which goes back to OpenAI as its encrypted item carried in the thinking block's
-// signature. Documents, citations and the other server tools are dropped.
+// into a Messages answer (#587, #602): OpenAI serves no Messages endpoint, so GPT reaches the Agent SDK only through this
+// layer, which server.ts runs on loopback in Alfred's own process. It covers what Alfred's loop sends: text, images (in a
+// message or in a tool result), client tools (deferred ones only once a tool_reference has loaded them), tool calls and
+// results, the server-side web search, and reasoning, which goes back to OpenAI as its encrypted item carried in the thinking
+// block's signature. Dropped on purpose: document blocks (the openai profile has pdfDocuments false, so a whole PDF is never
+// Read), citations, cache_control, the other server tools (web fetch, code execution and the like) and their blocks in the
+// history, and thinking blocks another provider signed. Pure: no I/O.
 
 type Json = Record<string, unknown>;
 type Block = Json & { type: string };
@@ -90,14 +92,25 @@ function image(b: Block): Json {
   return { type: "input_image", image_url: source.type === "url" ? String(source.url) : `data:${String(source.media_type)};base64,${String(source.data)}` };
 }
 
-/** The Messages usage for a Responses usage: the uncached input, the cached input, the output. */
-function usageOf(u: Json | undefined, searches: number): Json {
+/**
+ * The Messages usage for a Responses usage. OpenAI counts every input token in input_tokens: the cached ones
+ * (input_tokens_details.cached_tokens) and, from GPT-5.6 on, the ones written to the cache (cache_write_tokens, split by
+ * lifetime in cache_write_tokens_details), each billed at its own rate. Messages counts the three apart, so the uncached
+ * input is what is left; a 30-minute write goes where Messages has its 5-minute one and a 12-hour write where it has its
+ * 1-hour one, matching the cacheWrite5m and cacheWrite1h of the openai price rows (pricing.ts).
+ */
+export function usageOf(u: Json | undefined, searches: number): Json {
+  const details = (u?.input_tokens_details as Json | undefined) ?? {};
   const input = Number(u?.input_tokens ?? 0);
-  const cached = Number((u?.input_tokens_details as Json | undefined)?.cached_tokens ?? 0);
+  const cached = Number(details.cached_tokens ?? 0);
+  const written = Number(details.cache_write_tokens ?? 0);
+  const byTtl = details.cache_write_tokens_details as Json | undefined;
+  const long = Number(byTtl?.ttl_12h_tokens ?? 0);
   return {
-    input_tokens: input - cached,
+    input_tokens: Math.max(0, input - cached - written),
     cache_read_input_tokens: cached,
-    cache_creation_input_tokens: 0,
+    cache_creation_input_tokens: written,
+    cache_creation: { ephemeral_5m_input_tokens: written - long, ephemeral_1h_input_tokens: long },
     output_tokens: Number(u?.output_tokens ?? 0),
     ...(searches ? { server_tool_use: { web_search_requests: searches } } : {}),
   };
@@ -154,9 +167,18 @@ export function toMessage(r: Json, model: string): Json {
   return { id: `msg_${String(r.id)}`, type: "message", role: "assistant", model, content, stop_reason: stopReason(r), stop_sequence: null, usage: usageOf(r.usage as Json, searches) };
 }
 
-/** A stream that turns Responses events into Messages events; `write` gets each SSE frame. */
-export function streamTranslator(model: string, write: (frame: string) => void) {
+/**
+ * A stream that turns Responses events into Messages events; `write` gets each SSE frame, and `redact` each error message
+ * that goes out. A stream ends with message_stop, or with an error event: when the upstream fails, and when `end()` is
+ * called before the response completed (the upstream stream broke off), so the CLI never takes a cut answer for a whole one.
+ */
+export function streamTranslator(model: string, write: (frame: string) => void, redact: (message: string) => string = (m) => m) {
   const send = (type: string, data: Json) => write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+  const fail = (message: string) => {
+    done = true;
+    send("error", { error: { type: "api_error", message: redact(message) } });
+  };
+  let done = false;
   let next = 0;
   const open = new Map<string, number>();
   let started = false;
@@ -188,8 +210,17 @@ export function streamTranslator(model: string, write: (frame: string) => void) 
     send("content_block_stop", { index });
   };
   return {
-    /** One Responses event. */
+    /** Whether the stream has ended, with message_stop or an error. */
+    get done(): boolean {
+      return done;
+    },
+    /** The upstream stream is over: an error event if the response never completed. */
+    end(): void {
+      if (!done) fail("the upstream stream ended before the response completed");
+    },
+    /** One Responses event; nothing more goes out once the stream has ended. */
     event(e: Json): void {
+      if (done) return;
       const type = String(e.type);
       if (type === "response.created") start();
       else if (type === "response.output_text.delta") {
@@ -220,9 +251,10 @@ export function streamTranslator(model: string, write: (frame: string) => void) 
         const searches = ((r.output as Json[] | undefined) ?? []).filter((o) => o.type === "web_search_call").length;
         send("message_delta", { delta: { stop_reason: stopReason(r), stop_sequence: null }, usage: usageOf(r.usage as Json, searches) });
         send("message_stop", {});
+        done = true;
       } else if (type === "response.failed" || type === "error") {
         const err = ((e.response as Json | undefined)?.error as Json | undefined) ?? (e.error as Json | undefined) ?? e;
-        send("error", { error: { type: "api_error", message: String(err.message ?? "upstream error") } });
+        fail(String(err.message ?? "upstream error"));
       }
     },
   };
