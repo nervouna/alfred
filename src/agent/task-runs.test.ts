@@ -1962,6 +1962,17 @@ test("a schedule change resets the count", async () => {
   assert.equal(lines().length, 1);
 });
 
+test("a task ended with no later run loses its count at another task's run", async () => {
+  const { s, task, t, next } = streakStack([]);
+  await next();
+  s.store.update(task.id, { status: "done" });
+  const other = s.store.create({ title: "早报", brief: "Brief of 早报", schedule: { kind: "daily", time: "07:00" } }, "manual");
+  assert.equal(t.handler.runTask(other.id), true);
+  await until("the other task's run to end", () => t.taskRuns(other.id).some((r) => r.status !== "running"));
+  await sleep(30);
+  assert.deepEqual(Object.keys((t.state().quietStreaks as Record<string, unknown> | undefined) ?? {}), [other.id]);
+});
+
 test("a task that is ended drops its count", async () => {
   const { s, task, t, next } = streakStack([]);
   await next();

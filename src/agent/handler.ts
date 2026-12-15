@@ -2158,16 +2158,19 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
    * Counts a task's run that ended done, in the state of the chat that owns the task: a quiet one adds to the streak, one
    * that delivered a reply starts it again, any other run (failed, stopped, lost) leaves it. The third quiet run of an
    * `interval` or `daily` task, and only that one of the streak, tells the owner once and leaves a note for their next message.
-   * A task that is no longer active, or whose schedule changed since the count began, counts from nothing.
+   * A task that is no longer active, or whose schedule changed since the count began, counts from nothing; the entries of
+   * other tasks that are no longer active are dropped at the same time.
    */
   async function countQuietRun(task: Task, botId: string | undefined, kind: "quiet" | "delivered" | undefined): Promise<void> {
     if (!kind) return;
     const chat = chatKey(botId);
     const { quietStreaks = {} } = store.get(chat);
     const current = tasks?.get(task.id);
-    const { [task.id]: previous, ...others } = quietStreaks;
-    if (!current || current.status === "done") {
-      if (previous) store.update(chat, { quietStreaks: Object.keys(others).length ? others : undefined });
+    const { [task.id]: previous, ...rest } = quietStreaks;
+    // Entries of tasks that ended meanwhile are dropped here: such a task has no later run to drop its own.
+    const others = Object.fromEntries(Object.entries(rest).filter(([id]) => tasks?.get(id)?.status === "active"));
+    if (!current || current.status !== "active") {
+      if (previous || Object.keys(others).length !== Object.keys(rest).length) store.update(chat, { quietStreaks: Object.keys(others).length ? others : undefined });
       return;
     }
     const schedule = JSON.stringify(current.schedule);
