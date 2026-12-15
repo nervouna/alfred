@@ -49,6 +49,8 @@ test("text: the system prompt becomes a developer message, user text input_text,
     store: false,
     stream: true,
   });
+  assert.equal("prompt_cache_options" in out, false, "implicit mode: no cache option is sent");
+  assert.ok(!JSON.stringify(out).includes("prompt_cache_breakpoint"), "cache_control becomes no explicit breakpoint: explicit mode would switch the implicit ones off");
   const plain = toResponsesRequest({ model: "gpt-6-luna", system: "S", messages: [], max_tokens: 1000, thinking: { type: "disabled" } });
   assert.equal("instructions" in plain, false, "nothing goes in instructions: they are billed uncached on every request");
   assert.deepEqual(plain.input, [{ role: "developer", content: [{ type: "input_text", text: "S" }] }]);
