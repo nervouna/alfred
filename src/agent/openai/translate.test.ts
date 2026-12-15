@@ -117,20 +117,49 @@ test("client tools become functions, tool_choice maps, and a tool call and its r
   assert.equal(choice({ type: "auto" }), undefined);
 });
 
-test("a deferred tool is offered only once a tool_reference in a tool result has loaded it", () => {
-  const before = toResponsesRequest({ model: "m", tools: [READ_TOOL, DEFERRED], messages: [{ role: "user", content: "Make a task" }] });
-  assert.deepEqual((before.tools as Json[]).map((t) => t.name), ["Read"]);
-  const after = toResponsesRequest({
-    model: "m",
-    tools: [READ_TOOL, DEFERRED],
-    messages: [
-      { role: "user", content: "Make a task" },
-      { role: "assistant", content: [{ type: "tool_use", id: "call_s", name: "ToolSearch", input: { query: "select:mcp__alfred__task_create" } }] },
-      { role: "user", content: [{ type: "tool_result", tool_use_id: "call_s", content: [{ type: "tool_reference", tool_name: "mcp__alfred__task_create" }] }] },
-    ],
-  });
-  assert.deepEqual((after.tools as Json[]).map((t) => t.name), ["Read", "mcp__alfred__task_create"]);
-  assert.deepEqual((after.input as Json[]).at(-1), { type: "function_call_output", call_id: "call_s", output: "Tool mcp__alfred__task_create is now loaded and can be called." });
+const OTHER = { name: "mcp__alfred__task_list", description: "Lists tasks.", input_schema: { type: "object" }, defer_loading: true };
+const searchTurn = (id: string, ...names: string[]) => [
+  { role: "assistant", content: [{ type: "tool_use", id, name: "ToolSearch", input: { query: "q" } }] },
+  { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: names.map((tool_name) => ({ type: "tool_reference", tool_name })) }] },
+];
+const req = (messages: Json[], tools: Json[] = [READ_TOOL, DEFERRED, OTHER]) => toResponsesRequest({ model: "m", tools, messages });
+const names = (r: Json) => (r.tools as Json[]).map((t) => t.name);
+
+test("the top-level tools do not change when a tool_reference loads a deferred tool", () => {
+  const before = req([{ role: "user", content: "Make a task" }]);
+  const after = req([{ role: "user", content: "Make a task" }, ...searchTurn("call_s", DEFERRED.name)]);
+  assert.deepEqual(names(before), ["Read"]);
+  assert.deepEqual(after.tools, before.tools);
+});
+
+test("the loaded tool travels as an additional_tools item right after the function_call_output", () => {
+  const input = req([{ role: "user", content: "Make a task" }, ...searchTurn("call_s", DEFERRED.name)]).input as Json[];
+  assert.deepEqual(input.slice(-2), [
+    { type: "function_call_output", call_id: "call_s", output: "Tool mcp__alfred__task_create is now loaded and can be called." },
+    { type: "additional_tools", role: "developer", tools: [{ type: "function", name: DEFERRED.name, description: "Creates a task.", parameters: { type: "object" }, strict: false }] },
+  ]);
+});
+
+test("a later turn rebuilds the same input before its new suffix", () => {
+  const first = [{ role: "user", content: "Make a task" }, ...searchTurn("call_s", DEFERRED.name)];
+  const second = [...first, { role: "assistant", content: [{ type: "text", text: "Done." }] }, { role: "user", content: "Now list" }, ...searchTurn("call_t", OTHER.name)];
+  const a = req(first);
+  const b = req(second);
+  assert.deepEqual(b.tools, a.tools);
+  assert.deepEqual((b.input as Json[]).slice(0, (a.input as Json[]).length), a.input);
+});
+
+test("a reference to an unknown, an eager or an already loaded tool adds nothing", () => {
+  const kinds = (r: Json) => (r.input as Json[]).filter((i) => i.type === "additional_tools");
+  assert.equal(kinds(req([{ role: "user", content: "x" }, ...searchTurn("c1", "nope", "Read")])).length, 0);
+  const twice = req([{ role: "user", content: "x" }, ...searchTurn("c1", DEFERRED.name), ...searchTurn("c2", DEFERRED.name)]);
+  assert.equal(kinds(twice).length, 1);
+});
+
+test("two references in one tool result make one additional_tools item, in order", () => {
+  const items = (req([{ role: "user", content: "x" }, ...searchTurn("c1", OTHER.name, DEFERRED.name)]).input as Json[]).filter((i) => i.type === "additional_tools");
+  assert.equal(items.length, 1);
+  assert.deepEqual((items[0].tools as Json[]).map((t) => t.name), [OTHER.name, DEFERRED.name]);
 });
 
 test("the server-side web search becomes OpenAI's web_search tool; its calls and sources come back as server tool blocks", () => {
