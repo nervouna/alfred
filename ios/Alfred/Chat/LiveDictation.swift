@@ -49,6 +49,8 @@ struct LiveDictation: DictationSystem {
 
 enum DictationFailure: Error {
     case noAudioFormat
+    /// The microphone tap could not be installed. The values say why: the AVAudioEngine error and the format asked for.
+    case tapFailed(domain: String, code: Int, sampleRate: Double, channelCount: UInt32)
 }
 
 /// One recording. The microphone is on from `start` until `stop`; an interruption, a lost route or a reset of the media
@@ -96,6 +98,11 @@ final class LiveDictationSession: DictationSession {
         let engine = AVAudioEngine()
         let (inputSequence, input) = AsyncStream<AnalyzerInput>.makeStream()
         let inputFormat = engine.inputNode.outputFormat(forBus: 0)
+        // No input route ready reads as a format without rate or channels; tapping it would raise.
+        guard isUsableInput(sampleRate: inputFormat.sampleRate, channelCount: inputFormat.channelCount) else {
+            AudioSessionOwner.shared.endRecording(lease)
+            throw DictationFailure.noAudioFormat
+        }
         guard let converter = ConverterBox(from: inputFormat, to: format) else {
             AudioSessionOwner.shared.endRecording(lease)
             throw DictationFailure.noAudioFormat
@@ -106,7 +113,7 @@ final class LiveDictationSession: DictationSession {
         try await withTaskCancellationHandler {
             do {
                 let node = engine.inputNode
-                node.installTap(onBus: 0, bufferSize: 4096, format: inputFormat, block: tap(converter, into: input))
+                try installTap(on: node, format: inputFormat, block: tap(converter, into: input))
                 engine.prepare()
                 try engine.start()
                 try await analyzer.start(inputSequence: inputSequence)
@@ -121,6 +128,29 @@ final class LiveDictationSession: DictationSession {
         session.readResults(of: transcribers)
         session.watchTheAudioSession()
         return session
+    }
+
+    /// Whether a tap may be installed on an input of this format: the engine raises an exception for a format without
+    /// a sample rate or channels, which Swift cannot catch.
+    nonisolated static func isUsableInput(sampleRate: Double, channelCount: UInt32) -> Bool {
+        sampleRate.isFinite && sampleRate > 0 && channelCount > 0
+    }
+
+    /// Installs the tap through the call that returns its failure as an error. The older call, deprecated in iOS 27,
+    /// raises an Objective-C exception instead, which ends the app.
+    private static func installTap(on node: AVAudioNode, format: AVAudioFormat, block: @escaping AVAudioNodeTapBlock) throws {
+        #if compiler(>=6.4)
+        // The iOS 27 SDK imports this one as throwing, with a placeholder where the error pointer was.
+        do {
+            try node.__installTap(onBus: 0, bufferSize: 4096, format: format, error: (), block: block)
+        } catch let failure as NSError {
+            throw DictationFailure.tapFailed(
+                domain: failure.domain, code: failure.code, sampleRate: format.sampleRate, channelCount: format.channelCount
+            )
+        }
+        #else
+        node.installTap(onBus: 0, bufferSize: 4096, format: format, block: block)
+        #endif
     }
 
     /// The tap runs on the audio thread, so it is made outside the main actor and holds nothing of it.
