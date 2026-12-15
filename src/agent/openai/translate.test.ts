@@ -159,7 +159,7 @@ test("a reference to an unknown, an eager or an already loaded tool adds nothing
 test("two references in one tool result make one additional_tools item, in order", () => {
   const items = (req([{ role: "user", content: "x" }, ...searchTurn("c1", OTHER.name, DEFERRED.name)]).input as Json[]).filter((i) => i.type === "additional_tools");
   assert.equal(items.length, 1);
-  assert.deepEqual((items[0].tools as Json[]).map((t) => t.name), [OTHER.name, DEFERRED.name]);
+  assert.deepEqual(((items[0] as Json).tools as Json[]).map((t) => t.name), [OTHER.name, DEFERRED.name]);
 });
 
 test("the server-side web search becomes OpenAI's web_search tool; its calls and sources come back as server tool blocks", () => {
