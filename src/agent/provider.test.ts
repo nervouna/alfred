@@ -603,14 +603,14 @@ function post(base: string, token: string, body: unknown): Promise<number> {
   });
 }
 
-test("the openai profile: astra on sonnet and opus, luna on haiku, no PDFs, no classifier, OpenAI's prices, behind the translator", () => {
+test("the openai profile: astra on sonnet and opus, luna on haiku, no PDFs, the tasks group on the classifier, OpenAI's prices, behind the translator", () => {
   assert.deepEqual(PROVIDERS.openai, {
     name: "openai",
     translator: true,
     keyVar: "ALFRED_OPENAI_API_KEY",
     models: { sonnet: ASTRA, opus: ASTRA, haiku: LUNA },
     pdfDocuments: false,
-    classifierGroups: [],
+    classifierGroups: ["tasks"],
     pricing: OPENAI_PRICING,
   });
   assert.equal("baseUrl" in PROVIDERS.openai, false, "the base URL is the translator's, known only once it listens");
