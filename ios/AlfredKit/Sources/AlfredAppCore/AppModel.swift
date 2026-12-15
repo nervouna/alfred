@@ -1758,26 +1758,46 @@ public final class AppModel {
         }
     }
 
+    /// The voices installed on the phone, read once and kept: enumerating them is slow and Settings reads them on every
+    /// render. Dropped by `forgetInstalledVoices`, which Settings calls when it goes away.
+    @ObservationIgnored private var installedVoices: [SpeechVoice]?
+
+    private func installed() -> [SpeechVoice] {
+        if let installedVoices { return installedVoices }
+        let voices = speech.voices()
+        installedVoices = voices
+        return voices
+    }
+
+    /// Drops the kept list, so the next visit to Settings reads the installed voices afresh.
+    public func forgetInstalledVoices() {
+        installedVoices = nil
+    }
+
     /// The Chinese voices installed on the phone, best first.
     public var chineseVoices: [SpeechVoice] {
-        speech.voices().best { $0.language == "zh-CN" }
+        installed().best { $0.language == "zh-CN" }
     }
 
     /// The Chinese voice replies are read in: the owner's choice while it is installed, otherwise the best installed one.
     public var speechVoiceId: String? {
-        get {
-            let voices = chineseVoices
-            if let chosen = speechPreferences.voiceId, voices.contains(where: { $0.id == chosen }) { return chosen }
-            return voices.first?.id
-        }
+        get { chineseVoiceId(among: chineseVoices) }
         set { speechPreferences.voiceId = newValue }
     }
 
-    /// The voice for a language: the chosen Chinese voice, or the best installed English one.
+    private func chineseVoiceId(among voices: [SpeechVoice]) -> String? {
+        if let chosen = speechPreferences.voiceId, voices.contains(where: { $0.id == chosen }) { return chosen }
+        return voices.first?.id
+    }
+
+    /// The voice for a language: the chosen Chinese voice, or the best installed English one. Speaking uses the kept
+    /// list while Settings holds a non-empty one, and otherwise reads the voices without keeping them, so a reply spoken
+    /// while Settings is closed never hands the next visit an old list.
     private func voiceId(for language: SpeechLanguage) -> String? {
+        let voices = installedVoices.flatMap { $0.isEmpty ? nil : $0 } ?? speech.voices()
         switch language {
-        case .chinese: speechVoiceId
-        case .english: speech.voices().best { $0.language.hasPrefix("en") }.first?.id
+        case .chinese: return chineseVoiceId(among: voices.best { $0.language == "zh-CN" })
+        case .english: return voices.best { $0.language.hasPrefix("en") }.first?.id
         }
     }
 
