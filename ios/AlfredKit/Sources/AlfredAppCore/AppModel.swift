@@ -1762,8 +1762,8 @@ public final class AppModel {
     /// render. Dropped by `forgetInstalledVoices`, which Settings calls when it goes away.
     @ObservationIgnored private var installedVoices: [SpeechVoice]?
 
-    private func installed(rereadingIfEmpty: Bool = false) -> [SpeechVoice] {
-        if let installedVoices, !(rereadingIfEmpty && installedVoices.isEmpty) { return installedVoices }
+    private func installed() -> [SpeechVoice] {
+        if let installedVoices { return installedVoices }
         let voices = speech.voices()
         installedVoices = voices
         return voices
@@ -1790,10 +1790,11 @@ public final class AppModel {
         return voices.first?.id
     }
 
-    /// The voice for a language: the chosen Chinese voice, or the best installed English one. Speaking reads the
-    /// voices again when the kept list is empty.
+    /// The voice for a language: the chosen Chinese voice, or the best installed English one. Speaking uses the kept
+    /// list while Settings holds a non-empty one, and otherwise reads the voices without keeping them, so a reply spoken
+    /// while Settings is closed never hands the next visit an old list.
     private func voiceId(for language: SpeechLanguage) -> String? {
-        let voices = installed(rereadingIfEmpty: true)
+        let voices = installedVoices.flatMap { $0.isEmpty ? nil : $0 } ?? speech.voices()
         switch language {
         case .chinese: return chineseVoiceId(among: voices.best { $0.language == "zh-CN" })
         case .english: return voices.best { $0.language.hasPrefix("en") }.first?.id
