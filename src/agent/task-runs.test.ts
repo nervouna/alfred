@@ -1987,6 +1987,20 @@ test("a task ended and resumed with no run between starts a new streak (Codex, #
   assert.equal(lines().length, 1);
 });
 
+test("a schedule changed and set back with no run between starts a new streak (Codex, #629)", async () => {
+  const { s, task, t, next, lines } = streakStack([]);
+  await next();
+  await next();
+  s.store.update(task.id, { schedule: { kind: "daily", time: "22:00" } });
+  s.store.update(task.id, { schedule: { kind: "daily", time: "23:00" } });
+  assert.equal(t.state().quietStreaks, undefined);
+  await next();
+  assert.equal(lines().length, 0, "one quiet run after the change is not three");
+  await next();
+  await next();
+  assert.equal(lines().length, 1);
+});
+
 test("a task that is ended drops its count", async () => {
   const { s, task, t, next } = streakStack([]);
   await next();

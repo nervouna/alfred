@@ -2161,7 +2161,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
    * A task that is no longer active, or whose schedule changed since the count began, counts from nothing; the entries of
    * other tasks that are no longer active are dropped at the same time.
    */
-  /** A task that leaves `active` (paused or ended) loses its quiet-run count, so a resumed task starts a new streak. */
+  /** A task that leaves `active` (paused or ended) or whose schedule is set loses its quiet-run count, so it starts a new streak. */
   function dropQuietStreak(task: Task): void {
     const chat = chatKey(task.botId);
     const { quietStreaks } = store.get(chat);
@@ -3308,12 +3308,18 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
   // The tasks that fell due while Alfred was down are taken once the runs it lost are marked, and then every so often.
   if (tasks) {
     // The one place that reacts when the owner pauses or ends a task, for the app and for chat alike: both change it through the store.
-    stopListening = tasks.onStatusChange((task) => {
+    const stopStatus = tasks.onStatusChange((task) => {
       if (task.status !== "active") {
         stopTaskRuns(task);
         dropQuietStreak(task);
       }
     });
+    // A schedule set again, even back to the one counted under, starts a new streak.
+    const stopSchedule = tasks.onScheduleChange((task) => dropQuietStreak(task));
+    stopListening = () => {
+      stopStatus();
+      stopSchedule();
+    };
     pollTasks();
     pollTimer = setInterval(pollTasks, opts.taskPollMs ?? TASK_POLL_MS);
     pollTimer.unref();
