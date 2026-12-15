@@ -2161,6 +2161,15 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
    * A task that is no longer active, or whose schedule changed since the count began, counts from nothing; the entries of
    * other tasks that are no longer active are dropped at the same time.
    */
+  /** A task that leaves `active` (paused or ended) loses its quiet-run count, so a resumed task starts a new streak. */
+  function dropQuietStreak(task: Task): void {
+    const chat = chatKey(task.botId);
+    const { quietStreaks } = store.get(chat);
+    if (!quietStreaks?.[task.id]) return;
+    const { [task.id]: _dropped, ...others } = quietStreaks;
+    store.update(chat, { quietStreaks: Object.keys(others).length ? others : undefined });
+  }
+
   async function countQuietRun(task: Task, botId: string | undefined, kind: "quiet" | "delivered" | undefined): Promise<void> {
     if (!kind) return;
     const chat = chatKey(botId);
@@ -3300,7 +3309,10 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
   if (tasks) {
     // The one place that reacts when the owner pauses or ends a task, for the app and for chat alike: both change it through the store.
     stopListening = tasks.onStatusChange((task) => {
-      if (task.status !== "active") stopTaskRuns(task);
+      if (task.status !== "active") {
+        stopTaskRuns(task);
+        dropQuietStreak(task);
+      }
     });
     pollTasks();
     pollTimer = setInterval(pollTasks, opts.taskPollMs ?? TASK_POLL_MS);

@@ -1973,6 +1973,20 @@ test("a task ended with no later run loses its count at another task's run", asy
   assert.deepEqual(Object.keys((t.state().quietStreaks as Record<string, unknown> | undefined) ?? {}), [other.id]);
 });
 
+test("a task ended and resumed with no run between starts a new streak (Codex, #629)", async () => {
+  const { s, task, t, next, lines } = streakStack([]);
+  await next();
+  await next();
+  s.store.update(task.id, { status: "done" });
+  assert.equal(t.state().quietStreaks, undefined, "ending drops the count at once");
+  s.store.update(task.id, { status: "active" });
+  await next();
+  assert.equal(lines().length, 0, "one quiet run after resuming is not three");
+  await next();
+  await next();
+  assert.equal(lines().length, 1);
+});
+
 test("a task that is ended drops its count", async () => {
   const { s, task, t, next } = streakStack([]);
   await next();
