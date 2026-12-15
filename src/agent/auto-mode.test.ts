@@ -464,21 +464,20 @@ test("a profile with no group allowed (an openrouter probe profile) is off whate
   }
 });
 
-test("auto mode follows the chat's provider (#603): with the chat on openai the chat is dontAsk with every tool listed; with ALFRED_CHAT_PROVIDER unset it is as on deepseek", async (t) => {
+test("auto mode follows the chat's provider (#603): the chat on a profile with no group is dontAsk with every tool listed while the instance's provider allows tasks", (t) => {
   t.mock.method(log, "info", () => {});
   const s = stores();
   process.env.ALFRED_PROVIDER = "deepseek";
-  process.env.ALFRED_OPENAI_API_KEY = "sk-openai-test";
   process.env.ALFRED_AUTO_CLASSIFIER = "tasks";
-  // Unset: the chat is on deepseek, in auto mode with the two task tools off allowedTools, as on main.
+  // Unset: the chat is on deepseek, in auto mode with the two task tools off allowedTools.
   const off = withMode("off", () => everyKind(s));
   const unset = withMode("shadow", () => everyKind(s));
   assert.equal(unset.chat.permissionMode, "auto");
   assert.deepEqual(unset.chat.allowedTools, off.chat.allowedTools?.filter((name) => !TASK_TOOLS.includes(name)));
-  // The chat on openai, whose profile allows no group: dontAsk with every card, whatever the settings say.
-  process.env.ALFRED_CHAT_PROVIDER = "openai";
-  await ensureProvider(PROVIDERS.openai);
+  // The chat on a profile that allows no group: dontAsk with every card, whatever the settings and the instance's profile say.
+  (PROVIDERS as Record<string, unknown>).probe = { ...PROVIDERS.deepseek, name: "probe", classifierGroups: [] };
   try {
+    process.env.ALFRED_CHAT_PROVIDER = "probe";
     assert.equal(withMode("shadow", () => autoMode()), "off");
     assert.equal(classifierGroups().size, 0);
     const shadow = withMode("shadow", () => everyKind(s));
@@ -488,12 +487,34 @@ test("auto mode follows the chat's provider (#603): with the chat on openai the 
     for (const name of FIVE) assert.ok(shadow.chat.allowedTools?.includes(name), name);
     assert.deepEqual(shadow.chat.allowedTools, plain.chat.allowedTools);
     assert.equal(shadow.chat.env?.[UNCHECKED_VAR], undefined);
-    // The runs on the instance's provider are dontAsk as ever.
     for (const kind of ["bot chat", "task", "revision", "asked", "ideas"] as const) assert.equal(shadow[kind].permissionMode, "dontAsk", kind);
-    // The start line describes the chat's provider.
+  } finally {
+    delete (PROVIDERS as Record<string, unknown>).probe;
+  }
+});
+
+test("the chat on openai (#256 item 42): tasks go to the classifier, every other card stays, and only the chat runs in auto mode", async (t) => {
+  t.mock.method(log, "info", () => {});
+  const s = stores();
+  process.env.ALFRED_PROVIDER = "deepseek";
+  process.env.ALFRED_OPENAI_API_KEY = "sk-openai-test";
+  process.env.ALFRED_CHAT_PROVIDER = "openai";
+  await ensureProvider(PROVIDERS.openai);
+  try {
+    const off = withMode("off", () => everyKind(s));
+    // Unnamed: off, as on any profile that allows only some groups.
+    assert.equal(withMode("shadow", () => autoMode()), "off");
+    process.env.ALFRED_AUTO_CLASSIFIER = "tasks bots";
+    assert.equal(withMode("shadow", () => autoMode()), "shadow");
+    assert.deepEqual([...classifierGroups()], ["tasks"], "a group openai does not allow is ignored");
+    const shadow = withMode("shadow", () => everyKind(s));
+    assert.equal(shadow.chat.permissionMode, "auto");
+    assert.deepEqual(shadow.chat.allowedTools, off.chat.allowedTools?.filter((name) => !TASK_TOOLS.includes(name)));
+    for (const name of FIVE.filter((name) => !TASK_TOOLS.includes(name))) assert.ok(shadow.chat.allowedTools?.includes(name), name);
+    for (const kind of ["bot chat", "task", "revision", "asked", "ideas"] as const) assert.equal(shadow[kind].permissionMode, "dontAsk", kind);
     const info = t.mock.method(log, "info", () => {});
     withMode("shadow", () => checkAutoMode());
-    assert.match(String(info.mock.calls[0]?.arguments[0]), /provider openai/);
+    assert.match(String(info.mock.calls[0]?.arguments[0]), /provider openai: the classifier judges only tasks/);
   } finally {
     await stopProvider();
     delete process.env.ALFRED_OPENAI_API_KEY;

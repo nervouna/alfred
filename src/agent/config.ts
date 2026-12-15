@@ -70,7 +70,7 @@ export const PROVIDERS = {
     keyVar: "ALFRED_OPENAI_API_KEY",
     models: { sonnet: "gpt-6.3-astra", opus: "gpt-6.3-astra", haiku: "gpt-6-luna" },
     pdfDocuments: false,
-    classifierGroups: [],
+    classifierGroups: ["tasks"],  // the owner's decision of 2026-12-15 (#256 item 42), after #620's probe
     pricing: OPENAI_PRICING,
   },
 } as const satisfies Record<string, ProviderProfile>;
