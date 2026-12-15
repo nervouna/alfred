@@ -17,6 +17,16 @@ export interface RunRef {
   title: string;
 }
 
+/** A frequent task whose quiet runs the owner was told of, kept until the owner's next message so the chat knows which task. */
+export interface QuietStreakNote {
+  taskId: string;
+  title: string;
+  /** The task's schedule when the owner was told, as JSON. */
+  schedule: string;
+  /** How many runs in a row ended quiet. */
+  count: number;
+}
+
 /** A task run whose report reached the owner, kept until the owner's next message so the chat can follow up on it. */
 export interface TaskDelivery {
   taskId: string;
@@ -92,6 +102,10 @@ export interface AgentUserState {
   lostRuns?: RunRef[];
   /** Task runs delivered since the owner's last message, oldest first; the next message's prompt lists them and clears the list. */
   taskDeliveries?: TaskDelivery[];
+  /** Quiet runs in a row per task id, with the schedule they were counted under; a run that delivered, or a changed schedule, starts it again. */
+  quietStreaks?: Record<string, { count: number; schedule: string }>;
+  /** Streaks the owner was told of since their last message, oldest first; the next message's prompt lists them and clears the list. */
+  quietStreakNotes?: QuietStreakNote[];
   /** Revision runs that told the owner how they ended since the owner's last message, oldest first; the next message's prompt lists them and clears the list. */
   revisionDeliveries?: RevisionDelivery[];
   /** Spend on `spendDay` (YYYY-MM-DD in the owner's time zone), for the daily cap. */

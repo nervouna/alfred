@@ -463,3 +463,23 @@ test("a bot's task run that ends quietly posts nothing in the bot's chat and lea
   assert.equal(t.state()["bot:tax"]?.taskDeliveries, undefined, "no delivery note");
   assert.equal(t.state().owner?.taskDeliveries, undefined);
 });
+
+test("a bot's task with three quiet runs in a row tells the bot's chat, not Alfred's, and leaves its note there", async () => {
+  const s = await stack();
+  const task = s.tasks.create({ botId: "tax", title: "税务提醒", brief: "Check.", schedule: { kind: "daily", time: "23:00" } }, "manual");
+  const t = start(s, async (_prompt, options) => {
+    await callTool(options, "end_quietly", { note: "截止日未变" });
+    return "没有变化。";
+  });
+  for (let i = 1; i <= 3; i++) {
+    assert.equal(t.handler.runTask(task.id), true);
+    await until("the run to end", () => t.lastRuns().filter((r) => r.taskId === task.id && r.status === "done").length >= i);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  }
+  const lines = t.messages().filter((m) => m.direction === "out" && m.text.includes("没有新内容"));
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0]?.botId, "tax");
+  assert.equal(lines[0]?.taskId, task.id);
+  assert.ok(Array.isArray(t.state()["bot:tax"]?.quietStreakNotes));
+  assert.equal(t.state().owner?.quietStreakNotes, undefined);
+});
