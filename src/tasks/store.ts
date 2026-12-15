@@ -52,6 +52,9 @@ export type TaskChanges = Partial<Pick<Task, "title" | "brief" | "schedule" | "m
 /** Told after update() has changed a task's status: the task as saved, and the status it had. */
 export type StatusListener = (task: Task, previous: Task["status"]) => void;
 
+/** Told after update() has saved a change that carried a schedule, the same one or not: the task as saved. */
+export type ScheduleListener = (task: Task) => void;
+
 /** A run that is due: the task, already moved on to its next time, and the time the run was due. */
 export interface DueTask {
   task: Task;
@@ -66,6 +69,7 @@ export class TaskStore {
   /** Newest created first. A change replaces a task's object, so a task returned earlier does not change. */
   private tasks: Task[];
   private readonly statusListeners = new Set<StatusListener>();
+  private readonly scheduleListeners = new Set<ScheduleListener>();
 
   constructor({ file = TASKS_FILE, events = sharedEventLog(), now = () => new Date() }: TaskStoreOptions = {}) {
     this.file = file;
@@ -92,6 +96,16 @@ export class TaskStore {
   onStatusChange(listener: StatusListener): () => void {
     this.statusListeners.add(listener);
     return () => void this.statusListeners.delete(listener);
+  }
+
+  /**
+   * Calls the listener after every update() whose changes carry a schedule, equal to the old one or not, once the change is
+   * saved and logged; not for a new task or a run moving the task on. A listener that throws is logged and does not fail the
+   * update. Returns a function that stops the listening.
+   */
+  onScheduleChange(listener: ScheduleListener): () => void {
+    this.scheduleListeners.add(listener);
+    return () => void this.scheduleListeners.delete(listener);
   }
 
   /** A new active task. Its first run is the first scheduled time after now. */
@@ -169,6 +183,15 @@ export class TaskStore {
     });
     // An explicit done on a done task is announced too: takeDue may have marked it done while its last run is still queued or live.
     if (saved.status !== current.status || (changes.status === "done" && current.status === "done")) this.announceStatus(saved, current.status);
+    if (changes.schedule !== undefined) {
+      for (const listener of this.scheduleListeners) {
+        try {
+          listener(saved);
+        } catch (err) {
+          log.error(`a schedule listener of task ${saved.id} failed: ${describeError(err)}`);
+        }
+      }
+    }
     return saved;
   }
 

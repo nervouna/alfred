@@ -309,6 +309,22 @@ test("skips are capped at ten, newest first", () => {
   assert.equal(skips[9]?.at, "2026-10-31T00:00:00.000Z");
 });
 
+test("onScheduleChange hears every update that carries a schedule, the same one included, and nothing else", () => {
+  const { store } = open();
+  const heard: string[] = [];
+  const stop = store.onScheduleChange((task) => heard.push(task.schedule.kind === "daily" ? task.schedule.time : task.schedule.kind));
+  const task = store.create({ title: "晨报", brief: "x", schedule: morning }, "manual");
+  store.update(task.id, { title: "早报" });
+  store.update(task.id, { status: "paused" });
+  store.update(task.id, { schedule: { kind: "daily", time: "09:00" } });
+  store.update(task.id, { schedule: { kind: "daily", time: "09:00" } });
+  store.recordRun(task.id, "k7m2qa", clock);
+  assert.deepEqual(heard, ["09:00", "09:00"]);
+  stop();
+  store.update(task.id, { schedule: morning });
+  assert.equal(heard.length, 2);
+});
+
 test("onStatusChange hears a status change made through update, and nothing else", () => {
   const { store } = open();
   const heard: [string, string, string][] = [];

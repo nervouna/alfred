@@ -1847,3 +1847,165 @@ test("the owner ending a task whose last run the store already took aborts that 
   assert.deepEqual(t.messages().filter((m) => m.taskId === last.id), [], "nothing posted");
   assert.ok(t.finished(blocker.id));
 });
+
+// Quiet streaks (#628): a frequent task that ends quiet three runs in a row makes the chat offer a lower frequency.
+type Outcome = "quiet" | "deliver" | "fail";
+
+/** A handler whose scheduled runs end as `outcomes` say, one after the other. */
+function streakStack(outcomes: Outcome[], extra: Partial<TaskInput> = {}) {
+  const s = stack();
+  const task = s.store.create({ title: "晚报", brief: "Brief of 晚报", schedule: { kind: "daily", time: "23:00" }, ...extra }, "manual");
+  let n = 0;
+  const t = start(s, {
+    turn: async (prompt, _signal, options) => {
+      if (!isScheduled(options)) return `echo: ${prompt}`;
+      const outcome = outcomes[n++] ?? "quiet";
+      if (outcome === "fail") return { subtype: "error_during_execution", is_error: true, errors: ["boom"], total_cost_usd: 0 };
+      if (outcome === "quiet") await callTool(options, "end_quietly", { note: "没有新内容" });
+      return "没有变化。";
+    },
+  });
+  let runs = 0;
+  /** Starts a run now and waits until it has ended. */
+  const next = async () => {
+    runs++;
+    assert.equal(t.handler.runTask(task.id), true);
+    await until(`run ${runs} to end`, () => t.taskRuns(task.id).filter((r) => r.status !== "running").length >= runs);
+    await sleep(30);
+  };
+  const lines = () => t.messages().filter((m) => m.direction === "out" && m.text.includes("没有新内容"));
+  return { s, task, t, next, lines };
+}
+
+test("three quiet runs of a daily task make one line carrying the task id; a fourth adds none", async () => {
+  const { task, t, next, lines } = streakStack([]);
+  await next();
+  await next();
+  assert.equal(lines().length, 0);
+  await next();
+  assert.equal(lines().length, 1);
+  assert.equal(lines()[0]?.text, "任务「晚报」已经连续 3 次没有新内容。要的话我可以降低它的频率。");
+  assert.equal(lines()[0]?.taskId, task.id);
+  await next();
+  assert.equal(lines().length, 1, "no second line in the same streak");
+  assert.equal(t.messages().filter((m) => m.direction === "out").length, 1);
+});
+
+test("quiet, quiet, delivered, quiet, quiet: no line; the third quiet after it makes one", async () => {
+  const { next, lines } = streakStack(["quiet", "quiet", "deliver", "quiet", "quiet", "quiet"]);
+  for (let i = 0; i < 5; i++) await next();
+  assert.equal(lines().length, 0);
+  await next();
+  assert.equal(lines().length, 1);
+});
+
+test("a failed run between quiet runs neither counts nor resets", async () => {
+  const { next, lines } = streakStack(["quiet", "fail", "quiet", "quiet"]);
+  for (let i = 0; i < 3; i++) await next();
+  assert.equal(lines().length, 0);
+  await next();
+  assert.equal(lines().length, 1);
+});
+
+test("an interval task is told too, and a weekly or one-time task never is", async () => {
+  const interval = streakStack([], { schedule: { kind: "interval", hours: 6 } });
+  for (let i = 0; i < 3; i++) await interval.next();
+  assert.equal(interval.lines().length, 1);
+
+  const weekly = streakStack([], { schedule: { kind: "weekly", days: [1], time: "23:00" } });
+  for (let i = 0; i < 4; i++) await weekly.next();
+  assert.equal(weekly.lines().length, 0);
+  assert.equal(weekly.t.state().quietStreakNotes, undefined);
+});
+
+test("a one-time task with quiet runs is never told", async () => {
+  const s = stack();
+  const task = oneTime(s, "一次性");
+  clock = minutesAfterStart(2);
+  const t = start(s, { turn: async (_p, _s, options) => (await callTool(options, "end_quietly", { note: "没有新内容" }), "无") });
+  await until("the task run to end", () => t.finished(task.id));
+  for (let i = 0; i < 3; i++) {
+    t.handler.runTask(task.id);
+    await until("the run now", () => t.taskRuns(task.id).length > i + 1 && t.taskRuns(task.id).every((r) => r.status !== "running"));
+  }
+  await sleep(50);
+  assert.equal(t.messages().filter((m) => m.direction === "out").length, 0);
+  assert.equal(t.state().quietStreakNotes, undefined);
+});
+
+test("the owner's next plain message carries the streak note once", async () => {
+  const { task, t, next } = streakStack([]);
+  for (let i = 0; i < 3; i++) await next();
+  assert.ok(Array.isArray(t.state().quietStreakNotes));
+
+  await t.send("好的");
+  await until("the first chat run to end", () => t.chatDone(1));
+  const first = t.agent.chatQueries[0]?.prompts[0] ?? "";
+  assert.ok(first.endsWith("\n\n好的"));
+  assert.ok(first.includes(task.id) && first.includes("晚报") && first.includes("3 quiet runs") && first.includes("task_update") && first.includes('"kind":"daily"'));
+  assert.equal(t.state().quietStreakNotes, undefined, "cleared when carried");
+
+  await t.send("谢谢");
+  await until("the second chat run to end", () => t.chatDone(2));
+  assert.equal(t.agent.chatQueries[1]?.prompts[0], "谢谢");
+});
+
+test("a schedule change resets the count", async () => {
+  const { s, task, next, lines } = streakStack([]);
+  await next();
+  await next();
+  s.store.update(task.id, { schedule: { kind: "daily", time: "22:00" } });
+  await next();
+  await next();
+  assert.equal(lines().length, 0, "the two before the change do not count");
+  await next();
+  assert.equal(lines().length, 1);
+});
+
+test("a task ended with no later run loses its count at another task's run", async () => {
+  const { s, task, t, next } = streakStack([]);
+  await next();
+  s.store.update(task.id, { status: "done" });
+  const other = s.store.create({ title: "早报", brief: "Brief of 早报", schedule: { kind: "daily", time: "07:00" } }, "manual");
+  assert.equal(t.handler.runTask(other.id), true);
+  await until("the other task's run to end", () => t.taskRuns(other.id).some((r) => r.status !== "running"));
+  await sleep(30);
+  assert.deepEqual(Object.keys((t.state().quietStreaks as Record<string, unknown> | undefined) ?? {}), [other.id]);
+});
+
+test("a task ended and resumed with no run between starts a new streak (Codex, #629)", async () => {
+  const { s, task, t, next, lines } = streakStack([]);
+  await next();
+  await next();
+  s.store.update(task.id, { status: "done" });
+  assert.equal(t.state().quietStreaks, undefined, "ending drops the count at once");
+  s.store.update(task.id, { status: "active" });
+  await next();
+  assert.equal(lines().length, 0, "one quiet run after resuming is not three");
+  await next();
+  await next();
+  assert.equal(lines().length, 1);
+});
+
+test("a schedule changed and set back with no run between starts a new streak (Codex, #629)", async () => {
+  const { s, task, t, next, lines } = streakStack([]);
+  await next();
+  await next();
+  s.store.update(task.id, { schedule: { kind: "daily", time: "22:00" } });
+  s.store.update(task.id, { schedule: { kind: "daily", time: "23:00" } });
+  assert.equal(t.state().quietStreaks, undefined);
+  await next();
+  assert.equal(lines().length, 0, "one quiet run after the change is not three");
+  await next();
+  await next();
+  assert.equal(lines().length, 1);
+});
+
+test("a task that is ended drops its count", async () => {
+  const { s, task, t, next } = streakStack([]);
+  await next();
+  assert.ok((t.state().quietStreaks as Record<string, unknown> | undefined)?.[task.id]);
+  s.store.update(task.id, { status: "done" });
+  await next();
+  assert.equal(t.state().quietStreaks, undefined);
+});
