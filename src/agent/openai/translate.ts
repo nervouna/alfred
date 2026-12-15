@@ -5,7 +5,10 @@
 // results, the server-side web search, and reasoning, which goes back to OpenAI as its encrypted item carried in the thinking
 // block's signature. Dropped on purpose: document blocks (the openai profile has pdfDocuments false, so a whole PDF is never
 // Read), citations, cache_control, the other server tools (web fetch, code execution and the like) and their blocks in the
-// history, and thinking blocks another provider signed. Pure: no I/O.
+// history, and thinking blocks another provider signed. Caching is OpenAI's implicit mode (#622): the system text is a
+// developer message, which implicit mode caches, and no prompt_cache_options or breakpoint is sent, because explicit mode
+// turns the implicit breakpoints off and allows four writes a request; the 30-minute default lifetime is what the price
+// rows' cacheWrite5m carries. Pure: no I/O.
 
 type Json = Record<string, unknown>;
 type Block = Json & { type: string };
@@ -17,7 +20,9 @@ export function toResponsesRequest(body: Json): Json {
   const system = typeof body.system === "string" ? body.system : Array.isArray(body.system) ? (body.system as Block[]).filter((b) => b.type === "text").map((b) => String(b.text)).join("\n\n") : "";
   const messages = (body.messages as { role: string; content: string | Block[] }[]) ?? [];
   const loaded = new Set<string>();
-  const input: Json[] = [];
+  // The system text goes first in `input` as a developer message: text in `instructions` is billed uncached on every request
+  // and cannot carry a breakpoint, while OpenAI's implicit mode caches up to the initial developer messages.
+  const input: Json[] = system ? [{ role: "developer", content: [{ type: "input_text", text: system }] }] : [];
   for (const m of messages) {
     const blocks: Block[] = typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content;
     if (m.role === "assistant") {
@@ -78,7 +83,6 @@ export function toResponsesRequest(body: Json): Json {
   const thinking = body.thinking as Json | undefined;
   return {
     model: body.model,
-    ...(system ? { instructions: system } : {}),
     input,
     ...(tools.length ? { tools, ...(toolChoice ? { tool_choice: toolChoice } : {}) } : {}),
     ...(typeof body.max_tokens === "number" ? { max_output_tokens: Math.max(body.max_tokens, 16) } : {}),
