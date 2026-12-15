@@ -17,7 +17,9 @@ export function toResponsesRequest(body: Json): Json {
   const system = typeof body.system === "string" ? body.system : Array.isArray(body.system) ? (body.system as Block[]).filter((b) => b.type === "text").map((b) => String(b.text)).join("\n\n") : "";
   const messages = (body.messages as { role: string; content: string | Block[] }[]) ?? [];
   const loaded = new Set<string>();
-  const input: Json[] = [];
+  // The system text goes first in `input` as a developer message: text in `instructions` is billed uncached on every request
+  // and cannot carry a breakpoint, while OpenAI's implicit mode caches up to the initial developer messages.
+  const input: Json[] = system ? [{ role: "developer", content: [{ type: "input_text", text: system }] }] : [];
   for (const m of messages) {
     const blocks: Block[] = typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content;
     if (m.role === "assistant") {
@@ -78,7 +80,6 @@ export function toResponsesRequest(body: Json): Json {
   const thinking = body.thinking as Json | undefined;
   return {
     model: body.model,
-    ...(system ? { instructions: system } : {}),
     input,
     ...(tools.length ? { tools, ...(toolChoice ? { tool_choice: toolChoice } : {}) } : {}),
     ...(typeof body.max_tokens === "number" ? { max_output_tokens: Math.max(body.max_tokens, 16) } : {}),

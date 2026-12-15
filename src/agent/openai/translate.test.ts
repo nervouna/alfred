@@ -19,7 +19,7 @@ function signedThinking(id: string, encrypted: string): Json {
   return (message.content as Json[])[0] as Json;
 }
 
-test("text: the system prompt becomes instructions, user text input_text, assistant text output_text, and the options carry over", () => {
+test("text: the system prompt becomes a developer message, user text input_text, assistant text output_text, and the options carry over", () => {
   const out = toResponsesRequest({
     model: "gpt-6.3-astra",
     system: [
@@ -37,8 +37,8 @@ test("text: the system prompt becomes instructions, user text input_text, assist
   });
   assert.deepEqual(out, {
     model: "gpt-6.3-astra",
-    instructions: "You are Alfred.\n\nBe brief.",
     input: [
+      { role: "developer", content: [{ type: "input_text", text: "You are Alfred.\n\nBe brief." }] },
       { role: "user", content: [{ type: "input_text", text: "Hello" }] },
       { role: "assistant", content: [{ type: "output_text", text: "Hi." }] },
       { role: "user", content: [{ type: "input_text", text: "Again" }] },
@@ -50,7 +50,10 @@ test("text: the system prompt becomes instructions, user text input_text, assist
     stream: true,
   });
   const plain = toResponsesRequest({ model: "gpt-6-luna", system: "S", messages: [], max_tokens: 1000, thinking: { type: "disabled" } });
-  assert.equal(plain.instructions, "S");
+  assert.equal("instructions" in plain, false, "nothing goes in instructions: they are billed uncached on every request");
+  assert.deepEqual(plain.input, [{ role: "developer", content: [{ type: "input_text", text: "S" }] }]);
+  assert.deepEqual(toResponsesRequest({ model: "m", messages: [{ role: "user", content: "Hi" }] }).input, [{ role: "user", content: [{ type: "input_text", text: "Hi" }] }], "no system, no developer message");
+  assert.deepEqual(toResponsesRequest({ model: "m", system: [], messages: [] }).input, []);
   assert.equal(plain.max_output_tokens, 1000);
   assert.equal("reasoning" in plain, false);
   assert.equal(plain.stream, false);

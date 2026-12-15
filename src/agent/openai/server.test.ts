@@ -26,6 +26,12 @@ interface Seen {
 }
 
 /** An HTTP server on loopback that records each request and answers with `answer`. */
+/** The system text a translated request carries: the developer message at the start of its input. */
+function systemOf(body: Json): string {
+  const first = ((body.input as Json[] | undefined) ?? [])[0];
+  return first?.role === "developer" ? String(((first.content as Json[])[0] as Json).text) : "";
+}
+
 async function fakeServer(answer: (seen: Seen, res: http.ServerResponse) => void) {
   const seen: Seen[] = [];
   const closed: string[] = [];
@@ -36,7 +42,7 @@ async function fakeServer(answer: (seen: Seen, res: http.ServerResponse) => void
       const text = Buffer.concat(chunks).toString("utf8");
       const s = { method: req.method ?? "", url: req.url ?? "", headers: req.headers, body: text ? (JSON.parse(text) as Json) : {} };
       seen.push(s);
-      res.on("close", () => closed.push(String(s.body.instructions ?? s.url)));
+      res.on("close", () => closed.push(systemOf(s.body) || s.url));
       answer(s, res);
     });
   });
@@ -65,7 +71,7 @@ const openai = await fakeServer((s, res) => {
   }
   const input = (s.body.input as Json[]) ?? [];
   const answered = input.some((i) => i.type === "function_call_output");
-  const instructions = String(s.body.instructions ?? "");
+  const instructions = systemOf(s.body);
   if (instructions === "slow") {
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.write(sse([{ type: "response.created", response: { id: "resp_slow" } }, { type: "response.output_text.delta", item_id: "m", content_index: 0, delta: "…" }]));

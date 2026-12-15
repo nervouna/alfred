@@ -86,8 +86,15 @@ let firstRequest = true;
 let modelUsage: Record<string, ModelUsage> = {};
 // On a provider behind the translator (openai), its loopback server runs before the options name it.
 await ensureProvider(provider);
-const options = agentOptions({ provider, out, model, resume, abortController: abort, subagents, run });
+// Behind the translator the assistant message's usage is the stream's message_start, which carries zeros (the real count comes
+// in its message_delta), so there the first request's usage is read from the main thread's first message_delta.
+const options = { ...agentOptions({ provider, out, model, resume, abortController: abort, subagents, run }), ...(provider.translator ? { includePartialMessages: true } : {}) };
 const q = query({ prompt: input, options });
+const printFirstRequest = (u: { input_tokens: number | null; cache_creation_input_tokens?: number | null; cache_read_input_tokens?: number | null }) => {
+  const uncached = u.input_tokens ?? 0;
+  const total = uncached + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0);
+  console.log(`[first-request] input=${total} (uncached ${uncached}, cache write ${u.cache_creation_input_tokens ?? 0}, cache read ${u.cache_read_input_tokens ?? 0})`);
+};
 try {
   for await (const m of q) {
     tracker.observe(m);
@@ -97,15 +104,18 @@ try {
         const skills = (await q.getContextUsage()).skills;
         console.log(`[skills] ${skills?.skillFrontmatter.map((s) => `${s.name} (${s.source}, ${s.tokens} tokens)`).join(", ") || "none"}`);
       }
+    } else if (m.type === "stream_event") {
+      if (firstRequest && !m.parent_tool_use_id && m.event.type === "message_delta") {
+        firstRequest = false;
+        printFirstRequest(m.event.usage as Parameters<typeof printFirstRequest>[0]);
+      }
     } else if (m.type === "system" && m.subtype.startsWith("task_")) {
       console.log(`[${m.subtype}] ${elapsed()} ${JSON.stringify(m).slice(0, 200)}`);
       console.log(`[subagents] ${elapsed()} running=${tracker.running.map((r) => `${r.role}:${r.description}`).join(", ") || "none"}`);
     } else if (m.type === "assistant") {
-      if (firstRequest && !m.parent_tool_use_id) {
+      if (firstRequest && !m.parent_tool_use_id && !provider.translator) {
         firstRequest = false;
-        const u = m.message.usage;
-        const total = u.input_tokens + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0);
-        console.log(`[first-request] input=${total} (uncached ${u.input_tokens}, cache write ${u.cache_creation_input_tokens ?? 0}, cache read ${u.cache_read_input_tokens ?? 0})`);
+        printFirstRequest(m.message.usage);
       }
       const where = m.parent_tool_use_id ? `[sub ${m.parent_tool_use_id.slice(-6)}] ` : "";
       const agent = m.parent_tool_use_id ? tracker.roleOf(m.parent_tool_use_id) : undefined;
