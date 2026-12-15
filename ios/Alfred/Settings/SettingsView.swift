@@ -39,6 +39,7 @@ struct SettingsView: View {
                 deviceSection
                 versionSection
             }
+            .onDisappear { model.forgetInstalledVoices() }
             .refreshable { await Task { await model.refreshSettings() }.value }
             .task {
                 async let notifications: Void = model.refreshNotificationState()

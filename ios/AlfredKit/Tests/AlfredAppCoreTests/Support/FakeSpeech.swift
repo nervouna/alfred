@@ -28,7 +28,13 @@ final class FakeSpeech: SpeechSystem {
     var texts: [String] { said.map(\.text) }
     var isSaying: Bool { current != nil }
 
-    func voices() -> [SpeechVoice] { installed }
+    /// How many times the model enumerated the installed voices.
+    private(set) var voiceReads = 0
+
+    func voices() -> [SpeechVoice] {
+        voiceReads += 1
+        return installed
+    }
 
     func speak(_ text: String, voiceId: String?, language: SpeechLanguage) async -> SpeechEnd {
         said.append(Said(text: text, voiceId: voiceId, language: language))

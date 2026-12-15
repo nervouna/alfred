@@ -256,6 +256,36 @@ final class AppModelSpeechTests: XCTestCase {
         XCTAssertEqual(speech.said.map(\.language), [.chinese, .english])
     }
 
+    func testTheInstalledVoicesAreReadOncePerSettingsVisitNotPerRender() async throws {
+        let speech = FakeSpeech()
+        speech.installed = [
+            SpeechVoice(id: "zh.default", name: "婷婷", language: "zh-CN", quality: .standard),
+            SpeechVoice(id: "zh.premium", name: "语", language: "zh-CN", quality: .premium),
+        ]
+        let bed = try await makeBed(speech: speech)
+        for _ in 0..<10 {
+            XCTAssertEqual(bed.model.chineseVoices.map(\.id), ["zh.premium", "zh.default"])
+            XCTAssertEqual(bed.model.speechVoiceId, "zh.premium")
+        }
+        XCTAssertEqual(speech.voiceReads, 1)
+        // Leaving Settings drops the list: the next visit reads it again, once, and sees a newly installed voice.
+        speech.installed.append(SpeechVoice(id: "zh.enhanced", name: "美嘉", language: "zh-CN", quality: .enhanced))
+        bed.model.forgetInstalledVoices()
+        for _ in 0..<10 { XCTAssertEqual(bed.model.chineseVoices.count, 3) }
+        XCTAssertEqual(speech.voiceReads, 2)
+    }
+
+    func testSpeakingReadsTheVoicesAgainWhenTheCachedListIsEmpty() async throws {
+        let speech = FakeSpeech()
+        let bed = try await makeBed(speech: speech)
+        XCTAssertEqual(bed.model.chineseVoices, [])
+        speech.installed = [SpeechVoice(id: "zh.default", name: "婷婷", language: "zh-CN", quality: .standard)]
+        await sendVoice(bed)
+        try await deliver([echo(1, clientId: "c-test-1", runId: "r1"), reply(2, runId: "r1", text: "今天北京天气晴朗，最高气温二十度。")], to: bed)
+        await eventually { speech.said.count == 1 }
+        XCTAssertEqual(speech.said.map(\.voiceId), ["zh.default"])
+    }
+
     // MARK: Invariant 1: live only
 
     func testAVoiceEchoAndItsReplyFromTheCacheReadNothing() async throws {
