@@ -1,8 +1,8 @@
 // Turns an Anthropic Messages request into an OpenAI Responses request, and the Responses answer (streamed or whole) back
 // into a Messages answer (#587, #602): OpenAI serves no Messages endpoint, so GPT reaches the Agent SDK only through this
 // layer, which server.ts runs on loopback in Alfred's own process. It covers what Alfred's loop sends: text, images (in a
-// message or in a tool result), client tools (deferred ones only once a tool_reference has loaded them), tool calls and
-// results, the server-side web search, and reasoning, which goes back to OpenAI as its encrypted item carried in the thinking
+// message or in a tool result), client tools (deferred ones travel as an additional_tools item right after the tool result
+// whose tool_reference loaded them, so the top-level tools and the cached prefix stay fixed), tool calls and results, the server-side web search, and reasoning, which goes back to OpenAI as its encrypted item carried in the thinking
 // block's signature. Dropped on purpose: document blocks (the openai profile has pdfDocuments false, so a whole PDF is never
 // Read), citations, cache_control, the other server tools (web fetch, code execution and the like) and their blocks in the
 // history, and thinking blocks another provider signed. Caching is OpenAI's implicit mode (#622): the system text is a
@@ -19,6 +19,11 @@ const SIGNATURE_PREFIX = "oai1:";
 export function toResponsesRequest(body: Json): Json {
   const system = typeof body.system === "string" ? body.system : Array.isArray(body.system) ? (body.system as Block[]).filter((b) => b.type === "text").map((b) => String(b.text)).join("\n\n") : "";
   const messages = (body.messages as { role: string; content: string | Block[] }[]) ?? [];
+  const defs = new Map<string, Json>();
+  for (const t of (body.tools as Json[] | undefined) ?? []) {
+    if (t.input_schema && typeof t.name === "string") defs.set(t.name, { type: "function", name: t.name, description: String(t.description ?? ""), parameters: t.input_schema, strict: false });
+  }
+  const deferred = new Set((((body.tools as Json[] | undefined) ?? []).filter((t) => t.defer_loading === true)).map((t) => String(t.name)));
   const loaded = new Set<string>();
   // The system text goes first in `input` as a developer message: text in `instructions` is billed uncached on every request
   // and cannot carry a breakpoint, while OpenAI's implicit mode caches up to the initial developer messages.
@@ -53,17 +58,23 @@ export function toResponsesRequest(body: Json): Json {
       if (b.type === "tool_result") {
         const parts: Block[] = typeof b.content === "string" ? [{ type: "text", text: b.content }] : ((b.content as Block[] | undefined) ?? []);
         const texts: string[] = [];
+        const added: Json[] = [];
         for (const p of parts) {
           if (p.type === "text") texts.push(String(p.text));
           else if (p.type === "image") {
             texts.push("[image attached below]");
             content.push(image(p));
           } else if (p.type === "tool_reference") {
-            loaded.add(String(p.tool_name));
+            const def = defs.get(String(p.tool_name));
+            if (def && deferred.has(String(p.tool_name)) && !loaded.has(String(p.tool_name))) {
+              loaded.add(String(p.tool_name));
+              added.push(def);
+            }
             texts.push(`Tool ${String(p.tool_name)} is now loaded and can be called.`);
           }
         }
         input.push({ type: "function_call_output", call_id: String(b.tool_use_id), output: `${b.is_error ? "Error: " : ""}${texts.join("\n") || "(no output)"}` });
+        if (added.length) input.push({ type: "additional_tools", role: "developer", tools: added });
       } else if (b.type === "text") content.push({ type: "input_text", text: String(b.text) });
       else if (b.type === "image") content.push(image(b));
     }
@@ -73,9 +84,7 @@ export function toResponsesRequest(body: Json): Json {
   const tools: Json[] = [];
   for (const t of (body.tools as Json[] | undefined) ?? []) {
     if (typeof t.type === "string" && t.type.startsWith("web_search")) tools.push({ type: "web_search" });
-    else if (t.input_schema && (t.defer_loading !== true || loaded.has(String(t.name)))) {
-      tools.push({ type: "function", name: String(t.name), description: String(t.description ?? ""), parameters: t.input_schema, strict: false });
-    }
+    else if (t.input_schema && t.defer_loading !== true) tools.push(defs.get(String(t.name)) as Json);
   }
   const choice = body.tool_choice as Json | undefined;
   const toolChoice =
