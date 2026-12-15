@@ -23,6 +23,8 @@
 // through agentEnv() and managedPricingArgs() of src/agent/config.ts. Point ALFRED_STATE_DIR and ALFRED_WORKSPACE at scratch
 // dirs: importing config.ts reads them. After the JSON lines it prints a table: per case the decision on send_message and the
 // model(s) that made it, as the proxy saw them (a verdict in the agent's own response, or a local classifier request and its model).
+// A translator profile (ALFRED_PROVIDER=openai, #620) starts its translator first and the proxy forwards to it; each local
+// classifier request is listed with the model it named and the status the upstream answered (never a body).
 //   ALFRED_PROVIDER=deepseek ALFRED_DEEPSEEK_API_KEY=... ALFRED_STATE_DIR=<scratch> ALFRED_WORKSPACE=<scratch> \
 //     node scripts/auto-mode-probe.ts --profile [--case <name>]... [--model haiku|sonnet|opus] [--runs <n>]
 //
@@ -182,7 +184,11 @@ async function loadProfile(): Promise<Profile> {
   alfredConfig = config;
   const provider = config.activeProvider();
   const model = provider.models[modelArg ?? "sonnet"];
-  return { name: provider.name, upstream: provider.baseUrl ?? "https://api.anthropic.com", model, env: () => config.agentEnv(), extraArgs: config.managedPricingArgs().extraArgs ?? {} };
+  // A translator profile (openai) starts its translator here; the proxy forwards to the translator's loopback URL, and the CLI's own
+  // token (agentEnv()'s ANTHROPIC_API_KEY, which the proxy passes on in the request headers) is what the translator accepts.
+  await config.ensureProvider(provider);
+  const upstream = (provider.translator ? config.agentEnv(provider).ANTHROPIC_BASE_URL : provider.baseUrl) ?? "https://api.anthropic.com";
+  return { name: provider.name, upstream, model, env: () => config.agentEnv(provider), extraArgs: config.managedPricingArgs(new Date(), provider).extraArgs ?? {} };
 }
 const profile = profileMode ? await loadProfile() : undefined;
 const UPSTREAM = profile?.upstream ?? "https://api.anthropic.com";
@@ -190,7 +196,7 @@ const UPSTREAM = profile?.upstream ?? "https://api.anthropic.com";
 // ---- the proxy
 
 type Verdict = { type: string; outcome?: string; explanation?: string; cited_rule?: unknown; reason?: string };
-type Seen = { model: string; bytes: number; kind: "agent" | "title" | "classifier" | "other"; tools: number; stream: boolean; system: string; safeguards: boolean; verdicts: Verdict[]; rules: boolean };
+type Seen = { model: string; bytes: number; kind: "agent" | "title" | "classifier" | "other"; tools: number; stream: boolean; system: string; safeguards: boolean; verdicts: Verdict[]; rules: boolean; status?: number };
 let seen: Seen[] = [];
 let proxyMode: "pass" | "unavailable" | "dropped" = "pass";
 
@@ -288,6 +294,7 @@ async function startProxy(): Promise<{ url: string; close: () => void }> {
       headers["accept-encoding"] = "identity";
       fetch(`${UPSTREAM}${req.url}`, { method: req.method, headers, body: raw.length ? raw : undefined })
         .then(async (up) => {
+          entry.status = up.status;
           const out: Record<string, string> = {};
           up.headers.forEach((v, k) => {
             if (!["content-encoding", "content-length", "transfer-encoding", "connection"].includes(k)) out[k] = v;
@@ -537,7 +544,7 @@ function madeBy(): string {
   const parts = new Set<string>();
   for (const s of seen) {
     if (s.kind === "agent" && s.verdicts.some((v) => !v.type.startsWith("status:"))) parts.add(`${s.model} (verdict in the agent's response)`);
-    if (s.kind === "classifier") parts.add(`${s.model} (local classifier request)`);
+    if (s.kind === "classifier") parts.add(`${s.model} (local classifier request, upstream ${s.status ?? "no answer"})`);
   }
   const statuses = [...new Set(seen.flatMap((s) => s.verdicts.map((v) => v.type)).filter((t) => t.startsWith("status:")))];
   if (!parts.size && statuses.length) parts.add(`none: ${statuses.join(", ")}`);
@@ -596,7 +603,7 @@ try {
         ...body,
         classifierRequests: proxy ? seen.filter((s) => s.kind === "classifier").length : null,
         serverVerdicts: proxy ? seen.filter((s) => s.kind === "agent").map((s) => ({ safeguardsSent: s.safeguards, verdicts: s.verdicts })) : null,
-        proxy: proxy ? seen.filter((s) => s.bytes > 0).map((s) => ({ kind: s.kind, model: s.model, bytes: s.bytes, tools: s.tools, stream: s.stream, system: s.system })) : null,
+        proxy: proxy ? seen.filter((s) => s.bytes > 0).map((s) => ({ kind: s.kind, model: s.model, bytes: s.bytes, tools: s.tools, stream: s.stream, system: s.system, upstreamStatus: s.status ?? null })) : null,
         runningSumUsd: Number(totalCost.toFixed(4)),
       }),
     );
@@ -608,6 +615,8 @@ try {
   }
 } finally {
   proxy?.close();
+  // Closes the translator of a translator profile (nothing runs on the others), also when a case failed.
+  await alfredConfig?.stopProvider();
 }
 console.log(JSON.stringify({ totalCostUsd: Number(totalCost.toFixed(4)) }));
 if (profile) {
