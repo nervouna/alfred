@@ -577,6 +577,8 @@ public final class AppModel {
             // The stream is up, or up again: whatever changed while it was down is in the list.
             Task { await refreshTasks() }
             Task { await refreshIdeas() }
+            // A provider is switched by restarting the server, so the models the tiers are labelled with come again (#634).
+            Task { await refreshSettings() }
         case let .received(event, stored):
             if let stored, !checkCache(against: [stored]) { return }
             let applied = appliedId

@@ -119,6 +119,23 @@ final class AppModelSettingsTests: XCTestCase {
         XCTAssertEqual(server.requests(to: "/api/settings").first?.request.httpMethod, "GET")
     }
 
+    func testTheSettingsAreReadAgainWhenTheStreamResumesSoTheModelLabelsFollowAProviderSwitch() async throws {
+        // A provider is switched by restarting the server, which ends the stream: the read after it names the new models.
+        let gpt = TestData.providerModels("openai", sonnet: "gpt-6.3-astra", opus: "gpt-6.3-astra", haiku: "gpt-6-luna")
+        let claude = TestData.providerModels("anthropic", sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", haiku: "claude-haiku-5-5")
+        let (model, server) = try makeModel(
+            updates: [.connected, .disconnected, .connected],
+            detail: [
+                StubReply(chunks: [try TestData.settingsDetailData(models: TestData.settingsModels(chat: gpt, tasks: gpt))]),
+                StubReply(chunks: [try TestData.settingsDetailData(models: TestData.settingsModels(chat: claude, tasks: claude))]),
+            ]
+        )
+        model.foreground()
+
+        await eventually { server.requests(to: "/api/settings").count == 2 }
+        await eventually { model.settingsCatalog.chatModelLabel(.opus) == "Claude Opus 5.5" }
+    }
+
     func testAFailedLoadSaysWhyWithoutAnAlertAndKeepsTheSettings() async throws {
         let (model, _) = try makeModel(detail: [
             StubReply(chunks: [try TestData.settingsDetailData()]),
