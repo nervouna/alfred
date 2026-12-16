@@ -1,0 +1,31 @@
+{
+  "settings": {
+    "model": "opus",
+    "dailyBudgetUsd": 30,
+    "runBudgetUsd": 10,
+    "sessionIdleHours": 4,
+    "compactTokens": 100000,
+    "memoryScanMinutes": 60,
+    "memoryScanBudgetUsd": 0.1,
+    "ideasAt": null,
+    "overridden": [
+      "model",
+      "dailyBudgetUsd",
+      "ideasAt"
+    ]
+  },
+  "spentTodayUsd": 4.82,
+  "models": {
+    "chat": {
+      "provider": "openai",
+      "sonnet": "gpt-6.3-astra",
+      "opus": "gpt-6.3-astra"
+    },
+    "tasks": {
+      "provider": "deepseek",
+      "sonnet": "deepseek-flash",
+      "opus": "deepseek-flash",
+      "haiku": "deepseek-flash"
+    }
+  }
+}

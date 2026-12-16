@@ -1067,6 +1067,26 @@ test("the settings detail's spend this month is optional, and 0 or more when pre
   assert.equal(SettingsDetailSchema.safeParse({ ...detail, spentMonthUsd: -0.01 }).success, false);
 });
 
+test("the settings detail's models are optional, and name every tier of both providers when present", () => {
+  const old = JSON.parse(readFixture("responses", "settings-detail.json"));
+  assert.equal(SettingsDetailSchema.safeParse(old).success, true, "an old response without them");
+  const detail = JSON.parse(readFixture("responses", "settings-detail-models.json"));
+  const parsed = SettingsDetailSchema.parse(detail);
+  assert.equal(parsed.models?.chat.provider, "openai");
+  assert.equal(parsed.models?.tasks.provider, "deepseek");
+  for (const key of ["chat", "tasks"]) {
+    for (const field of ["provider", "sonnet", "opus", "haiku"]) {
+      const without = structuredClone(detail);
+      delete without.models[key][field];
+      assert.equal(SettingsDetailSchema.safeParse(without).success, false, `${key}.${field} is required`);
+      const blank = structuredClone(detail);
+      blank.models[key][field] = "";
+      assert.equal(SettingsDetailSchema.safeParse(blank).success, false, `${key}.${field} is not empty`);
+    }
+  }
+  assert.equal(SettingsDetailSchema.safeParse({ ...detail, models: { chat: detail.models.chat } }).success, false, "both providers");
+});
+
 test("the settings.updated event carries the whole settings", () => {
   const event = JSON.parse(readFixture("events", "settings-updated.json"));
   const parsed = EventSchema.safeParse(event);

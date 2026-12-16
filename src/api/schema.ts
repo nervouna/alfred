@@ -598,11 +598,29 @@ type SettingsKeysMatch = Expect<Equals<Exclude<keyof z.infer<typeof SettingsSche
 /** The body of a successful settings.update: the settings as Alfred now holds them. */
 export const SettingsResultSchema = z.object({ settings: SettingsSchema });
 
-/** The body of GET /api/settings: the settings, and what the owner has spent today and this month, in USD. */
+/** The model each tier runs on, on one provider (#634): the provider's name and the model ID of `sonnet`, `opus` and `haiku`. */
+export const ProviderModelsSchema = z.object({
+  provider: z.string().min(1, "must not be empty"),
+  sonnet: z.string().min(1, "must not be empty"),
+  opus: z.string().min(1, "must not be empty"),
+  haiku: z.string().min(1, "must not be empty"),
+});
+
+/** The tiers' models on the two providers a deployment may run: the owner's chat's, and the instance's (tasks, bots, ideas). */
+export const SettingsModelsSchema = z.object({
+  chat: ProviderModelsSchema,
+  tasks: ProviderModelsSchema,
+});
+
+/**
+ * The body of GET /api/settings: the settings, and what the owner has spent today and this month, in USD. `models` names what
+ * the tiers run on now; a server that does not send it is older, and the app then labels the tiers by their keys.
+ */
 export const SettingsDetailSchema = z.object({
   settings: SettingsSchema,
   spentTodayUsd: z.number().min(0, "must be at least 0"),
   spentMonthUsd: z.number().min(0, "must be at least 0").optional(),
+  models: SettingsModelsSchema.optional(),
 });
 
 const BotNameSchema = z
@@ -1288,6 +1306,8 @@ export type MemoryDelete = z.infer<typeof MemoryDeleteSchema>;
 export type SettingKey = z.infer<typeof SettingKeySchema>;
 export type Settings = z.infer<typeof SettingsSchema>;
 export type SettingsResult = z.infer<typeof SettingsResultSchema>;
+export type ProviderModels = z.infer<typeof ProviderModelsSchema>;
+export type SettingsModels = z.infer<typeof SettingsModelsSchema>;
 export type SettingsDetail = z.infer<typeof SettingsDetailSchema>;
 export type SettingsUpdate = z.infer<typeof SettingsUpdateSchema>;
 export type ErrorResponse = z.infer<typeof ErrorResponseSchema>;

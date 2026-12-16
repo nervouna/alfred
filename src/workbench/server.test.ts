@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, mock, test } from "node:test";
 
-import type { BotList, IdeaList, Settings, TaskList } from "../api/schema.ts";
+import type { BotList, IdeaList, Settings, SettingsDetail, TaskList } from "../api/schema.ts";
 
 // store.ts reads these at import time, so set them before loading the modules under test.
 const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "alfred-workbench-")));
@@ -23,7 +23,7 @@ const { DOCUMENTS_FILE, DocumentStore } = await import("../documents/store.ts");
 const { VERSIONS_GIT_DIR, Versions } = await import("../documents/versions.ts");
 const { IDEAS_FILE } = await import("../ideas/store.ts");
 const { BOTS_FILE } = await import("../bots/store.ts");
-const { SETTINGS_MIRROR_FILE } = await import("../settings/store.ts");
+const { MODELS_MIRROR_FILE, SETTINGS_MIRROR_FILE } = await import("../settings/store.ts");
 const { SPEND_MIRROR_FILE } = await import("../spend.ts");
 const { localDate } = await import("../files.ts");
 const { BotListSchema, DocumentDetailSchema, DocumentListSchema, ErrorResponseSchema, IdeaListSchema, MemoryListSchema, RulesSchema, RunDetailSchema, RunListSchema, SettingsDetailSchema, TaskDetailSchema, TaskListSchema } = await import("../api/schema.ts");
@@ -906,7 +906,7 @@ function spendRun(kind: RunRecord["kind"], costUsd: number, ago = 0): RunRecord 
   return { ...taskRun(undefined, `${kind} run`, Date.now() - ago), kind, costUsd, startedAt: at, endedAt: at };
 }
 
-async function settingsDetail(): Promise<{ settings: Settings; spentTodayUsd: number; spentMonthUsd?: number }> {
+async function settingsDetail(): Promise<SettingsDetail> {
   const res = await fetch(`${open}/api/settings`, { headers: bearer(paired.token) });
   assert.equal(res.status, 200);
   assert.equal(res.headers.get("content-type"), "application/json; charset=utf-8");
@@ -927,6 +927,37 @@ test("GET /api/settings follows the mirror: a rewritten file is the next answer,
   const changed = { ...settingsMirror, dailyBudgetUsd: 150, ideasAt: "06:30", overridden: ["ideasAt"] };
   writeMirror(changed);
   assert.deepEqual((await settingsDetail()).settings, changed);
+});
+
+test("GET /api/settings carries the tiers' models of the chat's provider and of the instance's, from the file Alfred wrote", async () => {
+  writeMirror();
+  const models = JSON.parse(fs.readFileSync(new URL("../../fixtures/api/responses/settings-detail-models.json", import.meta.url), "utf8")).models;
+  fs.writeFileSync(MODELS_MIRROR_FILE, JSON.stringify(models));
+  try {
+    const body = await settingsDetail();
+    assert.deepEqual(body.models, models);
+    assert.notEqual(body.models?.chat.provider, body.models?.tasks.provider);
+    assert.equal(body.models?.chat.opus, "gpt-6.3-astra");
+    assert.equal(body.models?.tasks.opus, "deepseek-flash");
+  } finally {
+    fs.rmSync(MODELS_MIRROR_FILE, { force: true });
+  }
+});
+
+test("GET /api/settings leaves the models out when Alfred's copy is missing, unreadable or does not fit", async () => {
+  writeMirror();
+  fs.rmSync(MODELS_MIRROR_FILE, { force: true });
+  assert.equal((await settingsDetail()).models, undefined, "missing");
+  try {
+    for (const text of ["{ not json", JSON.stringify({ chat: { provider: "openai" } }), "[]"]) {
+      fs.writeFileSync(MODELS_MIRROR_FILE, text);
+      const body = await settingsDetail();
+      assert.equal(body.models, undefined, text);
+      assert.deepEqual(body.settings, settingsMirror, "the settings are still answered");
+    }
+  } finally {
+    fs.rmSync(MODELS_MIRROR_FILE, { force: true });
+  }
 });
 
 /** Writes the spend mirror as Alfred does; `mirror` is the file's content, or its text. */
