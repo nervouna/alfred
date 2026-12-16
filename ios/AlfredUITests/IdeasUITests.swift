@@ -103,7 +103,10 @@ final class IdeasUITests: XCTestCase {
         XCTAssertFalse(app.buttons["立即"].exists, "a recurring idea does not offer 立即")
         XCTAssertTrue(element("task.form.day.1", in: app).isSelected, "the idea's Monday is not selected")
         XCTAssertFalse(element("task.form.day.2", in: app).isSelected)
-        XCTAssertEqual(element("task.form.budget", in: app).value as? String, "2", "the cap defaults to $2")
+        // The cap sits below the schedule and the model rows, under the fold: the form builds its cell once it is scrolled to.
+        let cap = element("task.form.budget", in: app)
+        XCTAssertTrue(find(cap, in: app, timeout: patience), "the cap field is not in the form\n\(app.debugDescription)")
+        XCTAssertEqual(cap.value as? String, "2", "the cap defaults to $2")
         snapshot("3a-accept-weekly")
 
         // Accepting it unchanged closes the form and leaves the 想法 tab where it was: the idea is no longer open and
