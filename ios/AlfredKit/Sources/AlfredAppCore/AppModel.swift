@@ -1641,7 +1641,8 @@ public final class AppModel {
         }
         let session: any DictationSession
         do {
-            session = try await dictation.start(locales)
+            let words = DictationVocabulary.words(botNames: bots.map(\.name), models: settingsCatalog.models)
+            session = try await dictation.start(locales, contextualStrings: words)
         } catch {
             guard isCurrent(generation) else { return }
             actionFailure = "无法开始听写"

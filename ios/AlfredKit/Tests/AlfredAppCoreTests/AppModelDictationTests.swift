@@ -12,13 +12,15 @@ final class AppModelDictationTests: XCTestCase {
     private func makeModel(
         _ fake: FakeDictation = FakeDictation(),
         timing: DictationTiming? = nil,
-        commands: [StubReply] = []
+        commands: [StubReply] = [],
+        bots: String = #"{"bots":[]}"#
     ) async throws -> (AppModel, StubServer) {
         let script = ReplyScript(commands)
         let server = StubServer { request in
             switch request.url?.path ?? "" {
             case "/api/commands": return commands.isEmpty ? StubReply(status: 202) : script.next()
             case "/api/events": return .stream()
+            case "/api/bots": return StubReply(chunks: [Data(bots.utf8)])
             default: return StubReply(status: 204)
             }
         }
@@ -697,6 +699,21 @@ final class AppModelDictationTests: XCTestCase {
         XCTAssertEqual(model.dictationLocale, chinese)
         _ = try await press(model, fake)
         XCTAssertEqual(fake.starts, [[chinese, english]])
+    }
+
+    func testTheRecogniserIsStartedWithTheNamesOfTheBotsThatExistThen() async throws {
+        let bot = #"{"id":"scout","name":"Scout","description":"d","instructions":"i","model":"haiku","runBudgetUsd":0.5,"tools":[],"createdAt":"2026-11-28T02:00:00.000Z","updatedAt":"2026-11-28T02:00:00.000Z"}"#
+        let fake = FakeDictation()
+        let (model, _) = try await makeModel(fake, bots: #"{"bots":[\#(bot)]}"#)
+        _ = try await press(model, fake)
+        model.releaseMicrophone()
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(fake.startWords.count, 1)
+        XCTAssertEqual(fake.startWords.first, DictationVocabulary.words(botNames: model.bots.map(\.name), models: nil))
+        await model.refreshBots()
+        _ = try await press(model, fake)
+        XCTAssertTrue(try XCTUnwrap(fake.startWords.last).contains("Scout"))
+        XCTAssertTrue(try XCTUnwrap(fake.startWords.last).contains("Sonnet"))
     }
 
     func testAPhoneWithOnlyChineseRunsOneTranscriber() async throws {

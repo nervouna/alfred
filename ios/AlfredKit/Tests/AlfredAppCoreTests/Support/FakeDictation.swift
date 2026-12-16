@@ -16,6 +16,8 @@ final class FakeDictation: DictationSystem {
     /// The locales of each install request and each start, in order.
     private(set) var installs: [[Locale]] = []
     private(set) var starts: [[Locale]] = []
+    /// The contextual strings of each start, in order.
+    private(set) var startWords: [[String]] = []
     private(set) var sessions: [FakeDictationSession] = []
 
     func availability(for locale: Locale) async -> DictationAvailability {
@@ -56,8 +58,9 @@ final class FakeDictation: DictationSystem {
     /// Called when a start begins, before the session exists: a shared log orders it against other fakes.
     var onStart: (() -> Void)?
 
-    func start(_ locales: [Locale]) async throws -> any DictationSession {
+    func start(_ locales: [Locale], contextualStrings: [String]) async throws -> any DictationSession {
         starts.append(locales)
+        startWords.append(contextualStrings)
         onStart?()
         let session = FakeDictationSession()
         if holdsStart { await withCheckedContinuation { startWaiter = $0 } }

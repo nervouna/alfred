@@ -43,8 +43,9 @@ public protocol DictationSystem {
     func install(_ locales: [Locale], progress: @escaping @MainActor @Sendable (Double) -> Void) async throws
     /// Asks the owner for the microphone; the system asks once, after that it only answers.
     func requestMicrophone() async -> Bool
-    /// Starts one recording with a transcriber for each of `locales`, all on the same audio.
-    func start(_ locales: [Locale]) async throws -> any DictationSession
+    /// Starts one recording with a transcriber for each of `locales`, all on the same audio, biased toward
+    /// `contextualStrings` (proper nouns it should get right). A recogniser that cannot take them goes on without.
+    func start(_ locales: [Locale], contextualStrings: [String]) async throws -> any DictationSession
 }
 
 /// No dictation: the composer shows no microphone. The Mac app and the tests that do not dictate use it.
@@ -56,7 +57,7 @@ public struct NoDictation: DictationSystem {
         throw CancellationError()
     }
     public func requestMicrophone() async -> Bool { false }
-    public func start(_ locales: [Locale]) async throws -> any DictationSession { throw CancellationError() }
+    public func start(_ locales: [Locale], contextualStrings: [String]) async throws -> any DictationSession { throw CancellationError() }
 }
 
 /// What a session has recognised so far: the finalised results in order, and the latest guess after them.

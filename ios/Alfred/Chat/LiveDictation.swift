@@ -1,5 +1,6 @@
 import AlfredAppCore
 import AVFoundation
+import os
 import Speech
 
 /// Dictation on the phone: the microphone through `AVAudioEngine` into one `SpeechAnalyzer` with a `SpeechTranscriber`
@@ -30,7 +31,7 @@ struct LiveDictation: DictationSystem {
         await AVAudioApplication.requestRecordPermission()
     }
 
-    func start(_ locales: [Locale]) async throws -> any DictationSession {
+    func start(_ locales: [Locale], contextualStrings: [String]) async throws -> any DictationSession {
         // A model on the phone is shared by every app, a reservation is Alfred's own: without one the analysis fails
         // (`assetLocaleNotAllocated`) when the model was installed by the system or another app. Alfred reserves at most
         // two locales, Chinese and English, under `maximumReservedLocales`.
@@ -38,7 +39,7 @@ struct LiveDictation: DictationSystem {
         for locale in locales where !reserved.contains(locale.identifier(.bcp47)) {
             try await AssetInventory.reserve(locale: locale)
         }
-        return try await LiveDictationSession.start(transcribers: locales.map(Self.transcriber))
+        return try await LiveDictationSession.start(transcribers: locales.map(Self.transcriber), contextualStrings: contextualStrings)
     }
 
     /// Transcription with the guesses that are still changing, so the field can show them as the owner speaks.
@@ -83,11 +84,22 @@ final class LiveDictationSession: DictationSession {
         self.lease = lease
     }
 
-    static func start(transcribers: [SpeechTranscriber]) async throws -> LiveDictationSession {
+    static func start(transcribers: [SpeechTranscriber], contextualStrings: [String]) async throws -> LiveDictationSession {
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: transcribers) else {
             throw DictationFailure.noAudioFormat
         }
         let analyzer = SpeechAnalyzer(modules: transcribers)
+        // Proper nouns the recogniser should get right. Without them dictation is only less exact, so a failure is
+        // logged and the recording goes on.
+        if !contextualStrings.isEmpty {
+            let context = AnalysisContext()
+            context.contextualStrings[.general] = contextualStrings
+            do {
+                try await analyzer.setContext(context)
+            } catch {
+                Logger(subsystem: "io.damao.alfred", category: "dictation").error("Contextual strings not set: \(String(describing: error), privacy: .public)")
+            }
+        }
         try await analyzer.prepareToAnalyze(in: format)
         // A press that ended while the analyzer prepared never turns the microphone on.
         try Task.checkCancellation()
