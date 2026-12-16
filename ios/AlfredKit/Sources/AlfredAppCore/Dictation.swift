@@ -33,6 +33,48 @@ public protocol DictationSession: AnyObject {
     var updates: AsyncStream<DictationEvent> { get }
     /// Turns the microphone off at once and lets the recogniser finish what it heard. Calling it again does nothing.
     func stop()
+    /// Returns once the session has fully stopped: the engine, its tap and the recogniser's analysis are done, so the
+    /// next start does not overlap it. Stops the session first if it still runs. Bounded: a recogniser that does not
+    /// finish soon is cancelled, so this never waits for ever.
+    func finished() async
+}
+
+/// The step of starting a recording that failed.
+public enum DictationStep: String, Hashable, Sendable {
+    case reserve, format, prepare, session, input, converter, tap, engine, analyzer, start
+}
+
+/// A start that failed, with the step and the underlying error's domain and code where there is one.
+public struct DictationStartFailure: Error, Hashable, Sendable {
+    public let step: DictationStep
+    public let domain: String?
+    public let code: Int?
+
+    public init(step: DictationStep, domain: String? = nil, code: Int? = nil) {
+        self.step = step
+        self.domain = domain
+        self.code = code
+    }
+
+    public init(step: DictationStep, underlying error: any Error) {
+        let failure = error as NSError
+        self.init(step: step, domain: failure.domain, code: failure.code)
+    }
+
+    /// The short cause the owner can read out: the step, then the domain without its common affixes and the code.
+    public var suffix: String {
+        guard let code else { return step.rawValue }
+        var name = domain ?? ""
+        if name.hasPrefix("com.apple.") { name.removeFirst("com.apple.".count) }
+        if name.hasSuffix("ErrorDomain") { name.removeLast("ErrorDomain".count) }
+        return [step.rawValue, name, String(code)].filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    /// The cause of any error thrown by a start: a failure that names its step as it is, any other under `start`.
+    public static func suffix(for error: any Error) -> String {
+        if let failure = error as? DictationStartFailure { return failure.suffix }
+        return DictationStartFailure(step: .start, underlying: error).suffix
+    }
 }
 
 /// What the app asks of the system to turn speech into text on the phone, behind a protocol so tests can drive it.

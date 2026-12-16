@@ -145,6 +145,79 @@ final class AppModelDictationTests: XCTestCase {
         XCTAssertTrue(fake.sessions.isEmpty)
     }
 
+    // MARK: A start after a recording
+
+    /// A second press right after a commit must not start while the first session is still tearing down.
+    func testASecondPressWaitsForTheLastSessionToFinishBeforeStarting() async throws {
+        let fake = FakeDictation()
+        let (model, _) = try await makeModel(fake)
+        fake.holdsFinish = true
+        try await dictate(["第一句"], model, fake)
+        XCTAssertEqual(model.composerText, "第一句")
+
+        model.pressMicrophone()
+        await eventually { fake.sessions.first?.finishedCalls == 1 }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fake.starts.count, 1, "the second start must wait for the first session's end")
+        XCTAssertEqual(model.dictationState, .preparing)
+
+        fake.finishSessions()
+        await eventually { fake.sessions.count == 2 && isListening(model) }
+        XCTAssertEqual(fake.starts.count, 2)
+    }
+
+    /// The press that ends before the old session has finished never records.
+    func testAPressReleasedWhileWaitingForTheLastSessionNeverStarts() async throws {
+        let fake = FakeDictation()
+        let (model, _) = try await makeModel(fake)
+        fake.holdsFinish = true
+        try await dictate(["第一句"], model, fake)
+
+        model.pressMicrophone()
+        await eventually { fake.sessions.first?.finishedCalls == 1 }
+        model.releaseMicrophone()
+        XCTAssertEqual(model.dictationState, .idle)
+        fake.finishSessions()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fake.starts.count, 1)
+        XCTAssertEqual(model.dictationState, .idle)
+    }
+
+    /// The commit that the 5 s timer makes, with the transcribers not ended, leads to the same wait.
+    func testASecondPressAfterTheFinishingTimerWaitsToo() async throws {
+        let fake = FakeDictation()
+        let (model, _) = try await makeModel(
+            fake, timing: DictationTiming(minimumHold: .zero, limit: .seconds(60), finishing: .milliseconds(50))
+        )
+        fake.holdsFinish = true
+        let first = try await press(model, fake)
+        first.endsOnStop = false
+        first.say(.finalized("慢"))
+        model.releaseMicrophone()
+        await eventually { model.dictationState == .idle }
+        XCTAssertEqual(model.composerText, "慢")
+
+        model.pressMicrophone()
+        await eventually { first.finishedCalls == 1 }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(fake.starts.count, 1)
+        fake.finishSessions()
+        await eventually { fake.sessions.count == 2 && isListening(model) }
+    }
+
+    func testAFailedStartSaysTheStepAndTheNextPressStillRecords() async throws {
+        let fake = FakeDictation()
+        fake.startError = DictationStartFailure(step: .tap, domain: "NSOSStatusErrorDomain", code: -10868)
+        let (model, _) = try await makeModel(fake)
+        model.pressMicrophone()
+        await eventually { model.actionFailure != nil }
+        XCTAssertEqual(model.actionFailure, "无法开始听写（tap NSOSStatus -10868）")
+        XCTAssertEqual(model.dictationState, .idle)
+
+        fake.startError = nil
+        _ = try await press(model, fake)
+    }
+
     // MARK: Tap to toggle, hold to talk
 
     private let tapTiming = DictationTiming(minimumHold: .milliseconds(200), limit: .seconds(60), finishing: .seconds(60))

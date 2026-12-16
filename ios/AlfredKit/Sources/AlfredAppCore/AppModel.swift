@@ -1,6 +1,7 @@
 import AlfredKit
 import Foundation
 import Observation
+import os
 
 /// The app's tabs. The model owns the one on screen so a notification can open the chat.
 public enum AppTab: Hashable {
@@ -268,6 +269,8 @@ public final class AppModel {
     @ObservationIgnored private var microphoneWant = MicrophoneWant.none
     /// The session of the current press, from its start until its text is in the composer.
     @ObservationIgnored private var dictationSession: (any DictationSession)?
+    /// The last session that was stopped: the next start waits for it to be fully done.
+    @ObservationIgnored private var lastSession: (any DictationSession)?
     /// What the current session's transcribers have recognised; the state shows the chosen transcript.
     @ObservationIgnored private var dictationHearing = DictationHearing(transcribers: 0)
     /// The current press's work (preparation, then reading the session) and its limit and finishing timers.
@@ -1647,6 +1650,11 @@ public final class AppModel {
         }
         guard isCurrent(generation) else { return }
         try? await Task.sleep(until: deadline)
+        // The last recording may still be tearing down (its analyzer, its engine): a start on top of it can fail.
+        if let last = lastSession {
+            await last.finished()
+            if lastSession === last { lastSession = nil }
+        }
         guard isCurrent(generation), microphoneWant != .none else {
             if generation == dictationGeneration { endPress() }
             return
@@ -1656,13 +1664,16 @@ public final class AppModel {
             session = try await dictation.start(locales)
         } catch {
             guard isCurrent(generation) else { return }
-            actionFailure = "无法开始听写"
+            let cause = DictationStartFailure.suffix(for: error)
+            Logger(subsystem: "io.damao.alfred", category: "dictation").error("dictation start failed: \(cause, privacy: .public)")
+            actionFailure = "无法开始听写（\(cause)）"
             endPress()
             return
         }
         // The press may have ended while the recogniser started: the microphone goes off and nothing is kept.
         guard isCurrent(generation), microphoneWant != .none else {
             session.stop()
+            lastSession = session
             if generation == dictationGeneration { endPress() }
             return
         }
@@ -1746,7 +1757,10 @@ public final class AppModel {
     private func endPress() {
         dictationGeneration += 1
         microphoneWant = .none
-        dictationSession?.stop()
+        if let session = dictationSession {
+            session.stop()
+            lastSession = session
+        }
         dictationSession = nil
         dictationTask?.cancel()
         dictationTask = nil
