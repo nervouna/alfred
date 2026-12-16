@@ -991,10 +991,12 @@ private struct Composer: View {
         model.dictationLocale != nil
     }
 
-    /// Whether a long press of the field talks: the composer is empty and the field has no focus (no keyboard), or the
-    /// press already holds the microphone. Otherwise the field's long press is the system's.
+    /// Whether a long press of the field talks: the composer is empty, keyboard up or not, or the press already holds
+    /// the microphone. Otherwise the field's long press is the system's.
     private var fieldTalks: Bool {
-        showsMicrophone && !isFocused && ((isDraftEmpty && model.dictationState == .idle) || isHoldingField)
+        composerFieldTalks(
+            microphoneAvailable: showsMicrophone, isFocused: isFocused, isDraftEmpty: isDraftEmpty,
+            dictationState: model.dictationState, isHolding: isHoldingField)
     }
 
     private var hasStrip: Bool {
@@ -1107,7 +1109,7 @@ private struct Composer: View {
                             .accessibilityIdentifier("composer.transcript")
                     }
                 }
-                // Over the empty field without a keyboard: a tap focuses it, a long press talks until released. An
+                // Over the empty field: a tap focuses it (or keeps it focused), a long press talks until released. An
                 // overlay, not a view in the ZStack: it takes the text's size instead of proposing its own, so the
                 // field stays one row high (#598).
                 .overlay {
