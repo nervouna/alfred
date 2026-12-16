@@ -29,14 +29,20 @@ final class AppModelSettingsTests: XCTestCase {
         commands: [StubReply]? = nil,
         coalescing: Duration = .milliseconds(40),
         firstCommandTakes delay: TimeInterval = 0,
-        push: FakePushSystem = FakePushSystem()
+        push: FakePushSystem = FakePushSystem(),
+        firstSettingsReadTakes settingsDelay: TimeInterval = 0
     ) throws -> (AppModel, StubServer) {
         let commandsSeen = CallCounter()
+        let settingsSeen = CallCounter()
         let detailScript = ReplyScript(try detail ?? [StubReply(chunks: [TestData.settingsDetailData(spentTodayUsd: 1.25)])])
         let commandScript = ReplyScript(try commands ?? [StubReply(chunks: [TestData.settingsResultData()])])
         let server = StubServer { request in
             switch request.url?.path ?? "" {
-            case "/api/settings": return detailScript.next()
+            case "/api/settings":
+                // The first read's answer comes late; the load stays open meanwhile.
+                var reply = detailScript.next()
+                if settingsSeen.next() == 0 { reply.delay = settingsDelay }
+                return reply
             case "/api/commands":
                 // A call that is slow to answer is out while the test changes something else.
                 if commandsSeen.next() == 0, delay > 0 { Thread.sleep(forTimeInterval: delay) }
@@ -134,6 +140,29 @@ final class AppModelSettingsTests: XCTestCase {
 
         await eventually { server.requests(to: "/api/settings").count == 2 }
         await eventually { model.settingsCatalog.chatModelLabel(.opus) == "Claude Opus 5.5" }
+    }
+
+    func testAnOlderReadsLateAnswerDoesNotOverwriteTheModelsOfALaterRead() async throws {
+        let gpt = TestData.providerModels("openai", sonnet: "gpt-6.3-astra", opus: "gpt-6.3-astra", haiku: "gpt-6-luna")
+        let claude = TestData.providerModels("anthropic", sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", haiku: "claude-haiku-5-5")
+        let (model, server) = try makeModel(
+            detail: [
+                StubReply(chunks: [try TestData.settingsDetailData(spentTodayUsd: 1, models: TestData.settingsModels(chat: claude, tasks: claude))]),
+                StubReply(chunks: [try TestData.settingsDetailData(spentTodayUsd: 2, models: TestData.settingsModels(chat: gpt, tasks: gpt))]),
+            ],
+            firstSettingsReadTakes: 1
+        )
+        // The first read is sent and held; the second is sent after it and answers at once.
+        let first = Task { await model.refreshSettings() }
+        await eventually { server.requests(to: "/api/settings").count == 1 }
+        await model.refreshSettings()
+        let newer = model.settingsCatalog.chatModelLabel(.opus)
+        XCTAssertEqual(newer, "GPT-6.3 Astra · Opus")
+
+        await first.value
+
+        XCTAssertEqual(model.settingsCatalog.chatModelLabel(.opus), newer)
+        XCTAssertEqual(model.settingsCatalog.spentTodayUsd, 2)
     }
 
     func testAFailedLoadSaysWhyWithoutAnAlertAndKeepsTheSettings() async throws {
