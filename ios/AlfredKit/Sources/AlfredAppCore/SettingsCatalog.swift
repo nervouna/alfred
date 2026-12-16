@@ -19,6 +19,8 @@ public struct SettingsCatalog: Hashable {
     public private(set) var spentTodayUsd: Double?
     /// What the owner has spent this month, in USD, as the last read said; nil until a read has, and when the server does not send it.
     public private(set) var spentMonthUsd: Double?
+    /// What the tiers run on, as the last read said: nil until a read has, and when the server does not send it.
+    public private(set) var models: SettingsModels?
     /// How many `settings.updated` events have been applied.
     public private(set) var revision = 0
     private var lastEventId: Int64 = 0
@@ -32,6 +34,7 @@ public struct SettingsCatalog: Hashable {
     public mutating func load(_ detail: SettingsDetail, requestedAt revision: Int? = nil) {
         spentTodayUsd = detail.spentTodayUsd
         spentMonthUsd = detail.spentMonthUsd
+        models = detail.models
         if revision == nil || revision == self.revision {
             settings = detail.settings
         }
@@ -121,6 +124,30 @@ public struct SettingsCatalog: Hashable {
     public var modelChoices: [TaskModel] {
         SettingsPresentation.modelChoices(current: model)
     }
+
+    /// The label of each tier of the chat's model: the model the chat's provider runs it on, or Sonnet, Opus and Haiku when
+    /// the server did not say. The chat's menu and the Settings picker use it.
+    public var chatModelLabels: [TaskModel: String] {
+        SettingsPresentation.modelLabels(for: Self.tiers, in: models?.chat, fallback: SettingsPresentation.modelName)
+    }
+
+    /// The label of each tier of a task's or a bot's model: the model the instance's provider runs it on, or the tier's key
+    /// when the server did not say.
+    public var taskModelLabels: [TaskModel: String] {
+        SettingsPresentation.modelLabels(for: Self.tiers, in: models?.tasks, fallback: \.rawValue)
+    }
+
+    /// The label of `tier` as the chat's model.
+    public func chatModelLabel(_ tier: TaskModel) -> String {
+        chatModelLabels[tier] ?? SettingsPresentation.modelName(tier)
+    }
+
+    /// The label of `tier` as a task's or a bot's model.
+    public func taskModelLabel(_ tier: TaskModel) -> String {
+        taskModelLabels[tier] ?? tier.rawValue
+    }
+
+    private static let tiers: [TaskModel] = [.sonnet, .opus, .haiku]
 
     /// A setting's value: the change staged for it, else the one in flight, else the settings'.
     private func shown<Value>(_ change: KeyPath<SettingsChanges, Value?>, or base: KeyPath<AlfredSettings, Value>) -> Value? {

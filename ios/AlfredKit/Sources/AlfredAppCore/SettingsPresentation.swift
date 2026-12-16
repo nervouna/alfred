@@ -93,6 +93,50 @@ public enum SettingsPresentation {
         }
     }
 
+    /// A model ID as a reader writes it: `claude-sonnet-5-5` is `Claude Sonnet 5.5`, `deepseek-flash` is `DeepSeek Flash`,
+    /// `gpt-6.3-astra` is `GPT-6.3 Astra`. Numbers that follow each other are one version.
+    public static func readableModel(_ id: String) -> String {
+        var words: [String] = []
+        var previousWasNumber = false
+        for part in id.split(separator: "-").map(String.init) {
+            let isNumber = !part.isEmpty && part.allSatisfy { $0.isNumber || $0 == "." }
+            if isNumber, previousWasNumber, !words.isEmpty {
+                words[words.count - 1] += "." + part
+            } else if isNumber, words.last == "GPT" {
+                words[words.count - 1] = "GPT-" + part
+            } else {
+                words.append(brand(part))
+            }
+            previousWasNumber = isNumber
+        }
+        return words.joined(separator: " ")
+    }
+
+    private static func brand(_ word: String) -> String {
+        switch word.lowercased() {
+        case "gpt": "GPT"
+        case "deepseek": "DeepSeek"
+        case "openai": "OpenAI"
+        default: word.prefix(1).uppercased() + word.dropFirst()
+        }
+    }
+
+    /// The label of each tier on `models`, in the order sonnet, opus, haiku: the model's readable name, and when two tiers
+    /// run the same model, the name and the tier (`GPT-6.3 Astra · Opus`), so the choices stay distinct. Nil `models`, or a
+    /// tier it does not know, gives `fallback`'s label for the tier.
+    public static func modelLabels(for tiers: [TaskModel], in models: ProviderModels?, fallback: (TaskModel) -> String) -> [TaskModel: String] {
+        let names = tiers.map { tier in models?.modelId(for: tier).map(readableModel) }
+        var labels: [TaskModel: String] = [:]
+        for (index, tier) in tiers.enumerated() {
+            guard let name = names[index] else {
+                labels[tier] = fallback(tier)
+                continue
+            }
+            labels[tier] = names.filter { $0 == name }.count > 1 ? "\(name) · \(modelName(tier))" : name
+        }
+        return labels
+    }
+
     /// The models to pick from: the three, and the model the settings name if it is another, so the picker never
     /// misreports.
     public static func modelChoices(current: TaskModel?) -> [TaskModel] {

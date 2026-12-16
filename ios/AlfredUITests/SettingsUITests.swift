@@ -257,7 +257,7 @@ final class SettingsUITests: XCTestCase {
         let picker = element(id, in: app)
         scrollBetweenBars(picker, in: app)
         tapWhenSettled(picker, in: app)
-        let item = app.buttons.matching(NSPredicate(format: "label == %@", option)).firstMatch
+        let item = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", option)).firstMatch
         XCTAssertTrue(item.waitForExistence(timeout: patience), "the picker \(id) has no \(option)\n\(app.debugDescription)")
         tapWhenSettled(item, in: app)
         XCTAssertTrue(item.waitForNonExistence(timeout: patience), "the menu of \(id) stayed open")

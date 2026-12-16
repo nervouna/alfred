@@ -31,6 +31,11 @@ final class ChatCommandTests: XCTestCase {
         XCTAssertEqual(commands.map(\.title), ["新会话", "切回上一个会话", "Sonnet", "Opus", "Haiku", "状态", "长期记忆"])
     }
 
+    func testAModelCommandIsTitledByTheLabelItIsGiven() {
+        XCTAssertEqual(ChatCommand.model(.opus).title(labels: { "GPT-6.3 Astra · \($0.rawValue)" }), "GPT-6.3 Astra · opus")
+        XCTAssertEqual(ChatCommand.status.title(labels: { _ in "x" }), "状态", "a command that is no model keeps its title")
+    }
+
     func testEveryCommandHasASymbolThatExists() {
         for command in commands {
             XCTAssertNotNil(UIImage(systemName: command.symbol), "no SF Symbol \(command.symbol) for \(command.title)")

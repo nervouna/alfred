@@ -67,6 +67,21 @@ final class SettingsFixtureTests: XCTestCase {
         XCTAssertNil(old.spentMonthUsd)
     }
 
+    func testSettingsDetailCarriesTheTiersModelsOfBothProvidersWhenThereAreSome() throws {
+        let detail = try decodeFixture(SettingsDetail.self, "responses/settings-detail-models.json")
+        XCTAssertEqual(detail.models?.chat, ProviderModels(provider: "openai", sonnet: "gpt-6.3-astra", opus: "gpt-6.3-astra", haiku: "gpt-6-luna"))
+        XCTAssertEqual(detail.models?.tasks, ProviderModels(provider: "deepseek", sonnet: "deepseek-flash", opus: "deepseek-flash", haiku: "deepseek-flash"))
+        XCTAssertEqual(detail.models?.chat.modelId(for: .haiku), "gpt-6-luna")
+        XCTAssertNil(detail.models?.chat.modelId(for: TaskModel(rawValue: "mystery")))
+        let old = try decodeFixture(SettingsDetail.self, "responses/settings-detail.json")
+        XCTAssertNil(old.models, "a server that does not send them is older")
+    }
+
+    func testAModelsObjectMissingATierDoesNotDecode() throws {
+        let data = try Data(contentsOf: Fixtures.directory.appending(path: "invalid/settings-detail-models-missing-tier.json"))
+        XCTAssertThrowsError(try JSONDecoder().decode(SettingsDetail.self, from: data))
+    }
+
     func testSettingsResultTurnsTheIdeasTimeOffToNil() throws {
         let result = try decodeFixture(SettingsResult.self, "responses/settings-result.json")
         XCTAssertNil(result.settings.ideasAt)

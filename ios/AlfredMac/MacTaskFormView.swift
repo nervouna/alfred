@@ -61,13 +61,15 @@ struct MacTaskFormView: View {
                 }
                 Section("模型") {
                     Picker("模型", selection: $form.model) {
-                        ForEach(form.models, id: \.self) { model in
-                            Text(model.rawValue).tag(model)
+                        ForEach(form.models, id: \.self) { tier in
+                            Text(model.settingsCatalog.taskModelLabel(tier)).tag(tier)
                         }
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .accessibilityIdentifier("task.form.model")
+                    // The labels name the instance's provider's models; they follow the settings read.
+                    .task { await model.refreshSettings() }
                 }
                 Section("单次上限（美元）") {
                     TextField("2", text: $form.budgetText)

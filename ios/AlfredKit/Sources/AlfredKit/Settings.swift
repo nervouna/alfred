@@ -89,10 +89,48 @@ public struct SettingsChanges: Hashable, Sendable {
     }
 }
 
+/// The model each tier runs on, on one provider: the provider's name and the model ID of each tier.
+public struct ProviderModels: Decodable, Hashable, Sendable {
+    public let provider: String
+    public let sonnet: String
+    public let opus: String
+    public let haiku: String
+
+    public init(provider: String, sonnet: String, opus: String, haiku: String) {
+        self.provider = provider
+        self.sonnet = sonnet
+        self.opus = opus
+        self.haiku = haiku
+    }
+
+    /// The model ID of `tier`; nil for a tier this client does not know.
+    public func modelId(for tier: TaskModel) -> String? {
+        switch tier {
+        case .sonnet: sonnet
+        case .opus: opus
+        case .haiku: haiku
+        default: nil
+        }
+    }
+}
+
+/// What the tiers run on now: on the provider of the owner's chat, and on the instance's (tasks, bots, ideas).
+public struct SettingsModels: Decodable, Hashable, Sendable {
+    public let chat: ProviderModels
+    public let tasks: ProviderModels
+
+    public init(chat: ProviderModels, tasks: ProviderModels) {
+        self.chat = chat
+        self.tasks = tasks
+    }
+}
+
 /// The body of `GET /api/settings`: the settings, and what the owner has spent today, in USD.
 public struct SettingsDetail: Decodable, Hashable, Sendable {
     public let settings: AlfredSettings
     public let spentTodayUsd: Double
     /// What the owner has spent this calendar month, in USD. Nil from a server that does not send it.
     public let spentMonthUsd: Double?
+    /// The model of each tier on the two providers. Nil from a server that does not send it.
+    public let models: SettingsModels?
 }

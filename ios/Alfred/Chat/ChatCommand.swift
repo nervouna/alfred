@@ -1,3 +1,4 @@
+import AlfredAppCore
 import AlfredKit
 
 /// The slash commands the chat's menu offers as items. Choosing one sends its text as the owner's message, the same text
@@ -25,18 +26,15 @@ enum ChatCommand: Hashable, Sendable {
         Bot.isAlfred(botId) ? menu : botMenu
     }
 
-    /// The menu item's title.
-    var title: String {
+    /// The menu item's title, a model named by its tier.
+    var title: String { title(labels: SettingsPresentation.modelName) }
+
+    /// The menu item's title. A model is named by what the chat's provider runs it on (`labels`, from the settings), or by its tier.
+    func title(labels: (TaskModel) -> String) -> String {
         switch self {
         case .new: "新会话"
         case .resume: "切回上一个会话"
-        case let .model(model):
-            switch model {
-            case .sonnet: "Sonnet"
-            case .opus: "Opus"
-            case .haiku: "Haiku"
-            default: model.rawValue
-            }
+        case let .model(model): labels(model)
         case .status: "状态"
         case .memory: "长期记忆"
         }

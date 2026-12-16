@@ -130,7 +130,8 @@ final class TasksUITests: XCTestCase {
         let briefField = element("task.form.brief", in: app)
         briefField.tap()
         briefField.typeText(brief)
-        app.buttons["haiku"].tap()
+        // The tier is named by the model the instance runs it on (`Claude Haiku 5.5`, `haiku` before the settings are read).
+        app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "haiku")).firstMatch.tap()
         replaceText(in: element("task.form.budget", in: app), with: budget)
         element("task.form.save", in: app).tap()
         XCTAssertTrue(element("task.form.save", in: app).waitForNonExistence(timeout: patience), "the form did not close\n\(app.debugDescription)")
