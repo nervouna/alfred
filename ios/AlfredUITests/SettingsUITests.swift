@@ -18,6 +18,11 @@ final class SettingsUITests: XCTestCase {
     /// What the plain `app-dev` stack starts the chat's model on, and what the tests leave it on.
     private let stackModel = "Haiku"
 
+    /// What the picker calls a tier on this stack, which runs Anthropic's models: `Opus` is `Claude Opus 5.5`.
+    private func named(_ tier: String) -> String {
+        "Claude \(tier) 5.5"
+    }
+
     @MainActor
     func test1TheTabIsTheFifthAndShowsEveryRow() throws {
         let app = try launchPaired()
@@ -100,7 +105,7 @@ final class SettingsUITests: XCTestCase {
         XCTAssertNotEqual(monthlyBefore, 40, "this test types $40 and needs the default to be something else")
 
         // The model and the caps change: the caps are typed, a value no step of the old steppers reached.
-        choose("Opus", from: "settings.model", in: app)
+        choose(named("Opus"), from: "settings.model", in: app)
         type("3", into: "settings.dailyBudget", in: app)
         XCTAssertTrue(wait(timeout: patience) { dollars(daily) == 3 }, "the cap does not show $3: \(text(of: daily))\n\(app.debugDescription)")
         type("40", into: "settings.monthlyBudget", in: app)
@@ -153,7 +158,7 @@ final class SettingsUITests: XCTestCase {
         snapshot("2b-reset")
 
         // The tests after this one run the model on haiku, as the stack started.
-        choose(stackModel, from: "settings.model", in: app)
+        choose(named(stackModel), from: "settings.model", in: app)
         XCTAssertTrue(wait(timeout: patience) { text(of: element("settings.model", in: app)).contains(self.stackModel) }, "the model is not back on \(stackModel)")
         settle(seconds: 2)
     }
@@ -165,7 +170,7 @@ final class SettingsUITests: XCTestCase {
         XCTAssertTrue(element("settings.model", in: app).waitForExistence(timeout: patience), "the settings did not load\n\(app.debugDescription)")
 
         // A model chosen in the tab is the one /status names.
-        choose("Opus", from: "settings.model", in: app)
+        choose(named("Opus"), from: "settings.model", in: app)
         settle(seconds: 2)
         openTab("对话", in: app)
         var known = messageIds(in: app)
@@ -257,7 +262,7 @@ final class SettingsUITests: XCTestCase {
         let picker = element(id, in: app)
         scrollBetweenBars(picker, in: app)
         tapWhenSettled(picker, in: app)
-        let item = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", option)).firstMatch
+        let item = app.buttons.matching(NSPredicate(format: "label == %@", option)).firstMatch
         XCTAssertTrue(item.waitForExistence(timeout: patience), "the picker \(id) has no \(option)\n\(app.debugDescription)")
         tapWhenSettled(item, in: app)
         XCTAssertTrue(item.waitForNonExistence(timeout: patience), "the menu of \(id) stayed open")
