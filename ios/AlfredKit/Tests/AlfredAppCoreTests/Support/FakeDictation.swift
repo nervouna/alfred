@@ -56,10 +56,24 @@ final class FakeDictation: DictationSystem {
     /// Called when a start begins, before the session exists: a shared log orders it against other fakes.
     var onStart: (() -> Void)?
 
+    /// When set, a start throws it.
+    var startError: (any Error)?
+    /// What each session's `finished()` does while this is set: the test ends it with `finishSessions`.
+    var holdsFinish = false {
+        didSet { for session in sessions { session.holdsFinish = holdsFinish } }
+    }
+
+    func finishSessions() {
+        holdsFinish = false
+        for session in sessions { session.releaseFinish() }
+    }
+
     func start(_ locales: [Locale]) async throws -> any DictationSession {
         starts.append(locales)
         onStart?()
+        if let startError { throw startError }
         let session = FakeDictationSession()
+        session.holdsFinish = holdsFinish
         if holdsStart { await withCheckedContinuation { startWaiter = $0 } }
         sessions.append(session)
         return session
@@ -75,9 +89,26 @@ final class FakeDictationSession: DictationSession {
     private let continuation: AsyncStream<DictationEvent>.Continuation
     var endsOnStop = true
     private(set) var stops = 0
+    /// While set, `finished()` waits for `releaseFinish`.
+    var holdsFinish = false
+    private var finishWaiters: [CheckedContinuation<Void, Never>] = []
+    private(set) var finishedCalls = 0
 
     init() {
         (updates, continuation) = AsyncStream.makeStream()
+    }
+
+    func finished() async {
+        finishedCalls += 1
+        stop()
+        guard holdsFinish else { return }
+        await withCheckedContinuation { finishWaiters.append($0) }
+    }
+
+    func releaseFinish() {
+        holdsFinish = false
+        for waiter in finishWaiters { waiter.resume() }
+        finishWaiters = []
     }
 
     var isMicrophoneOn: Bool { stops == 0 }
