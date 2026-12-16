@@ -107,7 +107,7 @@ struct SettingsView: View {
                 )
             ) {
                 ForEach(catalog.modelChoices, id: \.rawValue) { choice in
-                    Text(SettingsPresentation.modelName(choice)).tag(choice)
+                    Text(catalog.chatModelLabel(choice)).tag(choice)
                 }
             }
             .accessibilityIdentifier("settings.model")

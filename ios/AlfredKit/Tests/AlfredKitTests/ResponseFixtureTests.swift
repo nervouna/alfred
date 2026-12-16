@@ -29,7 +29,7 @@ final class ResponseFixtureTests: XCTestCase {
                     _ = try decoder.decode(IdeaList.self, from: data)
                 case "settings-result.json", "settings-result-beyond-ranges.json", "settings-result-monthly-budget.json":
                     _ = try decoder.decode(SettingsResult.self, from: data)
-                case "settings-detail.json", "settings-detail-monthly-budget.json": _ = try decoder.decode(SettingsDetail.self, from: data)
+                case "settings-detail.json", "settings-detail-monthly-budget.json", "settings-detail-models.json": _ = try decoder.decode(SettingsDetail.self, from: data)
                 case "bot-list.json", "bot-list-empty.json": _ = try decoder.decode(BotList.self, from: data)
                 case "rules.json": _ = try decoder.decode(Rules.self, from: data)
                 case "memory-list.json": _ = try decoder.decode(MemoryList.self, from: data)

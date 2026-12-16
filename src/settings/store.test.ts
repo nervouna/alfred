@@ -60,6 +60,27 @@ test("with nothing set anywhere the settings are the built-in defaults, and noth
   assert.equal(SettingsSchema.safeParse(store.get()).success, true);
 });
 
+test("the tiers' models of the chat's provider and of the instance's go to models.json beside the mirror at startup", () => {
+  const saved = { provider: process.env.ALFRED_PROVIDER, chat: process.env.ALFRED_CHAT_PROVIDER };
+  process.env.ALFRED_PROVIDER = "deepseek";
+  process.env.ALFRED_CHAT_PROVIDER = "openai";
+  try {
+    const { files } = setup();
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(path.dirname(files.mirror), "models.json"), "utf8")), {
+      chat: { provider: "openai", sonnet: "gpt-6.3-astra", opus: "gpt-6.3-astra", haiku: "gpt-6-luna" },
+      tasks: { provider: "deepseek", sonnet: "deepseek-flash", opus: "deepseek-flash", haiku: "deepseek-flash" },
+    });
+    delete process.env.ALFRED_CHAT_PROVIDER;
+    const same = setup();
+    assert.equal((JSON.parse(fs.readFileSync(path.join(path.dirname(same.files.mirror), "models.json"), "utf8")) as { chat: { provider: string } }).chat.provider, "deepseek", "the chat follows the instance's provider when none is its own");
+  } finally {
+    for (const [key, value] of [["ALFRED_PROVIDER", saved.provider], ["ALFRED_CHAT_PROVIDER", saved.chat]] as const) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test("precedence: the environment over the built-in default, the owner's override over the environment, and a reset back to the environment", () => {
   const { store } = setup({ env: { ALFRED_DAILY_BUDGET_USD: "30", ALFRED_IDEAS_AT: "" } });
   assert.equal(store.get().dailyBudgetUsd, 30, "the environment beats the default");

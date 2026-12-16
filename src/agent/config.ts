@@ -2,7 +2,7 @@ import path from "node:path";
 
 import type { AgentDefinition, Settings as ClaudeCodeSettings } from "@anthropic-ai/claude-agent-sdk";
 
-import type { Settings } from "../api/schema.ts";
+import type { Settings, SettingsModels } from "../api/schema.ts";
 import { botHome } from "../bots/home.ts";
 import { STATE_DIR } from "../store.ts";
 import { SPLIT } from "./reply.ts";
@@ -104,6 +104,17 @@ export function chatProvider(): ProviderProfile {
 /** The profile of a run: the chat's for the main agent's run in the owner's chat, the instance's for every other. */
 export function runProvider(chat: boolean): ProviderProfile {
   return chat ? chatProvider() : activeProvider();
+}
+
+/** The model ID of each tier on `profile`, with the profile's name: what the app labels its model choices with (#634). */
+function modelsOf(profile: ProviderProfile): SettingsModels["chat"] {
+  const { sonnet, opus, haiku } = profile.models;
+  return { provider: profile.name, sonnet, opus, haiku };
+}
+
+/** The tiers' models on the owner's chat's provider and on the instance's (tasks, bots, ideas), as the app's settings carry them. */
+export function settingsModels(): SettingsModels {
+  return { chat: modelsOf(chatProvider()), tasks: modelsOf(activeProvider()) };
 }
 
 /** Every profile a run may be on, each once: the instance's and the chat's. */

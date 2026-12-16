@@ -4,7 +4,9 @@
 //   - $STATE_DIR/settings.json: the owner's overrides, nothing else (a partial object);
 //   - $STATE_DIR/workbench/settings.json: the effective Settings with `overridden`, rewritten at startup and on every
 //     change. The workbench is a process of its own that does not see Alfred's environment, so this is where it reads
-//     the effective values.
+//     the effective values;
+//   - $STATE_DIR/workbench/models.json: the model of each tier on the chat's provider and on the instance's, written at
+//     startup (the providers come from the environment, which does not change while Alfred runs), for the same reason.
 // Every change of an effective value is appended to the event log as settings.updated with the whole Settings. The
 // write ranges of the contract (src/api/schema.ts) bind what the owner writes, not what the environment says. Nothing
 // the agent can reach writes here: the files are outside the workspace and the command API is a socket it cannot reach.
@@ -12,8 +14,8 @@
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
-import { DEFAULT_MODEL, type EffectiveSettings, type EnvSettings, type ModelKey, envSettings } from "../agent/config.ts";
-import { SettingKeySchema, type SettingKey, SettingsUpdateSchema } from "../api/schema.ts";
+import { DEFAULT_MODEL, type EffectiveSettings, type EnvSettings, type ModelKey, envSettings, settingsModels } from "../agent/config.ts";
+import { SettingKeySchema, type SettingKey, type SettingsModels, SettingsUpdateSchema } from "../api/schema.ts";
 import { type EventLog, sharedEventLog } from "../events.ts";
 import { describeError, log } from "../log.ts";
 import { WORKBENCH_STATE_DIR } from "../runs.ts";
@@ -23,6 +25,8 @@ import { STATE_DIR, readJson, writeJson } from "../store.ts";
 export const SETTINGS_FILE = path.join(STATE_DIR, "settings.json");
 /** The effective settings, for the workbench to read. */
 export const SETTINGS_MIRROR_FILE = path.join(WORKBENCH_STATE_DIR, "settings.json");
+/** The tiers' models, for the workbench to read, beside the settings mirror. */
+export const MODELS_MIRROR_FILE = path.join(WORKBENCH_STATE_DIR, "models.json");
 
 /** Every setting but the model, in the table's order: the ones this store keeps. */
 type StoredKey = keyof EnvSettings;
@@ -46,6 +50,10 @@ export interface SettingsStoreOptions {
   file?: string;
   /** The effective settings for the workbench. By default workbench/settings.json in the state directory. */
   mirror?: string;
+  /** The tiers' models for the workbench. By default models.json beside the mirror. */
+  modelsMirror?: string;
+  /** The tiers' models on the chat's and the instance's providers, read once when the store is made. By default from the environment's providers. */
+  models?: () => SettingsModels;
   events?: EventLog;
   /** The environment layer, read once when the store is made: it throws, naming the variable, on a malformed one. By default the process's environment. */
   env?: () => EnvSettings;
@@ -98,7 +106,15 @@ export class SettingsStore {
   private announced: EffectiveSettings;
   private readonly listeners = new Set<ChangeListener>();
 
-  constructor({ file = SETTINGS_FILE, mirror = SETTINGS_MIRROR_FILE, events = sharedEventLog(), env = envSettings, model = () => DEFAULT_MODEL }: SettingsStoreOptions = {}) {
+  constructor({
+    file = SETTINGS_FILE,
+    mirror = SETTINGS_MIRROR_FILE,
+    modelsMirror = path.join(path.dirname(mirror), path.basename(MODELS_MIRROR_FILE)),
+    models = settingsModels,
+    events = sharedEventLog(),
+    env = envSettings,
+    model = () => DEFAULT_MODEL,
+  }: SettingsStoreOptions = {}) {
     this.file = file;
     this.mirror = mirror;
     this.events = events;
@@ -107,6 +123,7 @@ export class SettingsStore {
     this.overrides = loadOverrides(file);
     this.announced = this.get();
     this.writeMirror(this.announced);
+    this.writeModels(modelsMirror, models);
   }
 
   /** The effective settings now: the owner's overrides over the environment over the built-in defaults, the model from its source. */
@@ -195,6 +212,15 @@ export class SettingsStore {
       } catch (err) {
         log.error(`a listener of the settings changing failed: ${describeError(err)}`);
       }
+    }
+  }
+
+  /** Without the file the workbench leaves `models` out of its answer, and the app labels the tiers by their keys; that is logged, not a reason to stop startup. */
+  private writeModels(file: string, models: () => SettingsModels): void {
+    try {
+      writeJson(file, models());
+    } catch (err) {
+      log.error(`writing ${file} failed: ${describeError(err)}`);
     }
   }
 

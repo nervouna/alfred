@@ -38,14 +38,25 @@ extension TestData {
     }
 
     /// The body of `GET /api/settings`.
-    static func settingsDetail(_ settings: [String: Any] = settingsObject(), spentTodayUsd: Double = 0, spentMonthUsd: Double? = nil) throws -> SettingsDetail {
-        try JSONDecoder().decode(SettingsDetail.self, from: settingsDetailData(settings, spentTodayUsd: spentTodayUsd, spentMonthUsd: spentMonthUsd))
+    static func settingsDetail(_ settings: [String: Any] = settingsObject(), spentTodayUsd: Double = 0, spentMonthUsd: Double? = nil, models: [String: Any]? = nil) throws -> SettingsDetail {
+        try JSONDecoder().decode(SettingsDetail.self, from: settingsDetailData(settings, spentTodayUsd: spentTodayUsd, spentMonthUsd: spentMonthUsd, models: models))
     }
 
-    static func settingsDetailData(_ settings: [String: Any] = settingsObject(), spentTodayUsd: Double = 0, spentMonthUsd: Double? = nil) throws -> Data {
+    static func settingsDetailData(_ settings: [String: Any] = settingsObject(), spentTodayUsd: Double = 0, spentMonthUsd: Double? = nil, models: [String: Any]? = nil) throws -> Data {
         var body: [String: Any] = ["settings": settings, "spentTodayUsd": spentTodayUsd]
         if let spentMonthUsd { body["spentMonthUsd"] = spentMonthUsd }
+        if let models { body["models"] = models }
         return try JSONSerialization.data(withJSONObject: body)
+    }
+
+    /// The `models` of a settings read: the tiers' models on the chat's provider and on the instance's.
+    static func settingsModels(chat: [String: String], tasks: [String: String]) -> [String: Any] {
+        ["chat": chat, "tasks": tasks]
+    }
+
+    /// A provider's tiers.
+    static func providerModels(_ provider: String, sonnet: String, opus: String, haiku: String) -> [String: String] {
+        ["provider": provider, "sonnet": sonnet, "opus": opus, "haiku": haiku]
     }
 
     /// The 200 body of `settings.update`.

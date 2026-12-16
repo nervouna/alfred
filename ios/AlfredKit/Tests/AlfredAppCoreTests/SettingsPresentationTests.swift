@@ -13,6 +13,43 @@ final class SettingsPresentationTests: XCTestCase {
         XCTAssertEqual(SettingsPresentation.modelName(TaskModel(rawValue: "mystery")), "mystery")
     }
 
+    func testAModelIdReadsAsItsName() {
+        XCTAssertEqual(SettingsPresentation.readableModel("claude-sonnet-5-5"), "Claude Sonnet 5.5")
+        XCTAssertEqual(SettingsPresentation.readableModel("claude-haiku-5-5"), "Claude Haiku 5.5")
+        XCTAssertEqual(SettingsPresentation.readableModel("deepseek-flash"), "DeepSeek Flash")
+        XCTAssertEqual(SettingsPresentation.readableModel("gpt-6.3-astra"), "GPT-6.3 Astra")
+        XCTAssertEqual(SettingsPresentation.readableModel("gpt-6-luna"), "GPT-6 Luna")
+        XCTAssertEqual(SettingsPresentation.readableModel("mystery"), "Mystery")
+    }
+
+    func testTiersOnDifferentModelsAreLabelledByTheModelAndOnTheSameOneAlsoByTheTier() {
+        let tiers: [TaskModel] = [.sonnet, .opus, .haiku]
+        let anthropic = ProviderModels(provider: "anthropic", sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", haiku: "claude-haiku-5-5")
+        XCTAssertEqual(
+            SettingsPresentation.modelLabels(for: tiers, in: anthropic, fallback: SettingsPresentation.modelName),
+            [.sonnet: "Claude Sonnet 5.5", .opus: "Claude Opus 5.5", .haiku: "Claude Haiku 5.5"]
+        )
+        let openai = ProviderModels(provider: "openai", sonnet: "gpt-6.3-astra", opus: "gpt-6.3-astra", haiku: "gpt-6-luna")
+        XCTAssertEqual(
+            SettingsPresentation.modelLabels(for: tiers, in: openai, fallback: SettingsPresentation.modelName),
+            [.sonnet: "GPT-6.3 Astra · Sonnet", .opus: "GPT-6.3 Astra · Opus", .haiku: "GPT-6 Luna"]
+        )
+        let deepseek = ProviderModels(provider: "deepseek", sonnet: "deepseek-flash", opus: "deepseek-flash", haiku: "deepseek-flash")
+        XCTAssertEqual(
+            SettingsPresentation.modelLabels(for: tiers, in: deepseek, fallback: SettingsPresentation.modelName),
+            [.sonnet: "DeepSeek Flash · Sonnet", .opus: "DeepSeek Flash · Opus", .haiku: "DeepSeek Flash · Haiku"]
+        )
+    }
+
+    func testWithoutModelsTheLabelsAreTheFallbacks() {
+        let tiers: [TaskModel] = [.sonnet, .opus, .haiku]
+        XCTAssertEqual(
+            SettingsPresentation.modelLabels(for: tiers, in: nil, fallback: SettingsPresentation.modelName),
+            [.sonnet: "Sonnet", .opus: "Opus", .haiku: "Haiku"]
+        )
+        XCTAssertEqual(SettingsPresentation.modelLabels(for: tiers, in: nil, fallback: \.rawValue)[.haiku], "haiku")
+    }
+
     func testCapsHaveTwoDecimalsAndSpendHasMoreUnderADollar() {
         XCTAssertEqual(SettingsPresentation.cap(20), "$20.00")
         XCTAssertEqual(SettingsPresentation.cap(0.1), "$0.10")

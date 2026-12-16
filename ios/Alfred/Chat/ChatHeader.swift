@@ -1,3 +1,4 @@
+import AlfredAppCore
 import SwiftUI
 import UIKit
 
@@ -27,6 +28,7 @@ struct ChatHeader: View {
         barHeight - (AvatarMetrics.diameter - AvatarMetrics.hang)
     }
 
+    @Environment(AppModel.self) private var model
     /// Whether a chat run is going: the commands that start or switch a session are held off until it has ended.
     let isChatRunning: Bool
     /// Sends a command's text as the owner's message.
@@ -82,6 +84,8 @@ struct ChatHeader: View {
             } label: {
                 GlassCircle(symbol: "ellipsis")
             }
+            // The models in the menu are named by what the chat's provider runs, which the settings say.
+            .task { await model.refreshSettings() }
             .accessibilityLabel("更多")
             .accessibilityIdentifier("chat.header.menu")
         }
@@ -120,7 +124,7 @@ struct ChatHeader: View {
 
     /// A menu item for a command. One that needs an idle chat is off while a run is going.
     private func item(_ command: ChatCommand) -> some View {
-        Button(command.title, systemImage: command.symbol) { send(command) }
+        Button(command.title(labels: model.settingsCatalog.chatModelLabel), systemImage: command.symbol) { send(command) }
             .disabled(command.needsIdleChat && isChatRunning)
     }
 }

@@ -166,7 +166,8 @@ final class IdeasUITests: XCTestCase {
         // Take haiku and set the cap before the brief is edited, while no keyboard is up: a keyboard covers the model
         // picker and the cap, and a tap on a field under it does not focus it. The brief sits above the keyboard, so it
         // goes last.
-        tapWhenSettled(app.buttons["haiku"], in: app)
+        // The tier is named by the model the instance runs it on (`Claude Haiku 5.5`, `haiku` before the settings are read).
+        tapWhenSettled(app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "haiku")).firstMatch, in: app)
         replaceText(in: element("task.form.budget", in: app), with: "0.3", app: app)
         replaceText(in: element("task.form.brief", in: app), with: note, app: app, tappingAt: CGVector(dx: 0.9, dy: 0.9))
         XCTAssertTrue(now.isSelected, "the kind changed while the form was edited")

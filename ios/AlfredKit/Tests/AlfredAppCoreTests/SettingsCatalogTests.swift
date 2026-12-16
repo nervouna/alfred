@@ -14,6 +14,29 @@ final class SettingsCatalogTests: XCTestCase {
         try TestData.streamEvent(TestData.settingsEvent(id, settings: settings))
     }
 
+    // MARK: Model labels
+
+    func testTheTiersAreLabelledByTheModelsOfTheProvidersAndFollowTheNextRead() throws {
+        let chat = TestData.providerModels("openai", sonnet: "gpt-6.3-astra", opus: "gpt-6.3-astra", haiku: "gpt-6-luna")
+        let tasks = TestData.providerModels("deepseek", sonnet: "deepseek-flash", opus: "deepseek-flash", haiku: "deepseek-flash")
+        var catalog = SettingsCatalog()
+        XCTAssertEqual(catalog.chatModelLabel(.opus), "Opus", "nothing read yet")
+        catalog.load(try TestData.settingsDetail(models: TestData.settingsModels(chat: chat, tasks: tasks)))
+        XCTAssertEqual(catalog.chatModelLabel(.opus), "GPT-6.3 Astra · Opus")
+        XCTAssertEqual(catalog.chatModelLabel(.haiku), "GPT-6 Luna")
+        XCTAssertEqual(catalog.taskModelLabel(.sonnet), "DeepSeek Flash · Sonnet", "the tasks follow the instance's provider, not the chat's")
+        // The provider is switched: the next read shows it.
+        let anthropic = TestData.providerModels("anthropic", sonnet: "claude-sonnet-5-5", opus: "claude-opus-5-5", haiku: "claude-haiku-5-5")
+        catalog.load(try TestData.settingsDetail(models: TestData.settingsModels(chat: anthropic, tasks: anthropic)))
+        XCTAssertEqual(catalog.chatModelLabel(.opus), "Claude Opus 5.5")
+        XCTAssertEqual(catalog.taskModelLabel(.opus), "Claude Opus 5.5")
+        // An older server's read has none: the labels are today's.
+        catalog.load(try TestData.settingsDetail())
+        XCTAssertEqual(catalog.chatModelLabel(.opus), "Opus")
+        XCTAssertEqual(catalog.taskModelLabel(.opus), "opus")
+        XCTAssertEqual(catalog.chatModelLabel(TaskModel(rawValue: "mystery")), "mystery")
+    }
+
     // MARK: Loading
 
     func testACatalogThatHasReadNothingHasNothing() {

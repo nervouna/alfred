@@ -35,6 +35,7 @@ import {
   readBotList,
   readIdeaList,
   readSettings,
+  readSettingsModels,
   readTaskList,
   readTranscript,
   runDetail,
@@ -430,6 +431,7 @@ function ideaListReply(): Response {
  * GET /api/settings: the effective settings Alfred mirrors for the workbench, and what the owner has spent today and this
  * month, as the caps count it (the spend mirror, src/spend.ts). The settings mirror is missing until Alfred first starts;
  * one that cannot be read or does not fit is answered the same way, 503, and logged, as is a spend mirror that does not fit.
+ * `models` is Alfred's copy of the tiers' models (models.json); without a usable one the body has none, and the app labels by key.
  */
 function settingsReply(): Response {
   let settings: SettingsDetail["settings"];
@@ -446,7 +448,8 @@ function settingsReply(): Response {
     log.error(`GET /api/settings: ${describeError(err)}`);
     return jsonError(503, "The spend is not available.");
   }
-  const body: SettingsDetail = { settings, ...spent };
+  const models = readSettingsModels();
+  const body: SettingsDetail = { settings, ...spent, ...(models && { models }) };
   return jsonReply(200, body);
 }
 

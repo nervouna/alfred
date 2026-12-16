@@ -7,14 +7,14 @@ import path from "node:path";
 
 import { AGENT_CONFIG_DIR } from "../agent/config.ts";
 import { transcriptDirs } from "../agent/memory-scan.ts";
-import { BotListSchema, IdeaListSchema, SettingsSchema, TaskListSchema } from "../api/schema.ts";
-import type { BotList, IdeaList, Settings, TaskList } from "../api/schema.ts";
+import { BotListSchema, IdeaListSchema, SettingsModelsSchema, SettingsSchema, TaskListSchema } from "../api/schema.ts";
+import type { BotList, IdeaList, Settings, SettingsModels, TaskList } from "../api/schema.ts";
 import { BOTS_FILE } from "../bots/store.ts";
 import { IDEAS_FILE } from "../ideas/store.ts";
-import { describeError } from "../log.ts";
+import { describeError, log } from "../log.ts";
 import { LOG_FILE, STATUS_FILE, TASKS_FILE, readRunFile, readRunLog, runFileIds } from "../runs.ts";
 import type { Heartbeat, RunFile, RunRecord } from "../runs.ts";
-import { SETTINGS_MIRROR_FILE } from "../settings/store.ts";
+import { MODELS_MIRROR_FILE, SETTINGS_MIRROR_FILE } from "../settings/store.ts";
 import { readJson } from "../store.ts";
 
 /** A heartbeat older than this means Alfred is down. */
@@ -109,6 +109,28 @@ export function readSettings(file = SETTINGS_MIRROR_FILE): Settings {
   if (raw === undefined) throw new Error(`${file} does not exist: Alfred has not written the settings yet`);
   const parsed = SettingsSchema.safeParse(raw);
   if (!parsed.success) throw new Error(`${file} does not fit the settings: ${parsed.error.message}`);
+  return parsed.data;
+}
+
+/**
+ * The tiers' models on the chat's and the instance's providers, which Alfred writes beside the settings mirror (the workbench
+ * does not see its environment, so it never resolves a provider itself). A missing file, one that cannot be read and one that
+ * does not fit give undefined, the last two logged: the app then labels the tiers by their keys.
+ */
+export function readSettingsModels(file = MODELS_MIRROR_FILE): SettingsModels | undefined {
+  let raw: unknown;
+  try {
+    raw = readJson<unknown>(file);
+  } catch (err) {
+    log.warn(`cannot read ${file}: ${describeError(err)}`);
+    return undefined;
+  }
+  if (raw === undefined) return undefined;
+  const parsed = SettingsModelsSchema.safeParse(raw);
+  if (!parsed.success) {
+    log.warn(`${file} does not fit the tiers' models: ${parsed.error.message}`);
+    return undefined;
+  }
   return parsed.data;
 }
 
