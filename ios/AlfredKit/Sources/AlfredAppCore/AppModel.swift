@@ -152,6 +152,10 @@ public final class AppModel {
     private var memoryReads = 0
     /// Alfred's settings: what the server says, with the owner's unsaved changes laid over them.
     public private(set) var settingsCatalog = SettingsCatalog()
+    /// How many settings reads have been sent, and the number of the newest one that has answered. They live here and
+    /// not in the catalog, which is replaced when the pairing ends, so a read sent for the old one cannot count for the new.
+    private var settingsReadsSent = 0
+    private var settingsReadsAnswered = 0
     /// Why the last read of the settings failed, until a read works.
     public private(set) var settingsFailure: String?
     /// What the owner has allowed for notifications, once the system has said.
@@ -462,6 +466,8 @@ public final class AppModel {
         rules = nil
         memoryCatalog = MemoryCatalog()
         settingsCatalog = SettingsCatalog()
+        // A read still out was sent for the catalog that is gone.
+        settingsReadsAnswered = settingsReadsSent
         settingsFailure = nil
         settingsTimer?.cancel()
         settingsTimer = nil
@@ -654,6 +660,8 @@ public final class AppModel {
         documentCatalog = DocumentCatalog()
         ideaCatalog = IdeaCatalog()
         settingsCatalog = SettingsCatalog()
+        // A read still out was sent for the catalog that is gone.
+        settingsReadsAnswered = settingsReadsSent
         hasBacklog = false
         hasCaughtUp = false
         itemsByEvent = [:]
@@ -1068,16 +1076,20 @@ public final class AppModel {
     public func refreshSettings() async {
         guard let client, let credentials else { return }
         let revision = settingsCatalog.revision
+        settingsReadsSent += 1
+        let sequence = settingsReadsSent
         do {
             let detail = try await client.settings()
-            // The pairing may have changed while the request was out.
-            guard self.credentials == credentials else { return }
+            // The pairing may have changed while the request was out; and an answer to a read sent before one that has
+            // answered is older than what the catalog shows, whatever order they came back in.
+            guard self.credentials == credentials, sequence > settingsReadsAnswered else { return }
+            settingsReadsAnswered = sequence
             settingsCatalog.load(detail, requestedAt: revision)
             settingsFailure = nil
         } catch where LoadFailure.isCancellation(error) {
             return
         } catch {
-            guard self.credentials == credentials else { return }
+            guard self.credentials == credentials, sequence > settingsReadsAnswered else { return }
             settingsFailure = LoadFailure.message(for: error)
         }
     }
