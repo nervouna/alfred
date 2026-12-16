@@ -183,3 +183,14 @@ public struct DictationTiming: Sendable {
         self.finishing = finishing
     }
 }
+
+/// Whether a long press of the composer field talks. It does while the field is empty and nothing dictates, with or
+/// without the keyboard, and while the press already holds the microphone. A focused field with a draft keeps the
+/// system's long press (selection, cursor).
+public func composerFieldTalks(
+    microphoneAvailable: Bool, isFocused: Bool, isDraftEmpty: Bool, dictationState: DictationState, isHolding: Bool
+) -> Bool {
+    guard microphoneAvailable else { return false }
+    if isFocused && !isDraftEmpty { return false }
+    return isHolding || (isDraftEmpty && dictationState == .idle)
+}
