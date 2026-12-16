@@ -34,9 +34,17 @@ struct LiveDictation: DictationSystem {
         // A model on the phone is shared by every app, a reservation is Alfred's own: without one the analysis fails
         // (`assetLocaleNotAllocated`) when the model was installed by the system or another app. Alfred reserves at most
         // two locales, Chinese and English, under `maximumReservedLocales`.
-        let reserved = await AssetInventory.reservedLocales.map { $0.identifier(.bcp47) }
-        for locale in locales where !reserved.contains(locale.identifier(.bcp47)) {
-            try await AssetInventory.reserve(locale: locale)
+        // The last recording first: its engine and analyzer must be gone before a new one takes the same models.
+        await LiveDictationSession.last?.finished()
+        do {
+            let reserved = await AssetInventory.reservedLocales.map { $0.identifier(.bcp47) }
+            for locale in locales where !reserved.contains(locale.identifier(.bcp47)) {
+                try await AssetInventory.reserve(locale: locale)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw DictationStartFailure(step: .reserve, underlying: error)
         }
         return try await LiveDictationSession.start(transcribers: locales.map(Self.transcriber))
     }
@@ -45,12 +53,6 @@ struct LiveDictation: DictationSystem {
     static func transcriber(_ locale: Locale) -> SpeechTranscriber {
         SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults], attributeOptions: [])
     }
-}
-
-enum DictationFailure: Error {
-    case noAudioFormat
-    /// The microphone tap could not be installed. The values say why: the AVAudioEngine error and the format asked for.
-    case tapFailed(domain: String, code: Int, sampleRate: Double, channelCount: UInt32)
 }
 
 /// One recording. The microphone is on from `start` until `stop`; an interruption, a lost route or a reset of the media
@@ -67,6 +69,12 @@ final class LiveDictationSession: DictationSession {
     private let lease: Int
     private var observers: [any NSObjectProtocol] = []
     private var isStopped = false
+    /// The last session made: the next start waits for it to be done.
+    static weak var last: LiveDictationSession?
+    /// How long `finished()` waits for the analyzer before it cancels it.
+    static let teardownBound = Duration.seconds(2)
+    private var isTornDown = false
+    private var teardownWaiters: [CheckedContinuation<Void, Never>] = []
 
     private init(
         engine: AVAudioEngine,
@@ -81,46 +89,63 @@ final class LiveDictationSession: DictationSession {
         self.converter = converter
         self.input = input
         self.lease = lease
+        Self.last = self
     }
 
     static func start(transcribers: [SpeechTranscriber]) async throws -> LiveDictationSession {
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: transcribers) else {
-            throw DictationFailure.noAudioFormat
+            throw DictationStartFailure(step: .format)
         }
         let analyzer = SpeechAnalyzer(modules: transcribers)
-        try await analyzer.prepareToAnalyze(in: format)
-        // A press that ended while the analyzer prepared never turns the microphone on.
-        try Task.checkCancellation()
+        do {
+            try await analyzer.prepareToAnalyze(in: format)
+            // A press that ended while the analyzer prepared never turns the microphone on.
+            try Task.checkCancellation()
+        } catch {
+            await analyzer.cancelAndFinishNow()
+            throw named(.prepare, error)
+        }
 
         // Through the one owner of the session, which stops any speech first.
-        let lease = try AudioSessionOwner.shared.beginRecording()
+        let lease: Int
+        do {
+            lease = try AudioSessionOwner.shared.beginRecording()
+        } catch {
+            await analyzer.cancelAndFinishNow()
+            throw named(.session, error)
+        }
 
         let engine = AVAudioEngine()
         let (inputSequence, input) = AsyncStream<AnalyzerInput>.makeStream()
-        let inputFormat = engine.inputNode.outputFormat(forBus: 0)
-        // No input route ready reads as a format without rate or channels; tapping it would raise.
-        guard isUsableInput(sampleRate: inputFormat.sampleRate, channelCount: inputFormat.channelCount) else {
+        // The route may not be ready right after the session went active: the format is read once the engine is
+        // prepared, and read again a few times while it has no rate or channels.
+        let converter: ConverterBox
+        let inputFormat: AVAudioFormat
+        do {
+            inputFormat = try await readInputFormat(of: engine)
+            guard let made = ConverterBox(from: inputFormat, to: format) else { throw DictationStartFailure(step: .converter) }
+            converter = made
+        } catch {
             AudioSessionOwner.shared.endRecording(lease)
-            throw DictationFailure.noAudioFormat
-        }
-        guard let converter = ConverterBox(from: inputFormat, to: format) else {
-            AudioSessionOwner.shared.endRecording(lease)
-            throw DictationFailure.noAudioFormat
+            await analyzer.cancelAndFinishNow()
+            throw error
         }
         let session = LiveDictationSession(engine: engine, analyzer: analyzer, converter: converter, input: input, lease: lease)
         // The engine records from `engine.start()` on, while the analyzer may still be starting: a press that ends
         // then cancels this task, and the microphone goes off at once rather than when the analyzer is ready.
         try await withTaskCancellationHandler {
+            var step = DictationStep.tap
             do {
                 let node = engine.inputNode
                 try installTap(on: node, format: inputFormat, block: tap(converter, into: input))
-                engine.prepare()
+                step = .engine
                 try engine.start()
+                step = .analyzer
                 try await analyzer.start(inputSequence: inputSequence)
                 try Task.checkCancellation()
             } catch {
                 session.stop()
-                throw error
+                throw named(step, error)
             }
         } onCancel: {
             Task { @MainActor in session.stop() }
@@ -128,6 +153,28 @@ final class LiveDictationSession: DictationSession {
         session.readResults(of: transcribers)
         session.watchTheAudioSession()
         return session
+    }
+
+    /// The failure as a start failure that names the step; a cancellation stays one.
+    private static func named(_ step: DictationStep, _ error: any Error) -> any Error {
+        if error is CancellationError || error is DictationStartFailure { return error }
+        return DictationStartFailure(step: step, underlying: error)
+    }
+
+    /// The input's format once the engine is prepared. No input route ready reads as a format without rate or
+    /// channels, which cannot be tapped: it is read again up to 3 times, 100 ms apart, before the start fails.
+    private static func readInputFormat(of engine: AVAudioEngine) async throws -> AVAudioFormat {
+        let node = engine.inputNode
+        engine.prepare()
+        var format = node.outputFormat(forBus: 0)
+        for _ in 0..<3 where !isUsableInput(sampleRate: format.sampleRate, channelCount: format.channelCount) {
+            try await Task.sleep(for: .milliseconds(100))
+            format = node.outputFormat(forBus: 0)
+        }
+        guard isUsableInput(sampleRate: format.sampleRate, channelCount: format.channelCount) else {
+            throw DictationStartFailure(step: .input)
+        }
+        return format
     }
 
     /// Whether a tap may be installed on an input of this format: the engine raises an exception for a format without
@@ -144,9 +191,7 @@ final class LiveDictationSession: DictationSession {
         do {
             try node.__installTap(onBus: 0, bufferSize: 4096, format: format, error: (), block: block)
         } catch let failure as NSError {
-            throw DictationFailure.tapFailed(
-                domain: failure.domain, code: failure.code, sampleRate: format.sampleRate, channelCount: format.channelCount
-            )
+            throw DictationStartFailure(step: .tap, underlying: failure)
         }
         #else
         node.installTap(onBus: 0, bufferSize: 4096, format: format, block: block)
@@ -228,7 +273,31 @@ final class LiveDictationSession: DictationSession {
                 await analyzer.cancelAndFinishNow()
                 output.finish()
             }
+            self.markTornDown()
         }
+    }
+
+    /// Returns once the engine is stopped, its tap removed and the analyzer finished. Past `teardownBound` the analyzer
+    /// is cancelled instead of waited for.
+    func finished() async {
+        stop()
+        guard !isTornDown else { return }
+        await withCheckedContinuation { waiter in
+            teardownWaiters.append(waiter)
+            Task { [analyzer] in
+                try? await Task.sleep(for: Self.teardownBound)
+                guard !isTornDown else { return }
+                await analyzer.cancelAndFinishNow()
+                markTornDown()
+            }
+        }
+    }
+
+    private func markTornDown() {
+        isTornDown = true
+        let waiters = teardownWaiters
+        teardownWaiters = []
+        for waiter in waiters { waiter.resume() }
     }
 }
 
