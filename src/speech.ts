@@ -22,7 +22,24 @@ import { STATE_DIR } from "./store.ts";
  * The owner chose it on 2026-12-17 (#647) from eight Mandarin voices, for an elderly butler.
  */
 export const SPEECH_VOICE = "Chinese (Mandarin)_Radio_Host";
-/** Cached replies kept; the oldest go first. */
+/**
+ * The voices the owner may choose from (the `speechVoice` setting, #648), each with a Chinese label that only translates the
+ * id's own name. The ids are those `mmx speech voices` lists; the first is the default and the last the voice before #647.
+ * The server's settings carry this list, so the app holds no voice names of its own.
+ */
+export const SPEECH_VOICES: readonly { id: string; label: string }[] = [
+  { id: SPEECH_VOICE, label: "电台主持" },
+  { id: "Chinese (Mandarin)_Male_Announcer", label: "男播音员" },
+  { id: "Chinese (Mandarin)_Gentleman", label: "绅士" },
+  { id: "Chinese (Mandarin)_Gentle_Senior", label: "温和长者" },
+  { id: "Chinese (Mandarin)_Humorous_Elder", label: "风趣长者" },
+  { id: "Chinese (Mandarin)_Kind-hearted_Elder", label: "慈祥长者" },
+  { id: "Chinese (Mandarin)_Reliable_Executive", label: "可靠主管" },
+  { id: "Chinese (Mandarin)_Sincere_Adult", label: "真诚成年人" },
+  { id: "Chinese (Mandarin)_Lyrical_Voice", label: "抒情" },
+  { id: "Chinese (Mandarin)_News_Anchor", label: "新闻主播" },
+];
+/** Cached replies kept, whatever their voice; the oldest go first. */
 export const SPEECH_CACHE_FILES = 200;
 const TIMEOUT_MS = 2 * 60_000;
 const ERROR_TEXT_LIMIT = 300;
@@ -31,11 +48,12 @@ export type SpeechResult = { status: 200; audio: Buffer } | { status: 404 | 422 
 
 export interface SpeechOptions {
   events: Pick<EventLog, "readSince">;
-  /** Where finished MP3s are kept, one file per message. */
+  /** Where finished MP3s are kept, one file per message and voice. */
   dir?: string;
   bin?: string;
   run?: MmxRunner;
-  voice?: string;
+  /** The voice a request is read in, asked once at each request. By default the built-in one. */
+  voice?: () => string;
   timeoutMs?: number;
   maxFiles?: number;
 }
@@ -57,9 +75,10 @@ function clip(text: string): string {
 
 /** Synthesizes replies on demand. The returned function answers one message id. */
 export function createSpeech(opts: SpeechOptions): (id: string) => Promise<SpeechResult> {
-  const { events, dir = defaultSpeechDir(), bin = MMX_BIN, run = runMmx, voice = SPEECH_VOICE, timeoutMs = TIMEOUT_MS, maxFiles = SPEECH_CACHE_FILES } = opts;
+  const { events, dir = defaultSpeechDir(), bin = MMX_BIN, run = runMmx, voice = () => SPEECH_VOICE, timeoutMs = TIMEOUT_MS, maxFiles = SPEECH_CACHE_FILES } = opts;
+  // A call and a cache file belong to a message and a voice: the same reply in another voice is another file and another call.
   const inflight = new Map<string, Promise<SpeechResult>>();
-  const cacheFile = (id: string) => path.join(dir, `${crypto.createHash("sha256").update(id).digest("hex")}.mp3`);
+  const cacheFile = (id: string, voiceId: string) => path.join(dir, `${crypto.createHash("sha256").update(JSON.stringify([id, voiceId])).digest("hex")}.mp3`);
 
   // A call that was cut short by a crash leaves its partial file behind.
   try {
@@ -81,14 +100,14 @@ export function createSpeech(opts: SpeechOptions): (id: string) => Promise<Speec
     }
   }
 
-  async function synthesize(id: string, text: string): Promise<SpeechResult> {
+  async function synthesize(id: string, voiceId: string, text: string): Promise<SpeechResult> {
     try {
       fs.accessSync(bin, fs.constants.X_OK);
     } catch {
       log.warn(`speech ${id}: no mmx executable at ${bin}`);
       return { status: 503, error: "Speech synthesis is not set up on this server." };
     }
-    const target = cacheFile(id);
+    const target = cacheFile(id, voiceId);
     const part = `${target}.${process.pid}.part`;
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const characters = Array.from(text).length;
@@ -96,7 +115,7 @@ export function createSpeech(opts: SpeechOptions): (id: string) => Promise<Speec
     const secs = () => ((Date.now() - started) / 1000).toFixed(1);
     try {
       // --text= keeps a text that starts with a dash from being read as a flag.
-      const args = ["speech", "synthesize", `--text=${text}`, "--voice", voice, "--out", part, "--format", "mp3", "--non-interactive", "--quiet", "--output", "json"];
+      const args = ["speech", "synthesize", `--text=${text}`, "--voice", voiceId, "--out", part, "--format", "mp3", "--non-interactive", "--quiet", "--output", "json"];
       let result;
       try {
         result = await run(bin, args, { timeoutMs });
@@ -135,21 +154,24 @@ export function createSpeech(opts: SpeechOptions): (id: string) => Promise<Speec
     if (message.error !== undefined) return { status: 422, error: "A reply that failed is not read." };
     const text = spokenText(message.text);
     if (text === null) return { status: 422, error: "There is nothing to read in this reply." };
+    // The voice is the one set now; a reply cached in another voice is not played for this request.
+    const voiceId = voice();
+    const key = JSON.stringify([id, voiceId]);
     // From here to the registration nothing awaits, so two requests cannot both start a call.
     try {
-      return { status: 200, audio: fs.readFileSync(cacheFile(id)) };
+      return { status: 200, audio: fs.readFileSync(cacheFile(id, voiceId)) };
     } catch {
       // Not synthesized yet.
     }
-    let call = inflight.get(id);
+    let call = inflight.get(key);
     if (!call) {
-      call = synthesize(id, text)
+      call = synthesize(id, voiceId, text)
         .catch((err: unknown): SpeechResult => {
           log.error(`speech ${id}: ${describeError(err)}`);
           return { status: 503, error: "Speech synthesis failed." };
         })
-        .finally(() => inflight.delete(id));
-      inflight.set(id, call);
+        .finally(() => inflight.delete(key));
+      inflight.set(key, call);
     }
     return call;
   };

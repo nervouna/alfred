@@ -951,13 +951,15 @@ test("the settings range constants are the ranges of the settings table", () => 
   assert.equal(MAX_MEMORY_SCAN_BUDGET_USD, 1);
 });
 
-test("the setting keys are the table's nine, and a Settings object has each of them and overridden", () => {
-  const keys = ["model", "dailyBudgetUsd", "monthlyBudgetUsd", "runBudgetUsd", "sessionIdleHours", "compactTokens", "memoryScanMinutes", "memoryScanBudgetUsd", "ideasAt"];
+test("the setting keys are the table's ten, and a Settings object has each of them and overridden", () => {
+  const keys = ["model", "dailyBudgetUsd", "monthlyBudgetUsd", "runBudgetUsd", "sessionIdleHours", "compactTokens", "memoryScanMinutes", "memoryScanBudgetUsd", "ideasAt", "speechVoice"];
   assert.deepEqual(SettingKeySchema.options, keys);
   const withMonthly = JSON.parse(readFixture("responses", "settings-result-monthly-budget.json")).settings;
-  assert.deepEqual(Object.keys(withMonthly).filter((key) => key !== "overridden").sort(), [...keys].sort());
+  assert.deepEqual(Object.keys(withMonthly).filter((key) => key !== "overridden").sort(), keys.filter((key) => key !== "speechVoice").sort());
+  const withVoice = JSON.parse(readFixture("responses", "settings-result-speech-voice.json")).settings;
+  assert.deepEqual(Object.keys(withVoice).filter((key) => key !== "overridden").sort(), [...keys].sort());
   const withoutMonthly = Object.keys(settingsResult().settings as object).filter((key) => key !== "overridden");
-  assert.deepEqual(withoutMonthly.sort(), keys.filter((key) => key !== "monthlyBudgetUsd").sort(), "an old response lacks the monthly budget only");
+  assert.deepEqual(withoutMonthly.sort(), keys.filter((key) => key !== "monthlyBudgetUsd" && key !== "speechVoice").sort(), "an old response lacks the monthly budget and the speech voice only");
 });
 
 test("settings.update sets each setting within its range, bounds included, and refuses a value beyond it", () => {
@@ -1021,9 +1023,22 @@ test("a settings.update changes at least one setting or resets one, and resets e
   assert.equal(settingsUpdate({ dailyBudgetUsd: 30, colour: "red" }).ok, false, "an unknown key");
 });
 
+test("a speech voice is a non-empty id the command carries and the server checks against its list, and an old settings object has none", () => {
+  assert.equal(settingsUpdate({ speechVoice: "Chinese (Mandarin)_Gentleman" }).ok, true);
+  assert.equal(settingsUpdate({ speechVoice: "" }).ok, false);
+  assert.equal(settingsUpdate({ speechVoice: 3 }).ok, false);
+  assert.equal(settingsUpdate({ reset: ["speechVoice"] }).ok, true);
+  const old = JSON.parse(readFixture("events", "settings-updated.json"));
+  assert.equal(old.data.speechVoice, undefined);
+  assert.equal(EventSchema.safeParse(old).success, true, "a settings.updated event logged before the key existed still parses");
+  const withVoice = JSON.parse(readFixture("responses", "settings-detail-speech-voices.json"));
+  assert.equal(SettingsDetailSchema.safeParse(withVoice).success, true);
+  assert.equal(SettingsDetailSchema.safeParse({ ...withVoice, speechVoices: undefined }).success, true, "an older server sends no list");
+});
+
 test("every invalid settings.update command is rejected", () => {
   const invalid = fixtureNames("invalid-commands").filter((name) => name.startsWith("settings-"));
-  assert.equal(invalid.length, 18, "one file per rule of the settings command");
+  assert.equal(invalid.length, 19, "one file per rule of the settings command");
   for (const name of invalid) {
     assert.equal(parseCommand(JSON.parse(readFixture("invalid-commands", name))).ok, false, name);
   }

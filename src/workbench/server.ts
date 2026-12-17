@@ -25,6 +25,7 @@ import { apiSocketPath } from "../api/server.ts";
 import { isTrashedPath, readDocumentFile } from "../documents/store.ts";
 import { VERSIONS_GIT_DIR, Versions } from "../documents/versions.ts";
 import { describeError, log } from "../log.ts";
+import { SPEECH_VOICES } from "../speech.ts";
 import { readSpend } from "../spend.ts";
 import type { AccessVerifier } from "./access.ts";
 import {
@@ -432,6 +433,7 @@ function ideaListReply(): Response {
  * month, as the caps count it (the spend mirror, src/spend.ts). The settings mirror is missing until Alfred first starts;
  * one that cannot be read or does not fit is answered the same way, 503, and logged, as is a spend mirror that does not fit.
  * `models` is Alfred's copy of the tiers' models (models.json); without a usable one the body has none, and the app labels by key.
+ * `speechVoices` is the list of voices `speechVoice` may be set to (src/speech.ts), the same list Alfred checks a change against.
  */
 function settingsReply(): Response {
   let settings: SettingsDetail["settings"];
@@ -449,7 +451,7 @@ function settingsReply(): Response {
     return jsonError(503, "The spend is not available.");
   }
   const models = readSettingsModels();
-  const body: SettingsDetail = { settings, ...spent, ...(models && { models }) };
+  const body: SettingsDetail = { settings, ...spent, ...(models && { models }), speechVoices: SPEECH_VOICES.map(({ id, label }) => ({ id, label })) };
   return jsonReply(200, body);
 }
 

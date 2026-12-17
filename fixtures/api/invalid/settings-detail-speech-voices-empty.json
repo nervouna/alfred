@@ -1,0 +1,22 @@
+{
+  "settings": {
+    "model": "opus",
+    "dailyBudgetUsd": 30,
+    "monthlyBudgetUsd": 300,
+    "runBudgetUsd": 10,
+    "sessionIdleHours": 4,
+    "compactTokens": 100000,
+    "memoryScanMinutes": 60,
+    "memoryScanBudgetUsd": 0.1,
+    "ideasAt": "08:00",
+    "speechVoice": "Chinese (Mandarin)_Gentleman",
+    "overridden": [
+      "model",
+      "dailyBudgetUsd",
+      "monthlyBudgetUsd",
+      "speechVoice"
+    ]
+  },
+  "spentTodayUsd": 4.82,
+  "speechVoices": []
+}

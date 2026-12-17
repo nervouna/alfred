@@ -944,6 +944,15 @@ test("GET /api/settings carries the tiers' models of the chat's provider and of 
   }
 });
 
+test("GET /api/settings carries the voices the server offers, the same list a change is checked against", async () => {
+  writeMirror();
+  const { SPEECH_VOICES } = await import("../speech.ts");
+  const body = await settingsDetail();
+  assert.deepEqual(body.speechVoices, SPEECH_VOICES);
+  const fixture = JSON.parse(fs.readFileSync(new URL("../../fixtures/api/responses/settings-detail-speech-voices.json", import.meta.url), "utf8"));
+  assert.deepEqual(body.speechVoices, fixture.speechVoices);
+});
+
 test("GET /api/settings leaves the models out when Alfred's copy is missing, unreadable or does not fit", async () => {
   writeMirror();
   fs.rmSync(MODELS_MIRROR_FILE, { force: true });

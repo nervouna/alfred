@@ -43,7 +43,7 @@ public enum Command: Hashable, Sendable, Codable {
         case documentId, version, annotations
         case ideaId, reason, note
         case dailyBudgetUsd, monthlyBudgetUsd, runBudgetUsd, sessionIdleHours, compactTokens, memoryScanMinutes, memoryScanBudgetUsd
-        case ideasAt, reset
+        case ideasAt, speechVoice, reset
         case file, name, kind, body
         case memoryDescription = "description"
     }
@@ -134,6 +134,7 @@ public enum Command: Hashable, Sendable, Codable {
                 memoryScanMinutes: try container.decodeIfPresent(Double.self, forKey: .memoryScanMinutes),
                 memoryScanBudgetUsd: try container.decodeIfPresent(Double.self, forKey: .memoryScanBudgetUsd),
                 ideasAt: try Self.decodeIdeasAt(container),
+                speechVoice: try container.decodeIfPresent(String.self, forKey: .speechVoice),
                 reset: try container.decodeIfPresent([SettingKey].self, forKey: .reset) ?? []
             ))
         case "rules.save":
@@ -255,6 +256,7 @@ public enum Command: Hashable, Sendable, Codable {
             case let .at(time):
                 try container.encode(time, forKey: .ideasAt)
             }
+            try container.encodeIfPresent(changes.speechVoice, forKey: .speechVoice)
             if !changes.reset.isEmpty {
                 try container.encode(changes.reset, forKey: .reset)
             }

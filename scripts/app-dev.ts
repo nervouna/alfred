@@ -731,7 +731,7 @@ async function main(options: Options): Promise<void> {
         socket,
         handler,
         events: sharedEventLog(),
-        speech: createSpeech({ events: sharedEventLog() }),
+        speech: createSpeech({ events: sharedEventLog(), voice: () => settings.get().speechVoice }),
         bots,
         computers,
         settings: settingsCommands(settings, handler),

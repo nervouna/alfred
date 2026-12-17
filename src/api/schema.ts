@@ -554,7 +554,7 @@ export const IdeaSchema = z
     message: "must be set exactly when the idea is rejected",
   });
 
-/** A setting the owner can change: the nine keys of the settings table, in the table's order. */
+/** A setting the owner can change: the ten keys of the settings table, in the table's order. */
 export const SettingKeySchema = z.enum([
   "model",
   "dailyBudgetUsd",
@@ -565,6 +565,7 @@ export const SettingKeySchema = z.enum([
   "memoryScanMinutes",
   "memoryScanBudgetUsd",
   "ideasAt",
+  "speechVoice",
 ]);
 const SETTING_KEYS = SettingKeySchema.options;
 
@@ -589,6 +590,8 @@ export const SettingsSchema = z.object({
   memoryScanMinutes: z.number(),
   memoryScanBudgetUsd: z.number(),
   ideasAt: TimeOfDaySchema.nullable(),
+  // Optional for the same reason as monthlyBudgetUsd. The id of the MiniMax voice replies are read in.
+  speechVoice: z.string().min(1, "must not be empty").optional(),
   overridden: z.array(SettingKeySchema).refine(settingKeysInTableOrder, "must name each setting once, in the table's order"),
 });
 
@@ -612,15 +615,23 @@ export const SettingsModelsSchema = z.object({
   tasks: ProviderModelsSchema,
 });
 
+/** A voice the owner may choose for reading replies aloud: its MiniMax id and the label the app shows. */
+export const SpeechVoiceSchema = z.object({
+  id: z.string().min(1, "must not be empty"),
+  label: z.string().min(1, "must not be empty"),
+});
+
 /**
  * The body of GET /api/settings: the settings, and what the owner has spent today and this month, in USD. `models` names what
  * the tiers run on now; a server that does not send it is older, and the app then labels the tiers by their keys.
+ * `speechVoices` lists the voices `speechVoice` may be set to; without it (an older server) the app offers no choice of voice.
  */
 export const SettingsDetailSchema = z.object({
   settings: SettingsSchema,
   spentTodayUsd: z.number().min(0, "must be at least 0"),
   spentMonthUsd: z.number().min(0, "must be at least 0").optional(),
   models: SettingsModelsSchema.optional(),
+  speechVoices: z.array(SpeechVoiceSchema).min(1, "must not be empty").optional(),
 });
 
 const BotNameSchema = z
@@ -1215,6 +1226,8 @@ export const SettingsUpdateSchema = z
     memoryScanMinutes: MemoryScanMinutesSchema.optional(),
     memoryScanBudgetUsd: MemoryScanBudgetSchema.optional(),
     ideasAt: TimeOfDaySchema.nullable().optional(),
+    // The server offers a list (SettingsDetail.speechVoices) and refuses an id that is not in it.
+    speechVoice: z.string().min(1, "must not be empty").optional(),
     reset: SettingsResetSchema.optional(),
   })
   .refine(
@@ -1308,6 +1321,7 @@ export type Settings = z.infer<typeof SettingsSchema>;
 export type SettingsResult = z.infer<typeof SettingsResultSchema>;
 export type ProviderModels = z.infer<typeof ProviderModelsSchema>;
 export type SettingsModels = z.infer<typeof SettingsModelsSchema>;
+export type SpeechVoice = z.infer<typeof SpeechVoiceSchema>;
 export type SettingsDetail = z.infer<typeof SettingsDetailSchema>;
 export type SettingsUpdate = z.infer<typeof SettingsUpdateSchema>;
 export type ErrorResponse = z.infer<typeof ErrorResponseSchema>;

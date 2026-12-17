@@ -151,7 +151,7 @@ async function cmdRun(args: string[]): Promise<void> {
       socket,
       handler: agent,
       events: sharedEventLog(),
-      speech: createSpeech({ events: sharedEventLog() }),
+      speech: createSpeech({ events: sharedEventLog(), voice: () => settings.get().speechVoice }),
       bots,
       computers,
       settings: settingsCommands(settings, agent),

@@ -1,0 +1,64 @@
+{
+  "settings": {
+    "model": "opus",
+    "dailyBudgetUsd": 30,
+    "monthlyBudgetUsd": 300,
+    "runBudgetUsd": 10,
+    "sessionIdleHours": 4,
+    "compactTokens": 100000,
+    "memoryScanMinutes": 60,
+    "memoryScanBudgetUsd": 0.1,
+    "ideasAt": "08:00",
+    "speechVoice": "Chinese (Mandarin)_Gentleman",
+    "overridden": [
+      "model",
+      "dailyBudgetUsd",
+      "monthlyBudgetUsd",
+      "speechVoice"
+    ]
+  },
+  "spentTodayUsd": 4.82,
+  "spentMonthUsd": 61.37,
+  "speechVoices": [
+    {
+      "id": "Chinese (Mandarin)_Radio_Host",
+      "label": "电台主持"
+    },
+    {
+      "id": "Chinese (Mandarin)_Male_Announcer",
+      "label": "男播音员"
+    },
+    {
+      "id": "Chinese (Mandarin)_Gentleman",
+      "label": "绅士"
+    },
+    {
+      "id": "Chinese (Mandarin)_Gentle_Senior",
+      "label": "温和长者"
+    },
+    {
+      "id": "Chinese (Mandarin)_Humorous_Elder",
+      "label": "风趣长者"
+    },
+    {
+      "id": "Chinese (Mandarin)_Kind-hearted_Elder",
+      "label": "慈祥长者"
+    },
+    {
+      "id": "Chinese (Mandarin)_Reliable_Executive",
+      "label": "可靠主管"
+    },
+    {
+      "id": "Chinese (Mandarin)_Sincere_Adult",
+      "label": "真诚成年人"
+    },
+    {
+      "id": "Chinese (Mandarin)_Lyrical_Voice",
+      "label": "抒情"
+    },
+    {
+      "id": "Chinese (Mandarin)_News_Anchor",
+      "label": "新闻主播"
+    }
+  ]
+}
