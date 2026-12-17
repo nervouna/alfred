@@ -4,7 +4,8 @@ import XCTest
 /// a change of the model and the typed daily and monthly caps is shown at once, again after leaving the tab and after pulling to refresh,
 /// and after the app is started again, and 全部恢复默认 returns them; a model changed in the tab shows in the chat's
 /// `/status` and one changed by `/model` in the chat shows in the tab; 取消配对 asks first and, confirmed, returns to the
-/// pairing screen; the 朗读 section has its switch, on, and its voice picker. The pairing comes from the environment variable `ALFRED_PAIRING` (pass `TEST_RUNNER_ALFRED_PAIRING` to
+/// pairing screen; the 朗读 section has its switch, on, the server's 声音 picker and the phone's 备用声音 picker, and a voice chosen in the first is kept
+/// by Alfred and returns with 全部恢复默认. The pairing comes from the environment variable `ALFRED_PAIRING` (pass `TEST_RUNNER_ALFRED_PAIRING` to
 /// xcodebuild); without it the tests skip themselves.
 ///
 /// None of the tests runs the model: `/status` and `/model` are answered by Alfred itself, and the daily generation of
@@ -222,11 +223,13 @@ final class SettingsUITests: XCTestCase {
         let app = try launchPaired()
         openTab("设置", in: app)
         XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: patience), "the tab is not titled 设置\n\(app.debugDescription)")
-        // The section is the phone's own, so it shows whether or not Alfred's settings have loaded. The simulator may have
-        // few voices: the picker is there, whatever it lists.
+        // The switch and the 备用声音 picker are the phone's own, so they show whether or not Alfred's settings have loaded.
+        // The simulator may have few voices: the picker is there, whatever it lists. The 声音 picker is Alfred's: this stack
+        // sends its list of voices.
         let speaks = element("speakReplies", in: app)
         XCTAssertTrue(find(speaks, in: app, timeout: patience), "no 朗读语音回复 switch\n\(app.debugDescription)")
-        XCTAssertTrue(find(element("speechVoice", in: app), in: app, timeout: patience), "no 声音 picker\n\(app.debugDescription)")
+        XCTAssertTrue(find(element("settings.speechVoice", in: app), in: app, timeout: patience), "no 声音 picker\n\(app.debugDescription)")
+        XCTAssertTrue(find(element("speechFallbackVoice", in: app), in: app, timeout: patience), "no 备用声音 picker\n\(app.debugDescription)")
         scrollBetweenBars(speaks, in: app)
         XCTAssertEqual(speaks.value as? String, "1", "reading replies aloud is not on by default")
         XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "label == '朗读'")).firstMatch.exists, "the section is not titled 朗读\n\(app.debugDescription)")
@@ -252,6 +255,29 @@ final class SettingsUITests: XCTestCase {
         settle(seconds: 3)
         pullToRefresh(in: app)
         XCTAssertEqual(dollars(element("settings.dailyBudget", in: app)), before, "the cap changed after refreshing")
+    }
+
+    @MainActor
+    func test7AVoiceChosenForTheServerIsKeptAndResettingAllReturnsIt() throws {
+        let app = try launchPaired()
+        openTab("设置", in: app)
+        XCTAssertTrue(element("settings.model", in: app).waitForExistence(timeout: patience), "the settings did not load\n\(app.debugDescription)")
+        resetAllSettings(in: app)
+        let voice = element("settings.speechVoice", in: app)
+        XCTAssertTrue(find(voice, in: app, timeout: patience), "no 声音 picker\n\(app.debugDescription)")
+        XCTAssertTrue(wait(timeout: patience) { text(of: voice).contains("电台主持") }, "the default voice is not 电台主持: \(text(of: voice))")
+
+        choose("新闻主播", from: "settings.speechVoice", in: app)
+        XCTAssertTrue(wait(timeout: patience) { text(of: voice).contains("新闻主播") }, "the voice does not show 新闻主播: \(text(of: voice))")
+        snapshot("7a-voice")
+
+        // Alfred holds it: it is still there after the list is read again.
+        settle(seconds: 3)
+        pullToRefresh(in: app)
+        XCTAssertTrue(wait(timeout: patience) { text(of: element("settings.speechVoice", in: app)).contains("新闻主播") }, "the voice changed after refreshing")
+
+        resetAllSettings(in: app)
+        XCTAssertTrue(wait(timeout: patience) { text(of: element("settings.speechVoice", in: app)).contains("电台主持") }, "the voice did not return to 电台主持")
     }
 
     // MARK: Controls

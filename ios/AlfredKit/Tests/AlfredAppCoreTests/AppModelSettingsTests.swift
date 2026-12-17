@@ -30,6 +30,8 @@ final class AppModelSettingsTests: XCTestCase {
         coalescing: Duration = .milliseconds(40),
         firstCommandTakes delay: TimeInterval = 0,
         push: FakePushSystem = FakePushSystem(),
+        speech: FakeSpeech = FakeSpeech(),
+        speechPreferences: SpeechPreferences = SpeechPreferences(),
         firstSettingsReadTakes settingsDelay: TimeInterval = 0
     ) throws -> (AppModel, StubServer) {
         let commandsSeen = CallCounter()
@@ -56,6 +58,8 @@ final class AppModelSettingsTests: XCTestCase {
             store: InMemoryCredentialStore(try server.credentials()),
             session: server.session,
             push: push,
+            speech: speech,
+            speechPreferences: speechPreferences,
             settingsCoalescing: coalescing,
             openStream: { _, _ in AsyncStream { continuation in updates.forEach { continuation.yield($0) } } }
         )
@@ -332,7 +336,7 @@ final class AppModelSettingsTests: XCTestCase {
         XCTAssertNil(model.settingsCatalog.ideasAt)
     }
 
-    func testResettingAllSendsTheNineKeysAndNothingElse() async throws {
+    func testResettingAllSendsTheTenKeysAndNothingElse() async throws {
         let (model, server) = try makeModel(
             detail: [StubReply(chunks: [try TestData.settingsDetailData(TestData.settingsObject(model: "haiku", dailyBudgetUsd: 30, overridden: ["model", "dailyBudgetUsd"]))])],
             commands: [try result(TestData.settingsObject())]
@@ -344,10 +348,174 @@ final class AppModelSettingsTests: XCTestCase {
 
         let sent = try XCTUnwrap(commands(server).first)
         XCTAssertEqual(Set(sent.keys), ["type", "reset"])
-        XCTAssertEqual(sent["reset"] as? [String], ["model", "dailyBudgetUsd", "monthlyBudgetUsd", "runBudgetUsd", "sessionIdleHours", "compactTokens", "memoryScanMinutes", "memoryScanBudgetUsd", "ideasAt"])
+        XCTAssertEqual(sent["reset"] as? [String], ["model", "dailyBudgetUsd", "monthlyBudgetUsd", "runBudgetUsd", "sessionIdleHours", "compactTokens", "memoryScanMinutes", "memoryScanBudgetUsd", "ideasAt", "speechVoice"])
         XCTAssertEqual(model.settingsCatalog.model, .sonnet)
         XCTAssertEqual(model.settingsCatalog.dailyBudgetUsd, 20)
         XCTAssertFalse(model.settingsCatalog.canResetAll)
+    }
+
+    // MARK: The voice replies are read in
+
+    private static let voices: [(id: String, label: String)] = [("v.radio", "电台主持"), ("v.anchor", "新闻主播")]
+
+    private func voiceDetail(_ voice: String? = nil, voices: [(id: String, label: String)]? = voices) throws -> StubReply {
+        StubReply(chunks: [try TestData.settingsDetailData(TestData.settingsObject(speechVoice: voice), speechVoices: voices)])
+    }
+
+    func testTheServersVoicesAndItsChoiceComeFromTheRead() async throws {
+        let (model, _) = try makeModel(detail: [try voiceDetail("v.radio")])
+        await model.refreshSettings()
+
+        XCTAssertEqual(model.settingsCatalog.speechVoices?.map(\.id), ["v.radio", "v.anchor"])
+        XCTAssertEqual(model.settingsCatalog.speechVoices?.map(\.label), ["电台主持", "新闻主播"])
+        XCTAssertEqual(model.settingsCatalog.speechVoice, "v.radio")
+    }
+
+    func testChoosingAVoiceSendsOnlySpeechVoiceAndShowsWhatTheServerHoldsAfterwards() async throws {
+        // The server answers with a value other than the one asked for: the row shows the answer.
+        let (model, server) = try makeModel(
+            detail: [try voiceDetail("v.radio")],
+            commands: [try result(TestData.settingsObject(speechVoice: "v.anchor", overridden: ["speechVoice"]))]
+        )
+        await model.refreshSettings()
+
+        await model.updateSettings(SettingsChanges(speechVoice: "v.anchor"))
+
+        let sent = try XCTUnwrap(commands(server).first)
+        XCTAssertEqual(Set(sent.keys), ["type", "speechVoice"])
+        XCTAssertEqual(sent["speechVoice"] as? String, "v.anchor")
+        XCTAssertEqual(model.settingsCatalog.speechVoice, "v.anchor")
+        XCTAssertEqual(model.settingsCatalog.overridden, [SettingKey.speechVoice])
+        XCTAssertEqual(model.settingsCatalog.speechVoices?.count, 2, "the list is not in the answer, and stays")
+        XCTAssertNil(model.actionFailure)
+    }
+
+    func testTheChosenVoiceShowsBeforeTheAnswerComes() async throws {
+        let (model, _) = try makeModel(detail: [try voiceDetail("v.radio")], commands: [try result(TestData.settingsObject(speechVoice: "v.anchor"))], firstCommandTakes: 0.3)
+        await model.refreshSettings()
+
+        let sending = Task { await model.updateSettings(SettingsChanges(speechVoice: "v.anchor")) }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(model.settingsCatalog.speechVoice, "v.anchor")
+        await sending.value
+    }
+
+    func testARefusedVoiceLeavesTheRowOnTheServersValueAndSaysWhy() async throws {
+        let (model, server) = try makeModel(
+            detail: [try voiceDetail("v.radio")],
+            commands: [refusal("speechVoice 不在可选声音中")]
+        )
+        await model.refreshSettings()
+
+        await model.updateSettings(SettingsChanges(speechVoice: "v.anchor"))
+
+        XCTAssertEqual(commands(server).count, 1)
+        XCTAssertEqual(model.settingsCatalog.speechVoice, "v.radio")
+        XCTAssertEqual(model.actionFailure, "设置没有保存：speechVoice 不在可选声音中")
+    }
+
+    func testAVoiceChangeThatFailsOnTheNetworkLeavesTheRowOnTheServersValue() async throws {
+        let (model, _) = try makeModel(detail: [try voiceDetail("v.radio")], commands: [StubReply(failure: .notConnectedToInternet)])
+        await model.refreshSettings()
+
+        await model.updateSettings(SettingsChanges(speechVoice: "v.anchor"))
+
+        XCTAssertEqual(model.settingsCatalog.speechVoice, "v.radio")
+        XCTAssertTrue(try XCTUnwrap(model.actionFailure).hasPrefix("设置没有保存："))
+    }
+
+    func testAnotherDevicesVoiceChangeArrivesInTheStream() async throws {
+        let (model, _) = try makeModel(
+            updates: [try event(1, TestData.settingsObject(speechVoice: "v.anchor", overridden: ["speechVoice"]))],
+            detail: [try voiceDetail("v.radio")]
+        )
+        await model.refreshSettings()
+        model.foreground()
+        try await Task.sleep(for: .milliseconds(100))
+
+        XCTAssertEqual(model.settingsCatalog.speechVoice, "v.anchor")
+        XCTAssertEqual(model.settingsCatalog.speechVoices?.count, 2)
+    }
+
+    func testAServerWithoutAListOffersNoVoiceChoice() async throws {
+        let (older, _) = try makeModel(detail: [try voiceDetail(nil, voices: nil)])
+        await older.refreshSettings()
+        XCTAssertNotNil(older.settingsCatalog.settings)
+        XCTAssertNil(older.settingsCatalog.speechVoices)
+
+        // A read that failed leaves nothing to choose from, whatever the phone holds.
+        let (failed, _) = try makeModel(detail: [refusal("bad gateway", status: 502)])
+        await failed.refreshSettings()
+        XCTAssertNil(failed.settingsCatalog.speechVoices)
+        XCTAssertNil(failed.settingsCatalog.speechVoice)
+    }
+
+    func testAnOlderServersReadTakesTheListAwayAndAnEmptyListOffersNothing() async throws {
+        let (model, _) = try makeModel(detail: [try voiceDetail("v.radio"), try voiceDetail(nil, voices: nil)])
+        await model.refreshSettings()
+        XCTAssertNotNil(model.settingsCatalog.speechVoices)
+        await model.refreshSettings()
+        XCTAssertNil(model.settingsCatalog.speechVoices, "the server no longer sends a list")
+
+        let (empty, _) = try makeModel(detail: [try voiceDetail("v.radio", voices: [])])
+        await empty.refreshSettings()
+        XCTAssertNil(empty.settingsCatalog.speechVoices, "no entry to choose is no list")
+    }
+
+    func testUnpairingForgetsTheServersVoices() async throws {
+        let (model, _) = try makeModel(detail: [try voiceDetail("v.radio")])
+        await model.refreshSettings()
+
+        model.unpair()
+
+        XCTAssertNil(model.settingsCatalog.speechVoices)
+        XCTAssertNil(model.settingsCatalog.speechVoice)
+    }
+
+    func testThePhonesFallbackVoiceSurvivesChangingTheServersVoice() async throws {
+        let suite = "AppModelSettingsTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: suite) }
+        let speech = FakeSpeech()
+        speech.installed = [
+            SpeechVoice(id: "zh.default", name: "婷婷", language: "zh-CN", quality: .standard),
+            SpeechVoice(id: "zh.premium", name: "语", language: "zh-CN", quality: .premium),
+        ]
+        let preferences = SpeechPreferences(defaults: defaults)
+        let (model, server) = try makeModel(
+            detail: [try voiceDetail("v.radio"), try voiceDetail("v.anchor")],
+            commands: [try result(TestData.settingsObject(speechVoice: "v.anchor"))],
+            speech: speech,
+            speechPreferences: preferences
+        )
+        model.speechVoiceId = "zh.default"
+        await model.refreshSettings()
+
+        await model.updateSettings(SettingsChanges(speechVoice: "v.anchor"))
+        await model.refreshSettings()
+        // A failed change and a reset leave it too.
+        await model.updateSettings(SettingsChanges(reset: SettingsPresentation.keys))
+
+        XCTAssertEqual(commands(server).first?["speechVoice"] as? String, "v.anchor")
+        XCTAssertEqual(model.speechVoiceId, "zh.default", "the phone's voice is the owner's, not the server's")
+        XCTAssertEqual(preferences.voiceId, "zh.default")
+        XCTAssertEqual(defaults.string(forKey: "alfred.speechVoice"), "zh.default", "the stored key is the one it always was")
+    }
+
+    func testTwoVoiceChoicesInARowSendTheLastAndNothingElseGoesWithIt() async throws {
+        let (model, server) = try makeModel(
+            detail: [try voiceDetail("v.radio")],
+            commands: [try result(TestData.settingsObject(model: "opus", speechVoice: "v.anchor"))]
+        )
+        await model.refreshSettings()
+
+        model.adjustSettings(SettingsChanges(speechVoice: "v.anchor"))
+        await model.updateSettings(SettingsChanges(model: .opus))
+
+        let sent = try XCTUnwrap(commands(server).first)
+        XCTAssertEqual(commands(server).count, 1)
+        XCTAssertEqual(sent["speechVoice"] as? String, "v.anchor", "a staged voice goes with the next change, as the other settings do")
+        XCTAssertEqual(sent["model"] as? String, "opus")
     }
 
     // MARK: Unpairing

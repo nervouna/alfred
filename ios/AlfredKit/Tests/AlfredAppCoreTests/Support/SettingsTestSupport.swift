@@ -15,6 +15,7 @@ extension TestData {
         memoryScanMinutes: Double = 60,
         memoryScanBudgetUsd: Double = 0.1,
         ideasAt: String? = nil,
+        speechVoice: String? = nil,
         overridden: [String] = []
     ) -> [String: Any] {
         var object: [String: Any] = [
@@ -24,6 +25,9 @@ extension TestData {
         ]
         if let monthlyBudgetUsd {
             object["monthlyBudgetUsd"] = monthlyBudgetUsd
+        }
+        if let speechVoice {
+            object["speechVoice"] = speechVoice
         }
         if let ideasAt {
             object["ideasAt"] = ideasAt
@@ -38,14 +42,15 @@ extension TestData {
     }
 
     /// The body of `GET /api/settings`.
-    static func settingsDetail(_ settings: [String: Any] = settingsObject(), spentTodayUsd: Double = 0, spentMonthUsd: Double? = nil, models: [String: Any]? = nil) throws -> SettingsDetail {
-        try JSONDecoder().decode(SettingsDetail.self, from: settingsDetailData(settings, spentTodayUsd: spentTodayUsd, spentMonthUsd: spentMonthUsd, models: models))
+    static func settingsDetail(_ settings: [String: Any] = settingsObject(), spentTodayUsd: Double = 0, spentMonthUsd: Double? = nil, models: [String: Any]? = nil, speechVoices: [(id: String, label: String)]? = nil) throws -> SettingsDetail {
+        try JSONDecoder().decode(SettingsDetail.self, from: settingsDetailData(settings, spentTodayUsd: spentTodayUsd, spentMonthUsd: spentMonthUsd, models: models, speechVoices: speechVoices))
     }
 
-    static func settingsDetailData(_ settings: [String: Any] = settingsObject(), spentTodayUsd: Double = 0, spentMonthUsd: Double? = nil, models: [String: Any]? = nil) throws -> Data {
+    static func settingsDetailData(_ settings: [String: Any] = settingsObject(), spentTodayUsd: Double = 0, spentMonthUsd: Double? = nil, models: [String: Any]? = nil, speechVoices: [(id: String, label: String)]? = nil) throws -> Data {
         var body: [String: Any] = ["settings": settings, "spentTodayUsd": spentTodayUsd]
         if let spentMonthUsd { body["spentMonthUsd"] = spentMonthUsd }
         if let models { body["models"] = models }
+        if let speechVoices { body["speechVoices"] = speechVoices.map { ["id": $0.id, "label": $0.label] } }
         return try JSONSerialization.data(withJSONObject: body)
     }
 

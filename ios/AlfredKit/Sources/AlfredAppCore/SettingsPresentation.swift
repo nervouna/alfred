@@ -64,7 +64,7 @@ extension SettingsRange {
 public enum SettingsPresentation {
     /// Every setting, in the contract's order: 全部恢复默认 resets these.
     public static let keys: [SettingKey] = [
-        .model, .dailyBudgetUsd, .monthlyBudgetUsd, .runBudgetUsd, .sessionIdleHours, .compactTokens, .memoryScanMinutes, .memoryScanBudgetUsd, .ideasAt,
+        .model, .dailyBudgetUsd, .monthlyBudgetUsd, .runBudgetUsd, .sessionIdleHours, .compactTokens, .memoryScanMinutes, .memoryScanBudgetUsd, .ideasAt, .speechVoice,
     ]
 
     // The write ranges of the contract's table. A deployment may run outside them, and a stepper brings such a value in on
