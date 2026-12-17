@@ -17,8 +17,11 @@ import { describeError, log } from "./log.ts";
 import { spokenText } from "./spoken-text.ts";
 import { STATE_DIR } from "./store.ts";
 
-/** The one voice replies are read in: a Mandarin voice, which also reads the English in a mixed reply. */
-export const SPEECH_VOICE = "Chinese (Mandarin)_News_Anchor";
+/**
+ * The one voice replies are read in: a Mandarin voice, which also reads the English in a mixed reply.
+ * The owner chose it on 2026-12-17 (#647) from eight Mandarin voices, for an elderly butler.
+ */
+export const SPEECH_VOICE = "Chinese (Mandarin)_Radio_Host";
 /** Cached replies kept; the oldest go first. */
 export const SPEECH_CACHE_FILES = 200;
 const TIMEOUT_MS = 2 * 60_000;

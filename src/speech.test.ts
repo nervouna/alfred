@@ -82,6 +82,13 @@ test("the text sent is the stored reply's spoken text, whatever the request hold
   assert.equal(runner.calls[0]?.[runner.calls[0].indexOf("--voice") + 1], SPEECH_VOICE);
 });
 
+test("replies are read in the voice the owner chose", async () => {
+  const { speech, runner } = setup([{ id: "m1", text: "好的，已经处理。" }]);
+  await speech("m1");
+  assert.equal(SPEECH_VOICE, "Chinese (Mandarin)_Radio_Host");
+  assert.equal(runner.calls[0]?.[runner.calls[0].indexOf("--voice") + 1], "Chinese (Mandarin)_Radio_Host");
+});
+
 test("a text that starts with a dash is not read as a flag", async () => {
   const { speech, runner } = setup([{ id: "m1", text: "-5 度，注意保暖" }]);
   await speech("m1");
