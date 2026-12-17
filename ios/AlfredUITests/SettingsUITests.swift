@@ -265,19 +265,27 @@ final class SettingsUITests: XCTestCase {
         resetAllSettings(in: app)
         let voice = element("settings.speechVoice", in: app)
         XCTAssertTrue(find(voice, in: app, timeout: patience), "no 声音 picker\n\(app.debugDescription)")
-        XCTAssertTrue(wait(timeout: patience) { text(of: voice).contains("电台主持") }, "the default voice is not 电台主持: \(text(of: voice))")
+        XCTAssertTrue(wait(timeout: patience) { voiceText(in: app).contains("电台主持") }, "the default voice is not 电台主持: \(voiceText(in: app))")
 
         choose("新闻主播", from: "settings.speechVoice", in: app)
-        XCTAssertTrue(wait(timeout: patience) { text(of: voice).contains("新闻主播") }, "the voice does not show 新闻主播: \(text(of: voice))")
+        XCTAssertTrue(wait(timeout: patience) { voiceText(in: app).contains("新闻主播") }, "the voice does not show 新闻主播: \(voiceText(in: app))")
         snapshot("7a-voice")
 
         // Alfred holds it: it is still there after the list is read again.
         settle(seconds: 3)
         pullToRefresh(in: app)
-        XCTAssertTrue(wait(timeout: patience) { text(of: element("settings.speechVoice", in: app)).contains("新闻主播") }, "the voice changed after refreshing")
+        XCTAssertTrue(wait(timeout: patience) { voiceText(in: app).contains("新闻主播") }, "the voice changed after refreshing")
 
         resetAllSettings(in: app)
-        XCTAssertTrue(wait(timeout: patience) { text(of: element("settings.speechVoice", in: app)).contains("电台主持") }, "the voice did not return to 电台主持")
+        XCTAssertTrue(wait(timeout: patience) { voiceText(in: app).contains("电台主持") }, "the voice did not return to 电台主持")
+    }
+
+    /// What the 声音 row says. The list builds a row only once it is scrolled to, so the row is scrolled to first.
+    @MainActor
+    private func voiceText(in app: XCUIApplication) -> String {
+        let row = element("settings.speechVoice", in: app)
+        scrollBetweenBars(row, in: app)
+        return text(of: row)
     }
 
     // MARK: Controls
