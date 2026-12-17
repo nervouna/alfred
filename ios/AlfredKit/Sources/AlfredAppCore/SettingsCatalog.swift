@@ -99,6 +99,12 @@ public struct SettingsCatalog: Hashable {
         !overridden.isEmpty
     }
 
+    /// The keys 全部恢复默认 resets: every setting this server knows. A server from before `speechVoice` refuses the whole
+    /// command for a key it does not know, so that key is left out while the server has sent no list of voices.
+    public var resetAllKeys: [SettingKey] {
+        SettingsPresentation.keys.filter { $0 != .speechVoice || speechVoices != nil }
+    }
+
     public var model: TaskModel? { shown(\.model, or: \.model) }
     public var dailyBudgetUsd: Double? { shown(\.dailyBudgetUsd, or: \.dailyBudgetUsd) }
     /// Nil when the settings were read from an event logged before the monthly budget existed.
