@@ -150,11 +150,12 @@ function held() {
 /** A result that reports its cost, as the SDK's does. */
 const priced = (result: string, costUsd: number): Ended => ({ result, total_cost_usd: costUsd, modelUsage: { [MODELS.sonnet]: { costUSD: costUsd } } });
 
-function fakeApp() {
+function fakeApp(failing?: RegExp) {
   const texts: string[] = [];
   const out: Outbound = {
     channel: "app",
     async text(text) {
+      if (failing?.test(text)) throw new Error("the channel is down");
       texts.push(text);
     },
     async file() {
@@ -172,6 +173,8 @@ interface SetupOptions {
   env?: Record<string, string>;
   /** The owner's record in agent-state.json before the handler starts. */
   owner?: Record<string, unknown>;
+  /** Texts the channel fails to send. */
+  failing?: RegExp;
   /** Run without a settings store. */
   noStore?: boolean;
   /** Stands in for the memory scan. */
@@ -184,7 +187,7 @@ function setup(options: SetupOptions = {}) {
   fs.mkdirSync(dir, { recursive: true });
   const stateFile = path.join(dir, "agent-state.json");
   if (options.owner) fs.writeFileSync(stateFile, JSON.stringify({ owner: options.owner }));
-  const app = fakeApp();
+  const app = fakeApp(options.failing);
   const events = new EventLog(path.join(dir, "events.jsonl"));
   const agent = fakeAgent(options.turn);
   const store = options.noStore
@@ -233,7 +236,7 @@ test("a daily cap lowered after a run stops the next run from starting, and rais
   await s.update({ dailyBudgetUsd: 2 });
   await s.send("second");
   assert.equal(s.agent.queries.length, 1, "no run started");
-  assert.ok(s.app.texts.includes("今天的花费已到每日上限 $2.00（已花 $3.00），新运行明天再开始。"), s.app.texts.join("|"));
+  assert.ok(s.app.texts.includes("今天的花费已到每日上限 $2.00（已花 $3.00），新运行明天再开始，可在设置里调整上限。"), s.app.texts.join("|"));
   assert.deepEqual(
     s.messages().filter((m) => m.direction === "in").map((m) => [m.text, m.runId]),
     [["first", s.runs()[0]?.id], ["second", undefined]],
@@ -548,7 +551,7 @@ const ownerSpent = (spendMonthUsd: number, spendMonth = localMonth()) => ({
 
 test("a message over the monthly cap starts no run and is answered once, and a cap changed meanwhile is read at once", async () => {
   const s = setup({ env: { ALFRED_MONTHLY_BUDGET_USD: "50" }, owner: ownerSpent(55) });
-  const notice = "本月的花费已到每月上限 $50.00（已花 $55.00），新运行下月再开始。";
+  const notice = "本月的花费已到每月上限 $50.00（已花 $55.00），新运行下月再开始，可在设置里调整上限。";
   const notices = () => s.app.texts.filter((t) => t === notice).length;
   await s.send("one");
   await until("the first answer", () => notices() === 1);
@@ -565,7 +568,7 @@ test("a message over the monthly cap starts no run and is answered once, and a c
   await s.update({ monthlyBudgetUsd: 20 });
   await s.send("four");
   assert.equal(s.agent.queries.length, 1);
-  assert.equal(s.app.texts.at(-1), "本月的花费已到每月上限 $20.00（已花 $55.00），新运行下月再开始。");
+  assert.equal(s.app.texts.at(-1), "本月的花费已到每月上限 $20.00（已花 $55.00），新运行下月再开始，可在设置里调整上限。");
 });
 
 test("the month counter starts again when the local month changes", async () => {
@@ -581,11 +584,90 @@ test("the month counter starts again when the local month changes", async () => 
 test("the day's cap still stops a run that the month's allows, and the month's is named first when both are reached", async () => {
   const s = setup({ env: { ALFRED_DAILY_BUDGET_USD: "5", ALFRED_MONTHLY_BUDGET_USD: "50" }, owner: { ...ownerSpent(10), spendDay: localDate(), spendDayUsd: 6 } });
   await s.send("a");
-  assert.equal(s.app.texts.at(-1), "今天的花费已到每日上限 $5.00（已花 $6.00），新运行明天再开始。");
+  assert.equal(s.app.texts.at(-1), "今天的花费已到每日上限 $5.00（已花 $6.00），新运行明天再开始，可在设置里调整上限。");
   await s.update({ monthlyBudgetUsd: 8 });
   await s.send("b");
   assert.equal(s.agent.queries.length, 0);
-  assert.equal(s.app.texts.at(-1), "本月的花费已到每月上限 $8.00（已花 $10.00），新运行下月再开始。");
+  assert.equal(s.app.texts.at(-1), "本月的花费已到每月上限 $8.00（已花 $10.00），新运行下月再开始，可在设置里调整上限。");
+});
+
+// --- the warning before a cap ----------------------------------------------------------------------------------------
+
+const warnings = (s: ReturnType<typeof setup>) => s.app.texts.filter((t) => t.startsWith("花费快到上限了"));
+const dayOwner = (spendDayUsd: number, spendDay = localDate()) => ({ model: "sonnet", sessionCostUsd: 0, totalCostUsd: spendDayUsd, spendDay, spendDayUsd });
+
+test("a charge that takes the day's total across 80% of the cap sends one warning to Alfred's chat, with no run id", async () => {
+  const s = setup({ turn: async () => priced("done", 1.5), env: { ALFRED_DAILY_BUDGET_USD: "10", ALFRED_MONTHLY_BUDGET_USD: "1000" }, owner: dayOwner(7) });
+  await s.runOnce("a");
+  assert.deepEqual(warnings(s), ["花费快到上限了：今天已花 $8.50，每日上限 $10.00。到上限后新运行不再开始，可在设置里调整上限。"]);
+  const sent = s.messages().filter((m) => m.direction === "out" && m.text.startsWith("花费快到上限了"));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]?.runId, undefined, "a notice of Alfred's code carries no run id");
+  assert.equal(sent[0]?.botId, undefined);
+  await s.runOnce("b");
+  assert.equal(warnings(s).length, 1, "a second charge above the line says nothing more");
+});
+
+test("the month's line, and both lines at once, are warned once, naming what they cross", async () => {
+  const m = setup({ turn: async () => priced("done", 3), env: { ALFRED_DAILY_BUDGET_USD: "1000", ALFRED_MONTHLY_BUDGET_USD: "50" }, owner: ownerSpent(38) });
+  await m.runOnce("a");
+  assert.deepEqual(warnings(m), ["花费快到上限了：本月已花 $41.00，每月上限 $50.00。到上限后新运行不再开始，可在设置里调整上限。"]);
+
+  const both = setup({ turn: async () => priced("done", 3), env: { ALFRED_DAILY_BUDGET_USD: "10", ALFRED_MONTHLY_BUDGET_USD: "50" }, owner: { ...ownerSpent(38), spendDay: localDate(), spendDayUsd: 6 } });
+  await both.runOnce("a");
+  assert.deepEqual(warnings(both), ["花费快到上限了：今天已花 $9.00，每日上限 $10.00；本月已花 $41.00，每月上限 $50.00。到上限后新运行不再开始，可在设置里调整上限。"]);
+});
+
+test("a charge that starts at or above the line, reaches the cap, or leaves a new day below the line sends no warning", async () => {
+  const env = { ALFRED_DAILY_BUDGET_USD: "10", ALFRED_MONTHLY_BUDGET_USD: "1000" };
+  const above = setup({ turn: async () => priced("done", 0.5), env, owner: dayOwner(8) });
+  await above.runOnce("a");
+  const atCap = setup({ turn: async () => priced("done", 3), env, owner: dayOwner(7) });
+  await atCap.runOnce("a");
+  const pastCap = setup({ turn: async () => priced("done", 5), env, owner: dayOwner(7) });
+  await pastCap.runOnce("a");
+  // Yesterday's 9 is not today's: today's 2 is below the line.
+  const newDay = setup({ turn: async () => priced("done", 2), env, owner: dayOwner(9, "2000-01-01") });
+  await newDay.runOnce("a");
+  const newMonth = setup({ turn: async () => priced("done", 2), env: { ALFRED_DAILY_BUDGET_USD: "1000", ALFRED_MONTHLY_BUDGET_USD: "50" }, owner: ownerSpent(45, "2000-01") });
+  await newMonth.runOnce("a");
+  for (const s of [above, atCap, pastCap, newDay, newMonth]) assert.deepEqual(warnings(s), []);
+});
+
+test("the first charge of a new day that itself crosses the line is a crossing, against the reset total", async () => {
+  const s = setup({ turn: async () => priced("done", 8.5), env: { ALFRED_DAILY_BUDGET_USD: "10", ALFRED_MONTHLY_BUDGET_USD: "1000" }, owner: dayOwner(9, "2000-01-01") });
+  await s.runOnce("a");
+  assert.equal(warnings(s).length, 1);
+  assert.match(warnings(s)[0] ?? "", /今天已花 \$8\.50，每日上限 \$10\.00/);
+});
+
+test("a cap lowered in Settings can make the line be crossed again, and a warned period still admits the same runs", async () => {
+  const s = setup({ turn: async () => priced("done", 1), env: { ALFRED_DAILY_BUDGET_USD: "10", ALFRED_MONTHLY_BUDGET_USD: "1000" }, owner: dayOwner(7) });
+  await s.runOnce("a");
+  assert.equal(warnings(s).length, 1, "8 of 10");
+  await s.update({ dailyBudgetUsd: 20 });
+  await s.runOnce("b");
+  await s.update({ dailyBudgetUsd: 12 });
+  assert.equal(s.agent.queries.length, 2, "the runs after the warning started as before");
+});
+
+test("a failed send of the warning neither fails nor delays the charge", async () => {
+  const s = setup({ turn: async () => priced("done", 1.5), env: { ALFRED_DAILY_BUDGET_USD: "10", ALFRED_MONTHLY_BUDGET_USD: "1000" }, owner: dayOwner(7), failing: /^花费快到上限了/ });
+  await s.runOnce("a");
+  assert.equal(ownerState(s.stateFile).spendDayUsd, 8.5, "the charge is booked");
+  assert.equal(s.runs().at(-1)?.status, "done");
+  assert.deepEqual(warnings(s), []);
+  assert.ok(s.app.texts.some((t) => t === "done"), "the run's answer still arrived");
+});
+
+test("a memory scan's charge that crosses the line warns too", async () => {
+  const s = setup({
+    env: { ALFRED_DAILY_BUDGET_USD: "1000", ALFRED_MONTHLY_BUDGET_USD: "50" },
+    owner: ownerSpent(39),
+    scan: async () => ({ files: 1, messages: 1, applied: [], conflicts: 0, dropped: 0, costUsd: 1.5 }),
+  });
+  await until("the warning", () => warnings(s).length === 1);
+  assert.match(warnings(s)[0] ?? "", /本月已花 \$40\.50，每月上限 \$50\.00/);
 });
 
 test("a run's cost, a scan's cost and /status count the same: the state file, the mirror for the workbench and the caps agree", async () => {
