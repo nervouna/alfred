@@ -393,6 +393,20 @@ test("the rules notice of Alfred's chat does not name a bot's ALFRED.md changed 
   }
 });
 
+test("a bot's run that takes the owner's day across the line warns in Alfred's chat, never the bot's, with no run id", async () => {
+  const t = start();
+  t.gate.charge("L1", 4.5);
+  await t.send("L1 hello", { botId: "law" });
+  await until("the warning", () => t.said().some((x) => x.startsWith("花费快到上限了")));
+  await until("the run to end", () => t.chatRun("L1")?.status === "done");
+  assert.equal(t.said("law").filter((x) => x.startsWith("花费快到上限了")).length, 0);
+  const sent = t.messages().filter((m) => m.text.startsWith("花费快到上限了"));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]?.botId, undefined);
+  assert.equal(sent[0]?.runId, undefined);
+  assert.match(sent[0]?.text ?? "", /今天已花 \$4\.50，每日上限 \$5\.00/);
+});
+
 test("a queued chat run whose cap is reached while it waits is not started, and the chat is told the cap", async () => {
   const t = start();
   // Alfred's run A1 spends the whole day's cap when it ends, while the law run L1 waits for its slot.

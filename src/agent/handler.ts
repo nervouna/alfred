@@ -995,6 +995,11 @@ export function agentOptions(params: {
 /** The spend cap that stopped a start: the day's or the month's. */
 type Cap = "day" | "month";
 
+/** The share of a cap at which the owner is warned once, when a charge takes the total across it. */
+const CAP_WARNING_SHARE = 0.8;
+/** Said at the end of every refusal the owner reads in the chat. */
+const CAP_CHANGE_HINT = "可在设置里调整上限";
+
 /** Runs a memory scan and records it as a run when it called the model or failed; idle scans leave no record. */
 export async function recordScan(scan: () => Promise<ScanReport>): Promise<ScanReport> {
   const startedAt = new Date().toISOString();
@@ -1230,15 +1235,38 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       return;
     }
     const user = store.get(userId);
+    // Read through spentToday/spentMonth, which are 0 on a new day or month: a crossing is told against the reset total.
+    const dayBefore = spentToday(user);
+    const monthBefore = spentMonth(user);
     const next = store.update(userId, {
       ...patch,
       totalCostUsd: user.totalCostUsd + costUsd,
       spendDay: localDate(),
-      spendDayUsd: spentToday(user) + costUsd,
+      spendDayUsd: dayBefore + costUsd,
       spendMonth: localMonth(),
-      spendMonthUsd: spentMonth(user) + costUsd,
+      spendMonthUsd: monthBefore + costUsd,
     });
     mirrorSpend(next);
+    warnCrossing(dayBefore, spentToday(next), monthBefore, spentMonth(next));
+  }
+  /**
+   * Tells the owner once per cap and period when a charge took the total from below the warning share of the cap to at or
+   * above it, and not to the cap itself (the refusals say that). Fire and forget: the charge is synchronous and a failed
+   * send never touches it. Alfred's own chat, no run id (so it is never read aloud), whichever bot ran.
+   */
+  function warnCrossing(dayBefore: number, dayAfter: number, monthBefore: number, monthAfter: number): void {
+    try {
+      const crossed = (before: number, after: number, cap: number): boolean =>
+        before < cap * CAP_WARNING_SHARE && after >= cap * CAP_WARNING_SHARE && after < cap;
+      const parts: string[] = [];
+      if (crossed(dayBefore, dayAfter, dailyBudget())) parts.push(`今天已花 ${usd(dayAfter)}，每日上限 ${usd(dailyBudget())}`);
+      if (crossed(monthBefore, monthAfter, monthlyBudget())) parts.push(`本月已花 ${usd(monthAfter)}，每月上限 ${usd(monthlyBudget())}`);
+      if (parts.length === 0) return;
+      const text = `花费快到上限了：${parts.join("；")}。到上限后新运行不再开始，${CAP_CHANGE_HINT}。`;
+      void Promise.resolve(outbound().text(text)).catch((err: unknown) => log.warn(`sending the spend warning failed: ${describeError(err)}`));
+    } catch (err) {
+      log.warn(`sending the spend warning failed: ${describeError(err)}`);
+    }
   }
   const runtime = (userId: string): UserRuntime => {
     let rt = runtimes.get(userId);
@@ -1650,7 +1678,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       log.warn(`${cap === "month" ? "monthly" : "daily"} spend cap reached (${capText(owner, cap)}); not starting a task`);
       start.recordInbound?.(undefined);
       await outbound(undefined, undefined, bot?.id)
-        .text(`${capText(owner, cap)}，新运行${cap === "month" ? "下月" : "明天"}再开始。`)
+        .text(`${capText(owner, cap)}，新运行${cap === "month" ? "下月" : "明天"}再开始，${CAP_CHANGE_HINT}。`)
         .catch(() => {});
       return;
     }
@@ -1777,7 +1805,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
         if (lateCap) {
           log.warn(`${lateCap === "month" ? "monthly" : "daily"} spend cap reached after waiting (${capText(owner, lateCap)}); not starting run ${recorder.id}`);
           status = "stopped";
-          await run.out.text(`${capText(owner, lateCap)}，新运行${lateCap === "month" ? "下月" : "明天"}再开始。`).catch(() => {});
+          await run.out.text(`${capText(owner, lateCap)}，新运行${lateCap === "month" ? "下月" : "明天"}再开始，${CAP_CHANGE_HINT}。`).catch(() => {});
           return;
         }
         log.info(`run admitted run=${recorder.id} waited=${humanAge(Date.now() - (run.queuedSince ?? Date.now()))}`);
@@ -2056,7 +2084,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       // An occurrence skipped for the month's cap would say so every time it fell due: only the owner's own run now is told.
       if (cap === "day" || !item.scheduled) {
         await outbound(undefined, task.id, bot?.id)
-          .text(`任务「${task.title}」该运行了，但${capText(owner, cap)}，这次不运行。`)
+          .text(`任务「${task.title}」该运行了，但${capText(owner, cap)}，这次不运行，${CAP_CHANGE_HINT}。`)
           .catch(() => {});
       }
       return;
