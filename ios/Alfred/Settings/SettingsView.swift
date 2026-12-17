@@ -64,7 +64,7 @@ struct SettingsView: View {
             }
             .confirmationDialog("全部恢复默认？", isPresented: $confirmsResetting, titleVisibility: .visible) {
                 Button("全部恢复默认", role: .destructive) {
-                    Task { await model.updateSettings(SettingsChanges(reset: SettingsPresentation.keys)) }
+                    Task { await model.updateSettings(SettingsChanges(reset: model.settingsCatalog.resetAllKeys)) }
                 }
                 .accessibilityIdentifier("settings.resetAll.confirm")
             }
@@ -246,12 +246,31 @@ struct SettingsView: View {
         }
     }
 
-    /// Reading Alfred's replies to a dictated message aloud: kept on the phone.
+    /// Reading Alfred's replies to a dictated message aloud. Whether to, and the phone's own voice (the fallback when the
+    /// server's audio cannot be had), are kept on the phone; the voice of the server's audio is Alfred's setting, and its
+    /// row is there only while the server has sent the list to choose from.
     private var speechSection: some View {
         Section("朗读") {
             Toggle("朗读语音回复", isOn: Binding(get: { model.speaksReplies }, set: { model.speaksReplies = $0 }))
                 .accessibilityIdentifier("speakReplies")
-            Picker("声音", selection: Binding(get: { model.speechVoiceId ?? "" }, set: { model.speechVoiceId = $0.isEmpty ? nil : $0 })) {
+            if let voices = catalog.speechVoices {
+                Picker(
+                    "声音",
+                    selection: Binding(
+                        get: { catalog.speechVoice ?? "" },
+                        set: { choice in
+                            guard !choice.isEmpty, choice != catalog.speechVoice else { return }
+                            Task { await model.updateSettings(SettingsChanges(speechVoice: choice)) }
+                        }
+                    )
+                ) {
+                    ForEach(voices) { voice in
+                        Text(voice.label).tag(voice.id)
+                    }
+                }
+                .accessibilityIdentifier("settings.speechVoice")
+            }
+            Picker("备用声音", selection: Binding(get: { model.speechVoiceId ?? "" }, set: { model.speechVoiceId = $0.isEmpty ? nil : $0 })) {
                 let voices = model.chineseVoices
                 if voices.isEmpty {
                     Text("系统默认").tag("")
@@ -260,7 +279,7 @@ struct SettingsView: View {
                     Text(Self.label(of: voice)).tag(voice.id)
                 }
             }
-            .accessibilityIdentifier("speechVoice")
+            .accessibilityIdentifier("speechFallbackVoice")
         }
     }
 

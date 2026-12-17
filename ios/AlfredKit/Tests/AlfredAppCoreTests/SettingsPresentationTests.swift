@@ -102,7 +102,7 @@ final class SettingsPresentationTests: XCTestCase {
     func testEverySettingIsAKeyOnceInTheContractsOrder() {
         XCTAssertEqual(
             SettingsPresentation.keys.map(\.rawValue),
-            ["model", "dailyBudgetUsd", "monthlyBudgetUsd", "runBudgetUsd", "sessionIdleHours", "compactTokens", "memoryScanMinutes", "memoryScanBudgetUsd", "ideasAt"]
+            ["model", "dailyBudgetUsd", "monthlyBudgetUsd", "runBudgetUsd", "sessionIdleHours", "compactTokens", "memoryScanMinutes", "memoryScanBudgetUsd", "ideasAt", "speechVoice"]
         )
     }
 

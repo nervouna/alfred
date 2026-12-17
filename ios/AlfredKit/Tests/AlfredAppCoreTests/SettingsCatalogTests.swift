@@ -295,6 +295,20 @@ final class SettingsCatalogTests: XCTestCase {
         XCTAssertEqual(off.ideasAt, TimeOfDay(hour: 8, minute: 0), "turned on")
     }
 
+    func testResettingAllLeavesOutTheVoiceForAServerThatSendsNoVoices() throws {
+        // An older server refuses the whole reset for a key it does not know: none of the other settings would return.
+        let older = try loaded()
+        XCTAssertEqual(older.resetAllKeys, SettingsPresentation.keys.filter { $0 != .speechVoice })
+        XCTAssertEqual(SettingsCatalog().resetAllKeys, SettingsPresentation.keys.filter { $0 != .speechVoice }, "before any read")
+
+        var current = SettingsCatalog()
+        current.load(try TestData.settingsDetail(speechVoices: [(id: "v.host", label: "电台主持")]))
+        XCTAssertEqual(current.resetAllKeys, SettingsPresentation.keys)
+
+        current.load(try TestData.settingsDetail())
+        XCTAssertFalse(current.resetAllKeys.contains(.speechVoice), "a later read without the list takes the key away again")
+    }
+
     func testResettingEverythingIsSentAsItIsAndShowsNothingBeforeTheAnswer() throws {
         var catalog = try loaded(TestData.settingsObject(model: "haiku", dailyBudgetUsd: 30, overridden: ["model", "dailyBudgetUsd"]))
         catalog.stage(SettingsChanges(reset: SettingsPresentation.keys))

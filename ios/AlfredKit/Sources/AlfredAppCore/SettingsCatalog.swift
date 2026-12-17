@@ -21,6 +21,9 @@ public struct SettingsCatalog: Hashable {
     public private(set) var spentMonthUsd: Double?
     /// What the tiers run on, as the last read said: nil until a read has, and when the server does not send it.
     public private(set) var models: SettingsModels?
+    /// The voices the server offers for reading replies aloud, as the last read said: nil until a read has, when the
+    /// server does not send them (an older one) and when it sends none. The 声音 row is shown only while this is set.
+    public private(set) var speechVoices: [ServerSpeechVoice]?
     /// How many `settings.updated` events have been applied.
     public private(set) var revision = 0
     private var lastEventId: Int64 = 0
@@ -35,6 +38,7 @@ public struct SettingsCatalog: Hashable {
         spentTodayUsd = detail.spentTodayUsd
         spentMonthUsd = detail.spentMonthUsd
         models = detail.models
+        speechVoices = detail.speechVoices.flatMap { $0.isEmpty ? nil : $0 }
         if revision == nil || revision == self.revision {
             settings = detail.settings
         }
@@ -95,6 +99,12 @@ public struct SettingsCatalog: Hashable {
         !overridden.isEmpty
     }
 
+    /// The keys 全部恢复默认 resets: every setting this server knows. A server from before `speechVoice` refuses the whole
+    /// command for a key it does not know, so that key is left out while the server has sent no list of voices.
+    public var resetAllKeys: [SettingKey] {
+        SettingsPresentation.keys.filter { $0 != .speechVoice || speechVoices != nil }
+    }
+
     public var model: TaskModel? { shown(\.model, or: \.model) }
     public var dailyBudgetUsd: Double? { shown(\.dailyBudgetUsd, or: \.dailyBudgetUsd) }
     /// Nil when the settings were read from an event logged before the monthly budget existed.
@@ -104,6 +114,9 @@ public struct SettingsCatalog: Hashable {
     public var compactTokens: Int? { shown(\.compactTokens, or: \.compactTokens) }
     public var memoryScanMinutes: Double? { shown(\.memoryScanMinutes, or: \.memoryScanMinutes) }
     public var memoryScanBudgetUsd: Double? { shown(\.memoryScanBudgetUsd, or: \.memoryScanBudgetUsd) }
+
+    /// The id of the voice the server reads replies in. Nil before a read, and in an event logged before the key existed.
+    public var speechVoice: String? { staged.speechVoice ?? inFlight.speechVoice ?? settings?.speechVoice }
 
     /// The time of the daily idea generation, nil when it is off.
     public var ideasAt: TimeOfDay? {
@@ -177,6 +190,7 @@ extension SettingsChanges {
             memoryScanMinutes: choose(.memoryScanMinutes, memoryScanMinutes, later.memoryScanMinutes),
             memoryScanBudgetUsd: choose(.memoryScanBudgetUsd, memoryScanBudgetUsd, later.memoryScanBudgetUsd),
             ideasAt: choose(.ideasAt, ideasAt, later.ideasAt),
+            speechVoice: choose(.speechVoice, speechVoice, later.speechVoice),
             reset: reset
         )
     }
@@ -193,6 +207,7 @@ extension SettingsChanges {
         if memoryScanMinutes != nil { keys.insert(.memoryScanMinutes) }
         if memoryScanBudgetUsd != nil { keys.insert(.memoryScanBudgetUsd) }
         if ideasAt != nil { keys.insert(.ideasAt) }
+        if speechVoice != nil { keys.insert(.speechVoice) }
         return keys
     }
 }

@@ -78,7 +78,7 @@ private struct MacGeneralSettings: View {
         }
         .confirmationDialog("全部恢复默认？", isPresented: $confirmsResetting, titleVisibility: .visible) {
             Button("全部恢复默认", role: .destructive) {
-                Task { await model.updateSettings(SettingsChanges(reset: SettingsPresentation.keys)) }
+                Task { await model.updateSettings(SettingsChanges(reset: model.settingsCatalog.resetAllKeys)) }
             }
             .accessibilityIdentifier("settings.resetAll.confirm")
         }
