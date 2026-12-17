@@ -114,9 +114,51 @@ final class SettingsFixtureTests: XCTestCase {
             try decodeCommand("commands/settings-update-reset-all.json"),
             .settingsUpdate(SettingsChanges(reset: [
                 .model, .dailyBudgetUsd, .runBudgetUsd, .sessionIdleHours,
-                .compactTokens, .memoryScanMinutes, .memoryScanBudgetUsd, .ideasAt,
+                .compactTokens, .memoryScanMinutes, .memoryScanBudgetUsd, .ideasAt, .speechVoice,
             ]))
         )
+        XCTAssertEqual(
+            try decodeCommand("commands/settings-update-speech-voice.json"),
+            .settingsUpdate(SettingsChanges(speechVoice: "Chinese (Mandarin)_Gentleman"))
+        )
+    }
+
+    func testTheSpeechVoiceIsInTheSettingsOfAnEventAndAResultAndAbsentFromOldOnes() throws {
+        let event = try decodeEvent("events/settings-updated-speech-voice.json")
+        guard case let .settingsUpdated(settings) = event.payload else {
+            return XCTFail("expected a settings.updated event, got \(event.payload)")
+        }
+        XCTAssertEqual(settings.speechVoice, "Chinese (Mandarin)_Gentleman")
+        XCTAssertEqual(settings.overridden, [.model, .dailyBudgetUsd, .monthlyBudgetUsd, .speechVoice])
+        let result = try decodeFixture(SettingsResult.self, "responses/settings-result-speech-voice.json")
+        XCTAssertEqual(result.settings.speechVoice, "Chinese (Mandarin)_Gentleman")
+        // The events and responses of before the key existed still decode, without a voice.
+        let old = try decodeEvent("events/settings-updated.json")
+        guard case let .settingsUpdated(oldSettings) = old.payload else {
+            return XCTFail("expected a settings.updated event, got \(old.payload)")
+        }
+        XCTAssertNil(oldSettings.speechVoice)
+        XCTAssertNil(try decodeFixture(SettingsResult.self, "responses/settings-result.json").settings.speechVoice)
+    }
+
+    func testSettingsDetailCarriesTheVoicesTheServerOffersWhenThereAreSome() throws {
+        let detail = try decodeFixture(SettingsDetail.self, "responses/settings-detail-speech-voices.json")
+        XCTAssertEqual(detail.settings.speechVoice, "Chinese (Mandarin)_Gentleman")
+        XCTAssertEqual(detail.speechVoices?.count, 10)
+        XCTAssertEqual(detail.speechVoices?.first, ServerSpeechVoice(id: "Chinese (Mandarin)_Radio_Host", label: "电台主持"))
+        XCTAssertEqual(detail.speechVoices?.last, ServerSpeechVoice(id: "Chinese (Mandarin)_News_Anchor", label: "新闻主播"))
+        XCTAssertNil(try decodeFixture(SettingsDetail.self, "responses/settings-detail.json").speechVoices, "a server that does not send them is older")
+    }
+
+    func testAVoiceWithoutALabelDoesNotDecode() throws {
+        let data = try Data(contentsOf: Fixtures.directory.appending(path: "invalid/settings-detail-speech-voices-missing-label.json"))
+        XCTAssertThrowsError(try JSONDecoder().decode(SettingsDetail.self, from: data))
+    }
+
+    func testASpeechVoiceChangeIsEncodedUnderItsKey() throws {
+        let set = try json(.settingsUpdate(SettingsChanges(speechVoice: "Chinese (Mandarin)_News_Anchor")))
+        XCTAssertEqual(set["speechVoice"] as? String, "Chinese (Mandarin)_News_Anchor")
+        XCTAssertNil(try json(.settingsUpdate(SettingsChanges(dailyBudgetUsd: 30)))["speechVoice"])
     }
 
     func testAMonthlyBudgetChangeIsEncodedUnderItsKey() throws {

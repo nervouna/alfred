@@ -19,6 +19,7 @@ import { SettingKeySchema, type SettingKey, type SettingsModels, SettingsUpdateS
 import { type EventLog, sharedEventLog } from "../events.ts";
 import { describeError, log } from "../log.ts";
 import { WORKBENCH_STATE_DIR } from "../runs.ts";
+import { SPEECH_VOICES } from "../speech.ts";
 import { STATE_DIR, readJson, writeJson } from "../store.ts";
 
 /** The owner's overrides. */
@@ -75,7 +76,8 @@ function unkept(key: string): string | undefined {
 /** Why the value is not a valid override of the stored setting `key`, or undefined when it is. The ranges are the command's own. */
 function outOfRange(key: StoredKey, value: unknown): string | undefined {
   const parsed = SettingsUpdateSchema.safeParse({ type: "settings.update", [key]: value });
-  if (parsed.success) return undefined;
+  // The list of voices is the server's own, so the contract cannot check it.
+  if (parsed.success) return key === "speechVoice" && !SPEECH_VOICES.some((voice) => voice.id === value) ? "not one of the offered voices" : undefined;
   const [issue] = parsed.error.issues;
   return issue?.message ?? "invalid";
 }

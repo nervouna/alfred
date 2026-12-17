@@ -1,6 +1,6 @@
 import Foundation
 
-/// A setting the owner can change: the nine keys of the settings table. A key this client does not know decodes as it
+/// A setting the owner can change: the ten keys of the settings table. A key this client does not know decodes as it
 /// is, so a newer Alfred can add one.
 public struct SettingKey: ExtensibleString {
     public let rawValue: String
@@ -18,6 +18,7 @@ public struct SettingKey: ExtensibleString {
     public static let memoryScanMinutes = SettingKey(rawValue: "memoryScanMinutes")
     public static let memoryScanBudgetUsd = SettingKey(rawValue: "memoryScanBudgetUsd")
     public static let ideasAt = SettingKey(rawValue: "ideasAt")
+    public static let speechVoice = SettingKey(rawValue: "speechVoice")
 }
 
 /// The settings as Alfred holds them: the effective value of each, and the ones the owner has overridden.
@@ -40,6 +41,8 @@ public struct AlfredSettings: Decodable, Hashable, Sendable {
     public let memoryScanBudgetUsd: Double
     /// The time of the daily idea generation, or nil when it is off.
     public let ideasAt: TimeOfDay?
+    /// The id of the MiniMax voice replies are read in. Nil in a settings.updated event logged before the key existed.
+    public let speechVoice: String?
     /// The settings the owner has set to something other than the default, in the table's order.
     public let overridden: [SettingKey]
 }
@@ -61,6 +64,8 @@ public struct SettingsChanges: Hashable, Sendable {
     public let memoryScanMinutes: Double?
     public let memoryScanBudgetUsd: Double?
     public let ideasAt: IdeasAt?
+    /// The id of the voice replies are read in, one of `SettingsDetail.speechVoices`.
+    public let speechVoice: String?
     /// The settings to return to their defaults. Empty when none is reset.
     public let reset: [SettingKey]
 
@@ -74,6 +79,7 @@ public struct SettingsChanges: Hashable, Sendable {
         memoryScanMinutes: Double? = nil,
         memoryScanBudgetUsd: Double? = nil,
         ideasAt: IdeasAt? = nil,
+        speechVoice: String? = nil,
         reset: [SettingKey] = []
     ) {
         self.model = model
@@ -85,6 +91,7 @@ public struct SettingsChanges: Hashable, Sendable {
         self.memoryScanMinutes = memoryScanMinutes
         self.memoryScanBudgetUsd = memoryScanBudgetUsd
         self.ideasAt = ideasAt
+        self.speechVoice = speechVoice
         self.reset = reset
     }
 }
@@ -125,6 +132,17 @@ public struct SettingsModels: Decodable, Hashable, Sendable {
     }
 }
 
+/// A voice the owner may choose for reading replies aloud: its MiniMax id and the label to show.
+public struct ServerSpeechVoice: Decodable, Hashable, Sendable, Identifiable {
+    public let id: String
+    public let label: String
+
+    public init(id: String, label: String) {
+        self.id = id
+        self.label = label
+    }
+}
+
 /// The body of `GET /api/settings`: the settings, and what the owner has spent today, in USD.
 public struct SettingsDetail: Decodable, Hashable, Sendable {
     public let settings: AlfredSettings
@@ -133,4 +151,6 @@ public struct SettingsDetail: Decodable, Hashable, Sendable {
     public let spentMonthUsd: Double?
     /// The model of each tier on the two providers. Nil from a server that does not send it.
     public let models: SettingsModels?
+    /// The voices `speechVoice` may be set to. Nil from a server that does not send them: the app then offers no choice.
+    public let speechVoices: [ServerSpeechVoice]?
 }

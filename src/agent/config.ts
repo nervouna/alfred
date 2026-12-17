@@ -4,6 +4,7 @@ import type { AgentDefinition, Settings as ClaudeCodeSettings } from "@anthropic
 
 import type { Settings, SettingsModels } from "../api/schema.ts";
 import { botHome } from "../bots/home.ts";
+import { SPEECH_VOICE } from "../speech.ts";
 import { STATE_DIR } from "../store.ts";
 import { SPLIT } from "./reply.ts";
 import { rulesPromptSection } from "./rules.ts";
@@ -170,7 +171,7 @@ type Env = Record<string, string | undefined>;
  * the second layer of a setting, under the owner's override (src/settings/store.ts); `ideasAt` is null when the daily
  * generation is off. The ranges the app may write (src/api/schema.ts) do not bind the environment.
  */
-export type EnvSettings = Omit<Settings, "model" | "overridden" | "monthlyBudgetUsd"> & { monthlyBudgetUsd: number };
+export type EnvSettings = Omit<Settings, "model" | "overridden" | "monthlyBudgetUsd" | "speechVoice"> & { monthlyBudgetUsd: number; speechVoice: string };
 /** The settings as Alfred holds them now, every key present: the schema leaves the monthly budget optional for replay, the store always has it. */
 export type EffectiveSettings = Settings & EnvSettings;
 
@@ -296,6 +297,8 @@ const ENV_PARSERS: { [K in keyof EnvSettings]: (env: Env) => EnvSettings[K] } = 
   memoryScanMinutes: parseMemoryScanMinutes,
   memoryScanBudgetUsd: parseMemoryScanBudget,
   ideasAt: parseIdeasAtVariable,
+  // No variable: the built-in voice, unless the owner chose another.
+  speechVoice: () => SPEECH_VOICE,
 };
 
 /** The settings the environment supplies, with the built-in defaults for what it leaves unset. A malformed variable throws, naming it. */
@@ -309,6 +312,7 @@ export function envSettings(env: Env = process.env): EnvSettings {
     memoryScanMinutes: ENV_PARSERS.memoryScanMinutes(env),
     memoryScanBudgetUsd: ENV_PARSERS.memoryScanBudgetUsd(env),
     ideasAt: ENV_PARSERS.ideasAt(env),
+    speechVoice: ENV_PARSERS.speechVoice(env),
   };
 }
 
