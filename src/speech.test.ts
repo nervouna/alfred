@@ -11,7 +11,7 @@ process.env.ALFRED_STATE_DIR = path.join(tmp, "state");
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
 const { EventLog } = await import("./events.ts");
-const { SPEECH_CACHE_FILES, SPEECH_VOICE, createSpeech } = await import("./speech.ts");
+const { SPEECH_CACHE_FILES, SPEECH_VOICE, SPEECH_VOICES, createSpeech } = await import("./speech.ts");
 
 let scratch = 0;
 const fresh = () => path.join(tmp, `s${scratch++}`);
@@ -39,12 +39,12 @@ function fakeRunner(opts: { fail?: Partial<MmxResult>; writes?: boolean; hold?: 
   const calls: string[][] = [];
   let clock = 1_700_000_000;
   const run: MmxRunner = async (_bin, args) => {
-    calls.push(args);
+    const n = calls.push(args);
     await opts.hold;
     if (opts.fail) return { exitCode: 1, stdout: "", stderr: "", ...opts.fail };
     const out = args[args.indexOf("--out") + 1] ?? "";
     if (opts.writes !== false) {
-      fs.writeFileSync(out, Buffer.from(`ID3 audio ${calls.length}`));
+      fs.writeFileSync(out, Buffer.from(`ID3 audio ${n}`));
       // Each file is a second newer than the one before, whatever the clock's resolution.
       fs.utimesSync(out, ++clock, clock);
     }
@@ -53,9 +53,9 @@ function fakeRunner(opts: { fail?: Partial<MmxResult>; writes?: boolean; hold?: 
   return { calls, run };
 }
 
-const setup = (messages: Parameters<typeof logWith>[0], runner = fakeRunner(), extra: { dir?: string; maxFiles?: number; bin?: string } = {}) => {
+const setup = (messages: Parameters<typeof logWith>[0], runner = fakeRunner(), extra: { dir?: string; maxFiles?: number; bin?: string; voice?: () => string } = {}) => {
   const dir = extra.dir ?? fresh();
-  const speech = createSpeech({ events: logWith(messages), dir, bin: extra.bin ?? process.execPath, run: runner.run, ...(extra.maxFiles === undefined ? {} : { maxFiles: extra.maxFiles }) });
+  const speech = createSpeech({ events: logWith(messages), dir, bin: extra.bin ?? process.execPath, run: runner.run, ...(extra.maxFiles === undefined ? {} : { maxFiles: extra.maxFiles }), ...(extra.voice === undefined ? {} : { voice: extra.voice }) });
   return { dir, speech, runner };
 };
 
@@ -200,4 +200,99 @@ test("the cache keeps at most the cap, oldest first", async () => {
   assert.equal(again.calls.length, 0);
   await restarted("m1");
   assert.equal(again.calls.length, 1);
+});
+
+/** The voice of a call, as it was sent to mmx. */
+const voiceOf = (args: string[] | undefined) => args?.[args.indexOf("--voice") + 1];
+const [FIRST, SECOND] = [SPEECH_VOICES[0]?.id ?? "", SPEECH_VOICES[1]?.id ?? ""];
+
+test("the offered voices are the fixed ten, each once, the default first and the voice before the default last", () => {
+  assert.equal(SPEECH_VOICES.length, 10);
+  assert.equal(new Set(SPEECH_VOICES.map((v) => v.id)).size, 10);
+  assert.equal(SPEECH_VOICES[0]?.id, SPEECH_VOICE);
+  assert.equal(SPEECH_VOICES[9]?.id, "Chinese (Mandarin)_News_Anchor");
+  for (const { id, label } of SPEECH_VOICES) assert.ok(id.startsWith("Chinese (Mandarin)_") && label.length > 0, id);
+});
+
+test("a reply is read in the voice set at the time of the request, and a reply cached in another voice is not played for it", async () => {
+  let voice = FIRST;
+  const { speech, runner } = setup([{ id: "m1", text: "你好" }], fakeRunner(), { voice: () => voice });
+  const first = await speech("m1");
+  assert.equal(voiceOf(runner.calls[0]), FIRST);
+  voice = SECOND;
+  const second = await speech("m1");
+  assert.equal(runner.calls.length, 2, "the old reply is synthesized again in the new voice");
+  assert.equal(voiceOf(runner.calls[1]), SECOND);
+  assert.notDeepEqual(second, first);
+  // Each voice has its file: asking again in either makes no call.
+  assert.deepEqual(await speech("m1"), second);
+  voice = FIRST;
+  assert.deepEqual(await speech("m1"), first);
+  assert.equal(runner.calls.length, 2);
+});
+
+test("a voice chosen before a restart is read from the cache of that voice", async () => {
+  const dir = fresh();
+  const messages = [{ id: "m1", text: "你好" }];
+  const one = setup(messages, fakeRunner(), { dir, voice: () => SECOND });
+  const first = await one.speech("m1");
+  const two = setup(messages, fakeRunner(), { dir, voice: () => SECOND });
+  assert.deepEqual(await two.speech("m1"), first);
+  assert.equal(two.runner.calls.length, 0);
+  const other = setup(messages, fakeRunner(), { dir, voice: () => FIRST });
+  await other.speech("m1");
+  assert.equal(other.runner.calls.length, 1, "another voice is another file");
+});
+
+test("requests that interleave with a change of voice: one call per message and voice, each answered in its own voice", async () => {
+  let release = () => {};
+  const hold = new Promise<void>((resolve) => (release = resolve));
+  let voice = FIRST;
+  const { speech, runner } = setup([{ id: "m1", text: "你好 hello" }], fakeRunner({ hold }), { voice: () => voice });
+  const a1 = speech("m1");
+  const a2 = speech("m1");
+  voice = SECOND;
+  const b1 = speech("m1");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  voice = FIRST;
+  const a3 = speech("m1");
+  voice = SECOND;
+  const b2 = speech("m1");
+  release();
+  const [r1, r2, r3, s1, s2] = await Promise.all([a1, a2, a3, b1, b2]);
+  assert.equal(runner.calls.length, 2, "one call per voice");
+  assert.deepEqual(runner.calls.map(voiceOf).sort(), [FIRST, SECOND].sort());
+  assert.deepEqual(r1, r2);
+  assert.deepEqual(r1, r3);
+  assert.deepEqual(s1, s2);
+  assert.notDeepEqual(r1, s1);
+  const audioOf = (v: string) => `ID3 audio ${runner.calls.findIndex((args) => voiceOf(args) === v) + 1}`;
+  assert.deepEqual(r1.status === 200 && r1.audio, Buffer.from(audioOf(FIRST)));
+  assert.deepEqual(s1.status === 200 && s1.audio, Buffer.from(audioOf(SECOND)));
+});
+
+test("a failed call in one voice is not cached and does not fail the other voice, and is not retried by the server", async () => {
+  let voice = FIRST;
+  const failing = fakeRunner({ fail: { exitCode: 1, stderr: "boom" } });
+  const { speech, runner, dir } = setup([{ id: "m1", text: "你好" }], failing, { voice: () => voice });
+  assert.equal((await speech("m1")).status, 503);
+  assert.equal(runner.calls.length, 1, "not retried");
+  assert.equal(fs.readdirSync(dir).filter((f) => f.endsWith(".mp3")).length, 0, "nothing cached");
+  voice = SECOND;
+  assert.equal((await speech("m1")).status, 503);
+  assert.equal(runner.calls.length, 2, "the other voice is asked on its own");
+});
+
+test("the cap on cached files counts every voice's files together, oldest first", async () => {
+  let voice = FIRST;
+  const { speech, dir } = setup([{ id: "m1", text: "一" }, { id: "m2", text: "二" }], fakeRunner(), { maxFiles: 3, voice: () => voice });
+  await speech("m1");
+  voice = SECOND;
+  await speech("m1");
+  voice = FIRST;
+  await speech("m2");
+  assert.equal(fs.readdirSync(dir).filter((f) => f.endsWith(".mp3")).length, 3);
+  voice = SECOND;
+  await speech("m2");
+  assert.equal(fs.readdirSync(dir).filter((f) => f.endsWith(".mp3")).length, 3, "the oldest file went");
 });

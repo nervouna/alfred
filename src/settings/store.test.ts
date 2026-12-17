@@ -31,6 +31,7 @@ const DEFAULTS = {
   memoryScanMinutes: 60,
   memoryScanBudgetUsd: 0.1,
   ideasAt: "08:00",
+  speechVoice: "Chinese (Mandarin)_Radio_Host",
   overridden: [],
 } satisfies Settings;
 
@@ -111,11 +112,12 @@ test("every setting can be overridden and reset", () => {
     memoryScanMinutes: 0,
     memoryScanBudgetUsd: 0.5,
     ideasAt: null,
+    speechVoice: "Chinese (Mandarin)_Gentleman",
   };
   const updated = store.update(changes);
   assert.deepEqual({ ...updated, overridden: undefined }, { ...DEFAULTS, ...changes, overridden: undefined });
-  assert.deepEqual(updated.overridden, ["dailyBudgetUsd", "runBudgetUsd", "sessionIdleHours", "compactTokens", "memoryScanMinutes", "memoryScanBudgetUsd", "ideasAt"]);
-  assert.deepEqual(store.update({ reset: ["dailyBudgetUsd", "runBudgetUsd", "sessionIdleHours", "compactTokens", "memoryScanMinutes", "memoryScanBudgetUsd", "ideasAt"] }), DEFAULTS);
+  assert.deepEqual(updated.overridden, ["dailyBudgetUsd", "runBudgetUsd", "sessionIdleHours", "compactTokens", "memoryScanMinutes", "memoryScanBudgetUsd", "ideasAt", "speechVoice"]);
+  assert.deepEqual(store.update({ reset: ["dailyBudgetUsd", "runBudgetUsd", "sessionIdleHours", "compactTokens", "memoryScanMinutes", "memoryScanBudgetUsd", "ideasAt", "speechVoice"] }), DEFAULTS);
 });
 
 test("the write ranges bind the owner, not the environment: a deployment's value beyond them is the effective one", () => {
@@ -162,6 +164,7 @@ test("an invalid or unknown stored override is dropped with a warning naming the
       memoryScanMinutes: -1,
       memoryScanBudgetUsd: 0,
       ideasAt: "25:00",
+      speechVoice: "Chinese (Mandarin)_Nobody", // not in the list
       model: "opus", // not kept here
       favouriteColour: "red",
     }),
@@ -170,7 +173,7 @@ test("an invalid or unknown stored override is dropped with a warning naming the
   const { store } = setup({ dir: root });
   assert.deepEqual(store.get(), { ...DEFAULTS, runBudgetUsd: 7, overridden: ["runBudgetUsd"] });
   const text = warnings().join("\n");
-  for (const key of ["dailyBudgetUsd", "monthlyBudgetUsd", "sessionIdleHours", "compactTokens", "memoryScanMinutes", "memoryScanBudgetUsd", "ideasAt", "model", "favouriteColour"]) {
+  for (const key of ["dailyBudgetUsd", "monthlyBudgetUsd", "sessionIdleHours", "compactTokens", "memoryScanMinutes", "memoryScanBudgetUsd", "ideasAt", "speechVoice", "model", "favouriteColour"]) {
     assert.ok(text.includes(key), `a warning names ${key}`);
   }
   assert.ok(!text.includes("runBudgetUsd"), "the valid one is not warned about");
@@ -399,6 +402,9 @@ test("an update outside the write ranges, naming the model, or setting and reset
     [{ memoryScanBudgetUsd: 0 }, /memoryScanBudgetUsd/],
     [{ memoryScanBudgetUsd: 2 }, /memoryScanBudgetUsd/],
     [{ ideasAt: "24:00" }, /ideasAt/],
+    [{ speechVoice: "Chinese (Mandarin)_Nobody" }, /speechVoice: not one of the offered voices/],
+    [{ speechVoice: "" }, /speechVoice/],
+    [{ speechVoice: "Chinese (Mandarin)_Gentleman", reset: ["speechVoice"] }, /speechVoice/],
     [{ model: "opus" }, /model/],
     [{ reset: ["model"] }, /model/],
     [{ favouriteColour: "red" }, /favouriteColour/],

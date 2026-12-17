@@ -134,3 +134,20 @@ test("a model switch that fails still announces the model the chat is now on, an
   assert.equal((announced()[0]?.data as Settings).model, "opus");
   assert.equal((announced()[0]?.data as Settings).dailyBudgetUsd, 20, "the rest was not applied");
 });
+
+test("a speech voice is set from the offered list, and one outside it is refused and changes nothing", async () => {
+  const { update, store, announced } = setup();
+  const gentleman = "Chinese (Mandarin)_Gentleman";
+  const reply = await update({ speechVoice: gentleman });
+  assert.equal(reply.ok && reply.settings.speechVoice, gentleman);
+  assert.deepEqual(store.get().overridden, ["speechVoice"]);
+  assert.equal(announced().length, 1);
+  const refused = await update({ speechVoice: "Chinese (Mandarin)_Nobody", dailyBudgetUsd: 30 });
+  assert.deepEqual(refused, { ok: false, status: 400, error: "speechVoice: not one of the offered voices" });
+  assert.equal(store.get().speechVoice, gentleman);
+  assert.equal(store.get().dailyBudgetUsd, 20, "the rest of a refused command is not applied");
+  assert.equal(announced().length, 1);
+  await update({ reset: ["speechVoice"] });
+  assert.equal(store.get().speechVoice, "Chinese (Mandarin)_Radio_Host");
+  assert.deepEqual(store.get().overridden, []);
+});
