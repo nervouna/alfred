@@ -13,7 +13,7 @@ import { after, test } from "node:test";
 import type { Options, query } from "@anthropic-ai/claude-agent-sdk";
 import type { SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 
-import type { Run } from "../api/schema.ts";
+import type { Message, Run } from "../api/schema.ts";
 import type { Outbound } from "../channels.ts";
 
 // store.ts and config.ts read these at import time, so set them before loading the modules under test.
@@ -284,7 +284,8 @@ function setup(stateFile?: string, session?: string, reported?: Parameters<typeo
   const finished = (n: number) => runs().filter((r) => r.kind === "task" && r.status !== "running" && r.status !== "queued").length >= n;
   const send = (text: string) => handler.submit({ text, files: [] });
   const state = () => JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, Record<string, unknown>>;
-  return { handler, agent, texts, runs, finished, send, state, stateFile: file };
+  const messages = (): Message[] => events.readSince(0).flatMap((e) => (e.type === "message.created" ? [e.data] : []));
+  return { handler, agent, texts, runs, messages, finished, send, state, stateFile: file };
 }
 
 // --- tier to ID ------------------------------------------------------------------------------------------------------
@@ -360,6 +361,8 @@ test("a session started on anthropic is not resumed on deepseek: the run starts 
   assert.equal(t.agent.queries[0]?.options.resume, undefined, "the old session is not resumed");
   assert.deepEqual(t.texts.filter((text) => text === SWITCHED), [SWITCHED]);
   assert.ok(t.texts.includes("echo: 还在吗"), "the message gets a reply");
+  const out = t.messages().filter((m) => m.direction === "out");
+  assert.deepEqual(out.map((m) => [m.text, m.runId]), [[SWITCHED, undefined], ["echo: 还在吗", t.runs()[0]?.id]], "the notice has no run id, the reply has the run's");
   const owner = t.state().owner;
   assert.equal(owner?.sessionId, "sess-1");
   assert.equal(owner?.sessionProvider, "deepseek");

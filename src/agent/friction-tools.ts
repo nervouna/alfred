@@ -91,8 +91,8 @@ export function frictionToolDefinitions({
   store: FrictionStore;
   ask: AskOwner;
   quotable: () => QuotableMessage[];
-  /** Sends the owner a message of Alfred's code (the handler's out.text). */
-  tell?: (text: string) => Promise<void>;
+  /** Sends the owner a message of Alfred's code (the handler's out.text). With `inRun` it belongs to the run that made it, as a part of its answer; without, it is a notice of no run's. */
+  tell?: (text: string, inRun?: boolean) => Promise<void>;
   /** The gap links, read at each use. */
   links?: () => Map<string, Link>;
   signal?: AbortSignal;
@@ -211,7 +211,7 @@ export function frictionToolDefinitions({
       let sent = false;
       try {
         if (tell) {
-          await tell(notice);
+          await tell(notice, true);
           sent = true;
         }
       } catch (err) {

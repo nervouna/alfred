@@ -2169,7 +2169,7 @@ test("invariant 1 through the full handler: a bot's friction_add cannot find a s
   assert.match(invented, /quote is not in one of the owner's messages/);
 });
 
-test("a bot's friction_add tells the owner in the bot's own chat, with no run id, never in Alfred's", async () => {
+test("a bot's friction_add tells the owner in the bot's own chat, with the id of the run that made the call, never in Alfred's", async () => {
   const COMPLAINT = "这个报税流程太慢了。";
   let botOptions: Options | undefined;
   const t = botSetup({
@@ -2189,7 +2189,7 @@ test("a bot's friction_add tells the owner in the bot's own chat, with no run id
   await until("the notice", () => t.messages().some(isNotice));
   const notice = t.messages().find(isNotice);
   assert.equal(notice?.botId, "tax", "the notice is in the bot's chat");
-  assert.equal(notice?.runId, undefined, "the notice carries no run id");
+  assert.equal(notice?.runId, t.taskId(), "the notice carries the run's id, so a spoken run reads it among its replies");
 });
 
 test("a bot's chat and Alfred's keep separate sessions under bot:<id> and owner, and every run's spend counts on the owner", async () => {
