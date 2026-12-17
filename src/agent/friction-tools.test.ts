@@ -47,7 +47,7 @@ let clock = T0;
 let stacks = 0;
 
 /** A ledger in a directory of its own, the owner's messages the tools can quote, and the tools with an owner who answers in `answers`, in order. */
-function stack(answers: Answer[] = [], extra: { tell?: (text: string) => Promise<void>; links?: () => Map<string, Link>; botId?: string } = {}) {
+function stack(answers: Answer[] = [], extra: { tell?: (text: string, inRun?: boolean) => Promise<void>; links?: () => Map<string, Link>; botId?: string } = {}) {
   clock = T0;
   const dir = path.join(tmp, `stack-${stacks++}`);
   const store = new FrictionStore({ file: path.join(dir, "friction.json"), now: () => clock });
@@ -208,6 +208,20 @@ test("friction_add stores the case at once with no card, counted as right and mo
   assert.match(textOf(result), new RegExp(`Recorded ${record.id}`));
   assert.match(textOf(result), /owner was told/);
   assert.match(textOf(result), /0 unmarked/);
+});
+
+test("friction_add's notice is sent as part of the run, and friction_review's gap list is not", async () => {
+  const sent: { text: string; inRun: boolean | undefined }[] = [];
+  const map = new Map<string, Link>();
+  const s = stack([{ taps: ["先跳过"] }], { tell: async (text, inRun) => void sent.push({ text, inRun }), links: () => map });
+  ownerMessage(s, "m8", "这个不对。");
+  const [gap] = gaps(s, 1);
+  map.set(gap?.id ?? "", { state: "filed", issues: [31] });
+
+  await s.call("friction_review", {});
+  await s.call("friction_add", { what: "答错了。", quote: "这个不对。", signal: "corrected" });
+
+  assert.deepEqual(sent.map((m) => m.inRun), [undefined, true], "the gap list no run's words, the notice the run's");
 });
 
 test("invariant 2: the notice is written from the stored record, escaped, and a gap reads as a gap", async () => {

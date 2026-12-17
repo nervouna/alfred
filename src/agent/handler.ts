@@ -790,7 +790,7 @@ export function agentOptions(params: {
    * main thread is offered the friction tools (friction-tools.ts), Alfred's chat both and a bot's chat friction_add
    * alone. Never a task, a revision or a bot's asked run.
    */
-  friction?: { store: FrictionStore; quotable: () => QuotableMessage[]; tell?: (text: string) => Promise<void> };
+  friction?: { store: FrictionStore; quotable: () => QuotableMessage[]; tell?: (text: string, inRun?: boolean) => Promise<void> };
   /**
    * The owner's tasks: with `ask`, to confirm, the run is offered the task tools (task-tools.ts). A run of a task is
    * never offered them, and neither is a run that could not ask the owner to confirm.
@@ -1372,8 +1372,9 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       subagentRunId: (toolUseId) => run.background.runIdFor(toolUseId),
       ask: unattended ? undefined : (questions, signal) => askOwner(userId, run, questions, signal),
       // The gap list is Alfred's code's message, no run's words: sent without the run's id, so the readers skip it (docs/friction.md).
+      // The notice of a friction_add belongs to the run that made it, sent with its id so a spoken run reads it among its replies.
       // quotableMessages takes this run's own chat: undefined for Alfred's, the bot's id for a bot's, so one chat is never searched for another's quote.
-      friction: unattended || !friction ? undefined : { store: friction, quotable: () => quotableMessages(events, run.bot?.id), tell: (text) => outbound(undefined, undefined, run.bot?.id).text(text) },
+      friction: unattended || !friction ? undefined : { store: friction, quotable: () => quotableMessages(events, run.bot?.id), tell: (text, inRun) => outbound(inRun ? run.recorder.id : undefined, undefined, run.bot?.id).text(text) },
       tasks,
       bots,
       computerAccess,
@@ -1797,15 +1798,16 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
       if (idleSession && providerChanged(before, provider)) {
         // A transcript of another provider is not resumed: its thinking blocks cannot be replayed to this one. This is checked
         // before idle rotation, so a session both old and of another provider is retired once, with this one notice.
+        // A notice about the session is Alfred's code's, not the run's answer: sent without the run's id, so a spoken run does not read it.
         const was = before.sessionProvider ?? "anthropic";
         before = store.update(userId, retire(before));
         retired(userId, idleSession, "provider", `started on ${was}, now ${provider}`);
-        await run.out.text(`模型服务已从 ${was} 换成 ${provider}，已开始新会话。`);
+        await outbound(undefined, undefined, run.bot?.id).text(`模型服务已从 ${was} 换成 ${provider}，已开始新会话。`);
       } else if (idleSession && shouldRotate(before, run.startedAt, idleHours)) {
         const idle = humanAge(run.startedAt - Date.parse(before.lastRunAt ?? ""));
         before = store.update(userId, retire(before));
         retired(userId, idleSession, "idle", `idle ${idle} > ${idleHours}h`);
-        await run.out.text(`距上次对话已超过 ${idleHours} 小时，已开始新会话（发 /resume 接回上一个会话）。`);
+        await outbound(undefined, undefined, run.bot?.id).text(`距上次对话已超过 ${idleHours} 小时，已开始新会话（发 /resume 接回上一个会话）。`);
       }
       log.info(`agent run start run=${recorder.id}${bot ? ` bot=${bot.id}` : ""} model=${bot?.model ?? before.model} resume=${before.sessionId ?? "none"}`);
       let outcome: ExecOutcome = await execute(userId, run, before.sessionId, onResult);
@@ -1813,7 +1815,7 @@ export function createAgentHandler(opts: AgentHandlerOptions): AgentHandler {
         log.warn(`resume of ${before.sessionId} failed (${outcome.detail}); starting a new session`);
         store.update(userId, NO_SESSION);
         if (before.sessionId) retired(userId, before.sessionId, "resume-failed", outcome.detail);
-        await run.out.text("之前的会话无法恢复，已开始新会话。");
+        await outbound(undefined, undefined, run.bot?.id).text("之前的会话无法恢复，已开始新会话。");
         outcome = await execute(userId, run, undefined, onResult);
       }
       if (outcome.kind === "stopped") {

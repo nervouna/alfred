@@ -334,6 +334,33 @@ test("rotation uses the idle hours at the moment a run starts", async () => {
   assert.equal(off.agent.queries[0]?.options.resume, "old-session", "0 turns rotation off");
 });
 
+test("a run started after the idle limit records its session notice without a run id, and its reply with the run's", async () => {
+  const s = setup({ env: { ALFRED_SESSION_IDLE_HOURS: "1" }, owner: { model: "sonnet", sessionId: "old-session", sessionCostUsd: 0, totalCostUsd: 0, lastRunAt: hoursAgo(2) } });
+  await s.runOnce("hello");
+  const runId = s.runs().find((r) => r.kind === "task")?.id;
+  assert.ok(runId);
+  const out = s.messages().filter((m) => m.direction === "out");
+  assert.deepEqual(
+    out.map((m) => [m.text.includes("已开始新会话"), m.runId]),
+    [[true, undefined], [false, runId]],
+    "the notice has no run id, the reply has the run's, in that order",
+  );
+});
+
+test("a session that cannot be resumed is told without a run id, and the reply of the new session keeps the run's", async () => {
+  const s = setup({
+    owner: { model: "sonnet", sessionId: "old-session", sessionCostUsd: 0, totalCostUsd: 0, lastRunAt: hoursAgo(0.1) },
+    turn: async (prompt, _signal, options) => (options.resume ? { is_error: true, subtype: "error_during_execution", num_turns: 0, errors: ["no conversation found"], result: "" } : `echo: ${prompt}`),
+  });
+  await s.runOnce("hello");
+  const runId = s.runs().find((r) => r.kind === "task")?.id;
+  assert.ok(runId);
+  assert.deepEqual(
+    s.messages().filter((m) => m.direction === "out").map((m) => [m.text, m.runId]),
+    [["之前的会话无法恢复，已开始新会话。", undefined], ["echo: hello", runId]],
+  );
+});
+
 // --- compaction ---------------------------------------------------------------------------------------------------
 
 test("agentEnv reads the compaction size on each call: the next run gets the owner's value, and 0 leaves the window out", async () => {
