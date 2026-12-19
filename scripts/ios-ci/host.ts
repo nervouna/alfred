@@ -1,0 +1,161 @@
+import { createHash } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { output } from "./process.ts";
+import type { Facts } from "./session.ts";
+import type { Mode } from "./inventory.ts";
+
+export const queueRevision = "c434342d1acd9c33dead1c36b1072d1459d9c2c8";
+const queueHash = "1b719365847ab4155af8b91098aeaa81b4d6447d9aeb4600c9396819ee841c3e";
+export const path = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
+export type Slot = {
+  facts: Facts;
+  original: string;
+  mode: Mode;
+  shard: string;
+  root: string;
+  app: string;
+  sdk: string;
+  developer: string;
+  started: number;
+  queued: number;
+};
+
+export function need(ok: unknown): asserts ok {
+  if (!ok) throw new Error("Prerequisite unavailable");
+}
+
+export function hosted(env: NodeJS.ProcessEnv) {
+  return env.GITHUB_ACTIONS === "true" && env.RUNNER_ENVIRONMENT === "github-hosted" &&
+    env.RUNNER_OS === "macOS" && env.RUNNER_ARCH === "ARM64" && process.platform === "darwin" &&
+    process.arch === "arm64" && process.versions.node.startsWith("24.") &&
+    !!env.GITHUB_WORKSPACE && readdirSync(env.GITHUB_WORKSPACE).length === 0 &&
+    !!env.RUNNER_TEMP && process.cwd().startsWith(realpathSync(env.RUNNER_TEMP) + "/") &&
+    !existsSync(".git") && !existsSync(".npmrc") && !env.GITHUB_TOKEN && !env.GH_TOKEN;
+}
+
+export function environment(developer: string) {
+  return { PATH: path, DEVELOPER_DIR: developer, HOME: process.env.HOME, LANG: "en_US.UTF-8" };
+}
+
+export async function download(url: string, file: string, signal: AbortSignal) {
+  await output(["/usr/bin/curl", "-fsS", "--retry", "2", "--max-time", "60", "-o", file, url], {
+    cwd: "/", env: { PATH: path }, signal, timeout: 200_000,
+  });
+}
+
+export async function snapshot(dir: string, sha: string, signal: AbortSignal) {
+  need(/^[a-f0-9]{40}$/.test(sha));
+  mkdirSync(dir);
+  const file = join(dir, "source.tgz");
+  await download("https://codeload.github.com/nervouna/alfred/tar.gz/" + sha, file, signal);
+  await output(["/usr/bin/tar", "-xzf", file], { env: { PATH: path }, cwd: dir, signal, timeout: 90_000 });
+  unlinkSync(file);
+  const name = "alfred-" + sha;
+  need(readdirSync(dir).join() === name);
+  const root = join(dir, name);
+  need(lstatSync(root).isDirectory());
+  for (const item of [".git", "node_modules", "ios/build", "ios/Alfred.xcodeproj", "ios/Config/Signing.xcconfig"]) {
+    need(!existsSync(join(root, item)));
+  }
+  return root;
+}
+
+const generated = new Set([
+  "ios/Alfred/Alfred.entitlements", "ios/Alfred/Info.plist", "ios/AlfredMac/Info.plist",
+  "ios/AlfredShare/AlfredShare.entitlements", "ios/AlfredShare/Info.plist",
+]);
+
+export function digest(dir: string, kind: "source" | "base" | "controller" | "generated"): string {
+  const hash = createHash("sha256");
+  function visit(entry: string) {
+    const full = join(dir, entry);
+    const stat = lstatSync(full);
+    if (kind === "source" && (entry === "ios/build" || entry === "ios/Alfred.xcodeproj")) {
+      need(stat.isDirectory());
+      return;
+    }
+    if (kind === "source" && generated.has(entry)) {
+      need(stat.isFile());
+      return;
+    }
+    if (kind === "base" && entry === "node_modules") return;
+    hash.update(entry + "\0");
+    if (stat.isDirectory()) {
+      for (const name of readdirSync(full).sort()) visit(join(entry, name));
+    } else if (stat.isSymbolicLink() && kind === "controller" && entry.startsWith("node_modules/")) {
+      const target = realpathSync(full);
+      need(target.startsWith(dir + "/node_modules/"));
+      hash.update(target);
+    } else {
+      need(stat.isFile());
+      hash.update(String(stat.size) + "\0");
+      hash.update(readFileSync(full));
+    }
+  }
+  if (kind === "generated") {
+    for (const file of generated) visit(file);
+    visit("ios/Alfred.xcodeproj/project.pbxproj");
+    visit("ios/Alfred.xcodeproj/xcshareddata/xcschemes/Alfred.xcscheme");
+  } else visit("");
+  return hash.digest("hex");
+}
+
+export function verifyQueue(root: string) {
+  const file = join(root, "simq");
+  need(lstatSync(file).isFile());
+  need(createHash("sha256").update(readFileSync(file)).digest("hex") === queueHash);
+  chmodSync(file, 0o700);
+  return file;
+}
+
+export async function status(root: string, developer: string, signal: AbortSignal, facts?: Facts) {
+  const text = await output([verifyQueue(root), "status"], {
+    env: environment(developer), cwd: root, signal, timeout: 70_000,
+  });
+  const lines = text.split("\n").map(line => line.trim());
+  need(lines.includes("slots (2):") && lines.includes("waiting (0):") && lines.includes("booted simulators no slot holds (0):"));
+  if (!facts) {
+    need(lines.includes("slot 1: free") && lines.includes("slot 2: free"));
+    return;
+  }
+  const slot = process.env.SIMQ_SLOT;
+  need(slot === "1" || slot === "2");
+  need(process.env.SIMQ_DEVICE === facts.udid && process.env.SIMQ_SESSION === facts.session);
+  need(lines.some(line => line.startsWith(`slot ${slot}: pid ${process.ppid}, running since `)));
+  need(lines.includes("session: " + facts.session) && lines.includes(`device:  iPhone 18 Pro (${facts.udid})`));
+}
+
+interface Runtime { identifier: string; isAvailable: boolean; version: string }
+interface Device { name: string; udid: string; isAvailable: boolean; state: string }
+
+export async function device(developer: string, sdk: string, state: "Booted" | "Shutdown", signal: AbortSignal) {
+  const opts = { cwd: "/", env: environment(developer), signal, timeout: 60_000 };
+  const data: { runtimes: Runtime[]; devices: Record<string, Device[]> } =
+    JSON.parse(await output(["/usr/bin/xcrun", "simctl", "list", "-j"], opts));
+  const runtime = data.runtimes.find(row => row.isAvailable && row.identifier.includes(".iOS-") && row.version === sdk);
+  need(runtime);
+  const phones = data.devices[runtime.identifier]?.filter(row => row.isAvailable && row.name === "iPhone 18 Pro" && row.state === state);
+  need(phones?.length === 1 && /^[A-F0-9-]{36}$/i.test(phones[0]!.udid));
+  return phones[0]!.udid;
+}
+
+export async function toolchain(signal: AbortSignal) {
+  const names = readdirSync("/Applications").filter(name => /^Xcode_27\.\d+(?:\.\d+)?\.app$/.test(name)).sort().reverse();
+  const preferred = "Xcode_27.2.app";
+  for (const name of new Set([preferred, ...names])) {
+    if (!names.includes(name)) continue;
+    const developer = "/Applications/" + name + "/Contents/Developer";
+    const opts = { cwd: "/", env: environment(developer), signal, timeout: 60_000 };
+    try {
+      const version = await output(["/usr/bin/xcodebuild", "-version"], opts);
+      const sdk = await output(["/usr/bin/xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"], opts);
+      need(/^Xcode 27\./.test(version) && /^27\.\d+$/.test(sdk));
+      return { developer, sdk, udid: await device(developer, sdk, "Shutdown", signal) };
+    } catch {
+      signal.throwIfAborted();
+    }
+  }
+  throw new Error("Missing Xcode or simulator");
+}

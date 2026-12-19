@@ -1,0 +1,173 @@
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { reviewIOS, type IOSReviewRunner } from "../review-ios.ts";
+import { drivePush, fixture, withFixture } from "./driver.ts";
+import { device, digest, environment, hosted, need, status, type Slot } from "./host.ts";
+import { inventory, pushes, selections, type Selection } from "./inventory.ts";
+import { output, start } from "./process.ts";
+import { bundle, diagnostics, type Session, type TestResult } from "./results.ts";
+import { eventIdentity, hostedRunner } from "./session.ts";
+
+async function run(slot: Slot, session: Session, signal: AbortSignal) {
+  const { app, developer, facts, root, mode, shard, sdk } = slot;
+  const env = environment(developer);
+  const source = inventory(app);
+  const groups = selections(source, mode, shard);
+  const build = join(app, "ios/build");
+  const started = Date.now();
+  let project: string | undefined;
+  let buildId: number | undefined;
+  let current = signal;
+
+  async function inspect() {
+    current.throwIfAborted();
+    need(hosted(process.env));
+    const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8"));
+    const identity = eventIdentity(process.env, event);
+    await status(root, developer, current, facts);
+    const udid = await device(developer, sdk, "Booted", current);
+    need(lstatSync(root).isDirectory() && lstatSync(app).isDirectory());
+    if (project) need(digest(app, "generated") === project);
+    else need(!existsSync(join(app, "ios/Alfred.xcodeproj")) && digest(app, "base") === slot.original);
+    if (buildId) need(lstatSync(build).isDirectory() && lstatSync(build).ino === buildId);
+    else need(!existsSync(build));
+    const controller = digest(process.cwd(), "controller");
+    const source = digest(app, "source");
+    current.throwIfAborted();
+    return { ...identity, session: process.env.SIMQ_SESSION!, udid, source, controller, isolated: true, scratch: true, queue: true };
+  }
+
+  function launch(argv: string[], extra: Record<string, string>, timeout: number, lines: string[]) {
+    let tail = "";
+    function scan(chunk: string) {
+      const text = tail + chunk;
+      const index = text.lastIndexOf("\n");
+      tail = text.slice(index + 1).slice(-4096);
+      if (index < 0 || lines.length >= 20) return;
+      for (const line of diagnostics(text.slice(0, index), source)) {
+        if (lines.length < 20 && !lines.includes(line)) lines.push(line);
+      }
+    }
+    const [tool, ...args] = argv;
+    const executable = tool === "xcodegen" ? "/opt/homebrew/bin/xcodegen" : "/usr/bin/" + tool;
+    return start([executable, ...args], { env: { ...env, ...extra }, cwd: app, signal: current, timeout, output: scan, error: scan });
+  }
+
+  const builder = hostedRunner(facts, inspect, async (argv, extra) => {
+    if (argv[0] === "xcodegen") {
+      session.generateExit = await launch(argv, extra, 120_000, session.locations).finished;
+      if (session.generateExit === 0) project = digest(app, "generated");
+      return session.generateExit;
+    }
+    const before = Date.now();
+    session.buildExit = await launch(argv, extra, 25 * 60_000, session.locations).finished;
+    session.buildMs = Date.now() - before;
+    if (session.buildExit === 0) buildId = lstatSync(build).ino;
+    return session.buildExit;
+  });
+  session.queueMs = started - slot.queued;
+  await reviewIOS(builder, facts.head, { kind: "hosted", stage: "prepare" });
+
+  async function test(group: Selection, row: TestResult, dir: string, pairing?: unknown) {
+    const { selector, ids } = group;
+    const path = join(dir, "result.xcresult");
+    const pushDir = pushes.has(selector) ? join(dir, "push") : undefined;
+    if (pushDir) mkdirSync(pushDir);
+    const runner: IOSReviewRunner = hostedRunner(facts, inspect, async (argv, extra) => {
+      if (argv[0] === "xcrun") {
+        row.mediaExit = await launch(argv, extra, 60_000, row.locations).finished;
+        return row.mediaExit;
+      }
+      need(!existsSync(path));
+      const timeout = selector === "AlfredTests" ? 20 * 60_000 : 50 * 60_000;
+      const child = launch(argv, extra, timeout, row.locations);
+      try {
+        if (pushDir) {
+          await drivePush(selector, pushDir, row.pushes, async file => {
+            const lease = await runner.verify(facts.head, "hosted");
+            need(lease?.queued && child.active());
+            const command = ["xcrun", "simctl", "push", facts.udid, "com.example.alfred", file];
+            return launch(command, {}, 30_000, row.locations).finished;
+          }, child.active, current);
+          row.done = true;
+        }
+        return await child.finished;
+      } finally {
+        row.exit = await child.stop();
+      }
+    });
+    try {
+      await reviewIOS(runner, facts.head, {
+        kind: "hosted", stage: "test", selector, bundle: path, pushDir, pairing: async () => pairing,
+      });
+    } catch {
+      if (row.exit === null || row.exit === 0) throw new Error("Test dispatch failed");
+    } finally {
+      if (row.exit !== null && !current.aborted) {
+        const read = async (part: string) => {
+          const argv = ["/usr/bin/xcrun", "xcresulttool", "get", "test-results", part, "--path", path];
+          try {
+            return JSON.parse(await output(argv, { cwd: root, env, signal: current, timeout: 90_000 }));
+          } catch {
+            return null;
+          }
+        };
+        row.bundle = bundle(await read("tests"), await read("summary"), ids, facts.udid);
+      }
+    }
+  }
+
+  for (const group of groups) {
+    signal.throwIfAborted();
+    const before = Date.now();
+    const dir = mkdtempSync(join(root, "g-"));
+    const row: TestResult = {
+      selector: group.selector, exit: null, serviceExit: null, mediaExit: null, elapsedMs: 0,
+      done: false, pushes: [], bundle: null, locations: [],
+    };
+    try {
+      if (session.tests.length) {
+        for (const action of [["uninstall", facts.udid, "com.example.alfred"], ["keychain", facts.udid, "reset"]]) {
+          need(await builder.verify(facts.head, "hosted"));
+          await output(["/usr/bin/xcrun", "simctl", ...action], { cwd: root, env, signal, timeout: 60_000 });
+        }
+      }
+      session.tests.push(row);
+      if (group.selector === "AlfredTests") {
+        await test(group, row, dir);
+      } else {
+        need(await builder.verify(facts.head, "hosted"));
+        const service = fixture(dir, group.seeds, signal, 55 * 60_000);
+        try {
+          await withFixture(service, signal, async (pairing, active) => {
+            current = active;
+            await test(group, row, dir, pairing);
+          });
+          row.serviceExit = 0;
+        } finally {
+          current = signal;
+        }
+      }
+    } finally {
+      row.elapsedMs = Date.now() - before;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  need(await builder.verify(facts.head, "hosted"));
+}
+
+if (import.meta.main) {
+  const session: Session = { queueMs: 0, generateExit: null, buildExit: null, buildMs: 0, locations: [], tests: [] };
+  const cancel = new AbortController();
+  for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(name, () => cancel.abort());
+  try {
+    const slot: Slot = JSON.parse(process.argv[2]!);
+    const remaining = slot.started + 85 * 60_000 - Date.now();
+    need(remaining > 0);
+    await run(slot, session, AbortSignal.any([cancel.signal, AbortSignal.timeout(remaining)]));
+  } catch {
+    process.exitCode = 1;
+  } finally {
+    console.log(JSON.stringify(session));
+  }
+}

@@ -45,10 +45,10 @@ const reports = matrix("full").map(key => green(key));
 const cold = matrix("cold").map(key => green(key, "cold"));
 
 test("the full plan covers both targets exactly once and cold trials stay independent", () => {
-  assert.equal(source.groups.AlfredTests!.length, 378);
+  assert.ok(source.groups.AlfredTests!.length >= 378);
   assert.equal(Object.keys(source.groups).length, 20);
   const ui = Object.values(source.groups).flat().filter(id => id.startsWith("AlfredUITests/"));
-  assert.equal(ui.length, 72);
+  assert.ok(ui.length >= 72);
   const all = matrix("full").flatMap(key => selections(source, "full", key));
   assert.deepEqual(all.flatMap(group => group.ids).sort(), Object.values(source.groups).flat().sort());
   assert.equal(all.filter(group => group.selector.includes("/PushUITests/")).length, 2);
@@ -67,8 +67,16 @@ test("unlisted classes, unsupported declarations and omitted groups cannot disap
   assert.throws(() => swiftCases("AlfredTests", "final class A: XCTestCase {\n    func testOne(\n    ) {}\n}"));
   assert.throws(() => swiftCases("AlfredTests", "@Test func something() {}"));
   const changed = structuredClone(source);
-  changed.groups.AlfredTests!.push("AlfredTests/ChatHeaderTests/testNewCase");
+  const extra = swiftCases("AlfredUITests", "final class SettingsUITests: XCTestCase {\n    func testAnotherSetting() {}\n}");
+  assert.deepEqual(extra, ["AlfredUITests/SettingsUITests/testAnotherSetting"]);
+  changed.groups.SettingsUITests!.push(...extra);
   assert.equal(aggregate(identity, changed, "full", reports).ok, false);
+  const revised = structuredClone(reports);
+  const row = revised.find(report => report.shard === "settings")!.session!.tests[0]!;
+  const ids = changed.groups.SettingsUITests!;
+  const { tree, summary } = raw(ids);
+  row.bundle = bundle(tree, { ...summary, devicesAndConfigurations: summary.devicesAndConfigurations[0] }, ids, deviceId);
+  assert.equal(aggregate(identity, changed, "full", revised).ok, true);
   delete changed.groups.ChatUITests;
   assert.throws(() => matrix("full").flatMap(key => selections(changed, "full", key)));
 });

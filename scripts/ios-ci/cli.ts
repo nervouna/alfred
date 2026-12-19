@@ -1,0 +1,153 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statfsSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { z } from "zod";
+import {
+  device, digest, download, environment, hosted, need, queueRevision, snapshot,
+  status, toolchain, verifyQueue, type Slot,
+} from "./host.ts";
+import { inventory, matrix, selections, type Inventory, type Mode } from "./inventory.ts";
+import { output, start } from "./process.ts";
+import { aggregate, checkShard, reportSchema, sessionSchema, type Report } from "./results.ts";
+import { eventIdentity, type Identity } from "./session.ts";
+
+async function execute(root: string, report: Report, signal: AbortSignal): Promise<Inventory> {
+  need(hosted(process.env));
+  const { base, head, run, attempt, mode, shard, started } = report;
+  const trusted = await snapshot(join(root, "base"), base, signal);
+  need(digest(trusted, "base") === digest(process.cwd(), "base"));
+  const app = await snapshot(join(root, "candidate"), head, signal);
+  const original = digest(app, "base");
+  const source = inventory(app);
+  selections(source, mode, shard);
+  const { developer, sdk, udid } = await toolchain(signal);
+  const env = environment(developer);
+  const simq = join(root, "simq");
+  await download(`https://raw.githubusercontent.com/nervouna/agent-workflows/${queueRevision}/skills/simq/bin/simq`, simq, signal);
+  const opts = { cwd: root, env, signal, timeout: 60_000 };
+  if (!existsSync("/opt/homebrew/bin/xcodegen")) {
+    await output(["/opt/homebrew/bin/brew", "install", "xcodegen"], {
+      ...opts, timeout: 240_000, env: { ...env, HOMEBREW_NO_AUTO_UPDATE: "1", HOMEBREW_NO_ANALYTICS: "1" },
+    });
+  }
+  await output(["/opt/homebrew/bin/xcodegen", "--version"], opts);
+  await output(["/usr/bin/defaults", "write", "com.apple.iphonesimulator", "ConnectHardwareKeyboard", "-bool", "false"], opts);
+  await status(root, developer, signal);
+  const facts = {
+    base, head, run, attempt, udid, session: randomUUID(), source: digest(app, "source"),
+    controller: digest(process.cwd(), "controller"), queue: true, isolated: true, scratch: true,
+  };
+  const slot: Slot = { root, app, original, developer, sdk, facts, mode, shard, started, queued: Date.now() };
+  report.setupMs = slot.queued - started;
+  const context: NodeJS.ProcessEnv = { ...env, SIMQ_SESSION: facts.session };
+  for (const key of [
+    "GITHUB_ACTIONS", "GITHUB_REPOSITORY", "GITHUB_WORKSPACE", "GITHUB_EVENT_PATH", "GITHUB_EVENT_NAME", "GITHUB_REF",
+    "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "RUNNER_TEMP", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_ARCH",
+  ]) context[key] = process.env[key];
+  const argv = [
+    verifyQueue(root), "run", "--device", udid, "--time-limit", "86m", "--",
+    process.execPath, join(import.meta.dirname, "slot.ts"), JSON.stringify(slot),
+  ];
+  let text = "";
+  const command = start(argv, {
+    cwd: process.cwd(), env: context, signal, timeout: started + 87 * 60_000 - Date.now(), grace: 165_000,
+    output(chunk) {
+      if (text.length < 1_048_576) text += chunk;
+    },
+  });
+  report.queueExit = await command.finished;
+  const cleanup = AbortSignal.timeout(90_000);
+  await status(root, developer, cleanup);
+  need(await device(developer, sdk, "Shutdown", cleanup) === udid);
+  need(text.length < 1_048_576);
+  const session = sessionSchema.parse(JSON.parse(text));
+  const expected = selections(source, mode, shard);
+  const lines = session.locations.concat(...session.tests.map(test => test.locations));
+  need(lines.every(line => source.files.has(line.split(":")[0]!)));
+  for (const [index, row] of session.tests.entries()) {
+    const group = expected[index];
+    need(group && row.selector === group.selector && !row.bundle?.cases.some(item => !group.ids.includes(item.id)));
+  }
+  report.session = session;
+  return source;
+}
+
+async function run(identity: Identity, mode: Mode, shard: string, dir: string, signal: AbortSignal) {
+  need(matrix(mode).includes(shard) && hosted(process.env));
+  const root = mkdtempSync("/private/tmp/at-");
+  const report: Report = {
+    ...identity, mode, shard, model: "ui-fixture", started: Date.now(), minimumFreeBytes: Number.MAX_SAFE_INTEGER,
+    elapsedMs: 0, setupMs: 0, queueExit: null, session: null, cleaned: false,
+  };
+  function sample() {
+    const { bsize, bavail } = statfsSync(root);
+    report.minimumFreeBytes = Math.min(report.minimumFreeBytes, bsize * bavail);
+  }
+  const timer = setInterval(sample, 2000);
+  let source: Inventory | undefined;
+  try {
+    sample();
+    source = await execute(root, report, signal);
+    signal.throwIfAborted();
+  } finally {
+    clearInterval(timer);
+    sample();
+    rmSync(root, { recursive: true, force: true });
+    report.elapsedMs = Date.now() - report.started;
+    report.cleaned = !!source && !signal.aborted;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, shard + ".json"), JSON.stringify(reportSchema.parse(report)), { flag: "wx" });
+  }
+  need(checkShard(identity, source, mode, shard, report));
+}
+
+async function reconcile(identity: Identity, mode: Mode, dir: string, signal: AbortSignal) {
+  const root = mkdtempSync(join(tmpdir(), "ios-ci-"));
+  try {
+    const source = inventory(await snapshot(join(root, "candidate"), identity.head, signal));
+    const values: unknown[] = [];
+    for (const name of readdirSync(dir)) {
+      const file = join(dir, name);
+      const stat = lstatSync(file);
+      need(stat.isFile() && stat.size <= 1_048_576 && matrix(mode).includes(name.replace(/\.json$/, "")));
+      const value = reportSchema.parse(JSON.parse(readFileSync(file, "utf8")));
+      need(name === value.shard + ".json");
+      values.push(value);
+    }
+    const result = aggregate(identity, source, mode, values);
+    console.log(result.lines.join("\n"));
+    console.log("Wall time (ms)", result.wallMs);
+    need(result.ok);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const [command, arg, input, destination] = process.argv.slice(2);
+  const mode = z.enum(["full", "cold"]).parse(arg);
+  if (command === "matrix") {
+    console.log(JSON.stringify(matrix(mode)));
+    return;
+  }
+  const identity = eventIdentity(process.env, JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8")));
+  const cancel = new AbortController();
+  for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(name, () => cancel.abort());
+  need(input);
+  if (command === "aggregate") {
+    await reconcile(identity, mode, resolve(input), cancel.signal);
+  } else {
+    need(command === "run" && destination);
+    await run(identity, mode, input, resolve(destination), cancel.signal);
+  }
+}
+
+if (import.meta.main) {
+  try {
+    await main();
+  } catch {
+    console.error("iOS review failed or incomplete");
+    process.exitCode = 1;
+  }
+}
