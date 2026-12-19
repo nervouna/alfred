@@ -105,17 +105,23 @@ const testSchema = z.strictObject({
   done: z.boolean(), pushes: z.array(exit).max(5), bundle: evidence.nullable(), locations,
   live: liveEvidence.optional(),
 });
-const reason = z.enum(["host", "account", "executor", "policy", "boundary", "session", "source", "runtime", "simulator"]);
-export type Diagnostic = { reason?: z.infer<typeof reason> };
+const reason = z.enum([
+  "host", "account", "executor", "policy", "boundary", "session", "source", "runtime", "simulator",
+  "queue-integrity", "status", "status-timeout", "list-timeout", "slot", "device", "queue-job", "evidence", "cleanup",
+]);
+const diagnostic = z.strictObject({
+  reason: reason.optional(), statusExit: exit.optional(), listTimeouts: count.max(1000).optional(),
+});
+export type Diagnostic = z.infer<typeof diagnostic>;
 export const sessionSchema = z.strictObject({
-  reason: reason.optional(),
+  ...diagnostic.shape,
   phase: z.enum(["isolation", "queue", "device", "controller", "source", "generated", "derived-data",
     "generation", "build", "reset", "fixture", "share", "push", "test", "bundle", "cleanup", "complete"]),
   queueMs: count, generateExit: exit.nullable(), buildExit: exit.nullable(), buildMs: count,
   locations, tests: z.array(testSchema),
 });
 export const reportSchema = z.strictObject({
-  reason: reason.optional(),
+  ...diagnostic.shape,
   phase: z.enum(["isolation", "base", "source", "inventory", "toolchain", "xcodegen", "queue", "session",
     "cleanup", "report", "complete"]),
   xcode: z.string().regex(/^27\.\d+(?:\.\d+)?$/).nullable(),
@@ -159,7 +165,7 @@ export function checkShard(identity: Identity, source: Inventory, mode: Mode, sh
   if (!report || report.mode !== mode || report.shard !== shard) return false;
   if (report.head !== identity.head || report.base !== identity.base || report.run !== identity.run || report.attempt !== identity.attempt) return false;
   const { session } = report;
-  if (report.reason || session?.reason) return false;
+  if (report.reason || session?.reason || report.statusExit !== undefined || session?.statusExit !== undefined) return false;
   if (!report.cleaned || report.queueExit !== 0 || !session || session.buildExit !== 0 || session.generateExit !== 0) return false;
   if (!report.xcode || !report.sdk || report.phase !== "complete" || session.phase !== "complete") return false;
   const expected = selections(source, mode, shard);
@@ -167,6 +173,19 @@ export function checkShard(identity: Identity, source: Inventory, mode: Mode, sh
   if (report.model !== (expected.some(group => group.live) ? liveModel : "ui-fixture")) return false;
   return known(source, expected, session) && expected.length === session.tests.length &&
     expected.every((group, index) => passed(session.tests[index]!, group));
+}
+
+export function queueSummary(report: Report) {
+  const { session } = report;
+  const lines = [
+    `stage ${report.phase}/${session?.phase ?? "missing"}, queue exit ${report.queueExit}, generation exit ${session?.generateExit ?? null}, build exit ${session?.buildExit ?? null}, cleaned ${report.cleaned}`,
+    `list timeouts ${(report.listTimeouts ?? 0) + (session?.listTimeouts ?? 0)}`,
+  ];
+  for (const [label, item] of [["controller", report], ["session", session]] as const) {
+    if (item?.reason) lines.push(label + " reason " + item.reason);
+    if (item?.statusExit !== undefined) lines.push(label + " status exit " + item.statusExit);
+  }
+  return lines;
 }
 
 export function aggregate(identity: Identity, source: Inventory, mode: Mode, values: unknown[]) {
@@ -192,9 +211,12 @@ export function aggregate(identity: Identity, source: Inventory, mode: Mode, val
     const session = report.session;
     lines.push(`${shard} ${valid ? "passed" : "failed"} ${report.elapsedMs}ms, Xcode ${report.xcode}, SDK ${report.sdk}, minimum free ${report.minimumFreeBytes} bytes`);
     lines.push(`setup ${report.setupMs}ms, queue ${session?.queueMs ?? 0}ms, build ${session?.buildMs ?? 0}ms`);
+    if (!valid || report.listTimeouts || session?.listTimeouts) lines.push(...queueSummary(report));
+    const tests = session?.tests ?? [];
+    const failures = tests.filter((row, index) => !passed(row, expected[index]!));
     if (!valid) {
-      if (report.reason || session?.reason) lines.push("reason " + (report.reason ?? session?.reason));
-      lines.push(`stage ${report.phase}/${session?.phase ?? "missing"}, queue exit ${report.queueExit}, generation exit ${session?.generateExit}, build exit ${session?.buildExit}, cleaned ${report.cleaned}`);
+      lines.push(`last ${tests.at(-1)?.selector ?? "none"}, groups passed ${tests.length - failures.length}/${expected.length}`);
+      for (const row of failures) lines.push(`failed group ${row.selector}, exit ${row.exit}, service exit ${row.serviceExit}, media exit ${row.mediaExit}`);
     }
     if (session?.locations.length) lines.push(session.locations.join(" "));
     for (const [index, group] of expected.entries()) {
