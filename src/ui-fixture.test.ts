@@ -65,7 +65,7 @@ async function unusedPort() {
   return address.port;
 }
 
-type Frame = Event | LiveEvent;
+type EventData = { [Frame in Event | LiveEvent as Frame["type"]]: Frame["data"] };
 
 async function service(t: TestContext, ...seeds: string[]) {
   const port = await unusedPort();
@@ -115,12 +115,12 @@ async function service(t: TestContext, ...seeds: string[]) {
   }
   const command = (body: object, status = 202) => api("commands", JSON.stringify(body), status);
   const send = (text: string, extra = {}) => command({ type: "message.send", text, clientId: randomUUID(), ...extra });
-  async function next<K extends Frame["type"]>(type: K, matches: (data: Extract<Frame, { type: K }>["data"]) => boolean = () => true) {
+  async function next<K extends keyof EventData>(type: K, matches: (data: EventData[K]) => boolean = () => true) {
     for (;;) {
       const item = await events.next();
       assert.ok(!item.done, "the event stream ended before " + type);
       if (item.value.type !== type) continue;
-      const data = JSON.parse(item.value.data).data as Extract<Frame, { type: K }>["data"];
+      const data = JSON.parse(item.value.data).data as EventData[K];
       if (matches(data)) return data;
     }
   }
