@@ -150,9 +150,10 @@ export async function toolchain(signal: AbortSignal) {
     const opts = { cwd: "/", env: environment(developer), signal, timeout: 60_000 };
     try {
       const version = await output(["/usr/bin/xcodebuild", "-version"], opts);
+      const xcode = /^Xcode (27\.\d+(?:\.\d+)?)\s/.exec(version)?.[1];
       const sdk = await output(["/usr/bin/xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"], opts);
-      need(/^Xcode 27\./.test(version) && /^27\.\d+$/.test(sdk));
-      return { developer, sdk, udid: await device(developer, sdk, "Shutdown", signal) };
+      need(xcode && /^27\.\d+$/.test(sdk));
+      return { developer, xcode, sdk, udid: await device(developer, sdk, "Shutdown", signal) };
     } catch {
       signal.throwIfAborted();
     }

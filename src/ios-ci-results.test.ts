@@ -36,8 +36,8 @@ function green(shard: string, mode: "full" | "cold" = "full"): Report {
   });
   return {
     ...identity, mode, shard, model: "ui-fixture", started: 1234, elapsedMs: 10000, minimumFreeBytes: 10_000_000,
-    setupMs: 10, queueExit: 0, cleaned: true,
-    session: { queueMs: 100, generateExit: 0, buildExit: 0, buildMs: 300, locations: [], tests },
+    phase: "complete", xcode: "27.2", sdk: "27.2", setupMs: 10, queueExit: 0, cleaned: true,
+    session: { phase: "complete", queueMs: 100, generateExit: 0, buildExit: 0, buildMs: 300, locations: [], tests },
   };
 }
 
@@ -121,7 +121,7 @@ test("the aggregate rejects missing, duplicated, stale, interrupted or unsuccess
   rejects([cold[1], cold[1], cold[2]]);
   for (const change of [
     { attempt: "2" }, { run: "13" }, { head: identity.base }, { base: identity.head }, { cleaned: false },
-    { queueExit: 124 }, { session: null }, { model: "live" },
+    { queueExit: 124 }, { session: null }, { model: "live" }, { phase: "queue" }, { sdk: null },
   ]) rejects([{ ...cold[0], ...change }, ...cold.slice(1)]);
   for (const change of [{ exit: 65 }, { exit: 124 }, { serviceExit: 1 }, { bundle: null }]) {
     const first = structuredClone(cold);

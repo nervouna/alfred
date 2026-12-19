@@ -102,10 +102,16 @@ const testSchema = z.strictObject({
   done: z.boolean(), pushes: z.array(exit).max(5), bundle: evidence.nullable(), locations,
 });
 export const sessionSchema = z.strictObject({
+  phase: z.enum(["isolation", "queue", "device", "controller", "source", "generated", "derived-data",
+    "generation", "build", "reset", "fixture", "share", "push", "test", "bundle", "cleanup", "complete"]),
   queueMs: count, generateExit: exit.nullable(), buildExit: exit.nullable(), buildMs: count,
   locations, tests: z.array(testSchema),
 });
 export const reportSchema = z.strictObject({
+  phase: z.enum(["isolation", "base", "source", "inventory", "toolchain", "xcodegen", "queue", "session",
+    "cleanup", "report", "complete"]),
+  xcode: z.string().regex(/^27\.\d+(?:\.\d+)?$/).nullable(),
+  sdk: z.string().regex(/^27\.\d+$/).nullable(),
   base: z.string().regex(/^[0-9a-f]{40}$/), head: z.string().regex(/^[0-9a-f]{40}$/),
   run: z.string().regex(/^\d+$/), attempt: z.string().regex(/^\d+$/),
   mode: z.enum(["full", "cold"]), shard: z.string().regex(/^[a-z0-9-]+$/),
@@ -129,8 +135,7 @@ function passed(row: TestResult, { ids, selector }: Selection): boolean {
     exactCases(row.bundle.cases, ids) && row.bundle.cases.every(item => item.result === "Passed");
 }
 
-function known(source: Inventory, expected: Selection[], report: Report): boolean {
-  const session = report.session;
+export function known(source: Inventory, expected: Selection[], session: Session | null): boolean {
   if (!session) return true;
   const lines = session.locations.concat(...session.tests.map(test => test.locations));
   if (lines.some(line => !source.files.has(line.split(":")[0]!))) return false;
@@ -146,8 +151,9 @@ export function checkShard(identity: Identity, source: Inventory, mode: Mode, sh
   if (report.head !== identity.head || report.base !== identity.base || report.run !== identity.run || report.attempt !== identity.attempt) return false;
   const { session } = report;
   if (!report.cleaned || report.queueExit !== 0 || !session || session.buildExit !== 0 || session.generateExit !== 0) return false;
+  if (!report.xcode || !report.sdk || report.phase !== "complete" || session.phase !== "complete") return false;
   const expected = selections(source, mode, shard);
-  return known(source, expected, report) && expected.length === session.tests.length &&
+  return known(source, expected, session) && expected.length === session.tests.length &&
     expected.every((group, index) => passed(session.tests[index]!, group));
 }
 
@@ -161,7 +167,7 @@ export function aggregate(identity: Identity, source: Inventory, mode: Mode, val
     const matches = reports.filter(item => item?.shard === shard);
     const report = matches[0];
     const expected = selections(source, mode, shard);
-    if (matches.length !== 1 || !report || !known(source, expected, report)) {
+    if (matches.length !== 1 || !report || !known(source, expected, report.session)) {
       lines.push(shard + " missing, duplicate or invalid report");
       ok = false;
       continue;
@@ -171,7 +177,11 @@ export function aggregate(identity: Identity, source: Inventory, mode: Mode, val
     const valid = checkShard(identity, source, mode, shard, report);
     if (!valid) ok = false;
     const session = report.session;
-    lines.push(`${shard} ${valid ? "passed" : "failed"} ${report.elapsedMs}ms, setup ${report.setupMs}ms, queue ${session?.queueMs}ms, build ${session?.buildMs}ms, minimum free ${report.minimumFreeBytes} bytes`);
+    lines.push(`${shard} ${valid ? "passed" : "failed"} ${report.elapsedMs}ms, Xcode ${report.xcode}, SDK ${report.sdk}, minimum free ${report.minimumFreeBytes} bytes`);
+    lines.push(`setup ${report.setupMs}ms, queue ${session?.queueMs ?? 0}ms, build ${session?.buildMs ?? 0}ms`);
+    if (!valid) {
+      lines.push(`stage ${report.phase}/${session?.phase ?? "missing"}, queue exit ${report.queueExit}, generation exit ${session?.generateExit}, build exit ${session?.buildExit}, cleaned ${report.cleaned}`);
+    }
     if (session?.locations.length) lines.push(session.locations.join(" "));
     for (const [index, group] of expected.entries()) {
       const row = session?.tests[index];

@@ -21,17 +21,26 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
 
   async function inspect() {
     current.throwIfAborted();
+    session.phase = "isolation";
     need(hosted(process.env));
     const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8"));
     const identity = eventIdentity(process.env, event);
+    session.phase = "queue";
     await status(root, developer, current, facts);
+    session.phase = "device";
     const udid = await device(developer, sdk, "Booted", current);
+    need(udid === facts.udid);
+    session.phase = "generated";
     need(lstatSync(root).isDirectory() && lstatSync(app).isDirectory());
     if (project) need(digest(app, "generated") === project);
     else need(!existsSync(join(app, "ios/Alfred.xcodeproj")) && digest(app, "base") === slot.original);
+    session.phase = "derived-data";
     if (buildId) need(lstatSync(build).isDirectory() && lstatSync(build).ino === buildId);
     else need(!existsSync(build));
+    session.phase = "controller";
     const controller = digest(process.cwd(), "controller");
+    need(controller === facts.controller);
+    session.phase = "source";
     const source = digest(app, "source");
     current.throwIfAborted();
     return { ...identity, session: process.env.SIMQ_SESSION!, udid, source, controller, isolated: true, scratch: true, queue: true };
@@ -55,10 +64,15 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
 
   const builder = hostedRunner(facts, inspect, async (argv, extra) => {
     if (argv[0] === "xcodegen") {
+      session.phase = "generation";
       session.generateExit = await launch(argv, extra, 120_000, session.locations).finished;
-      if (session.generateExit === 0) project = digest(app, "generated");
+      if (session.generateExit === 0) {
+        session.phase = "generated";
+        project = digest(app, "generated");
+      }
       return session.generateExit;
     }
+    session.phase = "build";
     const before = Date.now();
     session.buildExit = await launch(argv, extra, 25 * 60_000, session.locations).finished;
     session.buildMs = Date.now() - before;
@@ -75,16 +89,20 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     if (pushDir) mkdirSync(pushDir);
     const runner: IOSReviewRunner = hostedRunner(facts, inspect, async (argv, extra) => {
       if (argv[0] === "xcrun") {
+        session.phase = "share";
         row.mediaExit = await launch(argv, extra, 60_000, row.locations).finished;
         return row.mediaExit;
       }
       need(!existsSync(path));
+      session.phase = "test";
       const timeout = selector === "AlfredTests" ? 20 * 60_000 : 50 * 60_000;
       const child = launch(argv, extra, timeout, row.locations);
       try {
         if (pushDir) {
+          session.phase = "push";
           await drivePush(selector, pushDir, row.pushes, async file => {
             const lease = await runner.verify(facts.head, "hosted");
+            session.phase = "push";
             need(lease?.queued && child.active());
             const command = ["xcrun", "simctl", "push", facts.udid, "com.example.alfred", file];
             return launch(command, {}, 30_000, row.locations).finished;
@@ -104,6 +122,8 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
       if (row.exit === null || row.exit === 0) throw new Error("Test dispatch failed");
     } finally {
       if (row.exit !== null && !current.aborted) {
+        const previous = session.phase;
+        session.phase = "bundle";
         const read = async (part: string) => {
           const argv = ["/usr/bin/xcrun", "xcresulttool", "get", "test-results", part, "--path", path];
           try {
@@ -113,6 +133,7 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
           }
         };
         row.bundle = bundle(await read("tests"), await read("summary"), ids, facts.udid);
+        session.phase = previous;
       }
     }
   }
@@ -129,6 +150,7 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
       if (session.tests.length) {
         for (const action of [["uninstall", facts.udid, "com.example.alfred"], ["keychain", facts.udid, "reset"]]) {
           need(await builder.verify(facts.head, "hosted"));
+          session.phase = "reset";
           await output(["/usr/bin/xcrun", "simctl", ...action], { cwd: root, env, signal, timeout: 60_000 });
         }
       }
@@ -137,14 +159,15 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
         await test(group, row, dir);
       } else {
         need(await builder.verify(facts.head, "hosted"));
+        session.phase = "fixture";
         const service = fixture(dir, group.seeds, signal, 55 * 60_000);
         try {
           await withFixture(service, signal, async (pairing, active) => {
             current = active;
             await test(group, row, dir, pairing);
           });
-          row.serviceExit = 0;
         } finally {
+          row.serviceExit = await service.finished;
           current = signal;
         }
       }
@@ -154,10 +177,11 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     }
   }
   need(await builder.verify(facts.head, "hosted"));
+  session.phase = "complete";
 }
 
 if (import.meta.main) {
-  const session: Session = { queueMs: 0, generateExit: null, buildExit: null, buildMs: 0, locations: [], tests: [] };
+  const session: Session = { phase: "isolation", queueMs: 0, generateExit: null, buildExit: null, buildMs: 0, locations: [], tests: [] };
   const cancel = new AbortController();
   for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(name, () => cancel.abort());
   try {
