@@ -1,0 +1,192 @@
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statfsSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { z } from "zod";
+import {
+  device, digest, download, environment, hosted, need, queueEnvironment, queueRevision, snapshot,
+  status, toolchain, verifyQueue, type Slot,
+} from "./host.ts";
+import { inventory, matrix, selections, type Inventory, type Mode } from "./inventory.ts";
+import { account, candidateCommand, cleanScratch, handOff, prepareBoundary, verifyBoundary } from "./isolation.ts";
+import { output, start } from "./process.ts";
+import { aggregate, checkShard, known, reportSchema, sessionSchema, type Report } from "./results.ts";
+import { eventIdentity, type Identity } from "./session.ts";
+
+async function execute(root: string, scratch: string, report: Report, signal: AbortSignal): Promise<Inventory> {
+  need(hosted(process.env));
+  const boundary = await prepareBoundary(root, signal);
+  const { base, head, run, attempt, mode, shard, started } = report;
+  report.phase = "base";
+  const trusted = await snapshot(join(root, "base"), base, signal);
+  need(digest(trusted, "base") === digest(process.cwd(), "base"));
+  report.phase = "source";
+  const app = await snapshot(join(scratch, "candidate"), head, signal);
+  const original = digest(app, "base");
+  report.phase = "inventory";
+  const source = inventory(app);
+  selections(source, mode, shard);
+  report.phase = "toolchain";
+  const { developer, xcode, sdk, udid } = await toolchain(signal);
+  report.xcode = xcode;
+  report.sdk = sdk;
+  const env = environment(developer);
+  report.phase = "queue";
+  const simq = join(root, "simq");
+  await download(`https://raw.githubusercontent.com/nervouna/agent-workflows/${queueRevision}/skills/simq/bin/simq`, simq, signal);
+  const opts = { cwd: root, env, signal, timeout: 60_000 };
+  report.phase = "xcodegen";
+  if (!existsSync("/opt/homebrew/bin/xcodegen")) {
+    await output(["/opt/homebrew/bin/brew", "install", "xcodegen"], {
+      ...opts, timeout: 240_000, env: { ...env, HOMEBREW_NO_AUTO_UPDATE: "1", HOMEBREW_NO_ANALYTICS: "1" },
+    });
+  }
+  await output(["/opt/homebrew/bin/xcodegen", "--version"], opts);
+  await output(candidateCommand(developer, ["/usr/bin/defaults", "write", "com.apple.iphonesimulator", "ConnectHardwareKeyboard", "-bool", "false"]), { ...opts, cwd: "/" });
+  report.phase = "isolation";
+  await handOff(join(scratch, "candidate"), signal);
+  need(await verifyBoundary(root, signal) === boundary);
+  report.phase = "queue";
+  await status(root, developer, signal);
+  const facts = {
+    base, head, run, attempt, udid, session: randomUUID(), source: digest(app, "source"),
+    controller: digest(process.cwd(), "controller"), queue: true, boundary, isolated: !!boundary, scratch: lstatSync(app).uid === account.uid,
+  };
+  const slot: Slot = { root, scratch, app, original, developer, sdk, facts, mode, shard, started, queued: Date.now() };
+  report.setupMs = slot.queued - started;
+  const context: NodeJS.ProcessEnv = { ...queueEnvironment(root, developer), SIMQ_SESSION: facts.session };
+  for (const key of [
+    "GITHUB_ACTIONS", "GITHUB_REPOSITORY", "GITHUB_WORKSPACE", "GITHUB_EVENT_PATH", "GITHUB_EVENT_NAME", "GITHUB_REF",
+    "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "RUNNER_TEMP", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_ARCH",
+  ]) context[key] = process.env[key];
+  const argv = [
+    verifyQueue(root), "run", "--device", udid, "--time-limit", "86m", "--",
+    process.execPath, join(import.meta.dirname, "slot.ts"), JSON.stringify(slot),
+  ];
+  let text = "";
+  const command = start(argv, {
+    cwd: process.cwd(), env: context, signal, timeout: started + 87 * 60_000 - Date.now(), grace: 165_000,
+    output(chunk) {
+      if (text.length < 1_048_576) text += chunk;
+    },
+  });
+  report.queueExit = await command.finished;
+  report.phase = "cleanup";
+  const cleanup = AbortSignal.timeout(90_000);
+  await status(root, developer, cleanup);
+  need(await device(developer, sdk, "Shutdown", cleanup) === udid);
+  report.phase = "report";
+  need(text.length < 1_048_576);
+  const session = sessionSchema.parse(JSON.parse(text));
+  const expected = selections(source, mode, shard);
+  need(known(source, expected, session));
+  report.session = session;
+  report.phase = report.queueExit === 0 ? "complete" : "session";
+  return source;
+}
+
+async function run(identity: Identity, mode: Mode, shard: string, dir: string, signal: AbortSignal) {
+  need(matrix(mode).includes(shard) && hosted(process.env));
+  const temp = realpathSync(process.env.RUNNER_TEMP!);
+  mkdirSync(dir, { mode: 0o700, recursive: true });
+  need(realpathSync(dir).startsWith(temp + "/") && !realpathSync(dir).startsWith(process.cwd() + "/"));
+  for (const key of ["GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY"]) {
+    need(realpathSync(process.env[key]!).startsWith(temp + "/"));
+  }
+  const root = mkdtempSync("/private/tmp/at-");
+  const scratch = mkdtempSync("/private/tmp/ios-");
+  chmodSync(scratch, 0o711);
+  const report: Report = {
+    phase: "isolation", xcode: null, sdk: null,
+    ...identity, mode, shard, model: "ui-fixture", started: Date.now(), minimumFreeBytes: Number.MAX_SAFE_INTEGER,
+    elapsedMs: 0, setupMs: 0, queueExit: null, session: null, cleaned: false,
+  };
+  function sample() {
+    const { bsize, bavail } = statfsSync(root);
+    report.minimumFreeBytes = Math.min(report.minimumFreeBytes, bsize * bavail);
+  }
+  const timer = setInterval(sample, 2000);
+  let source: Inventory | undefined;
+  try {
+    sample();
+    source = await execute(root, scratch, report, signal);
+    signal.throwIfAborted();
+  } finally {
+    clearInterval(timer);
+    sample();
+    try {
+      for (const name of readdirSync(scratch)) {
+        const dir = join(scratch, name);
+        if (lstatSync(dir).uid === account.uid) await cleanScratch(dir);
+      }
+      rmSync(scratch, { recursive: true, force: true });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+    report.elapsedMs = Date.now() - report.started;
+    report.cleaned = !!source && !signal.aborted;
+    const value = reportSchema.parse(report);
+    console.log(`stage ${value.phase}/${value.session?.phase ?? "missing"}, elapsed ${value.elapsedMs}ms, queue exit ${value.queueExit}`);
+    writeFileSync(join(dir, shard + ".json"), JSON.stringify(value), { flag: "wx" });
+  }
+  need(source && checkShard(identity, source, mode, shard, report));
+}
+
+async function reconcile(identity: Identity, mode: Mode, dir: string, signal: AbortSignal) {
+  const root = mkdtempSync(join(tmpdir(), "ios-ci-"));
+  try {
+    const app = await snapshot(join(root, "candidate"), identity.head, signal);
+    digest(app, "base");
+    const source = inventory(app);
+    const values: unknown[] = [];
+    for (const name of readdirSync(dir)) {
+      const file = join(dir, name);
+      const stat = lstatSync(file);
+      need(stat.isFile() && stat.size <= 1_048_576 && matrix(mode).includes(name.replace(/\.json$/, "")));
+      const value = reportSchema.parse(JSON.parse(readFileSync(file, "utf8")));
+      need(name === value.shard + ".json");
+      values.push(value);
+    }
+    const result = aggregate(identity, source, mode, values);
+    console.log(result.lines.join("\n"));
+    console.log("Wall time (ms)", result.wallMs);
+    need(result.ok);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const [command, arg, input, destination] = process.argv.slice(2);
+  if (command === "help") {
+    console.log("node scripts/ios-ci/cli.ts matrix <full|cold>");
+    console.log("node scripts/ios-ci/cli.ts run <full|cold> <shard> <report-directory>");
+    console.log("node scripts/ios-ci/cli.ts aggregate <full|cold> <report-directory>");
+    return;
+  }
+  const mode = z.enum(["full", "cold"]).parse(arg);
+  if (command === "matrix") {
+    console.log(JSON.stringify(matrix(mode)));
+    return;
+  }
+  console.log("Verifying workflow identity");
+  const identity = eventIdentity(process.env, JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8")));
+  const cancel = new AbortController();
+  for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(name, () => cancel.abort());
+  need(input);
+  if (command === "aggregate") {
+    await reconcile(identity, mode, resolve(input), cancel.signal);
+  } else {
+    need(command === "run" && destination);
+    await run(identity, mode, input, resolve(destination), cancel.signal);
+  }
+}
+
+if (import.meta.main) {
+  try {
+    await main();
+  } catch {
+    console.error("iOS review failed or incomplete");
+    process.exitCode = 1;
+  }
+}
