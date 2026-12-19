@@ -37,10 +37,13 @@ export function invocation(developer: string, app: string, command: string[], ex
   const pairing = extra.TEST_RUNNER_ALFRED_PAIRING;
   requireBoundary(!pairing || command[1] === "test-without-building");
   const push = extra.TEST_RUNNER_ALFRED_PUSH_DIR;
+  const profile = extra.TEST_RUNNER_ALFRED_UI_PROFILE;
+  requireBoundary(profile === undefined || (profile === "openai" && pairing));
   const script = [
     'test "$(/usr/bin/id -u)" = "$1"', 'cd "$2"', 'shift 2',
     pairing ? 'IFS= read -r TEST_RUNNER_ALFRED_PAIRING && export TEST_RUNNER_ALFRED_PAIRING || exit 1' : "",
     push ? 'export TEST_RUNNER_ALFRED_PUSH_DIR="$1"; shift' : "",
+    profile ? "export TEST_RUNNER_ALFRED_UI_PROFILE=openai" : "",
     'exec "$@"',
   ].join("\n");
   const args = ["/bin/sh", "-ec", script, "execute", String(account.uid), app];

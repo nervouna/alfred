@@ -2,7 +2,7 @@ import { PairingSchema } from "../src/api/schema.ts";
 
 type Review =
   | { kind: "hosted"; stage: "prepare" }
-  | { kind: "hosted"; stage: "test"; selector: string; bundle: string; pairing?: () => Promise<unknown>; pushDir?: string }
+  | { kind: "hosted"; stage: "test"; selector: string; bundle: string; pairing?: () => Promise<unknown>; pushDir?: string; profile?: "openai" }
   | { kind: "package" | "contract" | "app" }
   | { kind: "ui"; group: string; pairing: () => Promise<unknown> };
 
@@ -99,6 +99,7 @@ export async function reviewIOS(runner: IOSReviewRunner | undefined, commit: str
         pending("need scratch app-dev pairing");
       }
       env.TEST_RUNNER_ALFRED_PAIRING = JSON.stringify(pairing.data);
+      if (check.profile === "openai") env.TEST_RUNNER_ALFRED_UI_PROFILE = check.profile;
       if (selector === "AlfredUITests/ShareUITests") await run(["xcrun", "simctl", "addmedia", udid, "ios/Alfred/Avatar/Clips/still.png"]);
     }
     await run(["xcodebuild", "test-without-building", ...options, `-only-testing:${selector}`,

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { account, candidateCommand } from "./isolation.ts";
 import { setTimeout } from "node:timers/promises";
 import { output } from "./process.ts";
@@ -8,6 +8,7 @@ import type { Facts } from "./session.ts";
 import type { Mode } from "./inventory.ts";
 
 export const queueRevision = "c434342d1acd9c33dead1c36b1072d1459d9c2c8";
+export const sessionLimitMs = 85 * 60_000;
 const queueHash = "1b719365847ab4155af8b91098aeaa81b4d6447d9aeb4600c9396819ee841c3e";
 export const path = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
@@ -78,9 +79,12 @@ const generated = new Set([
 ]);
 
 export function digest(dir: string, kind: "source" | "base" | "controller" | "generated"): string {
+  const absolute = resolve(dir);
+  const root = join(realpathSync(dirname(absolute)), basename(absolute));
+  need(lstatSync(root).isDirectory());
   const hash = createHash("sha256");
   function visit(entry: string) {
-    const full = join(dir, entry);
+    const full = join(root, entry);
     if (kind === "generated") need(realpathSync(full) === full);
     const stat = lstatSync(full);
     if (kind === "source" && (entry === "ios/build" || entry === "ios/Alfred.xcodeproj")) {
@@ -97,7 +101,7 @@ export function digest(dir: string, kind: "source" | "base" | "controller" | "ge
       for (const name of readdirSync(full).sort()) visit(join(entry, name));
     } else if (stat.isSymbolicLink() && kind === "controller" && entry.startsWith("node_modules/")) {
       const target = realpathSync(full);
-      need(target.startsWith(dir + "/node_modules/"));
+      need(target.startsWith(root + "/node_modules/"));
       hash.update(target);
     } else {
       need(stat.isFile());

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { inventory, matrix, selections, swiftCases } from "../scripts/ios-ci/inventory.ts";
+import { inventory, liveMatrix, matrix, selections, swiftCases } from "../scripts/ios-ci/inventory.ts";
 import { aggregate, bundle, checkShard, diagnostics, type Report } from "../scripts/ios-ci/results.ts";
 
 const source = inventory(".");
@@ -43,6 +43,56 @@ function green(shard: string, mode: "full" | "cold" = "full"): Report {
 
 const reports = matrix("full").map(key => green(key));
 const cold = matrix("cold").map(key => green(key, "cold"));
+
+test("live acceptance requires each paid group on one trusted SHA, with only the question Push method using Luna", () => {
+  const main = { ...identity, base: identity.head };
+  const rows = structuredClone(reports);
+  const plan = liveMatrix(source);
+  assert.deepEqual(plan.map(row => row.shard), matrix("full"));
+  assert.deepEqual(plan.filter(row => row.live).map(row => row.shard), ["chat", "ideas", "documents", "commands", "notifications"]);
+  const paid: string[] = [];
+  for (const row of rows) {
+    row.mode = "live";
+    row.base = main.head;
+    const all = selections(source, "live", row.shard);
+    assert.deepEqual(all.flatMap(item => item.ids), selections(source, "full", row.shard).flatMap(item => item.ids));
+    for (const [index, item] of all.entries()) {
+      if (!item.live) continue;
+      row.model = "gpt-6-luna";
+      paid.push(item.selector);
+      row.session!.tests[index]!.live = { model: row.model, requests: 8, answers: item.live.answers, stopped: item.live.stopped };
+    }
+  }
+  assert.deepEqual(paid, [
+    "AlfredUITests/ChatUITests", "AlfredUITests/TasksUITests", "AlfredUITests/AnnotationsUITests",
+    "AlfredUITests/ShareUITests", "AlfredUITests/RunsUITests", "AlfredUITests/QuestionsUITests",
+    "AlfredUITests/BotsUITests", "AlfredUITests/PushUITests/testTappingAnActionOfAQuestionNotificationAnswersItInTheBackground",
+  ]);
+  const accepted = (values: unknown[]) => aggregate(main, source, "live", values).ok;
+  assert.equal(accepted(rows), true);
+  assert.equal(accepted(reports), false);
+  assert.equal(aggregate(main, source, "full", rows).ok, false);
+  assert.equal(aggregate(identity, source, "live", rows.map(row => ({ ...row, ...identity }))).ok, false);
+  for (const selector of paid) {
+    for (const change of [undefined, { model: "gpt-6.3-astra" }, { requests: 0 }, { answers: 0 }, { raw: "private" }]) {
+      const changed = structuredClone(rows);
+      const test = changed.flatMap(row => row.session!.tests).find(row => row.selector === selector)!;
+      Object.assign(test, { live: change ? { ...test.live!, ...change } : undefined });
+      assert.equal(accepted(changed), false, selector);
+    }
+  }
+  for (const change of [{ attempt: "2" }, { head: identity.base }, { run: "13" }, { model: "ui-fixture" }]) {
+    assert.equal(accepted(rows.map(row => row.shard === "chat" ? { ...row, ...change } : row)), false);
+  }
+  const misplaced = structuredClone(rows);
+  const push = misplaced.find(row => row.shard === "notifications")!.session!.tests;
+  push[0]!.live = push[1]!.live;
+  assert.equal(accepted(misplaced), false);
+  const questions = rows.flatMap(row => row.session!.tests).find(row => row.selector.endsWith("/QuestionsUITests"))!;
+  assert.deepEqual(questions.live, { model: "gpt-6-luna", requests: 8, answers: 2, stopped: 1 });
+  questions.live!.stopped = 0;
+  assert.equal(accepted(rows), false);
+});
 
 test("the full plan covers both targets exactly once and cold trials stay independent", () => {
   assert.ok(source.groups.AlfredTests!.length >= 378);

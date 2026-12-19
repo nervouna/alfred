@@ -1,9 +1,13 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
-export type Mode = "full" | "cold";
+export type Mode = "full" | "cold" | "live";
 export type Inventory = { groups: Record<string, string[]>; files: Set<string> };
-export type Selection = { selector: string; ids: string[]; seeds: string[] };
+export type LivePlan = { answers: number; stopped: number };
+export type Selection = { selector: string; ids: string[]; seeds: string[]; live?: LivePlan };
+export const liveModel = "gpt-6-luna";
+export const maxRequests = 32;
+export const maxServices = 8;
 
 const plans: Record<string, Record<string, string[]>> = {
   unit: { AlfredTests: [] },
@@ -19,19 +23,45 @@ const plans: Record<string, Record<string, string[]>> = {
 };
 const groups = Object.keys(Object.assign({}, ...Object.values(plans)));
 
+const questionPush = "AlfredUITests/PushUITests/testTappingAnActionOfAQuestionNotificationAnswersItInTheBackground";
 export const pushes = new Map<string, [number, number]>([
   ["AlfredUITests/PushUITests/testNotificationsFollowTheForegroundRuleAndATapOpensTheChatAtItsMessage", [5, 5]],
-  ["AlfredUITests/PushUITests/testTappingAnActionOfAQuestionNotificationAnswersItInTheBackground", [1, 4]],
+  [questionPush, [1, 4]],
+]);
+
+const liveGroups = new Map<string, LivePlan>([
+  ["AlfredUITests/ChatUITests", { answers: 2, stopped: 0 }],
+  ["AlfredUITests/TasksUITests", { answers: 1, stopped: 0 }],
+  ["AlfredUITests/AnnotationsUITests", { answers: 2, stopped: 0 }],
+  ["AlfredUITests/ShareUITests", { answers: 1, stopped: 0 }],
+  ["AlfredUITests/RunsUITests", { answers: 2, stopped: 0 }],
+  ["AlfredUITests/QuestionsUITests", { answers: 2, stopped: 1 }],
+  ["AlfredUITests/BotsUITests", { answers: 2, stopped: 0 }],
+  [questionPush, { answers: 1, stopped: 0 }],
 ]);
 
 export function matrix(mode: Mode): string[] {
   return mode === "cold" ? ["cold-1", "cold-2", "cold-3"] : Object.keys(plans);
 }
 
+export function liveMatrix(source: Inventory) {
+  const seen = new Set<string>();
+  const jobs = matrix("live").map(shard => {
+    const groups = selections(source, "live", shard).filter(group => group.live);
+    for (const { selector } of groups) {
+      if (seen.has(selector)) throw new Error("Duplicate paid group");
+      seen.add(selector);
+    }
+    return { shard, live: groups.length > 0 };
+  });
+  if (seen.size !== liveGroups.size || seen.size > maxServices) throw new Error("Invalid paid groups");
+  return jobs;
+}
+
 export function selections(source: Inventory, mode: Mode, shard: string): Selection[] {
   if (!matrix(mode).includes(shard)) throw new Error("Unknown shard");
   const plan = mode === "cold" ? { ...plans.unit, ...plans.settings } : plans[shard]!;
-  return Object.entries(plan).flatMap(([group, seeds]) => {
+  const result: Selection[] = Object.entries(plan).flatMap(([group, seeds]) => {
     const ids = source.groups[group];
     if (!ids?.length) throw new Error("Missing test group");
     if (group === "PushUITests") {
@@ -40,6 +70,10 @@ export function selections(source: Inventory, mode: Mode, shard: string): Select
     const selector = group === "AlfredTests" ? group : "AlfredUITests/" + group;
     return [{ selector, ids, seeds }];
   });
+  if (mode === "live") {
+    for (const item of result) item.live = liveGroups.get(item.selector);
+  }
+  return result;
 }
 
 export function swiftCases(target: "AlfredTests" | "AlfredUITests", text: string): string[] {
