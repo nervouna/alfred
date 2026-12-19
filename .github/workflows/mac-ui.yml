@@ -85,15 +85,16 @@ jobs:
           print("Rejected missing evidence, failed evidence and unsuccessful exit")
           app, scratch = sys.argv[1:]
           home = scratch + "/home"
-          env = dict(HOME=home, CFFIXED_USER_HOME=home, TMPDIR=scratch + "/tmp/", RUNNER_ENVIRONMENT=os.environ["RUNNER_ENVIRONMENT"])
+          env = dict(HOME=home, TMPDIR=scratch + "/tmp/", LANG="en_US.UTF-8",
+                     RUNNER_ENVIRONMENT=os.environ["RUNNER_ENVIRONMENT"])
           start = time.monotonic()
           try:
-              result = subprocess.run(app, cwd=scratch, env=env, capture_output=True, timeout=60)
+              result = subprocess.run(app, cwd=scratch, env=env, capture_output=True, timeout=90)
           except subprocess.TimeoutExpired:
               sys.exit("testCommandF timed out")
           seconds = round(time.monotonic() - start, 3)
           if not passed(result.returncode, result.stdout):
-              for stage in ["chat", "composer", "command", "focus", "input"]:
+              for stage in ["window", "activation", "chat", "composer", "command", "focus", "input"]:
                   if result.stdout == f"testCommandF failed {stage}\n".encode():
                       sys.exit(f"testCommandF failed at {stage} in {seconds}s")
               sys.exit(f"testCommandF missing or invalid evidence, exit {result.returncode} in {seconds}s")

@@ -38,17 +38,20 @@ final class MacAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.activate()
         Task { await testCommandF() }
     }
 
     private func testCommandF() async {
+        await waitFor("window") { NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeKey }) }
+        guard let window = NSApp.windows.first(where: { $0.isVisible && $0.canBecomeKey }) else { exit(1) }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        await waitFor("activation") { window.isKeyWindow }
         await waitFor("chat") {
-            guard let window = NSApp.keyWindow, window.isVisible,
-                  let editor = window.firstResponder as? NSTextView else { return false }
+            guard let editor = window.firstResponder as? NSTextView else { return false }
             return self.model.isPaired && self.selection.item == .alfred && editor.isEditable && !editor.isFieldEditor
         }
-        guard let window = NSApp.keyWindow, let composer = window.firstResponder as? NSTextView else { exit(1) }
+        guard let composer = window.firstResponder as? NSTextView else { exit(1) }
         post("a", keyCode: 0, to: window)
         await waitFor("composer") {
             window.firstResponder === composer && composer.string == "a" && self.model.composerText == "a"
