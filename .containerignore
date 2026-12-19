@@ -2,4 +2,5 @@
 .github
 .claude
 .agents
+.dev-utilities
 node_modules
