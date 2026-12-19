@@ -191,6 +191,23 @@ test("the aggregate rejects missing, duplicated, stale, interrupted or unsuccess
   }
 });
 
+test("setup and session failures report fixed reasons and never qualify as successful runs", () => {
+  for (const reason of ["runtime", "simulator", "executor", "policy", "boundary", "source", "session", "private detail"]) {
+    const rows = structuredClone(cold);
+    const row = rows[0]!;
+    const setup = reason === "runtime" || reason === "simulator";
+    const target = setup ? row : row.session!;
+    Object.assign(target, { reason });
+    assert.equal(aggregate(identity, source, "cold", rows).ok, false);
+    target.phase = setup ? "toolchain" : "isolation";
+    const result = aggregate(identity, source, "cold", rows);
+    assert.equal(result.ok, false);
+    const text = result.lines.join("\n");
+    assert.doesNotMatch(text, /private detail/);
+    if (reason !== "private detail") assert.ok(text.includes("reason " + reason), reason);
+  }
+});
+
 test("only public Swift source locations and known test names survive diagnostics", () => {
   const text = "private/SettingsUITests.swift:430:12: error: private payload\nunknown.swift:1: error: private";
   assert.deepEqual(diagnostics(text, source), ["SettingsUITests.swift:430"]);

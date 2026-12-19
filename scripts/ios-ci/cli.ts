@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import {
-  device, digest, download, environment, hosted, need, queueEnvironment, queueRevision, snapshot,
+  device, digest, download, environment, hosted, need, prepareWorkspace, queueEnvironment, queueRevision, snapshot,
   sessionLimitMs, status, toolchain, verifyQueue, type Slot,
 } from "./host.ts";
 import { inventory, liveMatrix, liveModel, matrix, selections, type Inventory, type Mode } from "./inventory.ts";
@@ -15,8 +15,9 @@ import { aggregate, checkShard, known, reportSchema, sessionSchema, type Report 
 import { eventIdentity, type Identity } from "./session.ts";
 
 async function execute(root: string, scratch: string, report: Report, signal: AbortSignal, key?: string): Promise<Inventory> {
+  report.reason = "host";
   need(hosted(process.env));
-  const boundary = await prepareBoundary(root, signal);
+  const boundary = await prepareBoundary(root, signal, report);
   const { base, head, run, attempt, mode, shard, started } = report;
   report.phase = "base";
   const trusted = await snapshot(join(root, "base"), base, signal);
@@ -29,7 +30,7 @@ async function execute(root: string, scratch: string, report: Report, signal: Ab
   const expected = selections(source, mode, shard);
   need(expected.some(item => item.live) === Boolean(key));
   report.phase = "toolchain";
-  const { developer, xcode, sdk, udid } = await toolchain(signal);
+  const { developer, xcode, sdk, udid } = await toolchain(signal, report);
   report.xcode = xcode;
   report.sdk = sdk;
   const env = environment(developer);
@@ -45,16 +46,18 @@ async function execute(root: string, scratch: string, report: Report, signal: Ab
   }
   await output(["/opt/homebrew/bin/xcodegen", "--version"], opts);
   await output(candidateCommand(developer, ["/usr/bin/defaults", "write", "com.apple.iphonesimulator", "ConnectHardwareKeyboard", "-bool", "false"]), { ...opts, cwd: "/" });
+  report.phase = "source";
+  const prepared = prepareWorkspace(app, original);
   report.phase = "isolation";
   await handOff(join(scratch, "candidate"), signal);
-  need(await verifyBoundary(root, signal) === boundary);
+  await verifyBoundary(root, signal, report, boundary);
   report.phase = "queue";
   await status(root, developer, signal);
   const facts = {
-    base, head, run, attempt, udid, session: randomUUID(), source: digest(app, "source"),
+    base, head, run, attempt, udid, session: randomUUID(), source: prepared.source,
     controller: digest(process.cwd(), "controller"), queue: true, boundary, isolated: !!boundary, scratch: lstatSync(app).uid === account.uid,
   };
-  const slot: Slot = { root, scratch, app, original, developer, sdk, facts, mode, shard, started, queued: Date.now() };
+  const slot: Slot = { root, scratch, app, prepared: prepared.base, developer, sdk, facts, mode, shard, started, queued: Date.now() };
   report.setupMs = slot.queued - started;
   const context: NodeJS.ProcessEnv = { ...queueEnvironment(root, developer), SIMQ_SESSION: facts.session };
   for (const key of [
@@ -137,6 +140,7 @@ async function run(identity: Identity, mode: Mode, shard: string, dir: string, s
     report.cleaned = !!source && !signal.aborted;
     const value = reportSchema.parse(report);
     console.log(`stage ${value.phase}/${value.session?.phase ?? "missing"}, elapsed ${value.elapsedMs}ms, queue exit ${value.queueExit}`);
+    if (value.reason || value.session?.reason) console.log("reason", value.reason ?? value.session?.reason);
     writeFileSync(join(dir, shard + ".json"), JSON.stringify(value), { flag: "wx" });
   }
   need(source && checkShard(identity, source, mode, shard, report));
