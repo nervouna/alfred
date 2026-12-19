@@ -75,7 +75,7 @@ For the phone, the `phone-install` skill (`.agents/skills/phone-install/SKILL.md
 
 ## Run against a local Alfred
 
-`node scripts/app-dev.ts` runs the real handler behind the command API, and the workbench on `http://127.0.0.1:8787` without TLS. Point `ALFRED_STATE_DIR` and `ALFRED_WORKSPACE` at new scratch directories and set `ALFRED_ANTHROPIC_API_KEY`. Keep the state path short: the Unix socket path must fit in about 104 bytes. It prints the pairing as one `[pairing]` line to paste into the app; `--repair` pairs a new device. Messages other than commands run the model. The header of `scripts/app-dev.ts` lists every option, including the `--seed-*` ones the UI test groups use.
+For trusted development, `node scripts/app-dev.ts --ui-fixture` runs the handler behind the command API and the loopback workbench on `http://127.0.0.1:8787`. Give it three distinct empty scratch directories for `HOME`, `ALFRED_STATE_DIR` and `ALFRED_WORKSPACE`. Keep the state path short so the Unix socket path fits in about 104 bytes. Paste the private `[pairing]` line into the app. The fixture supports the UI test prompts and seed flags without provider calls. Ordinary `app-dev` without that flag uses a real provider and may incur charges.
 
 ## Test
 
@@ -117,3 +117,5 @@ The `UI` workflow runs on every same-repository PR to main and every push to mai
 Open the run summary and check the full SHA, run and attempt. Find the first failing group and stage, then check its selector, Swift locations and the case list in the matching `ui-full-<run>-<attempt>-<shard>` artifact. A missing result, skip, crash or interrupted command fails the check. Preserve first-pass results. To repeat a PR run, use **Re-run all jobs**. Partial retries cannot assemble a passing result.
 
 From **Actions → UI → Run workflow** on `main`, choose `full` for all checks or `cold` for three independent runs of `AlfredTests` followed by `SettingsUITests`. Changes to the two standalone chat hosts, shared pairing or Settings tests also request cold trials on PRs. `trials` reports these separately. They never count toward `ui`.
+
+For paid acceptance, use **Actions → Live UI → Run workflow** on `main` with `mode=live`. Only a fresh dispatch is valid. The `ui-live` environment supplies the dedicated OpenAI input to the controller step on shards with model requests. The scratch service restricts those requests to GPT-6 Luna. Other groups retain the fixture. Check the `live` summary for the dispatched main SHA, the Mac result and successful `gpt-6-luna` activity for each model-dependent group. Keep #666 open until the first complete live pass.

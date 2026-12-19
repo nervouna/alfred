@@ -13,7 +13,9 @@ Start review in the trusted `main` checkout. Read repository instructions and ma
 
 Require `UI / ui` from GitHub Actions for the final PR commit. The hosted controller uses `reviewIOS` from the trusted base's `scripts/review-ios.ts`. It verifies isolation and scratch inputs at each step, runs a separate `--ui-fixture` service and handles Share media and both Push drivers. Never run candidate commands locally. An unverifiable result blocks acceptance.
 
-Compare the summary's head, run and attempt with the dispatched revision. Read the first failing shard, phase, selector and Swift locations, then its matching case JSON. A skip, interrupted job, incomplete inventory or missing Mac result blocks the full check. A cold trial or diagnostic retry cannot replace it. See `ios/README.md` for full and cold dispatch. Keep live acceptance separate and pending until verified.
+For the separate package review call `await reviewIOS(runner, commit, { kind: "package" })` with the approved runner from `AGENTS.md`. Keep the `contract` checks in `api-contract`. Never load the runner or its configuration from the candidate. The hosted `prepare` and `test` stages cover the signed simulator build, `AlfredTests` and the UI groups on the verified queue.
+
+Compare the summary's head, run and attempt with the dispatched revision. Read the first failing shard, phase, selector and Swift locations, then its matching case JSON. A skip, interrupted job, incomplete inventory or missing Mac result blocks the full check. A cold trial or diagnostic retry cannot replace it. See `ios/README.md` for full and cold dispatch. Only the separate `Live UI` dispatch on trusted main can verify GPT-6 Luna. Keep any unmet live acceptance pending.
 
 ## Trusted development only
 
@@ -43,22 +45,16 @@ xcodebuild build-for-testing -project ios/Alfred.xcodeproj -scheme Alfred -desti
 
 ## The stack
 
-`AlfredUITests` drive the app against a running `scripts/app-dev.ts` (its header lists every option). Use one Bash session per group. This local development example calls a real provider. Obtain the dev key file path (`DEV_KEY_FILE`) privately from the maintainer. Never assume inherited credentials or print the key, pairing or their locations. Disable tracing and stop on any setup error. Pass seed flags as positional arguments.
+`AlfredUITests` drive the app against a running `scripts/app-dev.ts` (its header lists every option). Use one Bash session per group. This trusted development example uses the credential-free fixture. Keep the scratch pairing private. Disable tracing and stop on any setup error. Pass seed flags as positional arguments.
 
 ```bash
 set +x
 set -e
-key=$(cat "${DEV_KEY_FILE:?}")
-test -n "$key"
 S=$(mktemp -d /tmp/at.XXXXXX)
-mkdir "$S/state" "$S/ws"
-(
-  unset CLAUDE_CODE_ENTRYPOINT
-  export ALFRED_STATE_DIR="$S/state" ALFRED_WORKSPACE="$S/ws" ALFRED_ANTHROPIC_API_KEY="$key"
-  exec node scripts/app-dev.ts "$@"
-) > "$S/app-dev.log" 2>&1 &
+mkdir "$S/home" "$S/state" "$S/ws"
+env -i PATH=/usr/bin:/bin HOME="$S/home" ALFRED_STATE_DIR="$S/state" ALFRED_WORKSPACE="$S/ws" \
+  "$(command -v node)" scripts/app-dev.ts --ui-fixture "$@" > "$S/app-dev.log" 2>&1 &
 stack_pid=$!
-unset key
 ```
 
 - Keep these scratch paths short for the API socket (about 104 bytes). Never use deployed state or workspace.

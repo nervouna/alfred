@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const workflow = readFileSync(new URL("../.github/workflows/ui.yml", import.meta.url), "utf8");
+const live = readFileSync(new URL("../.github/workflows/ui-live.yml", import.meta.url), "utf8");
 
 test("every maintained PR and main push use the credential-free base controller", () => {
   assert.match(workflow, /pull_request:\n    branches: \[main\]\n  push:\n    branches: \[main\]\n  workflow_dispatch:/);
@@ -17,9 +18,42 @@ test("every maintained PR and main push use the credential-free base controller"
   assert.match(workflow, /^permissions: \{\}$/m);
   assert.equal(workflow.match(/contents: read/g)?.length, 1);
   assert.doesNotMatch(workflow, /pull_request_target|paths:|paths-ignore|self-hosted|actions\/checkout|secrets|environment:|\blive\b|continue-on-error/i);
-  for (const block of workflow.matchAll(/run: \|\n((?: {10}.*\n?)+)/g)) {
-    execFileSync("bash", ["-n"], { input: block[1]!.replace(/^ {10}/gm, "") });
+});
+
+test("both workflow documents are checked on the runner and their shell blocks parse", () => {
+  assert.match(workflow, /YAML\.safe_load_file/);
+  assert.ok(workflow.includes('"$source_root"/.github/workflows/ui*.yml'));
+  for (const source of [workflow, live]) {
+    const scripts = [...source.matchAll(/run: \|\n((?: {10}.*\n?)+)/g)];
+    assert.ok(scripts.length > 0);
+    for (const block of scripts) execFileSync("bash", ["-n"], { input: block[1]!.replace(/^ {10}/gm, "") });
   }
+});
+
+test("live acceptance requires one explicit main dispatch and isolates the provider step", () => {
+  assert.match(live, /^on:\n  workflow_dispatch:\n    inputs:\n      mode:/m);
+  assert.match(live, /options: \[live\]/);
+  assert.doesNotMatch(live, /pull_request|workflow_call|push:|schedule:|actions\/checkout|self-hosted|continue-on-error/);
+  assert.match(live, /^permissions: \{\}$/m);
+  assert.ok(live.includes("github.event_name == 'workflow_dispatch' && inputs.mode == 'live'"));
+  assert.ok(live.includes("github.ref == 'refs/heads/main' && github.run_attempt == '1'"));
+  assert.ok(live.includes("github.workflow_sha == github.sha"));
+  assert.ok(live.includes("github.workflow_ref == 'nervouna/alfred/.github/workflows/ui-live.yml@refs/heads/main'"));
+  assert.ok(live.includes("node scripts/ios-ci/cli.ts matrix live"));
+  assert.ok(live.includes("select(.live == true)"));
+  assert.ok(live.includes("select(.live == false)"));
+  assert.equal(live.match(/secrets\./g)?.length, 1);
+  assert.equal(live.match(/environment:/g)?.length, 1);
+  assert.equal(live.match(/ALFRED_OPENAI_API_KEY/g)?.length, 2);
+  const provider = live.split("\n  provider:\n")[1]!.split("\n  mac:\n")[0]!;
+  assert.match(provider, /needs: plan\n    if: \*dispatch\n    environment: ui-live/);
+  assert.ok(provider.includes("include: ${{ fromJSON(needs.plan.outputs.provider) }}"));
+  assert.ok(provider.includes("ALFRED_OPENAI_API_KEY: ${{ secrets.ALFRED_OPENAI_API_KEY }}"));
+  assert.match(provider, /if: matrix\.live == true\n        env:\n          ALFRED_OPENAI_API_KEY:/);
+  assert.match(provider, /exec node scripts\/ios-ci\/cli\.ts run live "\$SHARD" "\$RUNNER_TEMP\/reports"/);
+  assert.match(live, /needs: \[plan, fixture, provider, mac\]\n    if: always\(\)/);
+  assert.match(live, /node scripts\/ios-ci\/cli\.ts aggregate live "\$RUNNER_TEMP\/reports"/);
+  assert.ok(live.includes("pattern: ui-live-${{ github.run_id }}-${{ github.run_attempt }}-*"));
 });
 
 test("all full and cold shards publish only their own first-pass JSON for independent reconciliation", () => {
@@ -62,4 +96,24 @@ test("the full job requires successful upstream jobs and Mac evidence for this h
   for (const time of ["", "-1", "NaN", "Infinity", "1s"]) assert.equal(verify({ MAC_SECONDS: time }), 1);
   assert.equal(verify({ MODE: "cold", MAC: "skipped", MAC_SHA: "", MAC_SECONDS: "" }), 0);
   assert.equal(verify({ MODE: "cold", MOBILE: "failure" }), 1);
+});
+
+test("live acceptance cannot be satisfied by only one half of its matrix or a stale Mac result", () => {
+  const code = /<<'GATE'[^\n]*\n([\s\S]*?)\n          GATE/.exec(live)?.[1];
+  assert.ok(code);
+  const head = "a".repeat(40);
+  const valid = {
+    FIXTURE: "success", PROVIDER: "success", RECONCILED: "success", MAC: "success",
+    GITHUB_SHA: head, MAC_SHA: head, MAC_ATTEMPT: "1", MAC_SECONDS: "1.5",
+  };
+  function verify(change: Record<string, string>) {
+    return spawnSync(process.execPath, ["--input-type=module"], { input: code, env: { ...valid, ...change } }).status;
+  }
+  assert.equal(verify({}), 0);
+  for (const job of ["FIXTURE", "PROVIDER", "RECONCILED", "MAC"]) {
+    for (const state of ["", "skipped", "cancelled", "failure"]) assert.equal(verify({ [job]: state }), 1);
+  }
+  assert.equal(verify({ MAC_SHA: "b".repeat(40) }), 1);
+  assert.equal(verify({ MAC_ATTEMPT: "2" }), 1);
+  assert.equal(verify({ MAC_SECONDS: "Infinity" }), 1);
 });

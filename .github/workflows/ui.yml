@@ -84,6 +84,21 @@ jobs:
             cold=$(node scripts/ios-ci/cli.ts matrix cold)
             echo "cold=$cold" >> "$GITHUB_OUTPUT"
           fi
+      - name: Check both workflow documents before dispatch
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_root="$CONTROLLER"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            source_root="$RUNNER_TEMP/source/alfred-$HEAD_SHA"
+          fi
+          ruby -ryaml -e 'ARGV.each do |file|
+            begin
+              YAML.safe_load_file(file, aliases: true).fetch("jobs")
+            rescue StandardError
+              abort "Invalid UI workflow YAML"
+            end
+          end' "$source_root"/.github/workflows/ui*.yml
 
   simulator:
     needs: plan
