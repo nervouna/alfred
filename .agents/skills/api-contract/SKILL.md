@@ -54,7 +54,7 @@ Past examples: settings #194, ideas #150, documents #127.
 
 ### 6. Check
 
-For candidate review, import `reviewIOS` from `scripts/review-ios.ts` on trusted `main` and call `await reviewIOS(runner, commit, { kind: "contract" })` under the runner requirements in `AGENTS.md`. The approved external runner verifies isolation and scratch inputs before each command and executes the checks there. A clean environment alone is insufficient. Leave unverifiable checks pending and blocking, with no local fallback. The unsigned simulator build checks compilation only. CI does not cover `AlfredTests` or UI acceptance (see `app-test`).
+For candidate review follow `AGENTS.md`. Require the Node checks, package tests, compilation and the full `ui` result for the exact PR head. The `UI` workflow uses `reviewIOS` from the trusted base's `scripts/review-ios.ts` to run `AlfredTests` and all UI groups on isolated hosted simulators. The unsigned simulator build checks compilation only. Never run candidate commands locally. The scratch service uses the base contract, so verify candidate server changes with the shared fixtures and report any outstanding integration or live check separately. See `app-test` for evidence.
 
 Run these commands directly only during trusted development.
 

@@ -79,7 +79,7 @@ For the phone, the `phone-install` skill (`.agents/skills/phone-install/SKILL.md
 
 ## Test
 
-The `app-test` skill (`.agents/skills/app-test/SKILL.md`) is how to run them: the package tests (`AlfredKitTests` and `AlfredAppCoreTests`), `AlfredTests` (what needs the app host: its views' presentation, `Bundle.main`, the Share Extension's code), and each `AlfredUITests` group against its `app-dev` stack.
+Use the `app-test` skill (`.agents/skills/app-test/SKILL.md`) for trusted development. The package tests cover both libraries. `AlfredTests` uses the app host for views, `Bundle.main` and Share Extension code. Each `AlfredUITests` group drives a separate scratch stack in CI. The two composer layout tests enable dictation availability on Debug simulators even without speech assets. Verify real speech and microphone permissions on a phone.
 
 ## Mac app
 
@@ -110,4 +110,10 @@ xcodebuild -project ios/Alfred.xcodeproj -scheme AlfredMac -destination 'generic
 
 ## Continuous integration
 
-`.github/workflows/ios.yml` runs on changes to `ios/` and `fixtures/`: an `alfredkit` job runs `swift test` (both libraries' tests), and an `app` job builds the simulator target, then builds the `AlfredMac` scheme and runs `AlfredMacTests`, on `macos-26`. No runner has Xcode 27 yet, so it picks the newest installed one and overrides `IPHONEOS_DEPLOYMENT_TARGET` and `MACOSX_DEPLOYMENT_TARGET` (`project.yml` stays at 27.0); remove the override once a runner has Xcode 27. CI does not run `AlfredTests` or the UI tests.
+The `iOS` workflow keeps the package tests, simulator compilation, Mac build and Mac logic tests on `macos-26` for client and fixture changes. It lowers the deployment targets for compilation when that image's SDK is older than 27.
+
+The `UI` workflow runs on every same-repository PR to main and every push to main. On PRs the controller and `app-dev` service come from the event's immutable base and the app and test inventory come from the head. Main runs use the dispatched commit throughout. Fresh `xcode-27` runners use the pinned simulator queue and default simulator signing. The `ui` job requires every app and UI case, including Share and both Push paths, and the Mac window check. `ui-fixture` exercises model interactions without credentials or provider requests. Live model acceptance, manual device checks and release signing remain separate.
+
+Open the run summary and check the full SHA, run and attempt. Find the first failing group and stage, then check its selector, Swift locations and the case list in the matching `ui-full-<run>-<attempt>-<shard>` artifact. A missing result, skip, crash or interrupted command fails the check. Preserve first-pass results. To repeat a PR run, use **Re-run all jobs**. Partial retries cannot assemble a passing result.
+
+From **Actions → UI → Run workflow** on `main`, choose `full` for all checks or `cold` for three independent runs of `AlfredTests` followed by `SettingsUITests`. Changes to the two standalone chat hosts, shared pairing or Settings tests also request cold trials on PRs. `trials` reports these separately. They never count toward `ui`.

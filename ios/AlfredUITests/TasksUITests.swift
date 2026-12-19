@@ -8,6 +8,7 @@ import XCTest
 final class TasksUITests: XCTestCase {
     private let patience: TimeInterval = 30
     private let modelPatience: TimeInterval = 120
+    private let openAI = ProcessInfo.processInfo.environment["ALFRED_UI_PROFILE"] == "openai"
 
     @MainActor
     func testATaskIsCreatedPausedResumedRunAndEnded() throws {
@@ -54,7 +55,8 @@ final class TasksUITests: XCTestCase {
             if !finished.exists { app.swipeUp() }
             return finished.exists
         }, "no run of the task finished\n\(app.debugDescription)")
-        XCTAssertTrue(finished.label.contains("haiku"), "the run did not use haiku: \(finished.label)")
+        let expectedModel = openAI ? "gpt-6-luna" : "haiku-5-5"
+        XCTAssertTrue(finished.label.components(separatedBy: ", ").contains(expectedModel), "the run did not use \(expectedModel): \(finished.label)")
 
         // The chat shows the task's name over the message the run delivered.
         openTab("对话", in: app)
@@ -130,8 +132,10 @@ final class TasksUITests: XCTestCase {
         let briefField = element("task.form.brief", in: app)
         briefField.tap()
         briefField.typeText(brief)
-        // The tier is named by the model the instance runs it on (`Claude Haiku 5.5`, `haiku` before the settings are read).
-        app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "haiku")).firstMatch.tap()
+        let model = openAI ? "GPT-6 Luna" : "Claude Haiku 5.5"
+        let choice = app.buttons.matching(NSPredicate(format: "label == %@", model)).firstMatch
+        XCTAssertTrue(choice.waitForExistence(timeout: patience), "the task picker does not offer \(model)")
+        choice.tap()
         replaceText(in: element("task.form.budget", in: app), with: budget)
         element("task.form.save", in: app).tap()
         XCTAssertTrue(element("task.form.save", in: app).waitForNonExistence(timeout: patience), "the form did not close\n\(app.debugDescription)")
