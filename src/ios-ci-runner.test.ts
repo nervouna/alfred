@@ -5,18 +5,60 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { reviewIOS } from "../scripts/review-ios.ts";
 import { checkQueue, digest } from "../scripts/ios-ci/host.ts";
+import { account, boundaryProof, candidateCommand, invocation } from "../scripts/ios-ci/isolation.ts";
 import { eventIdentity, hostedRunner, type Facts } from "../scripts/ios-ci/session.ts";
 import { drivePush, withFixture, type Service } from "../scripts/ios-ci/driver.ts";
 import { start } from "../scripts/ios-ci/process.ts";
 
 const sha = "a".repeat(40);
 const identity = { base: "b".repeat(40), head: sha, run: "11", attempt: "1" };
-const facts: Facts = { ...identity, session: "abc", udid: "device", source: "snapshot", controller: "trusted", queue: true, isolated: true, scratch: true };
+const facts: Facts = { ...identity, session: "abc", udid: "device", source: "snapshot", controller: "trusted", queue: true, isolated: true, scratch: true, boundary: "verified" };
 const pairing = {
   version: 1, server: "http://127.0.0.1:8787", access: { clientId: "app-dev.access", clientSecret: "synthetic" },
   device: { id: "abc234", token: "x".repeat(43) },
 };
 const prepare = { kind: "hosted", stage: "prepare" } as const;
+
+test("the private controller and the test principal stay distinct on verification and dispatch", async () => {
+  const owner = { uid: 501, ino: 22, mode: 0o40700 };
+  const proof = { owner: 501, executor: account.uid, denied: true, protected: [owner] };
+  const boundary = boundaryProof(proof);
+  for (const drift of [
+    { owner: account.uid }, { executor: 501 }, { denied: false }, { protected: [] },
+    { protected: [{ ...owner, uid: account.uid }] }, { protected: [{ ...owner, mode: 0o40755 }] },
+    { protected: [{ ...owner, ino: 23 }] },
+  ]) {
+    for (const at of [1, 2]) {
+      let times = 0;
+      const runner = hostedRunner({ ...facts, boundary }, async () => {
+        const current = ++times === at ? { ...proof, ...drift } : proof;
+        return { ...facts, boundary: boundaryProof(current) };
+      }, async () => assert.fail("isolation changed"));
+      await assert.rejects(reviewIOS(runner, sha, prepare));
+    }
+  }
+});
+
+test("generation, signed builds and simulator commands always use the scratch account and its USER", () => {
+  for (const tool of ["/opt/homebrew/bin/xcodegen", "/usr/bin/xcodebuild", "/usr/bin/xcrun"]) {
+    const command = candidateCommand("/Applications/Xcode.app/Contents/Developer", [tool, "check"]);
+    assert.ok(command.includes("USER=" + account.name));
+    assert.ok(command.includes("HOME=" + account.home));
+    assert.ok(command.includes("asuser"));
+    assert.ok(command.includes("-i"));
+    assert.equal(command[command.indexOf("-u") + 1], account.name);
+    assert.deepEqual(command.slice(-2), [tool, "check"]);
+    const entry = invocation("sdk", "/temporary/app", [tool, "check"], {});
+    assert.ok(entry.argv.includes("USER=" + account.name));
+    assert.ok(entry.argv.includes("/temporary/app"));
+    assert.equal(entry.input, undefined);
+  }
+  const extra = { TEST_RUNNER_ALFRED_PAIRING: "synthetic" };
+  assert.throws(() => invocation("sdk", "/temporary/app", ["xcodebuild", "build-for-testing"], extra));
+  const test = invocation("sdk", "/temporary/app", ["xcodebuild", "test-without-building"], extra);
+  assert.equal(test.input, "synthetic\n");
+  assert.ok(!test.argv.join(" ").includes("synthetic"));
+});
 
 test("a snapshot cannot drift, import links or hide changed controller dependencies", t => {
   const root = mkdtempSync(join(tmpdir(), "snapshot-"));
