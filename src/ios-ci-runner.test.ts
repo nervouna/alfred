@@ -83,6 +83,37 @@ test("a snapshot cannot drift, import links or hide changed controller dependenc
   assert.throws(() => digest(root, "controller"));
 });
 
+test("an ancestor alias preserves the snapshot but the root and generated inputs cannot be links", t => {
+  const root = mkdtempSync(join(tmpdir(), "alias-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const controller = join(root, "actual", "controller");
+  const deps = join(controller, "node_modules");
+  mkdirSync(deps, { recursive: true });
+  const alias = join(root, "alias");
+  symlinkSync("actual", alias);
+  const viaAlias = join(alias, "controller");
+  writeFileSync(join(deps, "tool"), "public");
+  symlinkSync("tool", join(deps, "bin"));
+  assert.equal(digest(viaAlias, "controller"), digest(controller, "controller"));
+  symlinkSync("controller", join(alias, "other"));
+  assert.throws(() => digest(join(alias, "other"), "controller"));
+  const files = ["Alfred/Alfred.entitlements", "Alfred/Info.plist", "AlfredMac/Info.plist",
+    "AlfredShare/AlfredShare.entitlements", "AlfredShare/Info.plist", "Alfred.xcodeproj/project.pbxproj",
+    "Alfred.xcodeproj/xcshareddata/xcschemes/Alfred.xcscheme"];
+  for (const file of files) {
+    const path = join(controller, "ios", file);
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, "generated");
+  }
+  assert.equal(digest(viaAlias, "generated"), digest(controller, "generated"));
+  const plist = join(controller, "ios", "Alfred", "Info.plist");
+  rmSync(plist);
+  symlinkSync("Alfred.entitlements", plist);
+  assert.throws(() => digest(viaAlias, "generated"));
+  symlinkSync("../ios/Alfred/Info.plist", join(deps, "outside"));
+  assert.throws(() => digest(viaAlias, "controller"));
+});
+
 test("the pinned queue must show this process and device until it releases the slot", () => {
   const holder = { pid: 34, session: "session", slot: "1", udid: "device" };
   const idle = "slots (2):\n  slot 1: free\n  slot 2: free\nwaiting (0):\nbooted simulators no slot holds (0):";
