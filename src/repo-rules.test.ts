@@ -100,6 +100,13 @@ test("XcodeGen excludes maintenance instructions from the app and UI tests", () 
   }
 });
 
+test("Git and container builds exclude root-local maintenance files", () => {
+  const paths = [".dev-utilities/example", ".dev-utilities/nested/example"];
+  const ignored = execFileSync("git", ["check-ignore", "--", ...paths], { cwd: ROOT, encoding: "utf8" });
+  assert.deepEqual(ignored.trim().split("\n"), paths);
+  assert.match(read(".containerignore"), /^\.dev-utilities$/m);
+});
+
 test("orchestration requires Codex review", () => {
   assert.equal(JSON.parse(read(".orchestrate.json")).codexReview, true);
 });
