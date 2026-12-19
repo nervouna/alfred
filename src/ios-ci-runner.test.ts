@@ -106,12 +106,32 @@ test("an ancestor alias preserves the snapshot but the root and generated inputs
     writeFileSync(path, "generated");
   }
   assert.equal(digest(viaAlias, "generated"), digest(controller, "generated"));
+  const project = join(controller, "ios/Alfred.xcodeproj/project.pbxproj");
+  const generated = digest(controller, "generated");
+  writeFileSync(project, "changed");
+  assert.notEqual(digest(controller, "generated"), generated);
   const plist = join(controller, "ios", "Alfred", "Info.plist");
   rmSync(plist);
   symlinkSync("Alfred.entitlements", plist);
   assert.throws(() => digest(viaAlias, "generated"));
   symlinkSync("../ios/Alfred/Info.plist", join(deps, "outside"));
   assert.throws(() => digest(viaAlias, "controller"));
+});
+
+test("a change after the build prevents the first test from running", async () => {
+  for (const drift of [{ source: "changed" }, { isolated: false }, { session: "other" }, { udid: "other" }]) {
+    let built = false;
+    const runner = hostedRunner(facts, async () => built ? { ...facts, ...drift } : facts, async argv => {
+      assert.equal(built, false);
+      built = argv[1] === "build-for-testing";
+      return 0;
+    });
+    await reviewIOS(runner, sha, prepare);
+    assert.equal(built, true);
+    await assert.rejects(reviewIOS(runner, sha, {
+      kind: "hosted", stage: "test", selector: "AlfredTests", bundle: "/tmp/unit.xcresult",
+    }), /runner verification failed/);
+  }
 });
 
 test("the pinned queue must show this process and device until it releases the slot", () => {
