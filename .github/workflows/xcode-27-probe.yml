@@ -1,8 +1,6 @@
 name: Xcode 27 cold probe
 
 on:
-  push:
-    branches: [664-xcode-27-probe]
   pull_request:
     types: [opened]
     branches: [main]
@@ -13,17 +11,16 @@ jobs:
   cold:
     if: >-
       github.repository == 'nervouna/alfred' &&
-      (github.event_name == 'push' ||
-       (github.event.pull_request.draft &&
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        github.head_ref == '664-xcode-27-probe'))
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == '664-xcode-27-probe'
     strategy:
       fail-fast: false
       matrix:
-        trial: ${{ fromJSON(github.event_name == 'push' && '["pilot"]' || '[1,2,3]') }}
+        trial: [1, 2, 3]
     name: Cold ${{ matrix.trial }}
     runs-on: xcode-27
-    timeout-minutes: 30
+    timeout-minutes: 75
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       HOMEBREW_NO_AUTO_UPDATE: "1"
@@ -152,10 +149,18 @@ jobs:
               return process.wait()
 
           def error_locations(text):
-              locations = re.findall(r"\b([\w+.-]+\.swift):(\d{1,6}):(?:\d+:)?\s*error:", text)
-              for file, line in sorted(set(locations)):
+              pattern = r"\b([\w+.-]+\.swift)\s*:\s*(\d{1,6})\s*:\s*(?:\d+\s*:\s*)?error\s*:(.*)"
+              kinds = ["XCTAssertEqual", "XCTAssertNotEqual", "XCTAssertTrue", "XCTAssertFalse",
+                       "XCTAssertNotNil", "XCTAssertNil", "XCTAssertLessThanOrEqual", "XCTAssertGreaterThanOrEqual",
+                       "XCTAssertLessThan", "XCTAssertGreaterThan", "XCTAssertThrowsError", "XCTAssertNoThrow",
+                       "XCTAssert", "XCTFail", "XCTUnwrap", "threw error", "timed out", "timeout", "failed"]
+              for file, line, detail in sorted(set(re.findall(pattern, text, re.I))):
                   if file in sources:
-                      print("swift_error", file, int(line))
+                      kind = next((item for item in kinds if item.lower() in detail.lower()), "other")
+                      print("swift_error", file, int(line), kind)
+
+          def remaining():
+              return 4250 - (monotonic() - start)
 
           def queued(action, limit, extra=(), env=None):
               command = [simq, "run", "--device", device, "--time-limit", limit, "--",
@@ -163,11 +168,17 @@ jobs:
                          "-scheme", "Alfred", "-destination", f"id={device}", "-derivedDataPath", "ios/build",
                          "-parallel-testing-enabled", "NO", *extra]
               with tempfile.TemporaryFile(dir=root) as log:
+                  status = None
                   process = subprocess.Popen(command, cwd=app, env=env, stdout=log, stderr=subprocess.STDOUT)
                   try:
-                      status = process.wait(timeout=max(1, 1630 - (monotonic() - start)))
+                      status = process.wait(timeout=max(1, remaining()))
+                  except subprocess.TimeoutExpired:
+                      print("diagnostic overall timeout")
+                      status = 124
                   finally:
-                      stop(process, 100)
+                      stopped = stop(process, 100)
+                      if stopped != status:
+                          print("stopped_exit", stopped)
                   log.seek(0)
                   text = log.read().decode(errors="replace")
               print("queue_exit", status)
@@ -175,54 +186,85 @@ jobs:
                   match = re.search(pattern, text, re.M)
                   if match:
                       print(field, float(match[1]))
+              lower = text.lower()
               for marker in ["BUILD FAILED", "CodeSign failed", "No space left", "Unable to find a destination",
                              "pairing.error", "could not shut down", "Failed to launch", "Testing failed",
                              "requires a development team", "Failed to boot", "simctl bootstatus exit",
-                             "Failed to install", "failed to build", "Test runner exited", "timed out"]:
-                  if marker in text:
+                             "Failed to install", "failed to build", "Test runner exited", "timed out", "threw error",
+                             "app crash", "application crashed", "early unexpected exit", "main thread checker",
+                             "runtime issue", "XCTUnwrap", "NSException", "fatal error", "signal", "invalid resource",
+                             "no avatar in the snapshot", "the condition never held"]:
+                  if marker.lower() in lower:
                       print("diagnostic", marker)
               if status:
                   error_locations(text)
               return status, text
 
-          def test(suite, expected, pairing=None):
+          def test_methods(target):
+              methods = {}
+              for file in (app / "ios" / target).glob("*.swift"):
+                  current = None
+                  for line in file.read_text().splitlines():
+                      case = re.search(r"\bclass (\w+): XCTestCase", line)
+                      if case:
+                          current = case[1]
+                      method = re.search(r"\bfunc (test\w+)\(", line)
+                      if current and method:
+                          methods[method[1]] = f"{target}/{current}/{method[1]}"
+              return methods
+
+          def observed(label, methods, text):
+              outcomes = {}
+              pattern = (r"Test [Cc]ase [^\n]*?\b(test\w+)[\]()']*\s+(passed|failed|skipped)"
+                         r"(?: on '[^'\n]+')?\s*\((\d+(?:\.\d+)?)\s+seconds?\)")
+              for name, state, seconds in re.findall(pattern, text):
+                  if name in methods and name not in outcomes:
+                      outcomes[name] = state
+                      if label == "SettingsUITests":
+                          print("settings_case", name, state, "seconds", float(seconds))
+              states = list(outcomes.values())
+              print("observed", label, "completed", len(states), "passed", states.count("passed"),
+                    "failed", states.count("failed"), "skipped", states.count("skipped"))
+              return outcomes
+
+          def test(label, selectors, expected, limit, pairing=None):
               env = os.environ.copy()
               if pairing:
                   env["TEST_RUNNER_ALFRED_PAIRING"] = pairing
-              result = root / f"{suite.split('/')[-1]}.xcresult"
-              extra = [f"-only-testing:{suite}", "-collect-test-diagnostics", "never", "-resultBundlePath", result]
-              with phase(suite):
-                  status, text = queued("test-without-building", "8m", extra, env)
-              summary = {}
+              result = root / f"{label}.xcresult"
+              extra = [f"-only-testing:{selector}" for selector in selectors]
+              extra.extend(["-collect-test-diagnostics", "never", "-resultBundlePath", result])
+              with phase(label):
+                  status, text = queued("test-without-building", limit, extra, env)
+              methods = test_methods(selectors[0].split("/")[0])
+              outcomes = observed(label, methods, text)
+              failures = {name for name, state in outcomes.items() if state == "failed"}
+              ok = False
               try:
-                  summary = json.loads(output("xcrun", "xcresulttool", "get", "test-results", "summary", "--path", result))
+                  summary = json.loads(output("xcrun", "xcresulttool", "get", "test-results", "summary", "--path", result, timeout=30))
+                  for failure in summary.get("testFailures") or []:
+                      for key in ["testIdentifierString", "testName", "testIdentifier"]:
+                          failures.update(re.findall(r"\btest\w+", str(failure.get(key, ""))))
                   passed = int(summary["passedTests"])
                   failed = int(summary["failedTests"])
                   skipped = int(summary["skippedTests"])
                   total = int(summary["totalTestCount"])
-                  if int(summary.get("expectedFailures", 0)):
-                      print("expected_failures", int(summary["expectedFailures"]))
-                      return False
-              except (RuntimeError, ValueError, TypeError, KeyError):
+                  expected_failures = int(summary.get("expectedFailures", 0))
+                  print(f"counts {label} total={total} passed={passed} failed={failed} skipped={skipped} expected_failures={expected_failures}")
+                  ok = total == passed == expected and failed == skipped == expected_failures == 0
+              except (RuntimeError, ValueError, TypeError, KeyError, subprocess.TimeoutExpired):
+                  print("missing_summary", label)
                   counts = re.findall(r"Executed (\d+) tests?, (?:with (\d+) tests? skipped and |(\d+) tests? skipped, )?(?:with )?(\d+) failures? ", text)
-                  if not counts:
-                      print("missing_counts", suite)
-                      return False
-                  count, skip1, skip2, failures = counts[-1]
-                  total, skipped, failed = int(count), int(skip1 or skip2 or 0), int(failures)
-                  passed = total - skipped - failed
-                  print("counts_from_xctest")
-              print(f"counts {suite} total={total} passed={passed} failed={failed} skipped={skipped}")
-              if failed or status:
-                  names = set(re.findall(r"Test Case .*?\b(test\w+)[\]()']* failed", text))
-                  for failure in summary.get("testFailures") or []:
-                      for key in ["testIdentifierString", "testName", "testIdentifier"]:
-                          names.update(re.findall(r"\btest\w+", str(failure.get(key, ""))))
-                  for file in (app / "ios" / suite.split("/")[0]).glob("*.swift"):
-                      for name in re.findall(r"\bfunc (test\w+)\(", file.read_text()):
-                          if name in names:
-                              print("failed_test", name)
-              return status == 0 and total == passed == expected and failed == skipped == 0
+                  if counts:
+                      count, skip1, skip2, failures_count = counts[-1]
+                      total, skipped, failed = int(count), int(skip1 or skip2 or 0), int(failures_count)
+                      print(f"xctest_counts {label} total={total} failed={failed} skipped={skipped}")
+                      ok = total == len(outcomes) == expected and failed == skipped == 0
+              failed_methods = sorted(methods[name] for name in failures if name in methods)
+              for method in failed_methods:
+                  print("failed_test", label, method)
+              observed_ok = all(state == "passed" for state in outcomes.values())
+              return status == 0 and ok and not failed_methods and observed_ok, failed_methods
 
           def pair(server, log):
               for _ in range(60):
@@ -257,7 +299,7 @@ jobs:
                   try:
                       with phase("pairing"):
                           pairing = pair(server, log)
-                      ok = test("AlfredUITests/SettingsUITests", 7, pairing)
+                      ok, _ = test("SettingsUITests", ["AlfredUITests/SettingsUITests"], 7, "30m", pairing)
                       require(server.poll() is None)
                   finally:
                       status = stop(server, 10)
@@ -295,10 +337,17 @@ jobs:
                       output("xcodegen", "generate", "--spec", "ios/project.yml", cwd=app)
                   try:
                       with phase("cold_build"):
-                          status, _ = queued("build-for-testing", "10m")
+                          status, _ = queued("build-for-testing", "22m")
                           require(status == 0)
-                      unit_ok = test("AlfredTests", 378)
+                      unit_ok, failures = test("AlfredTests", ["AlfredTests"], 378, "15m")
                       settings_ok = settings()
+                      print(f"primary_elapsed={monotonic()-start:.2f} free={sample()} minimum={min(samples)} unit={unit_ok} settings={settings_ok}")
+                      if failures and remaining() >= 360:
+                          subset = failures[:8]
+                          retry_ok, _ = test("diagnostic_unit_retry", subset, len(subset), "4m")
+                          print("diagnostic_unit_retry_passed", retry_ok)
+                      elif failures:
+                          print("diagnostic_unit_retry_insufficient_time")
                       require(unit_ok and settings_ok)
                   finally:
                       check_queue()
