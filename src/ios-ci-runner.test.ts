@@ -207,6 +207,10 @@ test("the pinned queue must show this process and device until it releases the s
   for (const change of [{ pid: 123 }, { session: "other" }, { udid: "other" }, { slot: "2" }]) {
     assert.throws(() => checkQueue(busy, { ...holder, ...change }));
   }
+  for (const line of ["slot 1: free", "session: other", "device:  iPhone 18 Pro (other)", "waiting (1):", "unclassified"]) {
+    assert.throws(() => checkQueue(busy + "\n" + line, holder));
+    assert.throws(() => checkQueue(idle + "\n" + line));
+  }
 });
 
 test("events bind both revisions and the workflow attempt without using mutable refs", () => {

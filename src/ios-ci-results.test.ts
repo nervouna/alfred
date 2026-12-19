@@ -208,6 +208,45 @@ test("setup and session failures report fixed reasons and never qualify as succe
   }
 });
 
+test("a cleanup failure retains the session failure, last group and both sets of queue observations", () => {
+  const rows = structuredClone(cold);
+  const row = rows[0]!;
+  const session = row.session!;
+  Object.assign(row, { phase: "cleanup", reason: "status-timeout", statusExit: 124, cleaned: false, queueExit: 1, listTimeouts: 1 });
+  Object.assign(session, { phase: "queue", reason: "slot", statusExit: 0, listTimeouts: 2 });
+  session.tests[1]!.exit = null;
+  session.tests[1]!.bundle = null;
+  const result = aggregate(identity, source, "cold", rows);
+  assert.equal(result.ok, false);
+  const text = result.lines.join("\n");
+  for (const part of [
+    "stage cleanup/queue", "queue exit 1", "build exit 0", "reason status-timeout", "reason slot",
+    "status exit 124", "status exit 0", "list timeouts 3", "last AlfredUITests/SettingsUITests", "groups passed 1/2",
+  ]) assert.ok(text.includes(part), part);
+  for (const change of [{ statusExit: 256 }, { listTimeouts: -1 }, { reason: "private" }, { raw: "private" }]) {
+    const bad = { ...session, ...change };
+    const invalid = aggregate(identity, source, "cold", [{ ...row, session: bad }, ...rows.slice(1)]);
+    assert.equal(invalid.ok, false);
+    assert.doesNotMatch(invalid.lines.join("\n"), /private/);
+  }
+});
+
+test("a recovered listing timeout remains visible and cannot override a failed job or first test", () => {
+  const rows = structuredClone(cold);
+  const first = rows[0]!;
+  Object.assign(first.session!, { listTimeouts: 1 });
+  const recovered = aggregate(identity, source, "cold", rows);
+  assert.equal(recovered.ok, true);
+  assert.match(recovered.lines.join("\n"), /list timeouts 1/);
+  for (const change of [{ statusExit: 125 }, { queueExit: 124 }, { session: null }]) {
+    assert.equal(checkShard(identity, source, "cold", first.shard, { ...first, ...change }), false);
+  }
+  first.session!.tests[0]!.exit = 65;
+  const failed = aggregate(identity, source, "cold", rows);
+  assert.equal(failed.ok, false);
+  assert.match(failed.lines.join("\n"), /failed group AlfredTests.*exit 65/);
+});
+
 test("only public Swift source locations and known test names survive diagnostics", () => {
   const text = "private/SettingsUITests.swift:430:12: error: private payload\nunknown.swift:1: error: private";
   assert.deepEqual(diagnostics(text, source), ["SettingsUITests.swift:430"]);
