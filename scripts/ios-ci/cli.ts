@@ -115,7 +115,9 @@ async function run(identity: Identity, mode: Mode, shard: string, dir: string, s
 async function reconcile(identity: Identity, mode: Mode, dir: string, signal: AbortSignal) {
   const root = mkdtempSync(join(tmpdir(), "ios-ci-"));
   try {
-    const source = inventory(await snapshot(join(root, "candidate"), identity.head, signal));
+    const app = await snapshot(join(root, "candidate"), identity.head, signal);
+    digest(app, "base");
+    const source = inventory(app);
     const values: unknown[] = [];
     for (const name of readdirSync(dir)) {
       const file = join(dir, name);

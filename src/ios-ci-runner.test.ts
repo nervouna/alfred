@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { reviewIOS } from "../scripts/review-ios.ts";
+import { checkQueue, digest } from "../scripts/ios-ci/host.ts";
 import { eventIdentity, hostedRunner, type Facts } from "../scripts/ios-ci/session.ts";
 import { drivePush, withFixture, type Service } from "../scripts/ios-ci/driver.ts";
 import { start } from "../scripts/ios-ci/process.ts";
@@ -16,6 +17,42 @@ const pairing = {
   device: { id: "abc234", token: "x".repeat(43) },
 };
 const prepare = { kind: "hosted", stage: "prepare" } as const;
+
+test("a snapshot cannot drift, import links or hide changed controller dependencies", t => {
+  const root = mkdtempSync(join(tmpdir(), "snapshot-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "Test.swift");
+  writeFileSync(path, "version 1");
+  const source = digest(root, "source");
+  writeFileSync(path, "version 2");
+  assert.notEqual(digest(root, "source"), source);
+  const base = digest(root, "base");
+  const dependencies = join(root, "node_modules");
+  mkdirSync(dependencies);
+  const tool = join(dependencies, "tool");
+  writeFileSync(tool, "public");
+  symlinkSync("tool", join(dependencies, "bin"));
+  const controller = digest(root, "controller");
+  writeFileSync(tool, "changed");
+  assert.equal(digest(root, "base"), base);
+  assert.notEqual(digest(root, "controller"), controller);
+  assert.throws(() => digest(root, "source"));
+  symlinkSync(path, join(dependencies, "other"));
+  assert.throws(() => digest(root, "controller"));
+});
+
+test("the pinned queue must show this process and device until it releases the slot", () => {
+  const holder = { pid: 34, session: "session", slot: "1", udid: "device" };
+  const idle = "slots (2):\n  slot 1: free\n  slot 2: free\nwaiting (0):\nbooted simulators no slot holds (0):";
+  const busy = idle.replace("slot 1: free", "slot 1: pid 34, running since 09:32:40 (1m)\n    session: session\n    device:  iPhone 18 Pro (device)");
+  checkQueue(idle);
+  checkQueue(busy, holder);
+  assert.throws(() => checkQueue(idle, holder));
+  assert.throws(() => checkQueue(busy));
+  for (const change of [{ pid: 123 }, { session: "other" }, { udid: "other" }, { slot: "2" }]) {
+    assert.throws(() => checkQueue(busy, { ...holder, ...change }));
+  }
+});
 
 test("events bind both revisions and the workflow attempt without using mutable refs", () => {
   const repo = { full_name: "nervouna/alfred", private: false };

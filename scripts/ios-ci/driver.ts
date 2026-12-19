@@ -17,11 +17,18 @@ export function fixture(dir: string, seeds: string[], signal: AbortSignal, timeo
   const workspace = join(dir, "ws");
   for (const path of [home, state, workspace]) mkdirSync(path);
   const line = Promise.withResolvers<unknown>();
+  const synthetic = Promise.withResolvers<void>();
+  let marker = "";
   let buffer = "";
   let paired = false;
   const child = start([process.execPath, "scripts/app-dev.ts", "--ui-fixture", ...seeds], {
     env: { PATH: "/usr/bin:/bin", HOME: home, ALFRED_STATE_DIR: state, ALFRED_WORKSPACE: workspace },
     cwd: process.cwd(), signal, timeout,
+    error(chunk) {
+      if (marker.length > 65536) return;
+      marker += chunk;
+      if (/^\[ui-fixture\] synthetic\r?\n/m.test(marker)) synthetic.resolve();
+    },
     output(chunk) {
       if (paired) return;
       buffer += chunk;
@@ -41,7 +48,8 @@ export function fixture(dir: string, seeds: string[], signal: AbortSignal, timeo
       buffer = "";
     },
   });
-  return { ...child, pairing: line.promise };
+  const pairing = Promise.all([line.promise, synthetic.promise]).then(([value]) => value);
+  return { ...child, pairing };
 }
 
 export async function withFixture(service: Service, signal: AbortSignal, run: (pairing: unknown, signal: AbortSignal) => Promise<void>) {

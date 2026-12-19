@@ -50,7 +50,10 @@ export async function snapshot(dir: string, sha: string, signal: AbortSignal) {
   mkdirSync(dir);
   const file = join(dir, "source.tgz");
   await download("https://codeload.github.com/nervouna/alfred/tar.gz/" + sha, file, signal);
-  await output(["/usr/bin/tar", "-xzf", file], { env: { PATH: path }, cwd: dir, signal, timeout: 90_000 });
+  const opts = { env: { PATH: path }, cwd: dir, signal, timeout: 90_000 };
+  const listing = await output(["/usr/bin/tar", "-tvzf", file], opts);
+  need(listing.split("\n").every(line => /^[-d]/.test(line)));
+  await output(["/usr/bin/tar", "-xzf", file], opts);
   unlinkSync(file);
   const name = "alfred-" + sha;
   need(readdirSync(dir).join() === name);
@@ -114,17 +117,23 @@ export async function status(root: string, developer: string, signal: AbortSigna
   const text = await output([verifyQueue(root), "status"], {
     env: environment(developer), cwd: root, signal, timeout: 70_000,
   });
+  if (!facts) return checkQueue(text);
+  need(process.env.SIMQ_DEVICE === facts.udid && process.env.SIMQ_SESSION === facts.session);
+  checkQueue(text, { slot: process.env.SIMQ_SLOT, pid: process.ppid, session: facts.session, udid: facts.udid });
+}
+
+export function checkQueue(text: string, holder?: { slot?: string; pid: number; session: string; udid: string }) {
   const lines = text.split("\n").map(line => line.trim());
   need(lines.includes("slots (2):") && lines.includes("waiting (0):") && lines.includes("booted simulators no slot holds (0):"));
-  if (!facts) {
+  if (!holder) {
     need(lines.includes("slot 1: free") && lines.includes("slot 2: free"));
     return;
   }
-  const slot = process.env.SIMQ_SLOT;
+  const { slot, pid, session, udid } = holder;
   need(slot === "1" || slot === "2");
-  need(process.env.SIMQ_DEVICE === facts.udid && process.env.SIMQ_SESSION === facts.session);
-  need(lines.some(line => line.startsWith(`slot ${slot}: pid ${process.ppid}, running since `)));
-  need(lines.includes("session: " + facts.session) && lines.includes(`device:  iPhone 18 Pro (${facts.udid})`));
+  need(lines.includes(slot === "1" ? "slot 2: free" : "slot 1: free"));
+  need(lines.some(line => line.startsWith(`slot ${slot}: pid ${pid}, running since `)));
+  need(lines.includes("session: " + session) && lines.includes(`device:  iPhone 18 Pro (${udid})`));
 }
 
 interface Runtime { identifier: string; isAvailable: boolean; version: string }
