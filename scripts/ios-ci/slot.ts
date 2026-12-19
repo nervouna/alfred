@@ -2,7 +2,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { join } from "node:path";
 import { reviewIOS, type IOSReviewRunner } from "../review-ios.ts";
 import { drivePush, fixture, withFixture } from "./driver.ts";
-import { device, digest, environment, hosted, need, status, type Slot } from "./host.ts";
+import { device, digest, environment, hosted, need, sessionLimitMs, status, type Slot } from "./host.ts";
 import { inventory, pushes, selections, type Selection } from "./inventory.ts";
 import { account, candidateCommand, cleanScratch, handOff, invocation, verifyBoundary } from "./isolation.ts";
 import { receiveInput } from "./live.ts";
@@ -211,7 +211,7 @@ if (import.meta.main) {
   for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(name, () => cancel.abort());
   try {
     const slot: Slot = JSON.parse(process.argv[2]!);
-    const remaining = slot.started + 85 * 60_000 - Date.now();
+    const remaining = slot.started + sessionLimitMs - Date.now();
     need(remaining > 0);
     await run(slot, session, AbortSignal.any([cancel.signal, AbortSignal.timeout(remaining)]));
   } catch {

@@ -8,6 +8,7 @@ import type { Facts } from "./session.ts";
 import type { Mode } from "./inventory.ts";
 
 export const queueRevision = "c434342d1acd9c33dead1c36b1072d1459d9c2c8";
+export const sessionLimitMs = 85 * 60_000;
 const queueHash = "1b719365847ab4155af8b91098aeaa81b4d6447d9aeb4600c9396819ee841c3e";
 export const path = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 

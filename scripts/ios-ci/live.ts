@@ -24,6 +24,7 @@ export async function serveInput(root: string, session: string, key: string, sig
     if (peer) return socket.destroy();
     peer = socket;
     server.close();
+    socket.setTimeout(5000, () => socket.destroy());
     socket.on("error", () => socket.destroy());
     let request = "";
     socket.setEncoding("utf8").on("data", chunk => {
@@ -40,9 +41,7 @@ export async function serveInput(root: string, session: string, key: string, sig
   }
   signal.addEventListener("abort", close, { once: true });
   if (signal.aborted) close();
-  const expiry = setTimeout(close, 5 * 60_000);
   return async () => {
-    clearTimeout(expiry);
     signal.removeEventListener("abort", close);
     close();
     await closed;

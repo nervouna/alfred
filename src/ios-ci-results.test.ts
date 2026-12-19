@@ -77,7 +77,7 @@ test("live acceptance requires each paid group on one trusted SHA, with only the
     for (const change of [undefined, { model: "gpt-6.3-astra" }, { requests: 0 }, { answers: 0 }, { raw: "private" }]) {
       const changed = structuredClone(rows);
       const test = changed.flatMap(row => row.session!.tests).find(row => row.selector === selector)!;
-      test.live = change ? { ...test.live!, ...change } : undefined;
+      Object.assign(test, { live: change ? { ...test.live!, ...change } : undefined });
       assert.equal(accepted(changed), false, selector);
     }
   }

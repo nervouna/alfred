@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { z } from "zod";
 import {
   device, digest, download, environment, hosted, need, queueEnvironment, queueRevision, snapshot,
-  status, toolchain, verifyQueue, type Slot,
+  sessionLimitMs, status, toolchain, verifyQueue, type Slot,
 } from "./host.ts";
 import { inventory, liveMatrix, liveModel, matrix, selections, type Inventory, type Mode } from "./inventory.ts";
 import { account, candidateCommand, cleanScratch, handOff, prepareBoundary, verifyBoundary } from "./isolation.ts";
@@ -67,7 +67,10 @@ async function execute(root: string, scratch: string, report: Report, signal: Ab
     process.execPath, join(import.meta.dirname, "slot.ts"), JSON.stringify(slot),
   ];
   let text = "";
-  const close = key ? await serveInput(root, facts.session, key, signal) : undefined;
+  const remaining = started + sessionLimitMs - Date.now();
+  need(remaining > 0);
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(remaining)]);
+  const close = key ? await serveInput(root, facts.session, key, deadline) : undefined;
   try {
     const command = start(argv, {
       cwd: process.cwd(), env: context, signal, timeout: started + 87 * 60_000 - Date.now(), grace: 165_000,
