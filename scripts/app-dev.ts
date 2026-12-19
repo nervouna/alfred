@@ -3,7 +3,6 @@
 // device. It opens the workspace's history and the document store as `run` does, so deliveries become documents and the
 // app's revisions and undos run. It prints the pairing to paste into the app, then every event as it happens: [event] for
 // stored ones, [live] for message deltas and steps. Ctrl-C or SIGTERM stops everything; it exits 0.
-// usage: node scripts/app-dev.ts [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-draft] [--seed-bot] [--ideas-at <HH:MM>] [--friction-at <HH:MM>]
 //   --port            the workbench's loopback port (default 8787)
 //   --model           the model the owner's messages run on (default haiku)
 //   --repair          revoke the simulator's device and pair a new one. A device's token is shown once and
@@ -44,8 +43,6 @@
 //                     calls the model (Sonnet, at most $0.20 a generation).
 //   --friction-at     start the daily reading of the conversation for friction at this local time (HH:MM). Without it the
 //                     stack never reads on its own, whatever ALFRED_FRICTION_AT the shell has (Sonnet, at most $0.30 a reading).
-// ALFRED_STATE_DIR and ALFRED_WORKSPACE must name scratch directories, and ALFRED_ANTHROPIC_API_KEY
-// must be set. The pairing carries placeholder Access values: this workbench runs without the Access check.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -200,7 +197,6 @@ function describeLive(event: LiveEvent): string {
   return `run.step run=${event.data.runId} ${step.tool}${step.agent ? ` (${step.agent})` : ""} ${shorten(step.detail, 60)}`;
 }
 
-/** Pairs the simulator, or says how to pair it again when it is already paired. The pairing is one `[pairing]` line, and a QR code. */
 function pairSimulator(devices: DeviceStore, server: string, repair: boolean, synthetic: boolean): void {
   const paired = devices.list().filter((d) => d.name === DEVICE_NAME && !d.revokedAt);
   const existing = paired[0];

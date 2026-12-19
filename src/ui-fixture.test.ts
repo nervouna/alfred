@@ -45,6 +45,13 @@ test("synthetic app-dev is opt-in, rejects reused state and never needs a provid
     const ordinary = spawnSync(process.execPath, ["scripts/app-dev.ts"], options);
     assert.equal(ordinary.status, 1);
     assert.ok(ordinary.stderr.includes("ALFRED_ANTHROPIC_API_KEY"));
+    for (const key of ["HOME", "ALFRED_WORKSPACE", "ALFRED_STATE_DIR"]) {
+      const env: NodeJS.ProcessEnv = { ...dirs.env };
+      delete env[key];
+      const missing = spawnSync(process.execPath, ["scripts/app-dev.ts", "--ui-fixture"], { ...options, env });
+      assert.equal(missing.status, 1, key);
+      assert.ok(!missing.stdout.includes("[pairing]"));
+    }
     fs.writeFileSync(path.join(dirs.state, "existing"), "");
     const reused = spawnSync(process.execPath, ["scripts/app-dev.ts", "--ui-fixture"], options);
     assert.equal(reused.status, 1);
@@ -76,6 +83,8 @@ async function service(t: TestContext, ...seeds: string[]) {
   let diagnostics = "";
   child.stderr.setEncoding("utf8").on("data", (chunk) => { diagnostics += chunk; });
   const lines = createInterface({ input: child.stdout });
+  let lineCount = 0;
+  lines.on("line", () => { lineCount++; });
   const events = streamEvents(path.join(dirs.state, "api/alfred.sock"), { signal: AbortSignal.timeout(45_000) });
   t.after(async () => {
     try {
@@ -87,6 +96,7 @@ async function service(t: TestContext, ...seeds: string[]) {
       assert.equal(code, 0);
       assert.ok(child.pid);
       assert.throws(() => process.kill(-child.pid!, 0), { code: "ESRCH" });
+      assert.equal(lineCount, 1);
       assert.ok(diagnostics.includes("[ui-fixture] synthetic"));
       assert.ok(!diagnostics.includes("[pairing]") && !diagnostics.includes("分享测试"));
     } finally {
@@ -140,6 +150,10 @@ test("the paired service streams chat, Markdown, a delayed bot reply, Share and 
   await s.api("speech/" + intro.id, undefined, 503);
   await s.send(markdown + "\n\n请把以上消息原样重复一遍，不要放进代码块。");
   assert.ok((await s.reply()).text === markdown);
+  await s.finished();
+  await s.send("用一句话介绍你自己", { botId: "helper" });
+  const helper = await s.reply();
+  assert.ok(helper.botId === "helper" && helper.text);
   await s.finished();
   await s.send("只回复一个字：好", { botId: "helper" });
   const started = Date.now();
@@ -256,6 +270,10 @@ test("unsupported requests and redirected writes fail without a live fallback or
   fs.writeFileSync(outside, "unchanged");
   fs.symlinkSync(outside, path.join(s.workspace, "notes", "hi.md"));
   await s.send(write);
+  assert.equal((await s.finished()).status, "failed");
+  assert.ok(fs.readFileSync(outside, "utf8") === "unchanged");
+  fs.linkSync(outside, path.join(s.workspace, "notes", "chip.md"));
+  await s.send("在 notes/chip.md 里写一行“你好，附件”，用 deliver 把它发给我，然后只回复“发了”");
   assert.equal((await s.finished()).status, "failed");
   assert.ok(fs.readFileSync(outside, "utf8") === "unchanged");
 });
