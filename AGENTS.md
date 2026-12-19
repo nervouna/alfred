@@ -17,6 +17,8 @@ Codex maintains Alfred under #239. The owner set the requirements (#239 and its 
 
 ## Build and test
 
+- For iOS candidate review, the trusted controller imports `reviewIOS` from `scripts/review-ios.ts` on trusted `main`. Call `await reviewIOS(runner, commit, check)` with the full dispatched commit and a maintainer-approved external runner. Never load the runner or its configuration from the candidate. A clean environment alone proves nothing. Without verified isolation, leave affected checks pending and blocking. Never run candidate commands locally.
+- The runner owns a disposable session. Its `verify` must independently check isolation and scratch inputs for that commit before each step. Give the candidate only a fresh source snapshot, scratch dependencies, storage and build inputs, with no access to private files, credentials or the trusted checkout. For simulator work verify an approved scratch device and the shared queue too. Its `run` must enforce that same session at execution, use trusted tools and the supplied argument vector and environment additions, and return the actual exit status. Discard the session on every exit.
 - Keep private inputs and credentials out of candidate scripts and their environment. For UI review with a real model, run the server only from the trusted base with its own working directory and dependencies. Pass only scratch pairing to client tests. If the candidate needs its own server changes, use credential-free tests and explicitly report any unmet live acceptance. Keep all required gates in force.
 
 - Never run Alfred (`npm start`, `app-dev`, `smoke`, `handler-smoke`) on the deployed instance's state or workspace: point `ALFRED_STATE_DIR` and `ALFRED_WORKSPACE` at scratch dirs.
