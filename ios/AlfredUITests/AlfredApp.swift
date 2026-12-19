@@ -23,6 +23,43 @@ func keyboardIsUp(in app: XCUIApplication) -> Bool {
     return keyboard.exists && keyboard.frame.intersects(app.windows.firstMatch.frame)
 }
 
+@MainActor
+@discardableResult
+func allowAlfredNotifications(waiting seconds: TimeInterval = 0) -> Bool {
+    let alert = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch
+    guard alert.exists || (seconds > 0 && alert.waitForExistence(timeout: seconds)) else { return false }
+    let title = NSPredicate(format: "label CONTAINS 'Alfred' AND (label CONTAINS[c] 'notification' OR label CONTAINS '通知')")
+    guard title.evaluate(with: alert) || alert.staticTexts.matching(title).firstMatch.exists else { return false }
+    let allow = alert.buttons.matching(NSPredicate(format: "label IN {'Allow', '允许'}")).firstMatch
+    guard allow.waitForExistence(timeout: 10), allow.wait(for: \.isHittable, toEqual: true, timeout: 10) else {
+        XCTFail("Alfred's notification prompt has no tappable Allow button")
+        return false
+    }
+    allow.tap()
+    XCTAssertTrue(alert.waitForNonExistence(timeout: 30), "the notification prompt stayed")
+    return true
+}
+
+@MainActor
+private func waitWhilePairing(_ target: XCUIElement, timeout: TimeInterval, tappable: Bool = false) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    repeat {
+        let ready = target.waitForExistence(timeout: 1) && (!tappable || target.isHittable)
+        if allowAlfredNotifications() { continue }
+        if ready { return true }
+    } while Date() < deadline
+    return false
+}
+
+@MainActor
+func pastePairing(_ pairing: String, in app: XCUIApplication, patience: TimeInterval) {
+    UIPasteboard.general.string = pairing
+    let paste = app.buttons["粘贴配对信息"]
+    XCTAssertTrue(paste.waitForExistence(timeout: patience), "the pairing screen has no paste button")
+    XCTAssertTrue(paste.wait(for: \.isEnabled, toEqual: true, timeout: patience), "the pairing paste button stayed disabled")
+    paste.tap()
+}
+
 /// Pairs the launched app with the stack (`pairing` is the JSON `app-dev` prints) and, unless `opening` is false, opens
 /// Alfred's chat from the list, which is the 对话 tab's root with or without bots. It returns once the chat's composer is
 /// there, or once the list shows Alfred's row when the test works from the list. An app that is paired already is
@@ -30,19 +67,15 @@ func keyboardIsUp(in app: XCUIApplication) -> Bool {
 @MainActor
 func pairAlfred(_ app: XCUIApplication, pairing: String, opening: Bool = true, patience: TimeInterval = 30) {
     unpairIfPaired(app, patience: patience)
+    pastePairing(pairing, in: app, patience: patience)
 
-    // The pairing goes in through the pasteboard, by the paste button that needs no paste prompt.
-    UIPasteboard.general.string = pairing
-    let paste = app.buttons["粘贴配对信息"]
-    XCTAssertTrue(paste.waitForExistence(timeout: patience), "the pairing screen has no paste button\n\(app.debugDescription)")
-    paste.tap()
-
-    XCTAssertTrue(app.tabBars.buttons["对话"].waitForExistence(timeout: patience), "the chat tab did not appear\n\(app.debugDescription)")
+    XCTAssertTrue(waitWhilePairing(app.tabBars.buttons["对话"], timeout: patience), "the chat tab did not appear\n\(app.debugDescription)")
     let row = alfredElement("chats.row.alfred", in: app)
-    XCTAssertTrue(row.waitForExistence(timeout: patience), "no list of chats\n\(app.debugDescription)")
+    allowAlfredNotifications(waiting: 2)
+    XCTAssertTrue(waitWhilePairing(row, timeout: patience, tappable: true), "no tappable Alfred row in the list of chats\n\(app.debugDescription)")
     guard opening else { return }
     row.tap()
-    XCTAssertTrue(alfredElement("composer", in: app).waitForExistence(timeout: patience), "Alfred's chat did not open\n\(app.debugDescription)")
+    XCTAssertTrue(waitWhilePairing(alfredElement("composer", in: app), timeout: patience), "Alfred's chat did not open\n\(app.debugDescription)")
 }
 
 /// Taps `element` by the centre of its frame, once the frame holds still, and returns whether it did. The frame comes
@@ -92,6 +125,7 @@ private func unpairStep(_ name: String, _ element: XCUIElement, repair: XCUIElem
                         in app: XCUIApplication, patience: TimeInterval) -> Bool {
     let deadline = Date().addingTimeInterval(patience)
     while Date() < deadline {
+        allowAlfredNotifications()
         if tapIfThere(element, in: app) { return true }
         if repair.exists {
             XCTContext.runActivity(named: "unpair: 重新配对 shown at \(name)") { _ in
@@ -115,8 +149,10 @@ func unpairIfPaired(_ app: XCUIApplication, patience: TimeInterval = 30) {
     let repair = app.buttons["重新配对"]
     let deadline = Date().addingTimeInterval(patience)
     while Date() < deadline, !paste.exists, !tab.exists, !repair.exists {
+        allowAlfredNotifications()
         usleep(100_000)
     }
+    allowAlfredNotifications()
     var taps = 0
     if repair.exists {
         XCTContext.runActivity(named: "unpair: 重新配对 shown on the first look") { _ in

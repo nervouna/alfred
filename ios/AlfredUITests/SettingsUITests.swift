@@ -27,7 +27,7 @@ final class SettingsUITests: XCTestCase {
     @MainActor
     func test1TheTabIsTheFifthAndShowsEveryRow() throws {
         let app = try launchPaired()
-        allowNotifications(waiting: 5)
+        allowAlfredNotifications(waiting: 5)
 
         let labels = app.tabBars.buttons.allElementsBoundByIndex.map(\.label)
         XCTAssertEqual(labels, ["对话", "任务", "文档", "想法", "设置"], "the tabs are not the five in order\n\(app.debugDescription)")
@@ -67,12 +67,13 @@ final class SettingsUITests: XCTestCase {
         }
 
         // The notification state, the pairing, the version.
-        _ = try reading("settings.notifications", in: app)
+        let notifications = element("settings.notifications", in: app)
+        scrollBetweenBars(notifications, in: app)
         // The row says 已开启 once the owner has answered the system's question: until then the system does not tell the app
         // anything, so the test answers it whenever it turns up.
         let allowed = wait(timeout: patience) {
-            allowNotifications()
-            return element("settings.notifications", in: app).label.contains("已开启")
+            allowAlfredNotifications()
+            return (try? notifications.snapshot())?.label.contains("已开启") == true
         }
         snapshot("1c-notifications")
         XCTAssertTrue(
@@ -425,12 +426,18 @@ final class SettingsUITests: XCTestCase {
     /// back up when the end is reached. The list builds a row only once it is scrolled to.
     @MainActor
     private func find(_ target: XCUIElement, in app: XCUIApplication, timeout: TimeInterval) -> Bool {
-        var steps = 0
+        if (try? target.snapshot()) != nil { return true }
+        let top = app.navigationBars.firstMatch.frame.maxY
+        let bottom = app.tabBars.firstMatch.frame.minY
+        let last = element("settings.version", in: app)
+        let distance = (bottom - top) * 0.6
+        var towardEnd = true
         return wait(timeout: timeout) {
-            if target.exists { return true }
-            steps += 1
-            if steps <= 6 { app.swipeUp() } else { app.swipeDown() }
-            return target.exists
+            if let frame = (try? last.snapshot())?.frame, !frame.isEmpty, frame.minY < bottom {
+                towardEnd = false
+            }
+            drag(by: towardEnd ? -distance : distance, between: top, and: bottom, in: app)
+            return (try? target.snapshot()) != nil
         }
     }
 
@@ -443,7 +450,10 @@ final class SettingsUITests: XCTestCase {
         let bottom = app.tabBars.firstMatch.frame.minY
         var previous: CGRect?
         XCTAssertTrue(wait(timeout: patience) {
-            let frame = target.frame
+            guard let frame = (try? target.snapshot())?.frame, !frame.isEmpty else {
+                previous = nil
+                return false
+            }
             defer { previous = frame }
             if frame.minY < top || frame.maxY > bottom {
                 // A swipe carries a row the whole way across the gap between the bars and back, so the loop would
@@ -496,21 +506,6 @@ final class SettingsUITests: XCTestCase {
         try? XCUIScreen.main.screenshot().pngRepresentation.write(to: folder.appending(path: name + ".png"))
     }
 
-    // MARK: Notifications
-
-    /// Answers the system's question about notifications, if it is asked: it is asked once per install, when the app
-    /// first pairs. With no wait, it answers one that is already there.
-    @MainActor
-    private func allowNotifications(waiting seconds: TimeInterval = 0) {
-        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
-        let alert = springboard.alerts.firstMatch
-        guard alert.waitForExistence(timeout: seconds) else { return }
-        let allow = alert.buttons.matching(NSPredicate(format: "label IN {'Allow', '允许'}")).firstMatch
-        XCTAssertTrue(allow.exists, "the notification question has no Allow button\n\(springboard.debugDescription)")
-        allow.tap()
-        XCTAssertTrue(alert.waitForNonExistence(timeout: patience))
-    }
-
     // MARK: Pairing
 
     /// Launches the app, pairs it with the stack from the environment, and returns once the chat is connected.
@@ -525,7 +520,7 @@ final class SettingsUITests: XCTestCase {
         pairAlfred(app, pairing: pairing)
         XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience))
         XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
-        allowNotifications()
+        allowAlfredNotifications()
         return app
     }
 

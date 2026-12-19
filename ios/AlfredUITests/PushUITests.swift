@@ -30,7 +30,7 @@ final class PushUITests: XCTestCase {
         let app = alfredApp()
         app.launch()
         pairAlfred(app, pairing: pairing)
-        allowNotifications(waiting: 5)
+        allowAlfredNotifications(waiting: 5)
         XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
         waitUntilStable { messageIds(in: app).count }
 
@@ -57,7 +57,7 @@ final class PushUITests: XCTestCase {
 
         // The chat is on screen: the notification arrives and shows nothing. The system's question may come late on a
         // new simulator, and an unanswered question means no notification at all.
-        allowNotifications(waiting: 15)
+        allowAlfredNotifications(waiting: 15)
         dismissKeyboard(in: app)
         push(1, handshake)
         XCTAssertFalse(banner().waitForExistence(timeout: 8), "a notification was shown over the chat\n\(springboard.debugDescription)")
@@ -103,7 +103,7 @@ final class PushUITests: XCTestCase {
         let app = alfredApp()
         app.launch()
         pairAlfred(app, pairing: pairing)
-        allowNotifications(waiting: 15)
+        allowAlfredNotifications(waiting: 15)
         XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
         waitUntilStable { messageIds(in: app).count }
 
@@ -134,7 +134,7 @@ final class PushUITests: XCTestCase {
 
         // The owner is on another tab, so the notification shows as a banner whether or not the system has put the app
         // away yet. The banner is pulled open on the home screen and the second action tapped.
-        allowNotifications(waiting: 15)
+        allowAlfredNotifications(waiting: 15)
         dismissKeyboard(in: app)
         app.tabBars.buttons["任务"].tap()
         XCUIDevice.shared.press(.home)
@@ -183,16 +183,6 @@ final class PushUITests: XCTestCase {
     /// The banner for the test's notification, on the home screen or over an app.
     private func banner() -> XCUIElement {
         springboard.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", bannerText)).firstMatch
-    }
-
-    /// Answers the system's question about notifications, if it is asked: it is asked once per install.
-    private func allowNotifications(waiting seconds: TimeInterval) {
-        let alert = springboard.alerts.firstMatch
-        guard alert.waitForExistence(timeout: seconds) else { return }
-        let allow = alert.buttons.matching(NSPredicate(format: "label IN {'Allow', '允许'}")).firstMatch
-        XCTAssertTrue(allow.exists, "the notification question has no Allow button\n\(springboard.debugDescription)")
-        allow.tap()
-        XCTAssertTrue(alert.waitForNonExistence(timeout: patience))
     }
 
     /// The id of the event that stored the message `messageId`, read from the event stream as the app reads it.

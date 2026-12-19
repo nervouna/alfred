@@ -70,7 +70,7 @@ final class ChatLiveEventCostTests: XCTestCase {
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
         window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
-        let host = UIHostingController(rootView: NavigationStack { ChatView(model: model) })
+        let host = UIHostingController(rootView: NavigationStack { ChatView(model: model) }.environment(model))
         window.rootViewController = host
         window.makeKeyAndVisible()
         addTeardownBlock { @MainActor in window.isHidden = true }
