@@ -4,18 +4,20 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import {
-  device, digest, download, environment, hosted, need, queueEnvironment, queueRevision, snapshot,
-  status, toolchain, verifyQueue, type Slot,
+  device, digest, download, environment, hosted, need, prepareWorkspace, queueEnvironment, queueRevision, snapshot,
+  sessionLimitMs, status, toolchain, verifyQueue, type Slot,
 } from "./host.ts";
-import { inventory, matrix, selections, type Inventory, type Mode } from "./inventory.ts";
+import { inventory, liveMatrix, liveModel, matrix, selections, type Inventory, type Mode } from "./inventory.ts";
 import { account, candidateCommand, cleanScratch, handOff, prepareBoundary, verifyBoundary } from "./isolation.ts";
+import { serveInput, takeInput } from "./live.ts";
 import { output, start } from "./process.ts";
 import { aggregate, checkShard, known, reportSchema, sessionSchema, type Report } from "./results.ts";
 import { eventIdentity, type Identity } from "./session.ts";
 
-async function execute(root: string, scratch: string, report: Report, signal: AbortSignal): Promise<Inventory> {
+async function execute(root: string, scratch: string, report: Report, signal: AbortSignal, key?: string): Promise<Inventory> {
+  report.reason = "host";
   need(hosted(process.env));
-  const boundary = await prepareBoundary(root, signal);
+  const boundary = await prepareBoundary(root, signal, report);
   const { base, head, run, attempt, mode, shard, started } = report;
   report.phase = "base";
   const trusted = await snapshot(join(root, "base"), base, signal);
@@ -25,9 +27,10 @@ async function execute(root: string, scratch: string, report: Report, signal: Ab
   const original = digest(app, "base");
   report.phase = "inventory";
   const source = inventory(app);
-  selections(source, mode, shard);
+  const expected = selections(source, mode, shard);
+  need(expected.some(item => item.live) === Boolean(key));
   report.phase = "toolchain";
-  const { developer, xcode, sdk, udid } = await toolchain(signal);
+  const { developer, xcode, sdk, udid } = await toolchain(signal, report);
   report.xcode = xcode;
   report.sdk = sdk;
   const env = environment(developer);
@@ -43,34 +46,45 @@ async function execute(root: string, scratch: string, report: Report, signal: Ab
   }
   await output(["/opt/homebrew/bin/xcodegen", "--version"], opts);
   await output(candidateCommand(developer, ["/usr/bin/defaults", "write", "com.apple.iphonesimulator", "ConnectHardwareKeyboard", "-bool", "false"]), { ...opts, cwd: "/" });
+  report.phase = "source";
+  const prepared = prepareWorkspace(app, original);
   report.phase = "isolation";
   await handOff(join(scratch, "candidate"), signal);
-  need(await verifyBoundary(root, signal) === boundary);
+  await verifyBoundary(root, signal, report, boundary);
   report.phase = "queue";
   await status(root, developer, signal);
   const facts = {
-    base, head, run, attempt, udid, session: randomUUID(), source: digest(app, "source"),
+    base, head, run, attempt, udid, session: randomUUID(), source: prepared.source,
     controller: digest(process.cwd(), "controller"), queue: true, boundary, isolated: !!boundary, scratch: lstatSync(app).uid === account.uid,
   };
-  const slot: Slot = { root, scratch, app, original, developer, sdk, facts, mode, shard, started, queued: Date.now() };
+  const slot: Slot = { root, scratch, app, prepared: prepared.base, developer, sdk, facts, mode, shard, started, queued: Date.now() };
   report.setupMs = slot.queued - started;
   const context: NodeJS.ProcessEnv = { ...queueEnvironment(root, developer), SIMQ_SESSION: facts.session };
   for (const key of [
     "GITHUB_ACTIONS", "GITHUB_REPOSITORY", "GITHUB_WORKSPACE", "GITHUB_EVENT_PATH", "GITHUB_EVENT_NAME", "GITHUB_REF",
-    "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "RUNNER_TEMP", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_ARCH",
+    "GITHUB_SHA", "GITHUB_WORKFLOW_SHA", "GITHUB_WORKFLOW_REF", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
+    "RUNNER_TEMP", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_ARCH",
   ]) context[key] = process.env[key];
   const argv = [
     verifyQueue(root), "run", "--device", udid, "--time-limit", "86m", "--",
     process.execPath, join(import.meta.dirname, "slot.ts"), JSON.stringify(slot),
   ];
   let text = "";
-  const command = start(argv, {
-    cwd: process.cwd(), env: context, signal, timeout: started + 87 * 60_000 - Date.now(), grace: 165_000,
-    output(chunk) {
-      if (text.length < 1_048_576) text += chunk;
-    },
-  });
-  report.queueExit = await command.finished;
+  const remaining = started + sessionLimitMs - Date.now();
+  need(remaining > 0);
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(remaining)]);
+  const close = key ? await serveInput(root, facts.session, key, deadline) : undefined;
+  try {
+    const command = start(argv, {
+      cwd: process.cwd(), env: context, signal, timeout: started + 87 * 60_000 - Date.now(), grace: 165_000,
+      output(chunk) {
+        if (text.length < 1_048_576) text += chunk;
+      },
+    });
+    report.queueExit = await command.finished;
+  } finally {
+    await close?.();
+  }
   report.phase = "cleanup";
   const cleanup = AbortSignal.timeout(90_000);
   await status(root, developer, cleanup);
@@ -78,14 +92,13 @@ async function execute(root: string, scratch: string, report: Report, signal: Ab
   report.phase = "report";
   need(text.length < 1_048_576);
   const session = sessionSchema.parse(JSON.parse(text));
-  const expected = selections(source, mode, shard);
   need(known(source, expected, session));
   report.session = session;
   report.phase = report.queueExit === 0 ? "complete" : "session";
   return source;
 }
 
-async function run(identity: Identity, mode: Mode, shard: string, dir: string, signal: AbortSignal) {
+async function run(identity: Identity, mode: Mode, shard: string, dir: string, signal: AbortSignal, key?: string) {
   need(matrix(mode).includes(shard) && hosted(process.env));
   const temp = realpathSync(process.env.RUNNER_TEMP!);
   mkdirSync(dir, { mode: 0o700, recursive: true });
@@ -98,7 +111,7 @@ async function run(identity: Identity, mode: Mode, shard: string, dir: string, s
   chmodSync(scratch, 0o711);
   const report: Report = {
     phase: "isolation", xcode: null, sdk: null,
-    ...identity, mode, shard, model: "ui-fixture", started: Date.now(), minimumFreeBytes: Number.MAX_SAFE_INTEGER,
+    ...identity, mode, shard, model: key ? liveModel : "ui-fixture", started: Date.now(), minimumFreeBytes: Number.MAX_SAFE_INTEGER,
     elapsedMs: 0, setupMs: 0, queueExit: null, session: null, cleaned: false,
   };
   function sample() {
@@ -109,7 +122,7 @@ async function run(identity: Identity, mode: Mode, shard: string, dir: string, s
   let source: Inventory | undefined;
   try {
     sample();
-    source = await execute(root, scratch, report, signal);
+    source = await execute(root, scratch, report, signal, key);
     signal.throwIfAborted();
   } finally {
     clearInterval(timer);
@@ -127,6 +140,7 @@ async function run(identity: Identity, mode: Mode, shard: string, dir: string, s
     report.cleaned = !!source && !signal.aborted;
     const value = reportSchema.parse(report);
     console.log(`stage ${value.phase}/${value.session?.phase ?? "missing"}, elapsed ${value.elapsedMs}ms, queue exit ${value.queueExit}`);
+    if (value.reason || value.session?.reason) console.log("reason", value.reason ?? value.session?.reason);
     writeFileSync(join(dir, shard + ".json"), JSON.stringify(value), { flag: "wx" });
   }
   need(source && checkShard(identity, source, mode, shard, report));
@@ -159,26 +173,30 @@ async function reconcile(identity: Identity, mode: Mode, dir: string, signal: Ab
 async function main() {
   const [command, arg, input, destination] = process.argv.slice(2);
   if (command === "help") {
-    console.log("node scripts/ios-ci/cli.ts matrix <full|cold>");
-    console.log("node scripts/ios-ci/cli.ts run <full|cold> <shard> <report-directory>");
-    console.log("node scripts/ios-ci/cli.ts aggregate <full|cold> <report-directory>");
+    console.log("node scripts/ios-ci/cli.ts matrix <full|cold|live>");
+    console.log("node scripts/ios-ci/cli.ts run <full|cold|live> <shard> <report-directory>");
+    console.log("node scripts/ios-ci/cli.ts aggregate <full|cold|live> <report-directory>");
     return;
   }
-  const mode = z.enum(["full", "cold"]).parse(arg);
+  const mode = z.enum(["full", "cold", "live"]).parse(arg);
+  const jobs = mode === "live" ? liveMatrix(inventory(process.cwd())) : undefined;
+  const key = takeInput(process.env, command === "run" && !!jobs?.find(job => job.shard === input)?.live);
+  const identity = () => eventIdentity(process.env, JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8")), mode);
   if (command === "matrix") {
-    console.log(JSON.stringify(matrix(mode)));
+    if (jobs) identity();
+    console.log(JSON.stringify(jobs ?? matrix(mode)));
     return;
   }
   console.log("Verifying workflow identity");
-  const identity = eventIdentity(process.env, JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8")));
+  const verified = identity();
   const cancel = new AbortController();
   for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(name, () => cancel.abort());
   need(input);
   if (command === "aggregate") {
-    await reconcile(identity, mode, resolve(input), cancel.signal);
+    await reconcile(verified, mode, resolve(input), cancel.signal);
   } else {
     need(command === "run" && destination);
-    await run(identity, mode, input, resolve(destination), cancel.signal);
+    await run(verified, mode, input, resolve(destination), cancel.signal, key);
   }
 }
 

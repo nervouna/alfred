@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { reviewIOS } from "../scripts/review-ios.ts";
-import { checkQueue, digest } from "../scripts/ios-ci/host.ts";
+import { checkQueue, digest, prepareWorkspace, waitForDevice } from "../scripts/ios-ci/host.ts";
 import { account, boundaryProof, candidateCommand, invocation } from "../scripts/ios-ci/isolation.ts";
 import { eventIdentity, hostedRunner, type Facts } from "../scripts/ios-ci/session.ts";
 import { drivePush, withFixture, type Service } from "../scripts/ios-ci/driver.ts";
@@ -60,6 +60,66 @@ test("generation, signed builds and simulator commands always use the scratch ac
   assert.ok(!test.argv.join(" ").includes("synthetic"));
 });
 
+test("only the two empty Xcode package directories are prepared before the source freezes", t => {
+  const root = mkdtempSync(join(tmpdir(), "workspace-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const kit = join(root, "ios/AlfredKit");
+  mkdirSync(kit, { recursive: true });
+  const manifest = join(kit, "Package.swift");
+  writeFileSync(manifest, "original");
+  const original = digest(root, "base");
+  const workspace = join(kit, ".swiftpm/xcode");
+  const prepared = prepareWorkspace(root, original);
+  assert.notEqual(original, prepared.base);
+  assert.deepEqual(prepareWorkspace(root, prepared.base), prepared);
+  assert.throws(() => prepareWorkspace(root, original));
+  rmSync(workspace, { recursive: true });
+  assert.notEqual(digest(root, "source"), prepared.source);
+  mkdirSync(workspace);
+  assert.equal(digest(root, "source"), prepared.source);
+  const dependencies = join(root, "node_modules");
+  mkdirSync(dependencies);
+  assert.throws(() => prepareWorkspace(root, prepared.base));
+  assert.notEqual(digest(root, "source"), prepared.source);
+  rmSync(dependencies, { recursive: true });
+  for (const file of [join(workspace, "state"), join(kit, ".swiftpm/dependency")]) {
+    writeFileSync(file, "new");
+    assert.notEqual(digest(root, "source"), prepared.source);
+    assert.throws(() => prepareWorkspace(root, digest(root, "base")));
+    rmSync(file);
+  }
+  writeFileSync(manifest, "changed");
+  assert.notEqual(digest(root, "source"), prepared.source);
+  assert.throws(() => prepareWorkspace(root, prepared.base));
+  rmSync(workspace, { recursive: true });
+  symlinkSync(kit, workspace);
+  assert.throws(() => digest(root, "source"));
+  assert.throws(() => prepareWorkspace(root, prepared.base));
+});
+
+test("initial discovery waits for the requested runtime and phone, but never accepts an unverified device", async () => {
+  const runtime = { identifier: "host.iOS-27-2", isAvailable: true, version: "27.2" };
+  const udid = "A".repeat(36);
+  const phone = {
+    name: "iPhone 18 Pro", udid, isAvailable: true, state: "Shutdown",
+    dataPath: join(account.home, "Library/Developer/CoreSimulator/Devices", udid, "data"),
+  };
+  const ready = { runtimes: [runtime], devices: { [runtime.identifier]: [phone] } };
+  const scans = [{ runtimes: [], devices: {} }, { runtimes: [runtime], devices: {} }, ready];
+  const signal = AbortSignal.timeout(1000);
+  const progress = {};
+  assert.equal(await waitForDevice("27.2", "Shutdown", signal, async () => scans.shift()!, progress, 1), udid);
+  assert.deepEqual(progress, {});
+  for (const phones of [[phone, phone], [{ ...phone, dataPath: "wrong" }], [{ ...phone, state: "Booted" }]]) {
+    const list = async () => ({ runtimes: [runtime], devices: { [runtime.identifier]: phones } });
+    await assert.rejects(waitForDevice("27.2", "Shutdown", signal, list, progress, 1));
+  }
+  const absent = async () => ({ runtimes: [], devices: {} });
+  await assert.rejects(waitForDevice("27.2", "Booted", signal, absent));
+  await assert.rejects(waitForDevice("27.2", "Shutdown", AbortSignal.timeout(30), absent, progress, 1));
+  assert.deepEqual(progress, { reason: "runtime" });
+});
+
 test("a snapshot cannot drift, import links or hide changed controller dependencies", t => {
   const root = mkdtempSync(join(tmpdir(), "snapshot-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -81,6 +141,59 @@ test("a snapshot cannot drift, import links or hide changed controller dependenc
   assert.throws(() => digest(root, "source"));
   symlinkSync(path, join(dependencies, "other"));
   assert.throws(() => digest(root, "controller"));
+});
+
+test("an ancestor alias preserves the snapshot but the root and generated inputs cannot be links", t => {
+  const root = mkdtempSync(join(tmpdir(), "alias-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const controller = join(root, "actual", "controller");
+  const deps = join(controller, "node_modules");
+  mkdirSync(deps, { recursive: true });
+  const alias = join(root, "alias");
+  symlinkSync("actual", alias);
+  const viaAlias = join(alias, "controller");
+  writeFileSync(join(deps, "tool"), "public");
+  symlinkSync("tool", join(deps, "bin"));
+  assert.equal(digest(viaAlias, "controller"), digest(controller, "controller"));
+  symlinkSync("controller", join(alias, "other"));
+  assert.throws(() => digest(join(alias, "other"), "controller"));
+  const files = ["Alfred/Alfred.entitlements", "Alfred/Info.plist", "AlfredMac/Info.plist",
+    "AlfredShare/AlfredShare.entitlements", "AlfredShare/Info.plist", "Alfred.xcodeproj/project.pbxproj",
+    "Alfred.xcodeproj/xcshareddata/xcschemes/Alfred.xcscheme"];
+  for (const file of files) {
+    const path = join(controller, "ios", file);
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, "generated");
+  }
+  assert.equal(digest(viaAlias, "generated"), digest(controller, "generated"));
+  const project = join(controller, "ios/Alfred.xcodeproj/project.pbxproj");
+  const generated = digest(controller, "generated");
+  writeFileSync(project, "changed");
+  assert.notEqual(digest(controller, "generated"), generated);
+  const plist = join(controller, "ios", "Alfred", "Info.plist");
+  rmSync(plist);
+  symlinkSync("Alfred.entitlements", plist);
+  assert.throws(() => digest(viaAlias, "generated"));
+  symlinkSync("../ios/Alfred/Info.plist", join(deps, "outside"));
+  assert.throws(() => digest(viaAlias, "controller"));
+});
+
+test("a change after the build prevents the first test from running", async () => {
+  for (const drift of [{ source: "changed" }, { isolated: false }, { session: "other" }, { udid: "other" }]) {
+    let built = false;
+    const progress = {};
+    const runner = hostedRunner(facts, async () => built ? { ...facts, ...drift } : facts, async argv => {
+      assert.equal(built, false);
+      built = argv[1] === "build-for-testing";
+      return 0;
+    }, progress);
+    await reviewIOS(runner, sha, prepare);
+    assert.equal(built, true);
+    await assert.rejects(reviewIOS(runner, sha, {
+      kind: "hosted", stage: "test", selector: "AlfredTests", bundle: "/tmp/unit.xcresult",
+    }), /runner verification failed/);
+    assert.deepEqual(progress, { reason: "source" in drift ? "source" : "session" });
+  }
 });
 
 test("the pinned queue must show this process and device until it releases the slot", () => {

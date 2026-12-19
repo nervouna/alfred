@@ -2,35 +2,88 @@ import { lstatSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { PairingSchema } from "../../src/api/schema.ts";
-import { pushes } from "./inventory.ts";
+import { pushes, type LivePlan } from "./inventory.ts";
 import { start } from "./process.ts";
+import { liveEvidence, type TestResult } from "./results.ts";
 
 export interface Service {
   finished: Promise<number>;
   pairing: Promise<unknown>;
   stop(): Promise<number>;
+  live?: ReturnType<typeof liveOutput>;
 }
 
-export function fixture(dir: string, seeds: string[], signal: AbortSignal, timeout: number): Service {
-  const home = join(dir, "home");
-  const state = join(dir, "state");
-  const workspace = join(dir, "ws");
-  for (const path of [home, state, workspace]) mkdirSync(path);
+export function serviceCommand(dir: string, seeds: string[], key?: string) {
+  const env: NodeJS.ProcessEnv = {
+    PATH: "/usr/bin:/bin", HOME: join(dir, "home"), ALFRED_STATE_DIR: join(dir, "state"), ALFRED_WORKSPACE: join(dir, "ws"),
+  };
+  if (key !== undefined) {
+    if (!key.trim()) throw new Error("Missing service input");
+    env.ALFRED_PROVIDER = "openai";
+    env.ALFRED_CHAT_PROVIDER = "openai";
+    env.ALFRED_OPENAI_API_KEY = key;
+  }
+  return { env, argv: [process.execPath, "scripts/app-dev.ts", key ? "--ui-live" : "--ui-fixture", ...seeds] };
+}
+
+export function liveOutput(plan: LivePlan) {
+  const ready = Promise.withResolvers<void>();
+  let failed = false;
+  let buffer = "";
+  let done = 0;
+  let stopped = 0;
+  let result: TestResult["live"];
+  const complete = () => done === plan.answers && stopped === plan.stopped;
+  function feed(chunk: string) {
+    if (failed) return;
+    buffer += chunk;
+    try {
+      if (buffer.length > 4096) throw new Error("Oversized record");
+      let end: number;
+      while ((end = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 1);
+        if (result) throw new Error("Unexpected record");
+        if (line === "[ui-live] done") done++;
+        else if (line === "[ui-live] stopped") stopped++;
+        else if (complete() && line.startsWith("[ui-live] {")) {
+          result = liveEvidence.parse(JSON.parse(line.slice("[ui-live] ".length)));
+        } else throw new Error("Invalid progress");
+        if (complete()) ready.resolve();
+        if (done > plan.answers || stopped > plan.stopped) throw new Error("Unexpected progress");
+      }
+    } catch {
+      failed = true;
+      buffer = "";
+      ready.resolve();
+    }
+  }
+  function finish() {
+    if (failed || buffer || !result || result.answers !== done || result.stopped !== stopped) throw new Error("Missing live evidence");
+    return result;
+  }
+  return { feed, finish, ready: ready.promise };
+}
+
+export function fixture(dir: string, seeds: string[], signal: AbortSignal, timeout: number, paid?: { key: string; plan: LivePlan }): Service {
+  for (const name of ["home", "state", "ws"]) mkdirSync(join(dir, name));
+  const live = paid ? liveOutput(paid.plan) : undefined;
   const line = Promise.withResolvers<unknown>();
   const synthetic = Promise.withResolvers<void>();
   let marker = "";
   let buffer = "";
   let paired = false;
-  const child = start([process.execPath, "scripts/app-dev.ts", "--ui-fixture", ...seeds], {
-    env: { PATH: "/usr/bin:/bin", HOME: home, ALFRED_STATE_DIR: state, ALFRED_WORKSPACE: workspace },
+  const command = serviceCommand(dir, seeds, paid?.key);
+  const child = start(command.argv, {
+    env: command.env,
     cwd: process.cwd(), signal, timeout,
-    error(chunk) {
+    error: live ? undefined : chunk => {
       if (marker.length > 65536) return;
       marker += chunk;
       if (/^\[ui-fixture\] synthetic\r?\n/m.test(marker)) synthetic.resolve();
     },
     output(chunk) {
-      if (paired) return;
+      if (paired) return live?.feed(chunk);
       buffer += chunk;
       if (buffer.length > 65536) {
         paired = true;
@@ -42,14 +95,15 @@ export function fixture(dir: string, seeds: string[], signal: AbortSignal, timeo
       paired = true;
       try {
         line.resolve(JSON.parse(match[1]!));
+        live?.feed(buffer.slice(match.index + match[0].length));
       } catch {
         line.reject(new Error("Invalid pairing"));
       }
       buffer = "";
     },
   });
-  const pairing = Promise.all([line.promise, synthetic.promise]).then(([value]) => value);
-  return { ...child, pairing };
+  const pairing = live ? line.promise : Promise.all([line.promise, synthetic.promise]).then(([value]) => value);
+  return { ...child, pairing, live };
 }
 
 export async function withFixture(service: Service, signal: AbortSignal, run: (pairing: unknown, signal: AbortSignal) => Promise<void>) {
@@ -65,6 +119,14 @@ export async function withFixture(service: Service, signal: AbortSignal, run: (p
     const pairing = PairingSchema.parse(await Promise.race([service.pairing, stopped]));
     active.throwIfAborted();
     await run(pairing, active);
+    if (service.live) {
+      const deadline = AbortSignal.any([active, AbortSignal.timeout(120_000)]);
+      deadline.throwIfAborted();
+      const stopped = new Promise<never>((_, reject) => {
+        deadline.addEventListener("abort", () => reject(new Error("Live service unavailable")), { once: true });
+      });
+      await Promise.race([service.live.ready, stopped]);
+    }
     active.throwIfAborted();
   } finally {
     if (await service.stop() !== 0) throw new Error("Service shutdown failed");

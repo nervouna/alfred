@@ -2,9 +2,10 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { join } from "node:path";
 import { reviewIOS, type IOSReviewRunner } from "../review-ios.ts";
 import { drivePush, fixture, withFixture } from "./driver.ts";
-import { device, digest, environment, hosted, need, status, type Slot } from "./host.ts";
+import { device, digest, environment, hosted, need, sessionLimitMs, status, type Slot } from "./host.ts";
 import { inventory, pushes, selections, type Selection } from "./inventory.ts";
 import { account, candidateCommand, cleanScratch, handOff, invocation, verifyBoundary } from "./isolation.ts";
+import { receiveInput } from "./live.ts";
 import { output, start } from "./process.ts";
 import { bundle, diagnostics, type Session, type TestResult } from "./results.ts";
 import { eventIdentity, hostedRunner } from "./session.ts";
@@ -23,20 +24,22 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
   async function inspect() {
     current.throwIfAborted();
     session.phase = "isolation";
+    session.reason = "host";
     need(hosted(process.env));
-    const boundary = await verifyBoundary(root, current);
-    need(boundary === facts.boundary);
+    const boundary = await verifyBoundary(root, current, session, facts.boundary);
+    session.reason = "session";
     const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8"));
-    const identity = eventIdentity(process.env, event);
+    const identity = eventIdentity(process.env, event, mode);
+    delete session.reason;
     session.phase = "queue";
     await status(root, developer, current, facts);
     session.phase = "device";
-    const udid = await device(developer, sdk, "Booted", current);
+    const udid = await device(developer, sdk, "Booted", current, session);
     need(udid === facts.udid);
     session.phase = "generated";
     need(lstatSync(root).isDirectory() && lstatSync(app).isDirectory() && lstatSync(app).uid === account.uid);
     if (project) need(digest(app, "generated") === project);
-    else need(!existsSync(join(app, "ios/Alfred.xcodeproj")) && digest(app, "base") === slot.original);
+    else need(!existsSync(join(app, "ios/Alfred.xcodeproj")) && digest(app, "base") === slot.prepared);
     session.phase = "derived-data";
     if (buildId) need(lstatSync(build).isDirectory() && lstatSync(build).ino === buildId);
     else need(!existsSync(build));
@@ -83,8 +86,13 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     session.buildMs = Date.now() - before;
     if (session.buildExit === 0) buildId = lstatSync(build).ino;
     return session.buildExit;
-  });
+  }, session);
   session.queueMs = started - slot.queued;
+  let key: string | undefined;
+  if (groups.some(group => group.live)) {
+    need(await builder.verify(facts.head, "hosted"));
+    key = await receiveInput(root, facts.session, signal);
+  }
   await reviewIOS(builder, facts.head, { kind: "hosted", stage: "prepare" });
 
   async function test(group: Selection, row: TestResult, dir: string, pairing?: unknown) {
@@ -122,10 +130,11 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
       } finally {
         row.exit = await child.stop();
       }
-    });
+    }, session);
     try {
       await reviewIOS(runner, facts.head, {
         kind: "hosted", stage: "test", selector, bundle: path, pushDir, pairing: async () => pairing,
+        profile: group.live ? "openai" : undefined,
       });
     } catch {
       if (row.exit === null || row.exit === 0) throw new Error("Test dispatch failed");
@@ -173,12 +182,15 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
       } else {
         need(await builder.verify(facts.head, "hosted"));
         session.phase = "fixture";
-        const service = fixture(state, group.seeds, signal, 55 * 60_000);
+        if (group.live) need(key);
+        const paid = group.live && key ? { key, plan: group.live } : undefined;
+        const service = fixture(state, group.seeds, signal, 55 * 60_000, paid);
         try {
           await withFixture(service, signal, async (pairing, active) => {
             current = active;
             await test(group, row, dir, pairing);
           });
+          if (service.live) row.live = service.live.finish();
         } finally {
           row.serviceExit = await service.finished;
           current = signal;
@@ -201,7 +213,7 @@ if (import.meta.main) {
   for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(name, () => cancel.abort());
   try {
     const slot: Slot = JSON.parse(process.argv[2]!);
-    const remaining = slot.started + 85 * 60_000 - Date.now();
+    const remaining = slot.started + sessionLimitMs - Date.now();
     need(remaining > 0);
     await run(slot, session, AbortSignal.any([cancel.signal, AbortSignal.timeout(remaining)]));
   } catch {

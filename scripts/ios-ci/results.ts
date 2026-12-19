@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { matrix, pushes, selections, type Inventory, type Mode, type Selection } from "./inventory.ts";
+import { liveModel, matrix, maxRequests, pushes, selections, type Inventory, type Mode, type Selection } from "./inventory.ts";
 import type { Identity } from "./session.ts";
 
 const count = z.int().nonnegative();
@@ -95,35 +95,44 @@ export function diagnostics(text: string, source: Inventory): string[] {
 }
 
 const exit = z.int().min(0).max(255);
+export const liveEvidence = z.strictObject({
+  model: z.literal(liveModel), requests: count.min(1).max(maxRequests), answers: count.min(1).max(maxRequests), stopped: count.max(1),
+}).refine(value => value.requests >= value.answers + value.stopped);
 const locations = z.array(z.string().regex(/^[\w+.-]+\.swift:\d{1,6}$/)).max(20);
 const testSchema = z.strictObject({
   selector: z.string().regex(/^(?:AlfredTests|AlfredUITests\/\w+UITests(?:\/test\w+)?)$/),
   elapsedMs: count, exit: exit.nullable(), serviceExit: exit.nullable(), mediaExit: exit.nullable(),
   done: z.boolean(), pushes: z.array(exit).max(5), bundle: evidence.nullable(), locations,
+  live: liveEvidence.optional(),
 });
+const reason = z.enum(["host", "account", "executor", "policy", "boundary", "session", "source", "runtime", "simulator"]);
+export type Diagnostic = { reason?: z.infer<typeof reason> };
 export const sessionSchema = z.strictObject({
+  reason: reason.optional(),
   phase: z.enum(["isolation", "queue", "device", "controller", "source", "generated", "derived-data",
     "generation", "build", "reset", "fixture", "share", "push", "test", "bundle", "cleanup", "complete"]),
   queueMs: count, generateExit: exit.nullable(), buildExit: exit.nullable(), buildMs: count,
   locations, tests: z.array(testSchema),
 });
 export const reportSchema = z.strictObject({
+  reason: reason.optional(),
   phase: z.enum(["isolation", "base", "source", "inventory", "toolchain", "xcodegen", "queue", "session",
     "cleanup", "report", "complete"]),
   xcode: z.string().regex(/^27\.\d+(?:\.\d+)?$/).nullable(),
   sdk: z.string().regex(/^27\.\d+$/).nullable(),
   base: z.string().regex(/^[0-9a-f]{40}$/), head: z.string().regex(/^[0-9a-f]{40}$/),
   run: z.string().regex(/^\d+$/), attempt: z.string().regex(/^\d+$/),
-  mode: z.enum(["full", "cold"]), shard: z.string().regex(/^[a-z0-9-]+$/),
-  model: z.literal("ui-fixture"), started: count, elapsedMs: count, minimumFreeBytes: count,
+  mode: z.enum(["full", "cold", "live"]), shard: z.string().regex(/^[a-z0-9-]+$/),
+  model: z.enum(["ui-fixture", liveModel]), started: count, elapsedMs: count, minimumFreeBytes: count,
   setupMs: count, queueExit: exit.nullable(), cleaned: z.boolean(), session: sessionSchema.nullable(),
 });
 export type Report = z.infer<typeof reportSchema>;
 export type Session = z.infer<typeof sessionSchema>;
 export type TestResult = z.infer<typeof testSchema>;
 
-function passed(row: TestResult, { ids, selector }: Selection): boolean {
+function passed(row: TestResult, { ids, selector, live }: Selection): boolean {
   if (row.selector !== selector || row.exit !== 0) return false;
+  if (row.live?.answers !== live?.answers || row.live?.stopped !== live?.stopped) return false;
   if (row.serviceExit !== (selector === "AlfredTests" ? null : 0)) return false;
   if (row.mediaExit !== (selector.endsWith("/ShareUITests") ? 0 : null)) return false;
   const [min, max] = pushes.get(selector) ?? [0, 0];
@@ -150,16 +159,20 @@ export function checkShard(identity: Identity, source: Inventory, mode: Mode, sh
   if (!report || report.mode !== mode || report.shard !== shard) return false;
   if (report.head !== identity.head || report.base !== identity.base || report.run !== identity.run || report.attempt !== identity.attempt) return false;
   const { session } = report;
+  if (report.reason || session?.reason) return false;
   if (!report.cleaned || report.queueExit !== 0 || !session || session.buildExit !== 0 || session.generateExit !== 0) return false;
   if (!report.xcode || !report.sdk || report.phase !== "complete" || session.phase !== "complete") return false;
   const expected = selections(source, mode, shard);
+  if (mode === "live" && (identity.head !== identity.base || identity.attempt !== "1")) return false;
+  if (report.model !== (expected.some(group => group.live) ? liveModel : "ui-fixture")) return false;
   return known(source, expected, session) && expected.length === session.tests.length &&
     expected.every((group, index) => passed(session.tests[index]!, group));
 }
 
 export function aggregate(identity: Identity, source: Inventory, mode: Mode, values: unknown[]) {
   const reports = values.map(value => reportSchema.safeParse(value).data);
-  const lines = [`${mode} ${identity.head} run ${identity.run}.${identity.attempt} / ui-fixture`];
+  const profile = mode === "live" ? liveModel : "ui-fixture";
+  const lines = [`${mode} ${identity.head} run ${identity.run}.${identity.attempt} / ${profile}`];
   let ok = reports.length === matrix(mode).length;
   let start = Infinity;
   let end = 0;
@@ -180,6 +193,7 @@ export function aggregate(identity: Identity, source: Inventory, mode: Mode, val
     lines.push(`${shard} ${valid ? "passed" : "failed"} ${report.elapsedMs}ms, Xcode ${report.xcode}, SDK ${report.sdk}, minimum free ${report.minimumFreeBytes} bytes`);
     lines.push(`setup ${report.setupMs}ms, queue ${session?.queueMs ?? 0}ms, build ${session?.buildMs ?? 0}ms`);
     if (!valid) {
+      if (report.reason || session?.reason) lines.push("reason " + (report.reason ?? session?.reason));
       lines.push(`stage ${report.phase}/${session?.phase ?? "missing"}, queue exit ${report.queueExit}, generation exit ${session?.generateExit}, build exit ${session?.buildExit}, cleaned ${report.cleaned}`);
     }
     if (session?.locations.length) lines.push(session.locations.join(" "));
@@ -192,6 +206,7 @@ export function aggregate(identity: Identity, source: Inventory, mode: Mode, val
       const cases = row.bundle?.cases ?? [];
       const count = cases.filter(item => item.result === "Passed").length;
       lines.push(`${group.selector} ${count}/${group.ids.length} ${row.elapsedMs}ms exit ${row.exit} ${row.bundle?.issue ?? (passed(row, group) ? "passed" : "failed")}`);
+      if (group.live) lines.push(row.live ? `${row.live.model} answers ${row.live.answers}, stopped ${row.live.stopped}` : "missing live evidence");
       if (row.locations.length) lines.push(row.locations.join(" "));
       for (const item of cases) if (item.result !== "Passed") lines.push(item.id + " " + item.result);
     }

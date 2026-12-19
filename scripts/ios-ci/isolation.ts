@@ -1,13 +1,14 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { output, start } from "./process.ts";
+import type { Diagnostic } from "./results.ts";
 
 export const account = { name: "alfredtest", uid: 617, home: "/Users/alfredtest" };
 const tools = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 const service = "user/" + account.uid;
 
 function system(signal: AbortSignal) {
-  return { cwd: "/", env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LANG: "C" }, signal, timeout: 30_000 };
+  return { cwd: "/", env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LANG: "C" }, signal, timeout: 90_000 };
 }
 
 function requireBoundary(condition: unknown): asserts condition {
@@ -37,10 +38,13 @@ export function invocation(developer: string, app: string, command: string[], ex
   const pairing = extra.TEST_RUNNER_ALFRED_PAIRING;
   requireBoundary(!pairing || command[1] === "test-without-building");
   const push = extra.TEST_RUNNER_ALFRED_PUSH_DIR;
+  const profile = extra.TEST_RUNNER_ALFRED_UI_PROFILE;
+  requireBoundary(profile === undefined || (profile === "openai" && pairing));
   const script = [
     'test "$(/usr/bin/id -u)" = "$1"', 'cd "$2"', 'shift 2',
     pairing ? 'IFS= read -r TEST_RUNNER_ALFRED_PAIRING && export TEST_RUNNER_ALFRED_PAIRING || exit 1' : "",
     push ? 'export TEST_RUNNER_ALFRED_PUSH_DIR="$1"; shift' : "",
+    profile ? "export TEST_RUNNER_ALFRED_UI_PROFILE=openai" : "",
     'exec "$@"',
   ].join("\n");
   const args = ["/bin/sh", "-ec", script, "execute", String(account.uid), app];
@@ -67,20 +71,29 @@ async function denied(signal: AbortSignal) {
   return await start([...policy, "/usr/bin/true"], opts).finished === 1;
 }
 
-export async function verifyBoundary(root: string, signal: AbortSignal) {
+export async function verifyBoundary(root: string, signal: AbortSignal, progress: Diagnostic = {}, expected?: string) {
   const opts = system(signal);
+  progress.reason = "executor";
   const paths = directories(root);
   const launch = candidateCommand("", ["/bin/sh", "-ec",
     'for path do test ! -r "$path" && test ! -w "$path" && test ! -x "$path" || exit 1; done; /usr/bin/id -u',
     "verify", ...paths,
   ]);
   const executor = Number(await output(launch, opts));
-  return boundaryProof({
-    owner: process.getuid!(), executor, denied: await denied(signal), protected: paths.map(path => lstatSync(path)),
+  progress.reason = "policy";
+  const restricted = await denied(signal);
+  requireBoundary(restricted);
+  progress.reason = "boundary";
+  const proof = boundaryProof({
+    owner: process.getuid!(), executor, denied: restricted, protected: paths.map(path => lstatSync(path)),
   });
+  if (expected !== undefined) requireBoundary(proof === expected);
+  delete progress.reason;
+  return proof;
 }
 
-export async function prepareBoundary(root: string, signal: AbortSignal) {
+export async function prepareBoundary(root: string, signal: AbortSignal, progress: Diagnostic) {
+  progress.reason = "account";
   const opts = system(signal);
   const { name, uid, home } = account;
   requireBoundary(!existsSync(home));
@@ -104,7 +117,7 @@ export async function prepareBoundary(root: string, signal: AbortSignal) {
     requireBoundary(lstatSync(dir).uid === process.getuid!());
     chmodSync(dir, 0o700);
   }
-  const proof = await verifyBoundary(root, signal);
+  const proof = await verifyBoundary(root, signal, progress);
   const bin = join(root, "bin");
   mkdirSync(bin, { mode: 0o700 });
   const argv = candidateCommand("$DEVELOPER_DIR", ["/usr/bin/xcrun"]);
