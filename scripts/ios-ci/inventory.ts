@@ -76,7 +76,7 @@ export function inventory(root: string): Inventory {
     ["AlfredUITests", "AlfredUITests"],
   ] as const) {
     const dir = join(ios, path);
-    for (const file of readdirSync(dir, { recursive: true })) {
+    for (const file of readdirSync(dir, { recursive: true, encoding: "utf8" })) {
       if (/\.(?:m|mm)$/.test(file)) throw new Error("Unsupported test language");
       if (!file.endsWith(".swift")) continue;
       const ids = swiftCases(target, readFileSync(join(dir, file), "utf8"));
@@ -92,7 +92,7 @@ export function inventory(root: string): Inventory {
   }
   if (cases.PushUITests!.join() !== [...pushes.keys()].sort().join()) throw new Error("Unsupported push inventory");
   const files = new Set<string>();
-  for (const file of readdirSync(ios, { recursive: true })) {
+  for (const file of readdirSync(ios, { recursive: true, encoding: "utf8" })) {
     const name = basename(file);
     if (/^[\w+.-]+\.swift$/.test(name)) files.add(name);
   }
