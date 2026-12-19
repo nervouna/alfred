@@ -3,7 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { basename, dirname, join, resolve } from "node:path";
 import { account, candidateCommand } from "./isolation.ts";
 import { setTimeout } from "node:timers/promises";
-import { output } from "./process.ts";
+import { output, start } from "./process.ts";
 import type { Diagnostic } from "./results.ts";
 import type { Facts } from "./session.ts";
 import type { Mode } from "./inventory.ts";
@@ -133,35 +133,110 @@ export function digest(dir: string, kind: "source" | "base" | "controller" | "ge
   return hash.digest("hex");
 }
 
-export function verifyQueue(root: string) {
+export function verifyQueue(root: string, progress: Diagnostic) {
+  progress.reason = "queue-integrity";
   const file = join(root, "simq");
   need(lstatSync(file).isFile());
   need(createHash("sha256").update(readFileSync(file)).digest("hex") === queueHash);
   chmodSync(file, 0o700);
+  delete progress.reason;
   return file;
 }
 
-export async function status(root: string, developer: string, signal: AbortSignal, facts?: Facts) {
-  const text = await output([verifyQueue(root), "status"], {
-    env: queueEnvironment(root, developer), cwd: root, signal, timeout: 70_000,
-  });
-  if (!facts) return checkQueue(text);
-  need(process.env.SIMQ_DEVICE === facts.udid && process.env.SIMQ_SESSION === facts.session);
-  checkQueue(text, { slot: process.env.SIMQ_SLOT, pid: process.ppid, session: facts.session, udid: facts.udid });
+type Holder = { slot?: string; pid: number; session: string; udid: string };
+
+function queueOwner() {
+  return { slot: process.env.SIMQ_SLOT, pid: process.ppid, session: process.env.SIMQ_SESSION, udid: process.env.SIMQ_DEVICE };
 }
 
-export function checkQueue(text: string, holder?: { slot?: string; pid: number; session: string; udid: string }) {
-  const lines = text.split("\n").map(line => line.trim());
-  need(lines.includes("slots (2):") && lines.includes("waiting (0):") && lines.includes("booted simulators no slot holds (0):"));
-  if (!holder) {
-    need(lines.includes("slot 1: free") && lines.includes("slot 2: free"));
+export function verifyOwner(holder: Holder, progress: Diagnostic, owner = queueOwner()) {
+  progress.reason = "slot";
+  need(holder.pid > 1 && holder.pid === owner.pid && (holder.slot === "1" || holder.slot === "2") && holder.slot === owner.slot);
+  progress.reason = "session";
+  need(holder.session === owner.session);
+  progress.reason = "device";
+  need(holder.udid === owner.udid);
+  delete progress.reason;
+}
+
+export function checkQueue(text: string, holder?: Holder, progress: Diagnostic = {}, partial = false) {
+  const lines = text.replace(/\n$/, "").split("\n");
+  progress.reason = "slot";
+  need(lines.shift() === "slots (2):");
+  if (holder) need(holder.slot === "1" || holder.slot === "2");
+  for (const slot of ["1", "2"]) {
+    const line = lines.shift();
+    if (!holder || slot !== holder.slot) {
+      need(line === `  slot ${slot}: free`);
+      continue;
+    }
+    const prefix = `  slot ${slot}: pid ${holder.pid}, running since `;
+    need(line && line.startsWith(prefix) && /^\d\d:\d\d:\d\d \(\d+(?:s|m|h\d\dm)\)$/.test(line.slice(prefix.length)));
+    progress.reason = "session";
+    need(lines.shift() === "    session: " + holder.session);
+    progress.reason = "device";
+    need(lines.shift() === `    device:  iPhone 18 Pro (${holder.udid})`);
+    progress.reason = "slot";
+    need(/^    cwd:     \S.*$/.test(lines.shift() ?? ""));
+    need(/^    command: \S.*$/.test(lines.shift() ?? ""));
+    need(/^    limit:   1h26m, \d+(?:s|m|h\d\dm) left$/.test(lines.shift() ?? ""));
+  }
+  need(lines.shift() === "waiting (0):");
+  if (!partial) {
+    progress.reason = "device";
+    need(lines.shift() === "booted simulators no slot holds (0):");
+  }
+  progress.reason = "status";
+  need(lines.length === 0);
+  delete progress.reason;
+}
+
+const listTimeout = "simq: `xcrun simctl list devices -j` did not finish within 1m; CoreSimulator may be stuck\n";
+type Observation = { exit: number; text: string; error: string };
+
+export async function observeQueue(
+  signal: AbortSignal, progress: Diagnostic, read: () => Promise<Observation>, holder?: Holder, owner = queueOwner,
+) {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    progress.reason = "status";
+    signal.throwIfAborted();
+    if (holder) verifyOwner(holder, progress, owner());
+    delete progress.statusExit;
+    progress.reason = "status";
+    const { exit, text, error } = await read();
+    progress.statusExit = exit;
+    signal.throwIfAborted();
+    if (holder) verifyOwner(holder, progress, owner());
+    progress.reason = exit === 124 ? "status-timeout" : "status";
+    need(text.length < 65_536);
+    if (exit === 125 && error === listTimeout) {
+      checkQueue(text, holder, progress, true);
+      progress.listTimeouts = (progress.listTimeouts ?? 0) + 1;
+      progress.reason = "list-timeout";
+      continue;
+    }
+    need(exit === 0 && !error);
+    checkQueue(text, holder, progress);
+    delete progress.statusExit;
     return;
   }
-  const { slot, pid, session, udid } = holder;
-  need(slot === "1" || slot === "2");
-  need(lines.includes(slot === "1" ? "slot 2: free" : "slot 1: free"));
-  need(lines.some(line => line.startsWith(`slot ${slot}: pid ${pid}, running since `)));
-  need(lines.includes("session: " + session) && lines.includes(`device:  iPhone 18 Pro (${udid})`));
+  throw new Error("Simulator listing timed out");
+}
+
+export async function status(root: string, developer: string, signal: AbortSignal, progress: Diagnostic, holder?: Holder) {
+  await observeQueue(signal, progress, async () => {
+    const file = verifyQueue(root, progress);
+    progress.reason = "status";
+    let text = "";
+    let error = "";
+    const child = start([file, "status"], {
+      env: queueEnvironment(root, developer), cwd: root, signal, timeout: 70_000,
+      output(chunk) { if (text.length < 65_536) text += chunk; },
+      error(chunk) { if (error.length < 1024) error += chunk; },
+    });
+    const exit = await child.finished;
+    return { exit, text, error };
+  }, holder);
 }
 
 interface Runtime { identifier: string; isAvailable: boolean; version: string }

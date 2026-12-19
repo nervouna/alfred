@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { finishQueue } from "../scripts/ios-ci/cli.ts";
 import { inventory, liveMatrix, matrix, selections, swiftCases } from "../scripts/ios-ci/inventory.ts";
 import { aggregate, bundle, checkShard, diagnostics, type Report } from "../scripts/ios-ci/results.ts";
 
@@ -205,6 +206,34 @@ test("setup and session failures report fixed reasons and never qualify as succe
     const text = result.lines.join("\n");
     assert.doesNotMatch(text, /private detail/);
     if (reason !== "private detail") assert.ok(text.includes("reason " + reason), reason);
+  }
+});
+
+test("only verified evidence survives cleanup failure and the original queue exit cannot be replaced", async () => {
+  const valid = cold[0]!.session!;
+  const unknown = { ...valid, locations: ["private.swift:1"] };
+  for (const text of ["", "{", JSON.stringify(unknown), JSON.stringify({ ...valid, extra: "private" }), JSON.stringify(valid)]) {
+    for (const fail of [false, true]) {
+      const report: Report = { ...cold[0]!, queueExit: 125, cleaned: false, session: null };
+      let cleans = 0;
+      const result = finishQueue(report, text, source, async () => {
+        cleans++;
+        if (fail) {
+          report.reason = "status";
+          throw new Error("private");
+        }
+      });
+      const known = text === JSON.stringify(valid);
+      if (fail || !known) await assert.rejects(result);
+      else await result;
+      assert.equal(cleans, 1);
+      assert.equal(report.queueExit, 125);
+      assert.deepEqual(report.session, known ? valid : null);
+      assert.doesNotMatch(JSON.stringify(report), /private/);
+      if (fail) assert.equal(report.phase, "cleanup");
+      else assert.equal(report.reason, known || !text ? "queue-job" : "evidence");
+      assert.equal(checkShard(identity, source, "cold", report.shard, report), false);
+    }
   }
 });
 

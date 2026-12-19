@@ -11,7 +11,7 @@ import { inventory, liveMatrix, liveModel, matrix, selections, type Inventory, t
 import { account, candidateCommand, cleanScratch, handOff, prepareBoundary, verifyBoundary } from "./isolation.ts";
 import { serveInput, takeInput } from "./live.ts";
 import { output, start } from "./process.ts";
-import { aggregate, checkShard, known, reportSchema, sessionSchema, type Report } from "./results.ts";
+import { aggregate, checkShard, known, queueSummary, reportSchema, sessionSchema, type Report } from "./results.ts";
 import { eventIdentity, type Identity } from "./session.ts";
 
 async function execute(root: string, scratch: string, report: Report, signal: AbortSignal, key?: string): Promise<Inventory> {
@@ -36,7 +36,9 @@ async function execute(root: string, scratch: string, report: Report, signal: Ab
   const env = environment(developer);
   report.phase = "queue";
   const simq = join(root, "simq");
+  report.reason = "queue-integrity";
   await download(`https://raw.githubusercontent.com/nervouna/agent-workflows/${queueRevision}/skills/simq/bin/simq`, simq, signal);
+  verifyQueue(root, report);
   const opts = { cwd: root, env, signal, timeout: 60_000 };
   report.phase = "xcodegen";
   if (!existsSync("/opt/homebrew/bin/xcodegen")) {
@@ -52,7 +54,7 @@ async function execute(root: string, scratch: string, report: Report, signal: Ab
   await handOff(join(scratch, "candidate"), signal);
   await verifyBoundary(root, signal, report, boundary);
   report.phase = "queue";
-  await status(root, developer, signal);
+  await status(root, developer, signal, report);
   const facts = {
     base, head, run, attempt, udid, session: randomUUID(), source: prepared.source,
     controller: digest(process.cwd(), "controller"), queue: true, boundary, isolated: !!boundary, scratch: lstatSync(app).uid === account.uid,
@@ -66,10 +68,11 @@ async function execute(root: string, scratch: string, report: Report, signal: Ab
     "RUNNER_TEMP", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_ARCH",
   ]) context[key] = process.env[key];
   const argv = [
-    verifyQueue(root), "run", "--device", udid, "--time-limit", "86m", "--",
+    verifyQueue(root, report), "run", "--device", udid, "--time-limit", "86m", "--",
     process.execPath, join(import.meta.dirname, "slot.ts"), JSON.stringify(slot),
   ];
   let text = "";
+  report.reason = "queue-job";
   const remaining = started + sessionLimitMs - Date.now();
   need(remaining > 0);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(remaining)]);
@@ -85,17 +88,48 @@ async function execute(root: string, scratch: string, report: Report, signal: Ab
   } finally {
     await close?.();
   }
-  report.phase = "cleanup";
-  const cleanup = AbortSignal.timeout(90_000);
-  await status(root, developer, cleanup);
-  need(await device(developer, sdk, "Shutdown", cleanup) === udid);
-  report.phase = "report";
-  need(text.length < 1_048_576);
-  const session = sessionSchema.parse(JSON.parse(text));
-  need(known(source, expected, session));
-  report.session = session;
-  report.phase = report.queueExit === 0 ? "complete" : "session";
+  await finishQueue(report, text, source, async () => {
+    const cleanup = AbortSignal.timeout(90_000);
+    await status(root, developer, cleanup, report);
+    const stopped = await device(developer, sdk, "Shutdown", cleanup, report);
+    report.reason = "device";
+    need(stopped === udid);
+    delete report.reason;
+  });
   return source;
+}
+
+export async function finishQueue(report: Report, text: string, source: Inventory, cleanup: () => Promise<void>) {
+  delete report.reason;
+  try {
+    need(text.length < 1_048_576);
+    const session = sessionSchema.parse(JSON.parse(text));
+    need(known(source, selections(source, report.mode, report.shard), session));
+    report.session = session;
+  } catch {
+    report.session = null;
+  }
+  report.phase = "cleanup";
+  await cleanup();
+  if (!report.session) {
+    report.phase = "report";
+    report.reason = report.queueExit !== 0 && !text ? "queue-job" : "evidence";
+    throw new Error("Missing or invalid session");
+  }
+  report.phase = report.queueExit === 0 ? "complete" : "session";
+  if (report.queueExit !== 0 && report.session.phase === "complete") report.reason = "queue-job";
+}
+
+async function removeScratch(root: string, scratch: string) {
+  try {
+    for (const name of readdirSync(scratch)) {
+      const dir = join(scratch, name);
+      if (lstatSync(dir).uid === account.uid) await cleanScratch(dir);
+    }
+    rmSync(scratch, { recursive: true, force: true });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 async function run(identity: Identity, mode: Mode, shard: string, dir: string, signal: AbortSignal, key?: string) {
@@ -128,20 +162,19 @@ async function run(identity: Identity, mode: Mode, shard: string, dir: string, s
     clearInterval(timer);
     sample();
     try {
-      for (const name of readdirSync(scratch)) {
-        const dir = join(scratch, name);
-        if (lstatSync(dir).uid === account.uid) await cleanScratch(dir);
-      }
-      rmSync(scratch, { recursive: true, force: true });
+      await removeScratch(root, scratch);
+      report.cleaned = !!source && !signal.aborted;
+    } catch {
+      report.phase = "cleanup";
+      report.reason ??= "cleanup";
+      throw new Error("Cleanup failed");
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      report.elapsedMs = Date.now() - report.started;
+      const value = reportSchema.parse(report);
+      console.log(queueSummary(value).join("\n"));
+      console.log("Elapsed (ms)", value.elapsedMs);
+      writeFileSync(join(dir, shard + ".json"), JSON.stringify(value), { flag: "wx" });
     }
-    report.elapsedMs = Date.now() - report.started;
-    report.cleaned = !!source && !signal.aborted;
-    const value = reportSchema.parse(report);
-    console.log(`stage ${value.phase}/${value.session?.phase ?? "missing"}, elapsed ${value.elapsedMs}ms, queue exit ${value.queueExit}`);
-    if (value.reason || value.session?.reason) console.log("reason", value.reason ?? value.session?.reason);
-    writeFileSync(join(dir, shard + ".json"), JSON.stringify(value), { flag: "wx" });
   }
   need(source && checkShard(identity, source, mode, shard, report));
 }
