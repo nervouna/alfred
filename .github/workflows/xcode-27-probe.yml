@@ -1,0 +1,312 @@
+name: Xcode 27 cold probe
+
+on:
+  push:
+    branches: [664-xcode-27-probe]
+  pull_request:
+    types: [opened]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  cold:
+    if: >-
+      github.repository == 'nervouna/alfred' &&
+      (github.event_name == 'push' ||
+       (github.event.pull_request.draft &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.head_ref == '664-xcode-27-probe'))
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: ${{ fromJSON(github.event_name == 'push' && '["pilot"]' || '[1,2,3]') }}
+    name: Cold ${{ matrix.trial }}
+    runs-on: xcode-27
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - name: Measure pinned main
+        shell: bash
+        run: |
+          exec python3 -u - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import shutil
+          import signal
+          import subprocess
+          import tempfile
+          import threading
+          from contextlib import contextmanager
+          from pathlib import Path
+          from time import monotonic, sleep
+
+          source = "83b5170d73f822965efb59c3c771480e8b4e2c5a"
+          queue_rev = "c434342d1acd9c33dead1c36b1072d1459d9c2c8"
+          queue_hash = "1b719365847ab4155af8b91098aeaa81b4d6447d9aeb4600c9396819ee841c3e"
+          start = monotonic()
+          samples = []
+          finished = threading.Event()
+
+          def sample():
+              free = shutil.disk_usage("/tmp").free
+              samples.append(free)
+              return free
+
+          def monitor():
+              while not finished.wait(2):
+                  sample()
+
+          @contextmanager
+          def phase(name):
+              before = monotonic()
+              print("begin", name)
+              try:
+                  yield
+              finally:
+                  now = monotonic()
+                  print(f"end {name} seconds={now-before:.2f} elapsed={now-start:.2f} free={sample()} minimum={min(samples)}")
+
+          def require(ok):
+              if not ok:
+                  raise RuntimeError
+
+          def output(*args, cwd=None, timeout=90, data=None):
+              result = subprocess.run(args, cwd=cwd, capture_output=True, input=data, text=True, errors="replace", timeout=timeout)
+              if result.returncode:
+                  name = Path(args[0]).name
+                  require(name in {"uname", "sysctl", "sw_vers", "node", "xcodebuild", "xcrun", "curl", "tar", "simq", "brew", "xcodegen", "npm"})
+                  print("command_exit", name, result.returncode)
+                  raise RuntimeError
+              return result.stdout.strip()
+
+          def inventory():
+              print("source", source)
+              print("total_bytes", shutil.disk_usage("/tmp").total, "free_bytes", sample())
+              fields = {
+                  "image": os.getenv("ImageOS", "unknown"),
+                  "image_version": os.getenv("ImageVersion", "unknown"),
+                  "arch": output("uname", "-m"),
+                  "cpu": output("sysctl", "-n", "machdep.cpu.brand_string"),
+                  "cores": output("sysctl", "-n", "hw.logicalcpu"),
+                  "ram_bytes": output("sysctl", "-n", "hw.memsize"),
+                  "macOS": output("sw_vers", "-productVersion"),
+                  "macOS_build": output("sw_vers", "-buildVersion"),
+                  "node": output("node", "-v"),
+                  "xcode": output("xcodebuild", "-version").replace("\n", " "),
+                  "sdk": output("xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"),
+              }
+              for key, value in fields.items():
+                  require(re.fullmatch(r"[A-Za-z0-9_ .()-]{1,96}", value))
+                  print(key, value)
+              require(fields["node"].startswith("v24."))
+              require(fields["xcode"].startswith("Xcode 27.2 ") and fields["sdk"] == "27.2")
+
+          def download(url, path):
+              output("curl", "-fsSL", "--retry", "2", "--max-time", "60", "-o", path, url, timeout=200)
+
+          def extract(path):
+              path.mkdir()
+              output("tar", "-xzf", archive, "--strip-components=1", "-C", path)
+
+          def select_device():
+              download(f"https://raw.githubusercontent.com/nervouna/agent-workflows/{queue_rev}/skills/simq/bin/simq", simq)
+              require(hashlib.sha256(simq.read_bytes()).hexdigest() == queue_hash)
+              simq.chmod(0o700)
+              queue = output(simq, "status")
+              require("slot 1: free" in queue and "slot 2: free" in queue)
+              listing = json.loads(output("xcrun", "simctl", "list", "-j"))
+              for runtime in listing["runtimes"]:
+                  identifier = runtime["identifier"]
+                  if not runtime["isAvailable"] or runtime["version"] != "27.2" or ".iOS-" not in identifier:
+                      continue
+                  for candidate in listing["devices"].get(identifier, []):
+                      if candidate["name"] != "iPhone 18 Pro" or not candidate["isAvailable"] or candidate["state"] != "Shutdown":
+                          continue
+                      build = runtime.get("buildversion", "unknown")
+                      require(re.fullmatch(r"[A-Za-z0-9]{1,24}", build))
+                      print("selected iPhone 18 Pro iOS", runtime["version"], "build", build)
+                      return candidate["udid"]
+              print("diagnostic no available iPhone 18 Pro on iOS 27.2")
+              raise RuntimeError
+
+          def check_queue():
+              queue = output(simq, "status")
+              idle = all(item in queue for item in ["slots (2):", "slot 1: free", "slot 2: free",
+                                                   "waiting (0):", "booted simulators no slot holds (0):"])
+              print("queue_idle", idle)
+              require(idle)
+
+          def stop(process, grace):
+              if process.poll() is None:
+                  process.terminate()
+                  try:
+                      process.wait(timeout=grace)
+                  except subprocess.TimeoutExpired:
+                      process.kill()
+              return process.wait()
+
+          def error_locations(text):
+              locations = re.findall(r"\b([\w+.-]+\.swift):(\d{1,6}):(?:\d+:)?\s*error:", text)
+              for file, line in sorted(set(locations)):
+                  if file in sources:
+                      print("swift_error", file, int(line))
+
+          def queued(action, limit, extra=(), env=None):
+              command = [simq, "run", "--device", device, "--time-limit", limit, "--",
+                         "/usr/bin/time", "-p", "xcodebuild", action, "-project", "ios/Alfred.xcodeproj",
+                         "-scheme", "Alfred", "-destination", f"id={device}", "-derivedDataPath", "ios/build",
+                         "-parallel-testing-enabled", "NO", *extra]
+              with tempfile.TemporaryFile(dir=root) as log:
+                  process = subprocess.Popen(command, cwd=app, env=env, stdout=log, stderr=subprocess.STDOUT)
+                  try:
+                      status = process.wait(timeout=max(1, 1630 - (monotonic() - start)))
+                  finally:
+                      stop(process, 100)
+                  log.seek(0)
+                  text = log.read().decode(errors="replace")
+              print("queue_exit", status)
+              for field, pattern in [("boot_s", r"simq: booted in (\d+)s"), ("xcode_s", r"^real\s+([\d.]+)$")]:
+                  match = re.search(pattern, text, re.M)
+                  if match:
+                      print(field, float(match[1]))
+              for marker in ["BUILD FAILED", "CodeSign failed", "No space left", "Unable to find a destination",
+                             "pairing.error", "could not shut down", "Failed to launch", "Testing failed",
+                             "requires a development team", "Failed to boot", "simctl bootstatus exit",
+                             "Failed to install", "failed to build", "Test runner exited", "timed out"]:
+                  if marker in text:
+                      print("diagnostic", marker)
+              if status:
+                  error_locations(text)
+              return status, text
+
+          def test(suite, expected, pairing=None):
+              env = os.environ.copy()
+              if pairing:
+                  env["TEST_RUNNER_ALFRED_PAIRING"] = pairing
+              result = root / f"{suite.split('/')[-1]}.xcresult"
+              extra = [f"-only-testing:{suite}", "-collect-test-diagnostics", "never", "-resultBundlePath", result]
+              with phase(suite):
+                  status, text = queued("test-without-building", "8m", extra, env)
+              summary = {}
+              try:
+                  summary = json.loads(output("xcrun", "xcresulttool", "get", "test-results", "summary", "--path", result))
+                  passed = int(summary["passedTests"])
+                  failed = int(summary["failedTests"])
+                  skipped = int(summary["skippedTests"])
+                  total = int(summary["totalTestCount"])
+                  if int(summary.get("expectedFailures", 0)):
+                      print("expected_failures", int(summary["expectedFailures"]))
+                      return False
+              except (RuntimeError, ValueError, TypeError, KeyError):
+                  counts = re.findall(r"Executed (\d+) tests?, (?:with (\d+) tests? skipped and |(\d+) tests? skipped, )?(?:with )?(\d+) failures? ", text)
+                  if not counts:
+                      print("missing_counts", suite)
+                      return False
+                  count, skip1, skip2, failures = counts[-1]
+                  total, skipped, failed = int(count), int(skip1 or skip2 or 0), int(failures)
+                  passed = total - skipped - failed
+                  print("counts_from_xctest")
+              print(f"counts {suite} total={total} passed={passed} failed={failed} skipped={skipped}")
+              if failed or status:
+                  names = set(re.findall(r"Test Case .*?\b(test\w+)[\]()']* failed", text))
+                  for failure in summary.get("testFailures") or []:
+                      for key in ["testIdentifierString", "testName", "testIdentifier"]:
+                          names.update(re.findall(r"\btest\w+", str(failure.get(key, ""))))
+                  for file in (app / "ios" / suite.split("/")[0]).glob("*.swift"):
+                      for name in re.findall(r"\bfunc (test\w+)\(", file.read_text()):
+                          if name in names:
+                              print("failed_test", name)
+              return status == 0 and total == passed == expected and failed == skipped == 0
+
+          def pair(server, log):
+              for _ in range(60):
+                  require(server.poll() is None)
+                  pairing = re.search(rb"^\[pairing\] (\{.*\})\n", log.read_bytes(), re.M)
+                  if pairing:
+                      value = pairing[1].decode()
+                      parsed = json.loads(value)
+                      require(parsed["server"] == "http://127.0.0.1:8787")
+                      require(parsed["access"]["clientId"] == "app-dev.access")
+                      validate = """import { PairingSchema } from './src/api/schema.ts'
+                      import fs from 'node:fs'
+                      PairingSchema.parse(JSON.parse(fs.readFileSync(0, 'utf8')))"""
+                      output("node", "--input-type=module", "-e", validate, cwd=service, data=value)
+                      return value
+                  sleep(1)
+              raise TimeoutError
+
+          def settings():
+              with phase("service_setup"):
+                  extract(service)
+                  output("npm", "ci", "--no-audit", "--no-fund", cwd=service, timeout=180)
+                  for name in ["state", "workspace", "home"]:
+                      (root / name).mkdir()
+                  env = dict(PATH=os.environ["PATH"], HOME=str(root / "home"),
+                             ALFRED_STATE_DIR=str(root / "state"), ALFRED_WORKSPACE=str(root / "workspace"),
+                             ALFRED_ANTHROPIC_API_KEY="synthetic-unused")
+              log = root / "service.log"
+              with log.open("wb") as stream:
+                  server = subprocess.Popen(["node", "scripts/app-dev.ts"], cwd=service, env=env,
+                                            stdout=stream, stderr=subprocess.STDOUT)
+                  try:
+                      with phase("pairing"):
+                          pairing = pair(server, log)
+                      ok = test("AlfredUITests/SettingsUITests", 7, pairing)
+                      require(server.poll() is None)
+                  finally:
+                      status = stop(server, 10)
+                      events = rb"^\[event\] \d+ run\.updated |^\[live\] (?:message\.delta|run\.step) "
+                      agents = rb"\b(?:agent run start|agent run done|agent result|task run start|revision run start|ask start) run="
+                      markers = re.findall(events + b"|" + agents, log.read_bytes(), re.M)
+                      print("service_exit", status, "model_run_markers", len(markers))
+              return ok and status == 0 and not markers
+
+          def interrupt(*args):
+              raise InterruptedError
+
+          signal.signal(signal.SIGTERM, interrupt)
+          sampler = threading.Thread(target=monitor)
+          sampler.start()
+          try:
+              with tempfile.TemporaryDirectory(dir="/tmp") as scratch:
+                  root = Path(scratch)
+                  archive = root / "source.tar.gz"
+                  app = root / "app"
+                  service = root / "service"
+                  simq = root / "simq"
+                  with phase("inventory"):
+                      inventory()
+                  with phase("source"):
+                      download(f"https://codeload.github.com/nervouna/alfred/tar.gz/{source}", archive)
+                      extract(app)
+                      sources = {file.name for file in (app / "ios").rglob("*.swift")}
+                  with phase("simulator"):
+                      device = select_device()
+                  with phase("generate"):
+                      if not shutil.which("xcodegen"):
+                          output("brew", "install", "xcodegen", timeout=240)
+                      print("xcodegen", re.search(r"\d+\.\d+\.\d+", output("xcodegen", "--version"))[0])
+                      output("xcodegen", "generate", "--spec", "ios/project.yml", cwd=app)
+                  try:
+                      with phase("cold_build"):
+                          status, _ = queued("build-for-testing", "10m")
+                          require(status == 0)
+                      unit_ok = test("AlfredTests", 378)
+                      settings_ok = settings()
+                      require(unit_ok and settings_ok)
+                  finally:
+                      check_queue()
+          except BaseException as error:
+              print("failed", type(error).__name__)
+              raise SystemExit(1) from None
+          finally:
+              finished.set()
+              sampler.join()
+              print(f"elapsed={monotonic()-start:.2f} free={sample()} minimum={min(samples)} samples={len(samples)}")
+          PY
