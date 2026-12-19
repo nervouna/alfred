@@ -58,11 +58,18 @@ jobs:
           scratch=$(mktemp -d "$RUNNER_TEMP/mac-ui.XXXXXXXX")
           trap 'rm -rf "$scratch"' EXIT
           mkdir "$scratch/home" "$scratch/tmp"
-          clean=(env -i PATH="$PATH" HOME="$scratch/home" CFFIXED_USER_HOME="$scratch/home" TMPDIR="$scratch/tmp/")
-          "${clean[@]}" xcodegen generate --spec ios/project.yml >/dev/null 2>&1
+          clean=(env -i PATH="$PATH" PWD="$PWD" USER="$USER" LANG=en_US.UTF-8 HOME="$scratch/home" TMPDIR="$scratch/tmp/")
+          diagnose() {
+            echo "$1 failed"
+            grep -Eo 'MacAppDelegate[.]swift:[0-9]+:[0-9]+: error|[Pp]ermission denied|[Nn]o such file or directory|[Ii]nvalid project spec|[Mm]issing required key|[Uu]nknown option|[Cc]ould not resolve package dependencies|[Uu]nable to find a destination|[Cc]annot find|[Nn]o such module|[Tt]ype of expression is ambiguous|[Mm]ain actor-isolated|[Cc]annot convert|[Uu]nknown error|[Uu]nknown argument' "$scratch/log" | sort -u | head -20 || true
+            exit 1
+          }
+          echo 'Generating Mac test project'
+          "${clean[@]}" xcodegen generate --spec ios/project.yml >"$scratch/log" 2>&1 || diagnose XcodeGen
+          echo "Building AlfredMacWindowTests"
           "${clean[@]}" xcodebuild -project ios/Alfred.xcodeproj -scheme AlfredMacWindowTests \
             -destination 'platform=macOS' -configuration Debug -derivedDataPath "$scratch/build" \
-            CODE_SIGNING_ALLOWED=NO build >/dev/null 2>&1
+            CODE_SIGNING_ALLOWED=NO build >"$scratch/log" 2>&1 || diagnose xcodebuild
           app="$scratch/build/Build/Products/Debug/AlfredMacWindowTests.app/Contents/MacOS/AlfredMacWindowTests"
           python3 - "$app" "$scratch" <<'PY'
           import os
