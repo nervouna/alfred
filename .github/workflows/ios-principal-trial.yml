@@ -38,7 +38,15 @@ jobs:
           test "$(id -u "$user")" = "$uid"
           stage privileges
           if id -Gn "$user" | grep -qw admin; then exit 1; fi
-          if sudo -n -l -U "$user"; then exit 1; fi
+          stage membership
+          if sudo -n -l -U "$user" /usr/bin/true; then stage authorized; exit 1; fi
+          stage policy
+          if sudo -n -l -U "$user" 2>&1 | grep -qiE '(not allowed|may not run|not in the sudoers)'; then
+            stage denied
+          elif sudo -n -l -U "$user"; then
+            stage listed
+            exit 1
+          fi
           stage bootstrap
           sudo -n launchctl print "user/$uid" || sudo -n launchctl bootstrap "user/$uid"
           sudo -n launchctl print "user/$uid"
