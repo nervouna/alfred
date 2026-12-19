@@ -49,6 +49,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { uiFixture } from "./ui-fixture.ts";
+import { startLiveUI } from "./ui-live.ts";
 import qrcode from "qrcode-terminal";
 
 import { envSettings, isModelKey, parseFrictionAt, parseIdeasAt } from "../src/agent/config.ts";
@@ -85,9 +86,9 @@ import { buildPairing } from "../src/workbench/pairing.ts";
 import { startWorkbench } from "../src/workbench/server.ts";
 import { createLocalHandler } from "./local-stack.ts";
 
-const REQUIRED = ["ALFRED_STATE_DIR", "ALFRED_WORKSPACE", "ALFRED_ANTHROPIC_API_KEY"];
+const REQUIRED = ["ALFRED_STATE_DIR", "ALFRED_WORKSPACE"];
 const USAGE =
-  "usage: node scripts/app-dev.ts [--ui-fixture] [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-draft] [--seed-bot] [--ideas-at <HH:MM>] [--friction-at <HH:MM>]";
+  "usage: node scripts/app-dev.ts [--ui-fixture|--ui-live] [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-draft] [--seed-bot] [--ideas-at <HH:MM>] [--friction-at <HH:MM>]";
 const DEVICE_NAME = "simulator";
 /** Placeholder Access values for the pairing. Nothing checks them: the workbench runs here without the Access check. */
 const ACCESS_CLIENT_ID = "app-dev.access";
@@ -97,6 +98,7 @@ interface Options {
   model: string;
   repair: boolean;
   uiFixture: boolean;
+  uiLive: boolean;
   seedDocuments: boolean;
   seedIdeas: boolean;
   seedMemories: boolean;
@@ -117,6 +119,7 @@ function parseArgs(args: string[]): Options {
     model: "haiku",
     repair: false,
     uiFixture: false,
+    uiLive: false,
     seedDocuments: false,
     seedIdeas: false,
     seedMemories: false,
@@ -131,6 +134,8 @@ function parseArgs(args: string[]): Options {
     const value = args[i + 1];
     if (arg === "--ui-fixture") {
       options.uiFixture = true;
+    } else if (arg === "--ui-live") {
+      options.uiLive = true;
     } else if (arg === "--repair") {
       options.repair = true;
     } else if (arg === "--seed-documents") {
@@ -181,6 +186,9 @@ function parseArgs(args: string[]): Options {
   }
   if (!(options.port >= 1 && options.port <= 65535)) throw new Error(`--port must be 1 to 65535, got ${options.port}`);
   if (!isModelKey(options.model)) throw new Error(`--model must be sonnet, opus or haiku, got "${options.model}"`);
+  if (options.uiLive && (options.uiFixture || options.model !== "haiku" || options.ideasAt || options.frictionAt || options.repair)) {
+    throw new Error(USAGE);
+  }
   return options;
 }
 
@@ -678,17 +686,18 @@ function startDraftParts(): () => void {
 }
 
 async function main(options: Options): Promise<void> {
-  if (options.uiFixture) {
+  const testing = options.uiFixture || options.uiLive;
+  if (testing) {
     const dirs = [process.env.HOME, STATE_DIR, WORKSPACE_DIR];
     const roots = new Set<string>();
     for (const dir of dirs) {
       if (!dir || !path.isAbsolute(dir) || !fs.lstatSync(dir).isDirectory() || fs.readdirSync(dir).length) {
-        throw new Error("ui-fixture requires empty scratch directories");
+        throw new Error("UI tests require empty scratch directories");
       }
       roots.add(fs.realpathSync(dir));
     }
-    if (roots.size !== dirs.length) throw new Error("ui-fixture requires distinct scratch directories");
-    console.error("[ui-fixture] synthetic");
+    if (roots.size !== dirs.length) throw new Error("UI tests require distinct scratch directories");
+    if (options.uiFixture) console.error("[ui-fixture] synthetic");
   }
   const server = `http://127.0.0.1:${options.port}`;
   // Set here whatever the shell says, so the workbench forwards to this stack's command API and to no other.
@@ -708,6 +717,7 @@ async function main(options: Options): Promise<void> {
 
   // Each cleanup undoes one setup step; they run in reverse, so the workbench goes first and the handler last.
   const cleanups: (() => Promise<void> | void)[] = [];
+  const live = options.uiLive ? await startLiveUI() : undefined;
   try {
     if (options.seedDocuments) await seedDocuments();
     if (options.seedIdeas) seedIdeas();
@@ -728,15 +738,15 @@ async function main(options: Options): Promise<void> {
     // stack does not spend on ideas on its own, whatever ALFRED_IDEAS_AT the shell has. The app can still turn it on.
     const settings = new SettingsStore({ env: () => ({ ...envSettings(), ideasAt: options.ideasAt ?? null }) });
     const bots = new BotStore();
-    const fixture = options.uiFixture ? uiFixture(WORKSPACE_DIR) : undefined;
+    const fixture = options.uiFixture ? uiFixture(WORKSPACE_DIR) : live?.handler;
     const handler = createLocalHandler({ tasks, documents, ideas, friction, settings, bots, ...fixture });
     cleanups.push(() => handler.shutdown());
     // Pushed before the API's cleanup, so it runs after the API closes, as archiving stops after the API in `run`.
     cleanups.push(startArchiving(ideas));
     // Read at each check, as in `run`. The app's button (idea.generate) works without a time.
-    cleanups.push(startDailyIdeas({ at: () => settings.get().ideasAt, ideas, generate: (trigger) => handler.generateIdeas(trigger) }));
+    if (!live) cleanups.push(startDailyIdeas({ at: () => settings.get().ideasAt, ideas, generate: (trigger) => handler.generateIdeas(trigger) }));
     // Off without --friction-at, whatever ALFRED_FRICTION_AT the shell has: the stack does not spend on readings on its own.
-    cleanups.push(startDailyFriction({ at: () => options.frictionAt, read: () => handler.readFriction() }));
+    if (!live) cleanups.push(startDailyFriction({ at: () => options.frictionAt, read: () => handler.readFriction() }));
     // The job hub, so a runner paired with `pair --computer` can dial in; it ends after the API, as in `run`.
     const computers = new JobHub();
     cleanups.push(() => computers.close());
@@ -746,7 +756,7 @@ async function main(options: Options): Promise<void> {
         socket,
         handler,
         events: sharedEventLog(),
-        speech: options.uiFixture ? undefined : createSpeech({ events: sharedEventLog(), voice: () => settings.get().speechVoice }),
+        speech: testing ? undefined : createSpeech({ events: sharedEventLog(), voice: () => settings.get().speechVoice }),
         bots,
         computers,
         settings: settingsCommands(settings, handler),
@@ -757,7 +767,7 @@ async function main(options: Options): Promise<void> {
         ...(documents ? { documents: documentCommands(handler, documents) } : {}),
       }),
     );
-    if (!options.uiFixture) {
+    if (!testing) {
       cleanups.push(
         sharedEventLog().subscribe((event) => {
           if (isLiveEvent(event)) console.log(`[live] ${describeLive(event)}`);
@@ -771,23 +781,26 @@ async function main(options: Options): Promise<void> {
     cleanups.push(await startWorkbench({ workspace: WORKSPACE_DIR, tcp: { host: "127.0.0.1", port: options.port }, devices }));
 
     await handler.submit({ text: `/model ${options.model}`, files: [], clientId: "app-dev-model" });
-    pairSimulator(devices, server, options.repair, options.uiFixture);
+    pairSimulator(devices, server, options.repair, testing);
     log.info(`app-dev is up at ${server} with the command API on ${socket}; Ctrl-C stops it`);
     await stop;
   } finally {
+    live?.abort();
     for (const cleanup of cleanups.reverse()) await cleanup();
     log.info("app-dev stopped");
   }
+  live?.report();
 }
 
 let options: Options;
 try {
   options = parseArgs(process.argv.slice(2));
 } catch (err) {
-  console.error(process.argv.includes("--ui-fixture") ? USAGE : describeError(err));
+  console.error(process.argv.includes("--ui-fixture") || process.argv.includes("--ui-live") ? USAGE : describeError(err));
   process.exit(2);
 }
 
+if (!options.uiLive) REQUIRED.push("ALFRED_ANTHROPIC_API_KEY");
 const missing = REQUIRED.filter((name) => !process.env[name]?.trim());
 if (missing.length) {
   console.error(`app-dev needs ${missing.join(", ")} set. Point ALFRED_STATE_DIR and ALFRED_WORKSPACE at new scratch directories of your own.`);
@@ -798,6 +811,7 @@ try {
   await main(options);
   process.exit(0);
 } catch (err) {
-  log.error(options.uiFixture ? "[ui-fixture] service failed" : `app-dev failed: ${describeError(err)}`);
+  if (options.uiLive) console.error("[ui-live] service failed");
+  else log.error(options.uiFixture ? "[ui-fixture] service failed" : `app-dev failed: ${describeError(err)}`);
   process.exit(1);
 }
