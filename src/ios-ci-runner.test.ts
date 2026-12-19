@@ -1,0 +1,228 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { reviewIOS } from "../scripts/review-ios.ts";
+import { checkQueue, digest } from "../scripts/ios-ci/host.ts";
+import { account, boundaryProof, candidateCommand, invocation } from "../scripts/ios-ci/isolation.ts";
+import { eventIdentity, hostedRunner, type Facts } from "../scripts/ios-ci/session.ts";
+import { drivePush, withFixture, type Service } from "../scripts/ios-ci/driver.ts";
+import { start } from "../scripts/ios-ci/process.ts";
+
+const sha = "a".repeat(40);
+const identity = { base: "b".repeat(40), head: sha, run: "11", attempt: "1" };
+const facts: Facts = { ...identity, session: "abc", udid: "device", source: "snapshot", controller: "trusted", queue: true, isolated: true, scratch: true, boundary: "verified" };
+const pairing = {
+  version: 1, server: "http://127.0.0.1:8787", access: { clientId: "app-dev.access", clientSecret: "synthetic" },
+  device: { id: "abc234", token: "x".repeat(43) },
+};
+const prepare = { kind: "hosted", stage: "prepare" } as const;
+
+test("the private controller and the test principal stay distinct on verification and dispatch", async () => {
+  const owner = { uid: 501, ino: 22, mode: 0o40700 };
+  const proof = { owner: 501, executor: account.uid, denied: true, protected: [owner] };
+  const boundary = boundaryProof(proof);
+  for (const drift of [
+    { owner: account.uid }, { executor: 501 }, { denied: false }, { protected: [] },
+    { protected: [{ ...owner, uid: account.uid }] }, { protected: [{ ...owner, mode: 0o40755 }] },
+    { protected: [{ ...owner, ino: 23 }] },
+  ]) {
+    for (const at of [1, 2]) {
+      let times = 0;
+      const runner = hostedRunner({ ...facts, boundary }, async () => {
+        const current = ++times === at ? { ...proof, ...drift } : proof;
+        return { ...facts, boundary: boundaryProof(current) };
+      }, async () => assert.fail("isolation changed"));
+      await assert.rejects(reviewIOS(runner, sha, prepare));
+    }
+  }
+});
+
+test("generation, signed builds and simulator commands always use the scratch account and its USER", () => {
+  for (const tool of ["/opt/homebrew/bin/xcodegen", "/usr/bin/xcodebuild", "/usr/bin/xcrun"]) {
+    const command = candidateCommand("/Applications/Xcode.app/Contents/Developer", [tool, "check"]);
+    assert.ok(command.includes("USER=" + account.name));
+    assert.ok(command.includes("HOME=" + account.home));
+    assert.ok(command.includes("asuser"));
+    assert.ok(command.includes("-i"));
+    assert.equal(command[command.indexOf("-u") + 1], account.name);
+    assert.deepEqual(command.slice(-2), [tool, "check"]);
+    const entry = invocation("sdk", "/temporary/app", [tool, "check"], {});
+    assert.ok(entry.argv.includes("USER=" + account.name));
+    assert.ok(entry.argv.includes("/temporary/app"));
+    assert.equal(entry.input, undefined);
+  }
+  const extra = { TEST_RUNNER_ALFRED_PAIRING: "synthetic" };
+  assert.throws(() => invocation("sdk", "/temporary/app", ["xcodebuild", "build-for-testing"], extra));
+  const test = invocation("sdk", "/temporary/app", ["xcodebuild", "test-without-building"], extra);
+  assert.equal(test.input, "synthetic\n");
+  assert.ok(!test.argv.join(" ").includes("synthetic"));
+});
+
+test("a snapshot cannot drift, import links or hide changed controller dependencies", t => {
+  const root = mkdtempSync(join(tmpdir(), "snapshot-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "Test.swift");
+  writeFileSync(path, "version 1");
+  const source = digest(root, "source");
+  writeFileSync(path, "version 2");
+  assert.notEqual(digest(root, "source"), source);
+  const base = digest(root, "base");
+  const dependencies = join(root, "node_modules");
+  mkdirSync(dependencies);
+  const tool = join(dependencies, "tool");
+  writeFileSync(tool, "public");
+  symlinkSync("tool", join(dependencies, "bin"));
+  const controller = digest(root, "controller");
+  writeFileSync(tool, "changed");
+  assert.equal(digest(root, "base"), base);
+  assert.notEqual(digest(root, "controller"), controller);
+  assert.throws(() => digest(root, "source"));
+  symlinkSync(path, join(dependencies, "other"));
+  assert.throws(() => digest(root, "controller"));
+});
+
+test("the pinned queue must show this process and device until it releases the slot", () => {
+  const holder = { pid: 34, session: "session", slot: "1", udid: "device" };
+  const idle = "slots (2):\n  slot 1: free\n  slot 2: free\nwaiting (0):\nbooted simulators no slot holds (0):";
+  const busy = idle.replace("slot 1: free", "slot 1: pid 34, running since 09:32:40 (1m)\n    session: session\n    device:  iPhone 18 Pro (device)");
+  checkQueue(idle);
+  checkQueue(busy, holder);
+  assert.throws(() => checkQueue(idle, holder));
+  assert.throws(() => checkQueue(busy));
+  for (const change of [{ pid: 123 }, { session: "other" }, { udid: "other" }, { slot: "2" }]) {
+    assert.throws(() => checkQueue(busy, { ...holder, ...change }));
+  }
+});
+
+test("events bind both revisions and the workflow attempt without using mutable refs", () => {
+  const repo = { full_name: "nervouna/alfred", private: false };
+  const env = {
+    GITHUB_REPOSITORY: repo.full_name, GITHUB_EVENT_NAME: "pull_request", GITHUB_RUN_ID: "11",
+    GITHUB_RUN_ATTEMPT: "1", GITHUB_SHA: sha, GITHUB_REF: "refs/heads/main",
+  };
+  const base = { sha: identity.base, ref: "main", repo };
+  const pull_request = { base, head: { sha, repo } };
+  assert.deepEqual(eventIdentity(env, { pull_request }), identity);
+  assert.throws(() => eventIdentity(env, { pull_request: { base, head: { sha: "abc", repo } } }));
+  assert.throws(() => eventIdentity(env, { pull_request: { base, head: { sha, repo: { ...repo, full_name: "other" } } } }));
+  for (const name of ["push", "workflow_dispatch"]) {
+    const main = { ...env, GITHUB_EVENT_NAME: name };
+    assert.deepEqual(eventIdentity(main, {}), { ...identity, base: sha });
+    assert.throws(() => eventIdentity({ ...main, GITHUB_REF: "refs/heads/other" }, {}));
+  }
+  assert.throws(() => eventIdentity({ ...env, GITHUB_EVENT_NAME: "pull_request_target" }, { pull_request }));
+});
+
+test("the queue, live device, trusted base, source and session must survive through dispatch", async () => {
+  for (const changed of [
+    { isolated: false }, { scratch: false }, { queue: false }, { session: "new" }, { udid: "" },
+    { head: identity.base }, { source: "changed" }, { controller: "other" }, { attempt: "2" },
+  ]) {
+    let checks = 0;
+    const runner = hostedRunner(facts, async () => ++checks === 1 ? facts : { ...facts, ...changed }, async () => assert.fail("changed session ran"));
+    await assert.rejects(reviewIOS(runner, sha, prepare));
+  }
+  let calls = 0;
+  const runner = hostedRunner(facts, async () => ({ ...facts, queue: calls === 0 }), async () => ++calls - 1);
+  await assert.rejects(reviewIOS(runner, sha, prepare));
+  assert.equal(calls, 1);
+});
+
+test("one signed build feeds independent tests, adding media only for Share and pairing only to UI", async () => {
+  const calls: { argv: string[]; env: Record<string, string> }[] = [];
+  const runner = hostedRunner(facts, async () => facts, async (argv, env) => {
+    calls.push({ argv, env });
+    return 0;
+  });
+  await reviewIOS(runner, sha, prepare);
+  const test = { kind: "hosted", stage: "test", bundle: "/tmp/unit.xcresult", selector: "AlfredTests" } as const;
+  await reviewIOS(runner, sha, test);
+  const share = { ...test, selector: "AlfredUITests/ShareUITests", pairing: async () => pairing };
+  await reviewIOS(runner, sha, share);
+  assert.deepEqual(calls.map(call => call.argv.slice(0, 2)), [
+    ["xcodegen", "generate"], ["xcodebuild", "build-for-testing"], ["xcodebuild", "test-without-building"],
+    ["xcrun", "simctl"], ["xcodebuild", "test-without-building"],
+  ]);
+  assert.ok(calls[3]!.argv.includes("addmedia"));
+  for (const { argv, env } of calls.slice(0, -1)) {
+    assert.deepEqual(env, {});
+    assert.ok(!argv.includes("CODE_SIGNING_ALLOWED=NO"));
+  }
+  assert.equal(calls.at(-1)!.env.TEST_RUNNER_ALFRED_PAIRING, JSON.stringify(pairing));
+  for (const { argv } of calls.filter(call => call.argv[0] === "xcodebuild")) {
+    assert.equal(argv[argv.indexOf("-parallel-testing-enabled") + 1], "NO");
+  }
+  const failed = hostedRunner(facts, async () => facts, async () => 65);
+  await assert.rejects(reviewIOS(failed, sha, share), /65/);
+  await assert.rejects(reviewIOS(runner, sha, { ...share, pairing: async () => ({ ...pairing, server: "http://127.0.0.1:8787@other" }) }));
+});
+
+test("the driver sends each requested push once and rejects gaps, failed delivery and an absent completion", async t => {
+  const foreground = "AlfredUITests/PushUITests/testNotificationsFollowTheForegroundRuleAndATapOpensTheChatAtItsMessage";
+  const action = "AlfredUITests/PushUITests/testTappingAnActionOfAQuestionNotificationAnswersItInTheBackground";
+  const run = async (selector: string, count: number, error?: string) => {
+    const dir = mkdtempSync(join(tmpdir(), "push-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const marker = (name: string) => writeFileSync(join(dir, name), "");
+    writeFileSync(join(dir, "payload.json"), "{}");
+    marker(error === "gap" ? "ready-2" : "ready-1");
+    const pushes: number[] = [];
+    await drivePush(selector, dir, pushes, async file => {
+      assert.equal(file, join(dir, "payload.json"));
+      if (error === "failure") return 1;
+      if (pushes.length + 1 < count) marker("ready-" + (pushes.length + 2));
+      else if (!error) marker("done");
+      return 0;
+    }, () => error !== "exit", AbortSignal.timeout(1500), 1);
+    assert.equal(pushes.length, count);
+  };
+  await run(foreground, 5);
+  await run(action, 1);
+  await run(action, 4);
+  await assert.rejects(run(foreground, 4));
+  await assert.rejects(run(action, 5));
+  for (const error of ["failure", "exit", "gap"]) await assert.rejects(run(action, 1, error));
+});
+
+test("service exit cancels the test and cleanup runs on every exit", async () => {
+  for (const scenario of ["pass", "startup", "exit", "failure", "cancel", "stop"]) {
+    const controller = new AbortController();
+    let stopped = 0;
+    const exited = Promise.withResolvers<number>();
+    const service: Service = {
+      pairing: Promise.resolve(scenario === "startup" ? {} : pairing),
+      finished: exited.promise,
+      stop: async () => {
+        stopped++;
+        exited.resolve(0);
+        return scenario === "stop" ? 1 : 0;
+      },
+    };
+    const result = withFixture(service, controller.signal, async (value, signal) => {
+      assert.deepEqual(value, pairing);
+      if (scenario === "failure") throw new Error("test failed");
+      if (scenario === "cancel") controller.abort();
+      if (scenario === "exit") {
+        exited.resolve(0);
+        await exited.promise;
+        assert.equal(signal.aborted, true);
+      }
+    });
+    if (scenario === "pass") await result;
+    else await assert.rejects(result);
+    assert.equal(stopped, 1);
+  }
+});
+
+test("timed out and cancelled commands are stopped and reaped", async () => {
+  const child = [process.execPath, "-e", "setInterval(() => {}, 1000)"];
+  const options = { env: {}, cwd: ".", timeout: 100 };
+  assert.equal(await start(child, options).finished, 124);
+  const controller = new AbortController();
+  const task = start(child, { ...options, signal: controller.signal, timeout: 5000 });
+  controller.abort();
+  assert.notEqual(await task.finished, 0);
+  assert.equal(task.active(), false);
+});
