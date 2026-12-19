@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { PairingSchema } from "../../src/api/schema.ts";
@@ -88,7 +88,6 @@ export async function drivePush(
       if (!active() || files.includes("done") || ready.length !== exits.length + 1) throw new Error("Late push");
       const stat = lstatSync(payload);
       if (!stat.isFile() || !stat.size || stat.size > 65536) throw new Error("Missing payload");
-      JSON.parse(readFileSync(payload, "utf8"));
       const code = await send(payload);
       exits.push(code);
       if (code !== 0) throw new Error("Push failed");

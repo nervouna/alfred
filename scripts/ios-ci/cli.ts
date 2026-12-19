@@ -1,25 +1,27 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statfsSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statfsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import {
-  device, digest, download, environment, hosted, need, queueRevision, snapshot,
+  device, digest, download, environment, hosted, need, queueEnvironment, queueRevision, snapshot,
   status, toolchain, verifyQueue, type Slot,
 } from "./host.ts";
 import { inventory, matrix, selections, type Inventory, type Mode } from "./inventory.ts";
+import { account, candidateCommand, cleanScratch, handOff, prepareBoundary, verifyBoundary } from "./isolation.ts";
 import { output, start } from "./process.ts";
 import { aggregate, checkShard, known, reportSchema, sessionSchema, type Report } from "./results.ts";
 import { eventIdentity, type Identity } from "./session.ts";
 
-async function execute(root: string, report: Report, signal: AbortSignal): Promise<Inventory> {
+async function execute(root: string, scratch: string, report: Report, signal: AbortSignal): Promise<Inventory> {
   need(hosted(process.env));
+  const boundary = await prepareBoundary(root, signal);
   const { base, head, run, attempt, mode, shard, started } = report;
   report.phase = "base";
   const trusted = await snapshot(join(root, "base"), base, signal);
   need(digest(trusted, "base") === digest(process.cwd(), "base"));
   report.phase = "source";
-  const app = await snapshot(join(root, "candidate"), head, signal);
+  const app = await snapshot(join(scratch, "candidate"), head, signal);
   const original = digest(app, "base");
   report.phase = "inventory";
   const source = inventory(app);
@@ -40,16 +42,19 @@ async function execute(root: string, report: Report, signal: AbortSignal): Promi
     });
   }
   await output(["/opt/homebrew/bin/xcodegen", "--version"], opts);
-  await output(["/usr/bin/defaults", "write", "com.apple.iphonesimulator", "ConnectHardwareKeyboard", "-bool", "false"], opts);
+  await output(candidateCommand(developer, ["/usr/bin/defaults", "write", "com.apple.iphonesimulator", "ConnectHardwareKeyboard", "-bool", "false"]), { ...opts, cwd: "/" });
+  report.phase = "isolation";
+  await handOff(join(scratch, "candidate"), signal);
+  need(await verifyBoundary(root, signal) === boundary);
   report.phase = "queue";
   await status(root, developer, signal);
   const facts = {
     base, head, run, attempt, udid, session: randomUUID(), source: digest(app, "source"),
-    controller: digest(process.cwd(), "controller"), queue: true, isolated: true, scratch: true,
+    controller: digest(process.cwd(), "controller"), queue: true, boundary, isolated: !!boundary, scratch: lstatSync(app).uid === account.uid,
   };
-  const slot: Slot = { root, app, original, developer, sdk, facts, mode, shard, started, queued: Date.now() };
+  const slot: Slot = { root, scratch, app, original, developer, sdk, facts, mode, shard, started, queued: Date.now() };
   report.setupMs = slot.queued - started;
-  const context: NodeJS.ProcessEnv = { ...env, SIMQ_SESSION: facts.session };
+  const context: NodeJS.ProcessEnv = { ...queueEnvironment(root, developer), SIMQ_SESSION: facts.session };
   for (const key of [
     "GITHUB_ACTIONS", "GITHUB_REPOSITORY", "GITHUB_WORKSPACE", "GITHUB_EVENT_PATH", "GITHUB_EVENT_NAME", "GITHUB_REF",
     "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "RUNNER_TEMP", "RUNNER_ENVIRONMENT", "RUNNER_OS", "RUNNER_ARCH",
@@ -82,7 +87,15 @@ async function execute(root: string, report: Report, signal: AbortSignal): Promi
 
 async function run(identity: Identity, mode: Mode, shard: string, dir: string, signal: AbortSignal) {
   need(matrix(mode).includes(shard) && hosted(process.env));
+  const temp = realpathSync(process.env.RUNNER_TEMP!);
+  mkdirSync(dir, { mode: 0o700, recursive: true });
+  need(realpathSync(dir).startsWith(temp + "/") && !realpathSync(dir).startsWith(process.cwd() + "/"));
+  for (const key of ["GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH", "GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY"]) {
+    need(realpathSync(process.env[key]!).startsWith(temp + "/"));
+  }
   const root = mkdtempSync("/private/tmp/at-");
+  const scratch = mkdtempSync("/private/tmp/ios-");
+  chmodSync(scratch, 0o711);
   const report: Report = {
     phase: "isolation", xcode: null, sdk: null,
     ...identity, mode, shard, model: "ui-fixture", started: Date.now(), minimumFreeBytes: Number.MAX_SAFE_INTEGER,
@@ -96,15 +109,22 @@ async function run(identity: Identity, mode: Mode, shard: string, dir: string, s
   let source: Inventory | undefined;
   try {
     sample();
-    source = await execute(root, report, signal);
+    source = await execute(root, scratch, report, signal);
     signal.throwIfAborted();
   } finally {
     clearInterval(timer);
     sample();
-    rmSync(root, { recursive: true, force: true });
+    try {
+      for (const name of readdirSync(scratch)) {
+        const dir = join(scratch, name);
+        if (lstatSync(dir).uid === account.uid) await cleanScratch(dir);
+      }
+      rmSync(scratch, { recursive: true, force: true });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
     report.elapsedMs = Date.now() - report.started;
     report.cleaned = !!source && !signal.aborted;
-    mkdirSync(dir, { recursive: true });
     const value = reportSchema.parse(report);
     console.log(`stage ${value.phase}/${value.session?.phase ?? "missing"}, elapsed ${value.elapsedMs}ms, queue exit ${value.queueExit}`);
     writeFileSync(join(dir, shard + ".json"), JSON.stringify(value), { flag: "wx" });

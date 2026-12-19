@@ -35,6 +35,7 @@ export interface Facts extends Identity {
   udid: string;
   source: string;
   controller: string;
+  boundary: string;
   queue: boolean;
   isolated: boolean;
   scratch: boolean;
@@ -48,14 +49,14 @@ export function hostedRunner(
   const expected = { ...initial };
   async function check() {
     const actual = await inspect();
-    if (!actual.isolated || !actual.scratch || !actual.queue || !actual.source || !actual.controller ||
+    if (!actual.isolated || !actual.scratch || !actual.queue || !actual.source || !actual.controller || !actual.boundary ||
         !isDeepStrictEqual(expected, actual)) throw new Error("Session changed");
   }
   return {
     async verify(commit, kind) {
       if (kind !== "hosted" || commit !== expected.head) return;
       await check();
-      return { commit, session: expected.session, udid: expected.udid, queued: true, isolated: true, scratch: true };
+      return { commit, session: expected.session, udid: expected.udid, queued: expected.queue, isolated: expected.isolated, scratch: expected.scratch };
     },
     async run(session, argv, env) {
       if (!session || session !== expected.session) throw new Error("Session changed");

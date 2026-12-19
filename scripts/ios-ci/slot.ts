@@ -1,15 +1,16 @@
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { reviewIOS, type IOSReviewRunner } from "../review-ios.ts";
 import { drivePush, fixture, withFixture } from "./driver.ts";
 import { device, digest, environment, hosted, need, status, type Slot } from "./host.ts";
 import { inventory, pushes, selections, type Selection } from "./inventory.ts";
+import { account, candidateCommand, cleanScratch, handOff, invocation, verifyBoundary } from "./isolation.ts";
 import { output, start } from "./process.ts";
 import { bundle, diagnostics, type Session, type TestResult } from "./results.ts";
 import { eventIdentity, hostedRunner } from "./session.ts";
 
 async function run(slot: Slot, session: Session, signal: AbortSignal) {
-  const { app, developer, facts, root, mode, shard, sdk } = slot;
+  const { app, developer, facts, root, scratch, mode, shard, sdk } = slot;
   const env = environment(developer);
   const source = inventory(app);
   const groups = selections(source, mode, shard);
@@ -23,6 +24,8 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     current.throwIfAborted();
     session.phase = "isolation";
     need(hosted(process.env));
+    const boundary = await verifyBoundary(root, current);
+    need(boundary === facts.boundary);
     const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8"));
     const identity = eventIdentity(process.env, event);
     session.phase = "queue";
@@ -31,7 +34,7 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     const udid = await device(developer, sdk, "Booted", current);
     need(udid === facts.udid);
     session.phase = "generated";
-    need(lstatSync(root).isDirectory() && lstatSync(app).isDirectory());
+    need(lstatSync(root).isDirectory() && lstatSync(app).isDirectory() && lstatSync(app).uid === account.uid);
     if (project) need(digest(app, "generated") === project);
     else need(!existsSync(join(app, "ios/Alfred.xcodeproj")) && digest(app, "base") === slot.original);
     session.phase = "derived-data";
@@ -43,7 +46,8 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     session.phase = "source";
     const source = digest(app, "source");
     current.throwIfAborted();
-    return { ...identity, session: process.env.SIMQ_SESSION!, udid, source, controller, isolated: true, scratch: true, queue: true };
+    return { ...identity, session: process.env.SIMQ_SESSION!, udid, source, controller, boundary,
+      isolated: boundary === facts.boundary, scratch: lstatSync(app).uid === account.uid, queue: udid === facts.udid };
   }
 
   function launch(argv: string[], extra: Record<string, string>, timeout: number, lines: string[]) {
@@ -59,7 +63,8 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     }
     const [tool, ...args] = argv;
     const executable = tool === "xcodegen" ? "/opt/homebrew/bin/xcodegen" : "/usr/bin/" + tool;
-    return start([executable, ...args], { env: { ...env, ...extra }, cwd: app, signal: current, timeout, output: scan, error: scan });
+    const entry = invocation(developer, app, [executable, ...args], extra);
+    return start(entry.argv, { env, cwd: "/", input: entry.input, signal: current, timeout, output: scan, error: scan });
   }
 
   const builder = hostedRunner(facts, inspect, async (argv, extra) => {
@@ -87,6 +92,7 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     const path = join(dir, "result.xcresult");
     const pushDir = pushes.has(selector) ? join(dir, "push") : undefined;
     if (pushDir) mkdirSync(pushDir);
+    await handOff(dir, current);
     const runner: IOSReviewRunner = hostedRunner(facts, inspect, async (argv, extra) => {
       if (argv[0] === "xcrun") {
         session.phase = "share";
@@ -104,6 +110,9 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
             const lease = await runner.verify(facts.head, "hosted");
             session.phase = "push";
             need(lease?.queued && child.active());
+            const read = candidateCommand(developer, ["/bin/cat", file]);
+            JSON.parse(await output(read, { cwd: "/", env, signal: current, timeout: 5000 }));
+            need(child.active());
             const command = ["xcrun", "simctl", "push", facts.udid, "com.example.alfred", file];
             return launch(command, {}, 30_000, row.locations).finished;
           }, child.active, current);
@@ -127,7 +136,8 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
         const read = async (part: string) => {
           const argv = ["/usr/bin/xcrun", "xcresulttool", "get", "test-results", part, "--path", path];
           try {
-            return JSON.parse(await output(argv, { cwd: root, env, signal: current, timeout: 90_000 }));
+            need(await verifyBoundary(root, current) === facts.boundary);
+            return JSON.parse(await output(candidateCommand(developer, argv), { cwd: "/", env, signal: current, timeout: 90_000 }));
           } catch {
             return null;
           }
@@ -141,7 +151,9 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
   for (const group of groups) {
     signal.throwIfAborted();
     const before = Date.now();
-    const dir = mkdtempSync(join(root, "g-"));
+    const dir = mkdtempSync(join(scratch, "test-"));
+    chmodSync(dir, 0o755);
+    const state = mkdtempSync(join(root, "g-"));
     const row: TestResult = {
       selector: group.selector, exit: null, serviceExit: null, mediaExit: null, elapsedMs: 0,
       done: false, pushes: [], bundle: null, locations: [],
@@ -151,7 +163,8 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
         for (const action of [["uninstall", facts.udid, "com.example.alfred"], ["keychain", facts.udid, "reset"]]) {
           need(await builder.verify(facts.head, "hosted"));
           session.phase = "reset";
-          await output(["/usr/bin/xcrun", "simctl", ...action], { cwd: root, env, signal, timeout: 60_000 });
+          const reset = candidateCommand(developer, ["/usr/bin/xcrun", "simctl", ...action]);
+          await output(reset, { cwd: "/", env, signal, timeout: 60_000 });
         }
       }
       session.tests.push(row);
@@ -160,7 +173,7 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
       } else {
         need(await builder.verify(facts.head, "hosted"));
         session.phase = "fixture";
-        const service = fixture(dir, group.seeds, signal, 55 * 60_000);
+        const service = fixture(state, group.seeds, signal, 55 * 60_000);
         try {
           await withFixture(service, signal, async (pairing, active) => {
             current = active;
@@ -173,6 +186,8 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
       }
     } finally {
       row.elapsedMs = Date.now() - before;
+      rmSync(state, { recursive: true, force: true });
+      if (lstatSync(dir).uid === account.uid) await cleanScratch(dir);
       rmSync(dir, { recursive: true, force: true });
     }
   }

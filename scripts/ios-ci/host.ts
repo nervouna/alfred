@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import { account, candidateCommand } from "./isolation.ts";
+import { setTimeout } from "node:timers/promises";
 import { output } from "./process.ts";
 import type { Facts } from "./session.ts";
 import type { Mode } from "./inventory.ts";
@@ -15,6 +17,7 @@ export type Slot = {
   mode: Mode;
   shard: string;
   root: string;
+  scratch: string;
   app: string;
   sdk: string;
   developer: string;
@@ -37,6 +40,10 @@ export function hosted(env: NodeJS.ProcessEnv) {
 
 export function environment(developer: string) {
   return { PATH: path, DEVELOPER_DIR: developer, HOME: process.env.HOME, LANG: "en_US.UTF-8" };
+}
+
+export function queueEnvironment(root: string, developer: string) {
+  return { ...environment(developer), PATH: join(root, "bin") + ":" + path, HOME: join(root, "home") };
 }
 
 export async function download(url: string, file: string, signal: AbortSignal) {
@@ -74,6 +81,7 @@ export function digest(dir: string, kind: "source" | "base" | "controller" | "ge
   const hash = createHash("sha256");
   function visit(entry: string) {
     const full = join(dir, entry);
+    if (kind === "generated") need(realpathSync(full) === full);
     const stat = lstatSync(full);
     if (kind === "source" && (entry === "ios/build" || entry === "ios/Alfred.xcodeproj")) {
       need(stat.isDirectory());
@@ -115,7 +123,7 @@ export function verifyQueue(root: string) {
 
 export async function status(root: string, developer: string, signal: AbortSignal, facts?: Facts) {
   const text = await output([verifyQueue(root), "status"], {
-    env: environment(developer), cwd: root, signal, timeout: 70_000,
+    env: queueEnvironment(root, developer), cwd: root, signal, timeout: 70_000,
   });
   if (!facts) return checkQueue(text);
   need(process.env.SIMQ_DEVICE === facts.udid && process.env.SIMQ_SESSION === facts.session);
@@ -137,17 +145,26 @@ export function checkQueue(text: string, holder?: { slot?: string; pid: number; 
 }
 
 interface Runtime { identifier: string; isAvailable: boolean; version: string }
-interface Device { name: string; udid: string; isAvailable: boolean; state: string }
+interface Device { name: string; udid: string; isAvailable: boolean; state: string; dataPath: string }
 
 export async function device(developer: string, sdk: string, state: "Booted" | "Shutdown", signal: AbortSignal) {
   const opts = { cwd: "/", env: environment(developer), signal, timeout: 60_000 };
-  const data: { runtimes: Runtime[]; devices: Record<string, Device[]> } =
-    JSON.parse(await output(["/usr/bin/xcrun", "simctl", "list", "-j"], opts));
-  const runtime = data.runtimes.find(row => row.isAvailable && row.identifier.includes(".iOS-") && row.version === sdk);
-  need(runtime);
-  const phones = data.devices[runtime.identifier]?.filter(row => row.isAvailable && row.name === "iPhone 18 Pro" && row.state === state);
-  need(phones?.length === 1 && /^[A-F0-9-]{36}$/i.test(phones[0]!.udid));
-  return phones[0]!.udid;
+  const argv = candidateCommand(developer, ["/usr/bin/xcrun", "simctl", "list", "-j"]);
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    const data: { runtimes: Runtime[]; devices: Record<string, Device[]> } = JSON.parse(await output(argv, opts));
+    const runtime = data.runtimes.find(row => row.isAvailable && row.identifier.includes(".iOS-") && row.version === sdk);
+    need(runtime);
+    const phones = data.devices[runtime.identifier]?.filter(row => row.isAvailable && row.name === "iPhone 18 Pro") ?? [];
+    if (phones.length === 1) {
+      const phone = phones[0]!;
+      need(phone.state === state && /^[A-F0-9-]{36}$/i.test(phone.udid));
+      need(phone.dataPath === join(account.home, "Library/Developer/CoreSimulator/Devices", phone.udid, "data"));
+      return phone.udid;
+    }
+    need(state === "Shutdown" && phones.length === 0 && Date.now() < deadline);
+    await setTimeout(2000, undefined, { signal });
+  }
 }
 
 export async function toolchain(signal: AbortSignal) {

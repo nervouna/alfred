@@ -6,6 +6,7 @@ interface Options {
   timeout: number;
   grace?: number;
   signal?: AbortSignal;
+  input?: string;
   output?: (chunk: string) => void;
   error?: (chunk: string) => void;
 }
@@ -15,12 +16,14 @@ export function start(argv: string[], options: Options) {
   signal?.throwIfAborted();
   if (timeout <= 0) throw new Error("Deadline reached");
   const child = spawn(argv[0]!, argv.slice(1), {
-    cwd: options.cwd, env: options.env, stdio: ["ignore", output ? "pipe" : "ignore", error ? "pipe" : "ignore"],
+    cwd: options.cwd, env: options.env, stdio: [options.input ? "pipe" : "ignore", output ? "pipe" : "ignore", error ? "pipe" : "ignore"],
   });
   child.stdout?.setEncoding("utf8").on("data", output!);
   child.stderr?.setEncoding("utf8").on("data", error!);
   let active = true;
   let interrupted: number | undefined;
+  child.stdin?.on("error", () => { interrupted = 1; });
+  child.stdin?.end(options.input);
   let escalation: NodeJS.Timeout | undefined;
   function stop() {
     if (active && !escalation) {
