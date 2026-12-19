@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
+import fs, { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { account, candidateCommand } from "./isolation.ts";
 import { setTimeout } from "node:timers/promises";
@@ -99,6 +99,24 @@ export function digest(dir: string, kind: "source" | "base" | "controller" | "ge
   const root = join(realpathSync(dirname(absolute)), basename(absolute));
   need(lstatSync(root).isDirectory());
   const hash = createHash("sha256");
+  const buffer = Buffer.alloc(256 * 1024);
+  function hashFile(file: string, stat: fs.Stats) {
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const opened = fs.fstatSync(fd);
+      need(opened.isFile() && opened.dev === stat.dev && opened.ino === stat.ino && opened.size === stat.size);
+      let remaining = stat.size;
+      while (remaining > 0) {
+        const length = Math.min(buffer.length, remaining);
+        need(fs.readSync(fd, buffer, 0, length, null) === length);
+        hash.update(buffer.subarray(0, length));
+        remaining -= length;
+      }
+      need(fs.readSync(fd, buffer, 0, 1, null) === 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
   function visit(entry: string) {
     const full = join(root, entry);
     if (kind === "generated") need(realpathSync(full) === full);
@@ -122,7 +140,7 @@ export function digest(dir: string, kind: "source" | "base" | "controller" | "ge
     } else {
       need(stat.isFile());
       hash.update(String(stat.size) + "\0");
-      hash.update(readFileSync(full));
+      hashFile(full, stat);
     }
   }
   if (kind === "generated") {
