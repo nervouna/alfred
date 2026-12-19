@@ -1,11 +1,26 @@
 import { randomUUID } from "node:crypto";
 
 import type { Query, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
+import { OPENAI_PRICING } from "../src/agent/pricing.ts";
 
 const model = "gpt-6-luna";
 const runBudget = 0.3;
+const serviceBudget = 3 / 8;
+const contextWindow = 1_050_000;
+const maxOutput = 4096;
 const maxRequests = 32;
 const invalid = "invalid live UI interaction";
+
+function upperCostUsd(input: number, output: number) {
+  const rates = OPENAI_PRICING.models[model];
+  if (!rates || !Number.isSafeInteger(input) || !Number.isSafeInteger(output) ||
+      input <= 0 || input > contextWindow || output <= 0 || output > maxOutput) throw new Error(invalid);
+  const long = input > 272_000;
+  const defaultCacheWrite = rates.cacheWrite5m * (long ? 2 : 1);
+  const completion = rates.output * (long ? 1.5 : 1);
+  const regionalMultiplier = 1.1;
+  return (input * defaultCacheWrite + output * completion) * regionalMultiplier / 1_000_000;
+}
 
 function isolate() {
   if (!process.argv.slice(2).includes("--ui-live")) return;
@@ -17,8 +32,8 @@ function isolate() {
     ALFRED_OPENAI_API_KEY: randomUUID(),
     ALFRED_MEMORY_SCAN_MINUTES: "0",
     ALFRED_MAX_BUDGET_USD: String(runBudget),
-    ALFRED_DAILY_BUDGET_USD: "1",
-    ALFRED_MONTHLY_BUDGET_USD: "1",
+    ALFRED_DAILY_BUDGET_USD: String(serviceBudget),
+    ALFRED_MONTHLY_BUDGET_USD: String(serviceBudget),
     ALFRED_LOG: "error",
   };
   return key;
@@ -29,6 +44,8 @@ const key = isolate();
 interface Completion {
   status: string;
   model: string;
+  service_tier: string;
+  usage: { input_tokens: number; output_tokens: number };
   error?: unknown;
   output: { type: string; role?: string; content?: { type: string; text?: string }[] }[];
 }
@@ -73,24 +90,32 @@ export async function startLiveUI() {
   const { sharedEventLog } = await import("../src/events.ts");
   const { log } = await import("../src/log.ts");
   const { query } = await import("@anthropic-ai/claude-agent-sdk");
-  log.error = () => {};
   const profile = { ...PROVIDERS.openai, models: { haiku: model, sonnet: model, opus: model } };
   if (PROVIDERS.openai.models.haiku !== model) throw new Error(invalid);
   await ensureProvider(profile);
 
   let failed = false;
+  log.error = () => {
+    failed = true;
+    console.error("[ui-live] stack error");
+  };
+  const reservation = upperCostUsd(contextWindow, maxOutput);
+  let remaining = serviceBudget;
   let requests = 0;
   let responses = 0;
   let texts = 0;
   let answers = 0;
   let stopped = 0;
+  let cancelledQuestions = 0;
   const shutdown = new AbortController();
   function completed(result: Completion) {
-    if (result.status !== "completed" || result.model !== model || result.error) throw new Error(invalid);
+    if (result.status !== "completed" || result.model !== model || result.error || result.service_tier !== "default") throw new Error(invalid);
+    const cost = upperCostUsd(result.usage.input_tokens, result.usage.output_tokens);
     const text = result.output.some(item => item.type === "message" && item.role === "assistant" &&
       item.content?.some(part => part.type === "output_text" && part.text?.trim()));
     if (text) texts++;
     else if (!result.output.some(item => item.type === "function_call")) throw new Error(invalid);
+    remaining += reservation - cost;
     responses++;
   }
 
@@ -100,11 +125,13 @@ export async function startLiveUI() {
       if (failed || url !== OPENAI_RESPONSES_URL || init?.method !== "POST" || typeof init.body !== "string" ||
           new Headers(init.headers).get("authorization") !== "Bearer " + process.env.ALFRED_OPENAI_API_KEY) throw new Error(invalid);
       const body = JSON.parse(init.body);
-      if (requests >= maxRequests || body.model !== model || body.store !== false ||
+      if (remaining < reservation || requests >= maxRequests || body.model !== model || body.store !== false || body.prompt_cache_options ||
           body.tools?.some((tool: { type: string }) => tool.type !== "function")) throw new Error(invalid);
-      body.max_output_tokens = Math.min(body.max_output_tokens ?? 4096, 4096);
+      body.service_tier = "default";
+      body.max_output_tokens = Math.min(body.max_output_tokens ?? maxOutput, maxOutput);
       const signal = AbortSignal.any([shutdown.signal, AbortSignal.timeout(90_000), ...(init.signal ? [init.signal] : [])]);
       signal.throwIfAborted();
+      remaining -= reservation;
       requests++;
       const response = await send(OPENAI_RESPONSES_URL, {
         method: "POST", redirect: "error", body: JSON.stringify(body), signal,
@@ -124,11 +151,15 @@ export async function startLiveUI() {
     }
   };
 
-  async function* observe(source: Query): AsyncGenerator<SDKMessage, void> {
+  async function* observe(source: Query, before: number): AsyncGenerator<SDKMessage, void> {
     for await (const message of source) {
       if (message.type === "result") {
-        if (message.subtype === "success" && !message.is_error && message.result.trim() && texts > answers) answers++;
-        else if (message.subtype !== "error_during_execution" || message.terminal_reason !== "aborted_tools") failed = true;
+        if (message.subtype === "success" && !message.is_error && message.result.trim() && texts > before && texts > answers) {
+          answers++;
+          before = texts;
+        } else if (message.subtype !== "error_during_execution" || message.terminal_reason !== "aborted_tools") {
+          failed = true;
+        }
       }
       yield message;
     }
@@ -138,21 +169,24 @@ export async function startLiveUI() {
   const runQuery: typeof query = ({ prompt, options }) => {
     if (failed || options?.model !== model || !Array.isArray(options.tools) || !options.mcpServers?.alfred) throw new Error(invalid);
     const allowed = options.allowedTools ?? [];
+    const before = texts;
     const source = query({ prompt, options: {
       ...options,
-      env: agentEnv(profile),
+      env: { ...agentEnv(profile), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
       maxBudgetUsd: Math.min(options.maxBudgetUsd ?? runBudget, runBudget),
       maxTurns: Math.min(options.maxTurns ?? 12, 12),
+      agentProgressSummaries: false,
+      promptSuggestions: false,
       tools: options.tools.filter(name => permitted.has(name)),
       allowedTools: allowed.filter(name => permitted.has(name)),
-      disallowedTools: [...options.disallowedTools ?? [], ...allowed.filter(name => !permitted.has(name))],
+      disallowedTools: [...(options.disallowedTools ?? []), ...allowed.filter(name => !permitted.has(name))],
       agents: undefined,
       plugins: [],
       skills: [],
       strictMcpConfig: true,
       mcpServers: { alfred: options.mcpServers.alfred },
     } });
-    return Object.assign(observe(source), {
+    return Object.assign(observe(source, before), {
       interrupt: () => source.interrupt(),
       stopTask: (id: string) => source.stopTask(id),
       setModel: async (id: string) => {
@@ -163,11 +197,15 @@ export async function startLiveUI() {
   };
 
   sharedEventLog().subscribe(event => {
+    if (event.type === "question.answered" && event.data.cancelled) cancelledQuestions++;
     if (event.type !== "run.updated") return;
     const run = event.data;
     if (run.status === "running" || run.status === "queued") return;
     if (run.model !== model || run.status === "failed" || run.status === "lost" || requests !== responses) failed = true;
-    if (run.status === "stopped") stopped++;
+    if (run.status === "stopped") {
+      stopped++;
+      if (stopped > cancelledQuestions) failed = true;
+    }
     console.log(failed ? "[ui-live] failed" : "[ui-live] " + run.status);
   });
   return {
@@ -177,7 +215,7 @@ export async function startLiveUI() {
     },
     abort: () => shutdown.abort(),
     report() {
-      if (failed || requests !== responses || !answers) throw new Error(invalid);
+      if (failed || requests !== responses || !answers || stopped !== cancelledQuestions) throw new Error(invalid);
       console.log("[ui-live] " + JSON.stringify({ model, requests, answers, stopped }));
     },
   };
