@@ -3,7 +3,6 @@
 // device. It opens the workspace's history and the document store as `run` does, so deliveries become documents and the
 // app's revisions and undos run. It prints the pairing to paste into the app, then every event as it happens: [event] for
 // stored ones, [live] for message deltas and steps. Ctrl-C or SIGTERM stops everything; it exits 0.
-// usage: node scripts/app-dev.ts [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-draft] [--seed-bot] [--ideas-at <HH:MM>] [--friction-at <HH:MM>]
 //   --port            the workbench's loopback port (default 8787)
 //   --model           the model the owner's messages run on (default haiku)
 //   --repair          revoke the simulator's device and pair a new one. A device's token is shown once and
@@ -44,13 +43,12 @@
 //                     calls the model (Sonnet, at most $0.20 a generation).
 //   --friction-at     start the daily reading of the conversation for friction at this local time (HH:MM). Without it the
 //                     stack never reads on its own, whatever ALFRED_FRICTION_AT the shell has (Sonnet, at most $0.30 a reading).
-// ALFRED_STATE_DIR and ALFRED_WORKSPACE must name scratch directories, and ALFRED_ANTHROPIC_API_KEY
-// must be set. The pairing carries placeholder Access values: this workbench runs without the Access check.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { uiFixture } from "./ui-fixture.ts";
 import qrcode from "qrcode-terminal";
 
 import { envSettings, isModelKey, parseFrictionAt, parseIdeasAt } from "../src/agent/config.ts";
@@ -89,7 +87,7 @@ import { createLocalHandler } from "./local-stack.ts";
 
 const REQUIRED = ["ALFRED_STATE_DIR", "ALFRED_WORKSPACE", "ALFRED_ANTHROPIC_API_KEY"];
 const USAGE =
-  "usage: node scripts/app-dev.ts [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-draft] [--seed-bot] [--ideas-at <HH:MM>] [--friction-at <HH:MM>]";
+  "usage: node scripts/app-dev.ts [--ui-fixture] [--port <port>] [--model <sonnet|opus|haiku>] [--repair] [--seed-documents] [--seed-ideas] [--seed-memories] [--seed-chat] [--seed-long-chat] [--seed-long-message] [--seed-draft] [--seed-bot] [--ideas-at <HH:MM>] [--friction-at <HH:MM>]";
 const DEVICE_NAME = "simulator";
 /** Placeholder Access values for the pairing. Nothing checks them: the workbench runs here without the Access check. */
 const ACCESS_CLIENT_ID = "app-dev.access";
@@ -98,6 +96,7 @@ interface Options {
   port: number;
   model: string;
   repair: boolean;
+  uiFixture: boolean;
   seedDocuments: boolean;
   seedIdeas: boolean;
   seedMemories: boolean;
@@ -117,6 +116,7 @@ function parseArgs(args: string[]): Options {
     port: 8787,
     model: "haiku",
     repair: false,
+    uiFixture: false,
     seedDocuments: false,
     seedIdeas: false,
     seedMemories: false,
@@ -129,7 +129,9 @@ function parseArgs(args: string[]): Options {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     const value = args[i + 1];
-    if (arg === "--repair") {
+    if (arg === "--ui-fixture") {
+      options.uiFixture = true;
+    } else if (arg === "--repair") {
       options.repair = true;
     } else if (arg === "--seed-documents") {
       options.seedDocuments = true;
@@ -195,8 +197,7 @@ function describeLive(event: LiveEvent): string {
   return `run.step run=${event.data.runId} ${step.tool}${step.agent ? ` (${step.agent})` : ""} ${shorten(step.detail, 60)}`;
 }
 
-/** Pairs the simulator, or says how to pair it again when it is already paired. The pairing is one `[pairing]` line, and a QR code. */
-function pairSimulator(devices: DeviceStore, server: string, repair: boolean): void {
+function pairSimulator(devices: DeviceStore, server: string, repair: boolean, synthetic: boolean): void {
   const paired = devices.list().filter((d) => d.name === DEVICE_NAME && !d.revokedAt);
   const existing = paired[0];
   if (existing && !repair) {
@@ -210,6 +211,7 @@ function pairSimulator(devices: DeviceStore, server: string, repair: boolean): v
   const settings = { server, clientId: ACCESS_CLIENT_ID, clientSecret: crypto.randomBytes(24).toString("base64url") };
   const pairing = JSON.stringify(buildPairing(settings, device));
   console.log(`[pairing] ${pairing}`);
+  if (synthetic) return;
   qrcode.generate(pairing, { small: true });
   console.log(`paired device ${device.id} (${DEVICE_NAME}); paste the [pairing] line into the app`);
 }
@@ -676,6 +678,18 @@ function startDraftParts(): () => void {
 }
 
 async function main(options: Options): Promise<void> {
+  if (options.uiFixture) {
+    const dirs = [process.env.HOME, STATE_DIR, WORKSPACE_DIR];
+    const roots = new Set<string>();
+    for (const dir of dirs) {
+      if (!dir || !path.isAbsolute(dir) || !fs.lstatSync(dir).isDirectory() || fs.readdirSync(dir).length) {
+        throw new Error("ui-fixture requires empty scratch directories");
+      }
+      roots.add(fs.realpathSync(dir));
+    }
+    if (roots.size !== dirs.length) throw new Error("ui-fixture requires distinct scratch directories");
+    console.error("[ui-fixture] synthetic");
+  }
   const server = `http://127.0.0.1:${options.port}`;
   // Set here whatever the shell says, so the workbench forwards to this stack's command API and to no other.
   const socket = path.join(STATE_DIR, "api", "alfred.sock");
@@ -714,7 +728,8 @@ async function main(options: Options): Promise<void> {
     // stack does not spend on ideas on its own, whatever ALFRED_IDEAS_AT the shell has. The app can still turn it on.
     const settings = new SettingsStore({ env: () => ({ ...envSettings(), ideasAt: options.ideasAt ?? null }) });
     const bots = new BotStore();
-    const handler = createLocalHandler({ tasks, documents, ideas, friction, settings, bots });
+    const fixture = options.uiFixture ? uiFixture(WORKSPACE_DIR) : undefined;
+    const handler = createLocalHandler({ tasks, documents, ideas, friction, settings, bots, ...fixture });
     cleanups.push(() => handler.shutdown());
     // Pushed before the API's cleanup, so it runs after the API closes, as archiving stops after the API in `run`.
     cleanups.push(startArchiving(ideas));
@@ -731,7 +746,7 @@ async function main(options: Options): Promise<void> {
         socket,
         handler,
         events: sharedEventLog(),
-        speech: createSpeech({ events: sharedEventLog(), voice: () => settings.get().speechVoice }),
+        speech: options.uiFixture ? undefined : createSpeech({ events: sharedEventLog(), voice: () => settings.get().speechVoice }),
         bots,
         computers,
         settings: settingsCommands(settings, handler),
@@ -742,19 +757,21 @@ async function main(options: Options): Promise<void> {
         ...(documents ? { documents: documentCommands(handler, documents) } : {}),
       }),
     );
-    cleanups.push(
-      sharedEventLog().subscribe((event) => {
-        if (isLiveEvent(event)) console.log(`[live] ${describeLive(event)}`);
-        else console.log(`[event] ${describeEvent({ id: event.id, type: event.type, data: JSON.stringify(event) })}`);
-      }),
-    );
+    if (!options.uiFixture) {
+      cleanups.push(
+        sharedEventLog().subscribe((event) => {
+          if (isLiveEvent(event)) console.log(`[live] ${describeLive(event)}`);
+          else console.log(`[event] ${describeEvent({ id: event.id, type: event.type, data: JSON.stringify(event) })}`);
+        }),
+      );
+    }
     // Once the API is up, so the parts go out on its stream; stopped before it closes.
     if (options.seedDraft) cleanups.push(startDraftParts());
     const devices = new DeviceStore(path.join(STATE_DIR, "app"));
     cleanups.push(await startWorkbench({ workspace: WORKSPACE_DIR, tcp: { host: "127.0.0.1", port: options.port }, devices }));
 
     await handler.submit({ text: `/model ${options.model}`, files: [], clientId: "app-dev-model" });
-    pairSimulator(devices, server, options.repair);
+    pairSimulator(devices, server, options.repair, options.uiFixture);
     log.info(`app-dev is up at ${server} with the command API on ${socket}; Ctrl-C stops it`);
     await stop;
   } finally {
@@ -767,7 +784,7 @@ let options: Options;
 try {
   options = parseArgs(process.argv.slice(2));
 } catch (err) {
-  console.error(describeError(err));
+  console.error(process.argv.includes("--ui-fixture") ? USAGE : describeError(err));
   process.exit(2);
 }
 
@@ -781,6 +798,6 @@ try {
   await main(options);
   process.exit(0);
 } catch (err) {
-  log.error(`app-dev failed: ${describeError(err)}`);
+  log.error(options.uiFixture ? "[ui-fixture] service failed" : `app-dev failed: ${describeError(err)}`);
   process.exit(1);
 }
