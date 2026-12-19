@@ -25,7 +25,7 @@ targets:
     platform: iOS
     sources:
       - path: Alfred
-        excludes: [CLAUDE.md]
+        excludes: [AGENTS.md]
       - path: Shared
       # Views both apps draw (AlfredMac lists the folder too).
       - path: SharedUI
@@ -92,7 +92,7 @@ targets:
     platform: iOS
     sources:
       - path: AlfredUITests
-        excludes: [CLAUDE.md]
+        excludes: [AGENTS.md]
     dependencies:
       - target: Alfred
     settings:
