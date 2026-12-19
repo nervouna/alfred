@@ -1,11 +1,11 @@
 ---
 name: app-test
-description: Run the iOS app's tests on a simulator and read their results. Covers the AlfredKit package tests, AlfredTests, and the AlfredUITests groups against a local app-dev stack (which seed each group needs, what it spends, what it changes), the PushUITests and ShareUITests extras, known flakes and failure signatures, and taking screenshots of the app. Use when a change touches `ios/`, when reviewing an iOS PR, or when the user says 跑测试、跑 UI 测试、跑 app 测试、回归、截图、截个图看看. Not for writing UI tests (`ios/AlfredUITests/CLAUDE.md`), building for or installing on the phone, or the server's `npm test`.
+description: Run the iOS app's tests on a simulator and read their results. Covers the AlfredKit package tests, AlfredTests, and the AlfredUITests groups against a local app-dev stack (which seed each group needs, what it spends, what it changes), the PushUITests and ShareUITests extras, known flakes and failure signatures, and taking screenshots of the app. Use when a change touches `ios/`, when reviewing an iOS PR, or when the user says 跑测试、跑 UI 测试、跑 app 测试、回归、截图、截个图看看. Not for writing UI tests (`ios/AlfredUITests/AGENTS.md`), building for or installing on the phone, or the server's `npm test`.
 ---
 
 # Testing the app
 
-What the tests check is in each test file's header; how to write one is in `ios/AlfredUITests/CLAUDE.md`. This skill is how to run them. Every simulator run goes through the global `simq` skill's queue: `simq` below is `"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/simq/bin/simq"`.
+What the tests check is in each test file's header; how to write one is in `ios/AlfredUITests/AGENTS.md`. This skill is how to run them. Every simulator run goes through the global `simq` skill's queue: `simq` below is `"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/simq/bin/simq"`.
 
 ## What to run
 
@@ -90,7 +90,7 @@ TEST_RUNNER_ALFRED_PAIRING="$PAIRING" simq run --device "$UDID" -- \
 - Every test of a group failing at pairing, ~39 s each, is an unsigned build (Build), not the change and not the machine load: read `pairing.error` in the screen dump of the log first.
 - Known first-run flakes: rerun once on the same simulator before blaming a change. They are the share tests and `SettingsUITests.test1TheTabIsTheFifthAndShowsEveryRow` on a new simulator, and `ChatUITests.testPairThenChat` as the first test against a fresh `app-dev`.
 - `BUILD INTERRUPTED` or exit 143 while another session's `xcodebuild` runs is not your failure: leave the other run alone and rerun on your own simulator.
-- When a test fails while the `app-dev` log shows the answer was sent, find which side lacks it with a probe (`ios/AlfredUITests/CLAUDE.md`).
+- When a test fails while the `app-dev` log shows the answer was sent, find which side lacks it with a probe (`ios/AlfredUITests/AGENTS.md`).
 
 ## Screenshots
 

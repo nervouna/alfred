@@ -18,7 +18,7 @@ Alfred is a personal project, built for one owner and run by its author every da
 
 ## How it is built
 
-Most of the code is written by Claude Code agents: each issue is a spec, an implementer delivers one pull request per issue, and an orchestrator reviews, re-runs the acceptance commands and merges. `CLAUDE.md` holds the rules they follow, and `docs/` the design notes they keep up to date. See [CONTRIBUTING.md](CONTRIBUTING.md) to report a bug or send a fix, and [SECURITY.md](SECURITY.md) for security problems.
+Codex maintains Alfred under #239. In the `orchestrate` workflow, each issue is a spec, an implementer delivers one pull request per issue, and an orchestrator reviews, re-runs the acceptance commands and merges. `AGENTS.md` holds the rules they follow, and `docs/` the design notes they keep up to date. See [CONTRIBUTING.md](CONTRIBUTING.md) to report a bug or send a fix, and [SECURITY.md](SECURITY.md) for security problems.
 
 ## Requirements
 

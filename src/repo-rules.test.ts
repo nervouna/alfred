@@ -83,3 +83,23 @@ test("relative imports name the .ts file", () => {
       });
   }
 });
+
+test("Codex can find the repository and iOS maintenance instructions", () => {
+  const nested = ["ios/AGENTS.md", "ios/Alfred/AGENTS.md", "ios/AlfredUITests/AGENTS.md"];
+  assert.deepEqual(tracked("AGENTS.md", "*/AGENTS.md"), ["AGENTS.md", ...nested]);
+  const root = read("AGENTS.md");
+  for (const file of nested) {
+    assert.ok(root.includes(file), `Link to ${file} from AGENTS.md`);
+  }
+});
+
+test("XcodeGen excludes maintenance instructions from the app and UI tests", () => {
+  const project = read("ios/project.yml");
+  for (const target of ["Alfred", "AlfredUITests"]) {
+    assert.ok(project.includes(`- path: ${target}\n        excludes: [AGENTS.md]`), `Exclude AGENTS.md from ${target}`);
+  }
+});
+
+test("orchestration requires Codex review", () => {
+  assert.equal(JSON.parse(read(".orchestrate.json")).codexReview, true);
+});

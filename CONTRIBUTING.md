@@ -10,13 +10,13 @@ Alfred is a personal project built for one owner, but bug reports and fixes are 
 
 ## How the project is developed
 
-Most of the code is written by Claude agents: an issue is the spec, an implementer delivers one pull request per issue, and an orchestrator reviews, re-runs the acceptance commands and merges. `CLAUDE.md` holds the rules those agents follow; they apply to human contributions too. In short:
+Codex maintains Alfred under #239. In the `orchestrate` workflow, an issue is the spec, an implementer delivers one pull request per issue, and an orchestrator reviews, re-runs the acceptance commands and merges. `AGENTS.md` holds the rules those agents follow; they apply to human contributions too. In short:
 
 - Read the design note in `docs/` for the area you touch, and keep it true.
-- `npm run check` and `npm test` pass; iOS changes follow `ios/README.md` and `ios/CLAUDE.md`.
+- `npm run check` and `npm test` pass; iOS changes follow `ios/README.md` and `ios/AGENTS.md`.
 - No new dependencies without discussing it in an issue first.
 - Commit messages and PR titles are plain imperative sentences ("Add …", "Fix …"), no type prefixes.
-- PRs are merged with a merge commit.
+- The orchestrator squash-merges only after all applicable checks (including `title`) pass, GitHub Codex completes both code and security reviews on the exact final commit, and all findings are addressed.
 
 ## Pull requests
 
