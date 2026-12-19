@@ -1,0 +1,148 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { inventory, matrix, selections, swiftCases } from "../scripts/ios-ci/inventory.ts";
+import { aggregate, bundle, checkShard, diagnostics, type Report } from "../scripts/ios-ci/results.ts";
+
+const source = inventory(".");
+const identity = { base: "a".repeat(40), head: "b".repeat(40), run: "12", attempt: "1" };
+const deviceId = "5FCB7183-D681-4558-BDB0-8F504CD75262";
+
+function raw(ids: string[]) {
+  const cases = ids.map(id => {
+    const name = id.split("/").at(-1)! + "()";
+    return { nodeType: "Test Case", name, nodeIdentifier: id.split("/").slice(1).join("/") + "()", result: "Passed" };
+  });
+  const ui = ids[0]?.startsWith("AlfredUITests/");
+  const target = { nodeType: ui ? "UI test bundle" : "Unit test bundle", name: ui ? "AlfredUITests" : "AlfredTests", children: cases };
+  const tree = { devices: [{ deviceId }], testNodes: [{ nodeType: "Test Plan", name: "Alfred", children: [target] }] };
+  const counts = { passedTests: ids.length, failedTests: 0, skippedTests: 0, expectedFailures: 0 };
+  const summary = {
+    result: "Passed", totalTestCount: ids.length, ...counts, testFailures: [],
+    devicesAndConfigurations: [{ device: { deviceId }, ...counts }],
+  };
+  return { cases, tree, summary };
+}
+
+function green(shard: string, mode: "full" | "cold" = "full"): Report {
+  const tests = selections(source, mode, shard).map(({ selector, ids }) => {
+    const { tree, summary } = raw(ids);
+    const push = selector.includes("/PushUITests/");
+    return {
+      selector, exit: 0, elapsedMs: 10, serviceExit: selector === "AlfredTests" ? null : 0,
+      mediaExit: selector.endsWith("/ShareUITests") ? 0 : null,
+      pushes: push ? Array(selector.includes("FollowTheForeground") ? 5 : 1).fill(0) : [],
+      done: push, bundle: bundle(tree, summary, ids, deviceId), locations: [],
+    };
+  });
+  return {
+    ...identity, mode, shard, model: "ui-fixture", started: 1234, elapsedMs: 10000, minimumFreeBytes: 10_000_000,
+    setupMs: 10, queueExit: 0, cleaned: true,
+    session: { queueMs: 100, generateExit: 0, buildExit: 0, buildMs: 300, locations: [], tests },
+  };
+}
+
+const reports = matrix("full").map(key => green(key));
+const cold = matrix("cold").map(key => green(key, "cold"));
+
+test("the full plan covers both targets exactly once and cold trials stay independent", () => {
+  assert.equal(source.groups.AlfredTests!.length, 378);
+  assert.equal(Object.keys(source.groups).length, 20);
+  const ui = Object.values(source.groups).flat().filter(id => id.startsWith("AlfredUITests/"));
+  assert.equal(ui.length, 72);
+  const all = matrix("full").flatMap(key => selections(source, "full", key));
+  assert.deepEqual(all.flatMap(group => group.ids).sort(), Object.values(source.groups).flat().sort());
+  assert.equal(all.filter(group => group.selector.includes("/PushUITests/")).length, 2);
+  assert.deepEqual(all.find(group => group.selector.endsWith("/ChatSearchUITests"))?.seeds, ["--seed-bot", "--seed-chat"]);
+  assert.equal(cold.length, 3);
+  for (const report of cold) {
+    assert.deepEqual(report.session!.tests.map(item => item.selector), ["AlfredTests", "AlfredUITests/SettingsUITests"]);
+  }
+  assert.equal(aggregate(identity, source, "cold", cold).ok, true);
+  assert.equal(aggregate(identity, source, "full", cold).ok, false);
+  assert.equal(aggregate(identity, source, "full", reports).ok, true);
+});
+
+test("unlisted classes, unsupported declarations and omitted groups cannot disappear from the inventory", () => {
+  assert.throws(() => swiftCases("AlfredUITests", "final class OtherUITests: XCTestCase {\n    func testOne() {}\n}"));
+  assert.throws(() => swiftCases("AlfredTests", "final class A: XCTestCase {\n    func testOne(\n    ) {}\n}"));
+  assert.throws(() => swiftCases("AlfredTests", "@Test func something() {}"));
+  const changed = structuredClone(source);
+  changed.groups.AlfredTests!.push("AlfredTests/ChatHeaderTests/testNewCase");
+  assert.equal(aggregate(identity, changed, "full", reports).ok, false);
+  delete changed.groups.ChatUITests;
+  assert.throws(() => matrix("full").flatMap(key => selections(changed, "full", key)));
+});
+
+test("an incomplete tree, a crash, a skip, a retry or inconsistent counts block acceptance", () => {
+  const ids = source.groups.SettingsUITests!;
+  const { tree, summary, cases } = raw(ids);
+  const outcome = bundle(tree, summary, ids, deviceId);
+  assert.equal(outcome?.cases.length, ids.length);
+  const broken = (value: unknown) => {
+    const report = structuredClone(cold[0]!);
+    Object.assign(report.session!.tests[1]!, { bundle: value });
+    assert.equal(checkShard(identity, source, "cold", report.shard, report), false);
+  };
+  broken(bundle(undefined, summary, ids, deviceId));
+  broken(bundle(tree, undefined, ids, deviceId));
+  broken(bundle(tree, summary, ids, "other"));
+  broken(bundle(tree, summary, [], deviceId));
+  for (const change of [
+    { passedTests: 0 }, { totalTestCount: 1 }, { result: "Failed" }, { testFailures: [{}] },
+    { expectedFailures: 1 }, { failedTests: 1 }, { skippedTests: 1 }, { devicesAndConfigurations: [] },
+  ]) broken(bundle(tree, { ...summary, ...change }, ids, deviceId));
+  for (const change of [
+    { result: "Failed" }, { result: "Skipped" }, { nodeIdentifier: "Other/testWrong()" },
+    { nodeIdentifier: cases[1]!.nodeIdentifier }, { result: "unknown" },
+    { children: [{ nodeType: "Failure Message", name: "crash" }] },
+    { children: [{ nodeType: "Repetition", name: "1", result: "Failed" }, { nodeType: "Repetition", name: "2", result: "Passed" }] },
+  ]) {
+    const sample = raw(ids);
+    Object.assign(sample.cases[0]!, change);
+    broken(bundle(sample.tree, sample.summary, ids, deviceId));
+  }
+  cases.pop();
+  broken(bundle(tree, summary, ids, deviceId));
+});
+
+test("the aggregate rejects missing, duplicated, stale, interrupted or unsuccessful first passes", () => {
+  const rejects = (rows: unknown[]) => assert.equal(aggregate(identity, source, "cold", rows).ok, false);
+  rejects([]);
+  rejects(cold.slice(1));
+  rejects([...cold, cold[0]]);
+  rejects([cold[1], cold[1], cold[2]]);
+  for (const change of [
+    { attempt: "2" }, { run: "13" }, { head: identity.base }, { base: identity.head }, { cleaned: false },
+    { queueExit: 124 }, { session: null }, { model: "live" },
+  ]) rejects([{ ...cold[0], ...change }, ...cold.slice(1)]);
+  for (const change of [{ exit: 65 }, { exit: 124 }, { serviceExit: 1 }, { bundle: null }]) {
+    const first = structuredClone(cold);
+    Object.assign(first[0]!.session!.tests[1]!, change);
+    rejects(first);
+    rejects([...first, cold[0]]);
+  }
+  const missing = structuredClone(cold);
+  missing[0]!.session!.tests.pop();
+  rejects(missing);
+  for (const selector of ["ShareUITests", "PushUITests"]) {
+    const rows = structuredClone(reports);
+    const test = rows.flatMap(row => row.session!.tests).find(item => item.selector.includes(selector))!;
+    test.mediaExit = null;
+    test.done = false;
+    assert.equal(aggregate(identity, source, "full", rows).ok, false);
+  }
+});
+
+test("only public Swift source locations and known test names survive diagnostics", () => {
+  const text = "private/SettingsUITests.swift:430:12: error: private payload\nunknown.swift:1: error: private";
+  assert.deepEqual(diagnostics(text, source), ["SettingsUITests.swift:430"]);
+  const ids = source.groups.SettingsUITests!;
+  const { tree, summary, cases } = raw(ids);
+  Object.assign(cases[0]!, { name: "private payload", details: "private", result: "Failed" });
+  assert.doesNotMatch(JSON.stringify(bundle(tree, summary, ids, deviceId)), /private/);
+  const rows = structuredClone(reports);
+  rows[0]!.session!.locations = ["private.swift:1"];
+  const result = aggregate(identity, source, "full", rows);
+  assert.equal(result.ok, false);
+  assert.doesNotMatch(JSON.stringify(result), /private/);
+});
