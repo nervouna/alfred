@@ -5,7 +5,7 @@ description: Run the iOS app's tests on a simulator and read their results. Cove
 
 # Testing the app
 
-What the tests check is in each test file's header; how to write one is in `ios/AlfredUITests/AGENTS.md`. This skill is how to run them. Every simulator run goes through the global `simq` skill's queue: `simq` below is `"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/simq/bin/simq"`.
+What the tests check is in each test file's header; how to write one is in `ios/AlfredUITests/AGENTS.md`. This skill is how to run them. Every simulator run goes through the global `simq` skill's queue: `simq` below is `"$HOME/.agents/skills/simq/bin/simq"`.
 
 ## What to run
 
@@ -16,10 +16,10 @@ What the tests check is in each test file's header; how to write one is in `ios/
 
 ## The simulator
 
-Take one simulator from the global list agents may use, `${XDG_CONFIG_HOME:-$HOME/.config}/agent-guard/simulators` (one `<UDID> <name>` per line; the iPhone 18 Pro unless `simq status` shows another session on it), and pass it to every run of the session. Below, `$UDID` is its UDID. The global agent-guard refuses `simctl create` and `clone`.
+Get the approved simulator list and the phone build's bundle ID (`$PHONE_BUNDLE_ID` when needed) from private maintainer inputs. Stop if a required input or the shared queue executable is missing. Choose an available device with `simq status`, use its `$UDID` throughout, and never create or clone a simulator.
 
 - Never boot it yourself: `simq run` boots it and shuts it down.
-- Other sessions use these simulators too. Before `ShareUITests`, uninstall the phone's build if it is there (`xcrun simctl uninstall "$UDID" io.damao.alfred`, inside `simq run`): with both builds installed, the test picks the wrong share extension.
+- Other sessions use these simulators too. Before `ShareUITests`, uninstall the phone's build if it is there (`xcrun simctl uninstall "$UDID" "$PHONE_BUNDLE_ID"`, inside `simq run`): with both builds installed, the test picks the wrong share extension.
 - Keep its hardware keyboard off, or `RunsUITests` and `PushUITests` fail on `the keyboard stayed up`.
 
 ## Build
@@ -35,25 +35,29 @@ xcodebuild build-for-testing -project ios/Alfred.xcodeproj -scheme Alfred -desti
 
 ## The stack
 
-`AlfredUITests` drive the app against a running `scripts/app-dev.ts` (its header lists every option). Start a fresh one in the background for each group that needs one:
+`AlfredUITests` drive the app against a running `scripts/app-dev.ts` (its header lists every option). Use one Bash session per group. Obtain the dev key file path (`DEV_KEY_FILE`) privately from the maintainer. Never assume inherited credentials or print the key, pairing or their locations. Disable tracing and stop on any setup error. Pass seed flags as positional arguments.
 
 ```bash
-S=$(mktemp -d /tmp/at.XXXXXX) && mkdir -p "$S/state" "$S/ws"
-env -u CLAUDE_CODE_ENTRYPOINT ALFRED_STATE_DIR="$S/state" ALFRED_WORKSPACE="$S/ws" ALFRED_ANTHROPIC_API_KEY="$(cat <dev key file>)" \
-  node scripts/app-dev.ts <seed flags> > "$S/app-dev.log" 2>&1
+set +x
+set -e
+key=$(cat "${DEV_KEY_FILE:?}")
+test -n "$key"
+S=$(mktemp -d /tmp/at.XXXXXX)
+mkdir "$S/state" "$S/ws"
+(
+  unset CLAUDE_CODE_ENTRYPOINT
+  export ALFRED_STATE_DIR="$S/state" ALFRED_WORKSPACE="$S/ws" ALFRED_ANTHROPIC_API_KEY="$key"
+  exec node scripts/app-dev.ts "$@"
+) > "$S/app-dev.log" 2>&1 &
+stack_pid=$!
+unset key
 ```
 
-- The directories are scratch, never the deployed instance's state or workspace. The path stays short because the API socket's path must fit in about 104 bytes: that is why it is under `/tmp` and not the session's scratchpad.
-- The dev key's file is named in the project memory, not in this public repo; if memory has none, ask the user. Read it in the command that starts the stack and never print it. A subagent does not inherit `ALFRED_ANTHROPIC_API_KEY`, so its brief must say this.
+- Keep these scratch paths short for the API socket (about 104 bytes). Never use deployed state or workspace.
 - If another `app-dev` holds port 8787, pass `--port <n>`.
 - `--seed-bot` creates the bot `helper` (助手, haiku, budget $0.5) before Alfred starts and adds nothing to the chat: it combines with any seed, and a stack started again keeps its one `helper`.
-- Wait for the pairing (a `Monitor` until-loop on the log, not `sleep`), then take its JSON:
-
-  ```bash
-  PAIRING=$(grep -m1 '^\[pairing\] {' "$S/app-dev.log" | sed 's/^\[pairing\] //')
-  ```
-
-- Afterwards stop the stack and remove `$S`.
+- For up to 60 seconds, check once a second for the first complete log line matching `^\[pairing\] {`. Strip the prefix and validate the JSON before setting `PAIRING`. If the stack exits, collect its status with `wait "$stack_pid"` and fail even on early exit 0. Fail on timeout or invalid JSON.
+- Arrange cleanup before starting children. On success, failure, timeout or interruption, stop only still-running children of this session by their recorded PIDs. Send TERM, allow ten seconds, then KILL only surviving owned children. Reap each with `wait` and inspect its status even under `set -e`. Remove only this group's scratch directory after cleanup.
 
 ## The groups
 
@@ -63,7 +67,7 @@ When each group gets its own stack, the app may still be paired with the last on
 
 ## Run
 
-Start every run in the background (`run_in_background`) and wait for its completion notice; the queue can hold it past the Bash tool's 10-minute limit.
+Allow up to 90 minutes for queueing and execution together. Keep the command handle, wait in bounded intervals and check its final exit status. For concurrent work, record each child PID with `$!` and apply the cleanup above. A timeout, missing status or nonzero test exit fails the run.
 
 ```bash
 TEST_RUNNER_ALFRED_PAIRING="$PAIRING" simq run --device "$UDID" -- \
@@ -74,14 +78,9 @@ TEST_RUNNER_ALFRED_PAIRING="$PAIRING" simq run --device "$UDID" -- \
 - `AlfredTests` runs the same way with `-only-testing:AlfredTests` and no pairing. Without `TEST_RUNNER_ALFRED_PAIRING` the UI tests skip themselves (the test sees `ALFRED_PAIRING`).
 - Keep `-collect-test-diagnostics never`, so a failed run does not wait on diagnostics, and keep parallel testing off.
 - **ShareUITests** shares the newest photo of the library. Add one before the run, not during it (an `addmedia` during the run hung the suite): `xcrun simctl addmedia "$UDID" ios/Alfred/Avatar/Clips/still.png`. The device must be booted for that, so put it inside the same `simq run`: `simq run --device "$UDID" -- bash -c 'xcrun simctl addmedia … && xcodebuild test-without-building …'`.
-- **PushUITests** cannot call `xcrun simctl push` from inside the simulator. It writes `ready-<n>` into `TEST_RUNNER_ALFRED_PUSH_DIR` whenever it wants a push, with the `payload.json` to push, and a loop outside pushes it until the test writes `done`. Start the loop in the background next to the run:
+- **PushUITests** cannot call `xcrun simctl push` from inside the simulator. It writes `ready-<n>` into `TEST_RUNNER_ALFRED_PUSH_DIR` whenever it wants a push, with the `payload.json` to push, and writes `done` at the end. Run each of the two tests separately with `-only-testing:AlfredUITests/PushUITests/<test>`. Create a fresh directory with `push_dir=$(mktemp -d "$S/push.XXXXXX")` and pass `TEST_RUNNER_ALFRED_PUSH_DIR="$push_dir"` to the run.
 
-  ```bash
-  mkdir -p "$S/push" && rm -f "$S/push"/*
-  n=1; until [ -e "$S/push/done" ]; do if [ -e "$S/push/ready-$n" ]; then xcrun simctl push "$UDID" com.example.alfred "$S/push/payload.json"; n=$((n+1)); fi; sleep 0.5; done
-  ```
-
-  and pass `TEST_RUNNER_ALFRED_PUSH_DIR="$S/push"` to the run. Stop the loop if the run ends without `done`. `PushUITests` has two tests and each ends the loop with `done`: run each with its own `-only-testing:AlfredUITests/PushUITests/<test>`, a fresh push directory and a loop of its own. The question test asks Alfred a question (haiku).
+  In the same queue slot, start a host helper alongside the test and record both PIDs. Starting at 1, check every half second for `ready-<n>`, run `xcrun simctl push "$UDID" com.example.alfred "$push_dir/payload.json"` once per marker and advance only on success. Exit the helper on `done`. Apply the run deadline to both children and each push. Fail and clean up on a push error, premature helper exit or test exit without `done`. Check both exit statuses before releasing the slot. The question test asks Alfred a question (haiku).
 - Do not load every core during a UI test: with every core busy one test sent two messages in 500 s. A few `nice -n 10 yes` at most.
 
 ## Read the result

@@ -71,7 +71,7 @@ xcodegen generate --spec ios/project.yml
 xcodebuild -project ios/Alfred.xcodeproj -scheme Alfred -destination 'generic/platform=iOS Simulator' -derivedDataPath ios/build CODE_SIGNING_ALLOWED=NO build
 ```
 
-For the phone, the `phone-install` skill (`.claude/skills/phone-install/SKILL.md`): the signing settings, the Release build from `origin/main` and the install.
+For the phone, the `phone-install` skill (`.agents/skills/phone-install/SKILL.md`): the signing settings, the Release build from `origin/main` and the install.
 
 ## Run against a local Alfred
 
@@ -79,7 +79,7 @@ For the phone, the `phone-install` skill (`.claude/skills/phone-install/SKILL.md
 
 ## Test
 
-The `app-test` skill (`.claude/skills/app-test/SKILL.md`) is how to run them: the package tests (`AlfredKitTests` and `AlfredAppCoreTests`), `AlfredTests` (what needs the app host: its views' presentation, `Bundle.main`, the Share Extension's code), and each `AlfredUITests` group against its `app-dev` stack.
+The `app-test` skill (`.agents/skills/app-test/SKILL.md`) is how to run them: the package tests (`AlfredKitTests` and `AlfredAppCoreTests`), `AlfredTests` (what needs the app host: its views' presentation, `Bundle.main`, the Share Extension's code), and each `AlfredUITests` group against its `app-dev` stack.
 
 ## Mac app
 

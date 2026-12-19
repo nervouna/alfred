@@ -1,6 +1,6 @@
 # Client API fixtures
 
-JSON examples of the client API defined in `src/api/schema.ts`. Alfred's tests (`src/api/schema.test.ts`) and the iOS client's Swift package tests (`ios/AlfredKit`) both read these files. Adding or changing a shape is the `api-contract` skill (`.claude/skills/api-contract/SKILL.md`).
+JSON examples of the client API defined in `src/api/schema.ts`. Alfred's tests (`src/api/schema.test.ts`) and the iOS client's Swift package tests (`ios/AlfredKit`) both read these files. Adding or changing a shape is the `api-contract` skill (`.agents/skills/api-contract/SKILL.md`).
 
 - `events/`: events Alfred stores and emits, one file per shape the client decodes. Each file is a whole `Event`.
 - `live/`: live events, streamed as they happen and never stored. Each file is a whole `LiveEvent`.

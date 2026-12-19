@@ -9,7 +9,7 @@ Alfred runs on a Linux host as a rootless podman Quadlet, set up as in the READM
 
 ## The host
 
-- The SSH alias for the host's Alfred user, and anything else specific to that host, are in the project memory, not in this public repo. If memory has none, ask the user. Below, `$HOST` stands for that alias.
+- Obtain the unprivileged SSH alias (`HOST`) and any host settings, paths or credentials needed for this operation from private maintainer inputs. Never assume inherited secrets. Stop before acting if any required input is missing. Keep private values and locations out of logs and the repository.
 - Everything runs as that unprivileged user. Never use root for Alfred, and leave other services on the host alone.
 - Write remote paths relative to the remote home (`alfred/deploy/update.sh`) or inside single quotes. An unquoted `~` or `$HOME` is expanded by the local shell to the workstation's home.
 
@@ -46,17 +46,17 @@ Podman reads secrets when the container starts, so run `update.sh --restart` aft
   ```
 
   `printf %s` keeps the trailing newline out. An env secret keeps its bytes as they are, and a newline breaks the key.
-- **mmx config.** Pipe the workstation's file, `$MMX_CONFIG_DIR/config.json` or `~/.mmx/config.json`:
+- **mmx config.** Pipe the private file specified by the maintainer:
 
   ```bash
-  ssh $HOST podman secret create --replace alfred_mmx_config - < /path/to/mmx/config.json
+  ssh $HOST podman secret create --replace alfred_mmx_config - < "${MMX_CONFIG_FILE:?}"
   ```
 
   Without image generation, create the secret from an empty config (`echo '{}' | podman secret create alfred_mmx_config -`) rather than removing the `Secret=` line; `generate_image` then returns the mmx error. To check it, run `ssh $HOST podman exec alfred mmx quota show`. Ignore `mmx auth status`: it reports "Not authenticated" even when calls work.
 
 ## Workbench
 
-The read-only workbench and its `cloudflared` run in the `workbench` pod, set up as in `docs/workbench.md`, Host setup. The tunnel hostname, the Access team domain, AUD tag and owner email belong in project memory and `~/.config/alfred/workbench.env` on the host, never in this repo.
+The read-only workbench and its `cloudflared` run in the `workbench` pod, set up as in `docs/workbench.md`, Host setup. Obtain the tunnel hostname, Access team domain, AUD tag and owner email privately from the maintainer for host setup.
 
 - `update.sh` restarts the workbench after an update. It does not wait for a task, because the workbench only reads. If the installed workbench Quadlets differ from `deploy/`, the same `--install-quadlet` and `--keep-quadlet` choice applies.
 - Health and logs: `ssh $HOST 'systemctl --user is-active workbench workbench-tunnel; journalctl --user -u workbench -n 40 --no-pager -o cat'`. `workbench refused … : <reason>` lines are requests without a valid Access token.
@@ -78,7 +78,7 @@ List devices with `podman exec workbench node src/cli.ts devices` and lock one o
 
 ## Backups
 
-The daily restic backup to R2 is set up as in the README's Backups section. The repository URL is in `~/.config/alfred/backup.env` on the host and in project memory, never in this repo. Backups need no restart and never stop Alfred.
+The daily restic backup to R2 is set up as in the README's Backups section. Obtain the repository URL privately from the maintainer. Backups need no restart and never stop Alfred.
 
 - Status: `ssh $HOST 'cat data/backup/status.json; systemctl --user list-timers alfred-backup --no-pager; journalctl --user -u alfred-backup -n 30 --no-pager -o cat'`. `ok: false` or a failed unit means the last run failed; its `error` and the journal say why. `lastSuccess` older than two days means the timer is not running.
 - Run one now: `ssh $HOST systemctl --user start alfred-backup` (it blocks until the run ends).

@@ -5,7 +5,7 @@ description: Build the app's Release from origin/main and install it on the owne
 
 # Installing the app on the phone
 
-The phone runs a Release build signed with the Mac's development certificate; there is no TestFlight. The phone's name, the team id and the SSH alias for the host are in the project memory, not in this public repo; if memory has none, ask the user. Below, `$PHONE` is the phone's name and `$HOST` the host's alias.
+The phone runs a Release build signed with the Mac's development certificate; there is no TestFlight. Obtain the device name (`PHONE`), SSH alias (`HOST`), team ID, bundle ID (`BUNDLE_ID`) and signing configuration from private maintainer inputs. Never assume inherited credentials. Stop before proceeding if any required input is missing or a command fails. Keep private values and locations out of logs and the repository.
 
 ## 1. The server first
 
@@ -25,14 +25,14 @@ Build from `origin/main` in a throwaway worktree, never from whatever branch the
 
 ```bash
 T=$(mktemp -d) && git worktree add --detach "$T/alfred" origin/main
-cp ios/Config/Signing.xcconfig "$T/alfred/ios/Config/"
+cp "${SIGNING_CONFIG:?}" "$T/alfred/ios/Config/Signing.xcconfig"
 xcodegen generate --spec "$T/alfred/ios/project.yml"
 xcodebuild -project "$T/alfred/ios/Alfred.xcodeproj" -scheme Alfred -configuration Release -destination 'generic/platform=iOS' \
   -derivedDataPath "$T/build" -allowProvisioningUpdates \
   CURRENT_PROJECT_VERSION=$(git -C "$T/alfred" rev-list --count HEAD) ALFRED_COMMIT=$(git -C "$T/alfred" rev-parse --short HEAD) build
 ```
 
-- Git ignores `ios/Config/Signing.xcconfig`, so a worktree has none: copy it from the main checkout. If the main checkout has none either, copy `Signing.example.xcconfig` to it and fill in the team id and the bundle id from memory. `Base.xcconfig` includes it for every configuration.
+- Git ignores `ios/Config/Signing.xcconfig`, so set `SIGNING_CONFIG` to the maintainer's private copy. If needed, prepare that copy from `Signing.example.xcconfig` with the supplied team and bundle IDs before building. `Base.xcconfig` includes it for every configuration.
 - The build number is the commit count and `ALFRED_COMMIT` the short hash, so every build on the phone can be told apart; Settings shows them as `版本 1.0 (412 · c86573c)`. The worktree is detached at `origin/main` with the full history, which the count needs. Without the two settings the build says `1` and `dev`.
 - Run the build in the background or with a long timeout. It needs no simulator, so it does not go through `simq`.
 
@@ -55,5 +55,5 @@ Delete untracked files in the worktree first if `remove` refuses. Tell the owner
 
 ## Timing on the phone
 
-- To time something on the real path, put temporary `print`s in a Release build (never commit them), install it, and launch it with its console: `xcrun devicectl device process launch --console --terminate-existing --device "$PHONE" io.damao.alfred`.
+- To time something on the real path, put temporary `print`s in a Release build (never commit them), install it, and launch it with its console: `xcrun devicectl device process launch --console --terminate-existing --device "$PHONE" "$BUNDLE_ID"`.
 - For a warm start, launch `com.apple.Preferences`, wait, then launch Alfred again without `--terminate-existing`.
