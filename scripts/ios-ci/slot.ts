@@ -24,20 +24,22 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
   async function inspect() {
     current.throwIfAborted();
     session.phase = "isolation";
+    session.reason = "host";
     need(hosted(process.env));
-    const boundary = await verifyBoundary(root, current);
-    need(boundary === facts.boundary);
+    const boundary = await verifyBoundary(root, current, session, facts.boundary);
+    session.reason = "session";
     const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8"));
     const identity = eventIdentity(process.env, event, mode);
+    delete session.reason;
     session.phase = "queue";
     await status(root, developer, current, facts);
     session.phase = "device";
-    const udid = await device(developer, sdk, "Booted", current);
+    const udid = await device(developer, sdk, "Booted", current, session);
     need(udid === facts.udid);
     session.phase = "generated";
     need(lstatSync(root).isDirectory() && lstatSync(app).isDirectory() && lstatSync(app).uid === account.uid);
     if (project) need(digest(app, "generated") === project);
-    else need(!existsSync(join(app, "ios/Alfred.xcodeproj")) && digest(app, "base") === slot.original);
+    else need(!existsSync(join(app, "ios/Alfred.xcodeproj")) && digest(app, "base") === slot.prepared);
     session.phase = "derived-data";
     if (buildId) need(lstatSync(build).isDirectory() && lstatSync(build).ino === buildId);
     else need(!existsSync(build));
@@ -84,7 +86,7 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     session.buildMs = Date.now() - before;
     if (session.buildExit === 0) buildId = lstatSync(build).ino;
     return session.buildExit;
-  });
+  }, session);
   session.queueMs = started - slot.queued;
   let key: string | undefined;
   if (groups.some(group => group.live)) {
@@ -128,7 +130,7 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
       } finally {
         row.exit = await child.stop();
       }
-    });
+    }, session);
     try {
       await reviewIOS(runner, facts.head, {
         kind: "hosted", stage: "test", selector, bundle: path, pushDir, pairing: async () => pairing,

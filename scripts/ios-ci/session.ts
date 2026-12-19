@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { IOSReviewRunner } from "../review-ios.ts";
 import type { Mode } from "./inventory.ts";
+import type { Diagnostic } from "./results.ts";
 
 const sha = z.string().regex(/^[a-f0-9]{40}$/);
 const repo = z.object({ full_name: z.literal("nervouna/alfred"), private: z.literal(false) });
@@ -55,12 +56,16 @@ export function hostedRunner(
   initial: Facts,
   inspect: () => Promise<Facts>,
   execute: (argv: string[], env: Record<string, string>) => Promise<number>,
+  progress: Diagnostic = {},
 ): IOSReviewRunner {
   const expected = { ...initial };
   async function check() {
     const actual = await inspect();
     if (!actual.isolated || !actual.scratch || !actual.queue || !actual.source || !actual.controller || !actual.boundary ||
-        !isDeepStrictEqual(expected, actual)) throw new Error("Session changed");
+        !isDeepStrictEqual(expected, actual)) {
+      progress.reason = actual.source !== expected.source ? "source" : "session";
+      throw new Error("Session changed");
+    }
   }
   return {
     async verify(commit, kind) {

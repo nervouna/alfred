@@ -105,13 +105,17 @@ const testSchema = z.strictObject({
   done: z.boolean(), pushes: z.array(exit).max(5), bundle: evidence.nullable(), locations,
   live: liveEvidence.optional(),
 });
+const reason = z.enum(["host", "account", "executor", "policy", "boundary", "session", "source", "runtime", "simulator"]);
+export type Diagnostic = { reason?: z.infer<typeof reason> };
 export const sessionSchema = z.strictObject({
+  reason: reason.optional(),
   phase: z.enum(["isolation", "queue", "device", "controller", "source", "generated", "derived-data",
     "generation", "build", "reset", "fixture", "share", "push", "test", "bundle", "cleanup", "complete"]),
   queueMs: count, generateExit: exit.nullable(), buildExit: exit.nullable(), buildMs: count,
   locations, tests: z.array(testSchema),
 });
 export const reportSchema = z.strictObject({
+  reason: reason.optional(),
   phase: z.enum(["isolation", "base", "source", "inventory", "toolchain", "xcodegen", "queue", "session",
     "cleanup", "report", "complete"]),
   xcode: z.string().regex(/^27\.\d+(?:\.\d+)?$/).nullable(),
@@ -155,6 +159,7 @@ export function checkShard(identity: Identity, source: Inventory, mode: Mode, sh
   if (!report || report.mode !== mode || report.shard !== shard) return false;
   if (report.head !== identity.head || report.base !== identity.base || report.run !== identity.run || report.attempt !== identity.attempt) return false;
   const { session } = report;
+  if (report.reason || session?.reason) return false;
   if (!report.cleaned || report.queueExit !== 0 || !session || session.buildExit !== 0 || session.generateExit !== 0) return false;
   if (!report.xcode || !report.sdk || report.phase !== "complete" || session.phase !== "complete") return false;
   const expected = selections(source, mode, shard);
@@ -188,6 +193,7 @@ export function aggregate(identity: Identity, source: Inventory, mode: Mode, val
     lines.push(`${shard} ${valid ? "passed" : "failed"} ${report.elapsedMs}ms, Xcode ${report.xcode}, SDK ${report.sdk}, minimum free ${report.minimumFreeBytes} bytes`);
     lines.push(`setup ${report.setupMs}ms, queue ${session?.queueMs ?? 0}ms, build ${session?.buildMs ?? 0}ms`);
     if (!valid) {
+      if (report.reason || session?.reason) lines.push("reason " + (report.reason ?? session?.reason));
       lines.push(`stage ${report.phase}/${session?.phase ?? "missing"}, queue exit ${report.queueExit}, generation exit ${session?.generateExit}, build exit ${session?.buildExit}, cleaned ${report.cleaned}`);
     }
     if (session?.locations.length) lines.push(session.locations.join(" "));
