@@ -199,13 +199,20 @@ test("a change after the build prevents the first test from running", async () =
 test("the pinned queue must show this process and device until it releases the slot", () => {
   const holder = { pid: 34, session: "session", slot: "1", udid: "device" };
   const idle = "slots (2):\n  slot 1: free\n  slot 2: free\nwaiting (0):\nbooted simulators no slot holds (0):";
-  const busy = idle.replace("slot 1: free", "slot 1: pid 34, running since 09:32:40 (1m)\n    session: session\n    device:  iPhone 18 Pro (device)");
+  const busy = idle.replace("slot 1: free", [
+    "slot 1: pid 34, running since 09:32:40 (1m)", "    session: session", "    device:  iPhone 18 Pro (device)",
+    "    cwd:     /controller", "    command: node slot.ts", "    limit:   1h26m, 1h25m left",
+  ].join("\n"));
   checkQueue(idle);
   checkQueue(busy, holder);
   assert.throws(() => checkQueue(idle, holder));
   assert.throws(() => checkQueue(busy));
   for (const change of [{ pid: 123 }, { session: "other" }, { udid: "other" }, { slot: "2" }]) {
     assert.throws(() => checkQueue(busy, { ...holder, ...change }));
+  }
+  for (const line of ["slot 1: free", "session: other", "device:  iPhone 18 Pro (other)", "waiting (1):", "unclassified"]) {
+    assert.throws(() => checkQueue(busy + "\n" + line, holder));
+    assert.throws(() => checkQueue(idle + "\n" + line));
   }
 });
 

@@ -2,7 +2,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { join } from "node:path";
 import { reviewIOS, type IOSReviewRunner } from "../review-ios.ts";
 import { drivePush, fixture, withFixture } from "./driver.ts";
-import { device, digest, environment, hosted, need, sessionLimitMs, status, type Slot } from "./host.ts";
+import { device, digest, environment, hosted, need, sessionLimitMs, status, verifyOwner, type Slot } from "./host.ts";
 import { inventory, pushes, selections, type Selection } from "./inventory.ts";
 import { account, candidateCommand, cleanScratch, handOff, invocation, verifyBoundary } from "./isolation.ts";
 import { receiveInput } from "./live.ts";
@@ -10,8 +10,17 @@ import { output, start } from "./process.ts";
 import { bundle, diagnostics, type Session, type TestResult } from "./results.ts";
 import { eventIdentity, hostedRunner } from "./session.ts";
 
+export async function dispatchTest(row: TestResult, run: () => Promise<void>) {
+  try {
+    await run();
+  } catch (error) {
+    if (!row.exit || (pushes.has(row.selector) && !row.done)) throw error;
+  }
+}
+
 async function run(slot: Slot, session: Session, signal: AbortSignal) {
   const { app, developer, facts, root, scratch, mode, shard, sdk } = slot;
+  const holder = { slot: process.env.SIMQ_SLOT, pid: process.ppid, session: facts.session, udid: facts.udid };
   const env = environment(developer);
   const source = inventory(app);
   const groups = selections(source, mode, shard);
@@ -27,15 +36,23 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     session.reason = "host";
     need(hosted(process.env));
     const boundary = await verifyBoundary(root, current, session, facts.boundary);
+    session.phase = "queue";
+    const timeouts = session.listTimeouts;
+    await status(root, developer, current, session, holder);
+    if (session.listTimeouts !== timeouts) {
+      session.phase = "isolation";
+      await verifyBoundary(root, current, session, boundary);
+    }
+    session.phase = "isolation";
     session.reason = "session";
     const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8"));
     const identity = eventIdentity(process.env, event, mode);
     delete session.reason;
-    session.phase = "queue";
-    await status(root, developer, current, facts);
     session.phase = "device";
     const udid = await device(developer, sdk, "Booted", current, session);
+    session.reason = "device";
     need(udid === facts.udid);
+    delete session.reason;
     session.phase = "generated";
     need(lstatSync(root).isDirectory() && lstatSync(app).isDirectory() && lstatSync(app).uid === account.uid);
     if (project) need(digest(app, "generated") === project);
@@ -49,6 +66,8 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     session.phase = "source";
     const source = digest(app, "source");
     current.throwIfAborted();
+    session.phase = "queue";
+    verifyOwner(holder, session);
     return { ...identity, session: process.env.SIMQ_SESSION!, udid, source, controller, boundary,
       isolated: boundary === facts.boundary, scratch: lstatSync(app).uid === account.uid, queue: udid === facts.udid };
   }
@@ -132,12 +151,10 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
       }
     }, session);
     try {
-      await reviewIOS(runner, facts.head, {
+      await dispatchTest(row, () => reviewIOS(runner, facts.head, {
         kind: "hosted", stage: "test", selector, bundle: path, pushDir, pairing: async () => pairing,
         profile: group.live ? "openai" : undefined,
-      });
-    } catch {
-      if (row.exit === null || row.exit === 0) throw new Error("Test dispatch failed");
+      }));
     } finally {
       if (row.exit !== null && !current.aborted) {
         const previous = session.phase;

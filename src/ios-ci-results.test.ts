@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { finishQueue } from "../scripts/ios-ci/cli.ts";
 import { inventory, liveMatrix, matrix, selections, swiftCases } from "../scripts/ios-ci/inventory.ts";
 import { aggregate, bundle, checkShard, diagnostics, type Report } from "../scripts/ios-ci/results.ts";
 
@@ -206,6 +207,73 @@ test("setup and session failures report fixed reasons and never qualify as succe
     assert.doesNotMatch(text, /private detail/);
     if (reason !== "private detail") assert.ok(text.includes("reason " + reason), reason);
   }
+});
+
+test("only verified evidence survives cleanup failure and the original queue exit cannot be replaced", async () => {
+  const valid = cold[0]!.session!;
+  const unknown = { ...valid, locations: ["private.swift:1"] };
+  for (const text of ["", "{", JSON.stringify(unknown), JSON.stringify({ ...valid, extra: "private" }), JSON.stringify(valid)]) {
+    for (const fail of [false, true]) {
+      const report: Report = { ...cold[0]!, queueExit: 125, cleaned: false, session: null };
+      let cleans = 0;
+      const result = finishQueue(report, text, source, async () => {
+        cleans++;
+        if (fail) {
+          report.reason = "status";
+          throw new Error("private");
+        }
+      });
+      const known = text === JSON.stringify(valid);
+      if (fail || !known) await assert.rejects(result);
+      else await result;
+      assert.equal(cleans, 1);
+      assert.equal(report.queueExit, 125);
+      assert.deepEqual(report.session, known ? valid : null);
+      assert.doesNotMatch(JSON.stringify(report), /private/);
+      if (fail) assert.equal(report.phase, "cleanup");
+      else assert.equal(report.reason, known || !text ? "queue-job" : "evidence");
+      assert.equal(checkShard(identity, source, "cold", report.shard, report), false);
+    }
+  }
+});
+
+test("a cleanup failure retains the session failure, last group and both sets of queue observations", () => {
+  const rows = structuredClone(cold);
+  const row = rows[0]!;
+  const session = row.session!;
+  Object.assign(row, { phase: "cleanup", reason: "status-timeout", statusExit: 124, cleaned: false, queueExit: 1, listTimeouts: 1 });
+  Object.assign(session, { phase: "queue", reason: "slot", statusExit: 0, listTimeouts: 2 });
+  session.tests[1]!.exit = null;
+  session.tests[1]!.bundle = null;
+  const result = aggregate(identity, source, "cold", rows);
+  assert.equal(result.ok, false);
+  const text = result.lines.join("\n");
+  for (const part of [
+    "stage cleanup/queue", "queue exit 1", "build exit 0", "reason status-timeout", "reason slot",
+    "status exit 124", "status exit 0", "list timeouts 3", "last AlfredUITests/SettingsUITests", "groups passed 1/2",
+  ]) assert.ok(text.includes(part), part);
+  for (const change of [{ statusExit: 256 }, { listTimeouts: -1 }, { reason: "private" }, { raw: "private" }]) {
+    const bad = { ...session, ...change };
+    const invalid = aggregate(identity, source, "cold", [{ ...row, session: bad }, ...rows.slice(1)]);
+    assert.equal(invalid.ok, false);
+    assert.doesNotMatch(invalid.lines.join("\n"), /private/);
+  }
+});
+
+test("a recovered listing timeout remains visible and cannot override a failed job or first test", () => {
+  const rows = structuredClone(cold);
+  const first = rows[0]!;
+  Object.assign(first.session!, { listTimeouts: 1 });
+  const recovered = aggregate(identity, source, "cold", rows);
+  assert.equal(recovered.ok, true);
+  assert.match(recovered.lines.join("\n"), /list timeouts 1/);
+  for (const change of [{ statusExit: 125 }, { queueExit: 124 }, { session: null }]) {
+    assert.equal(checkShard(identity, source, "cold", first.shard, { ...first, ...change }), false);
+  }
+  first.session!.tests[0]!.exit = 65;
+  const failed = aggregate(identity, source, "cold", rows);
+  assert.equal(failed.ok, false);
+  assert.match(failed.lines.join("\n"), /failed group AlfredTests.*exit 65/);
 });
 
 test("only public Swift source locations and known test names survive diagnostics", () => {
