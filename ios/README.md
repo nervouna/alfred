@@ -106,7 +106,7 @@ A Mac app that registers for push needs the team signing (`ios/Config/Signing.xc
 xcodebuild -project ios/Alfred.xcodeproj -scheme AlfredMac -destination 'generic/platform=macOS' -derivedDataPath ios/build-mac -allowProvisioningUpdates build
 ```
 
-`xcodebuild ... -destination 'platform=macOS' test -only-testing:AlfredMacTests` runs the Mac logic's tests: they have no test host, so no window opens. There are no macOS UI tests (they would drive the real desktop).
+`xcodebuild ... -destination 'platform=macOS' test -only-testing:AlfredMacTests` runs the Mac logic's tests: they have no test host, so no window opens. The separate `Mac UI` workflow runs `testCommandF` on a fresh GitHub-hosted `xcode-27` VM. The `AlfredMacWindowTests` target compiles the app's window, views and commands with a test delegate, in-memory pairing, offline transport and no push. It types into the composer, posts ⌘F to its own window and checks that the search field receives the next keystroke while the draft stays intact. Review the result and elapsed time for the PR head in the `window` job. A skipped job or missing result leaves this check outstanding. Run it again on main with the workflow's manual dispatch.
 
 ## Continuous integration
 
