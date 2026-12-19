@@ -6,6 +6,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 
+import { reviewIOS, type IOSReviewRunner } from "../scripts/review-ios.ts";
+
 const ROOT = path.join(import.meta.dirname, "..");
 
 /** Tracked files matching git pathspecs (a `*` crosses directories). */
@@ -109,4 +111,171 @@ test("Git and container builds exclude root-local maintenance files", () => {
 
 test("orchestration requires Codex review", () => {
   assert.equal(JSON.parse(read(".orchestrate.json")).codexReview, true);
+});
+
+test("both iOS review paths use the trusted isolation check", () => {
+  for (const file of ["AGENTS.md", ".agents/skills/app-test/SKILL.md", ".agents/skills/api-contract/SKILL.md"]) {
+    const instructions = read(file);
+    const gate = instructions.indexOf("scripts/review-ios.ts");
+    assert.ok(gate !== -1, `${file}: direct candidate reviews to scripts/review-ios.ts`);
+    const firstBuild = instructions.search(/swift test|xcodegen generate|xcodebuild/);
+    assert.ok(firstBuild === -1 || gate < firstBuild, `${file}: require isolation before the first build`);
+  }
+});
+
+const commit = "a".repeat(40);
+const scratchPairing = {
+  version: 1,
+  server: "http://127.0.0.1:8787",
+  access: { clientId: "app-dev.access", clientSecret: "synthetic" },
+  device: { id: "abc234", token: "x".repeat(43) },
+};
+
+function syntheticRunner() {
+  const lease = { session: "one", commit, isolated: true, scratch: true, udid: "sim-1" };
+  const calls: { session: string; argv: string[]; env: Record<string, string> }[] = [];
+  const runner: IOSReviewRunner = {
+    async verify(revision) {
+      assert.equal(revision, commit);
+      return { ...lease };
+    },
+    async run(session, argv, env) {
+      calls.push({ session, argv, env });
+      return 0;
+    },
+  };
+  return { lease, calls, runner };
+}
+
+test("missing or unverifiable isolation leaves both paths pending before any candidate work", async () => {
+  const ui = { kind: "ui", group: "ChatUITests", pairing: async () => assert.fail("no service needed") } as const;
+  for (const check of [{ kind: "contract" }, { kind: "package" }, { kind: "app" }, ui] as const) {
+    await assert.rejects(reviewIOS(undefined, commit, check), /pending/);
+    const { runner, lease, calls } = syntheticRunner();
+    for (const change of [{ isolated: false }, { scratch: false }, { commit: "b".repeat(40) }, { session: "" }]) {
+      runner.verify = async () => ({ ...lease, ...change });
+      await assert.rejects(reviewIOS(runner, commit, check), /pending/);
+    }
+    runner.verify = async () => undefined;
+    await assert.rejects(reviewIOS(runner, commit, check), /pending/);
+    runner.verify = async () => {
+      throw new Error("offline");
+    };
+    await assert.rejects(reviewIOS(runner, commit, check), /pending/);
+    assert.deepEqual(calls, []);
+  }
+});
+
+test("the contract review runs package tests, generation and an unsigned compile on the verified runner", async () => {
+  const { runner, calls } = syntheticRunner();
+  await reviewIOS(runner, commit, { kind: "contract" });
+  assert.deepEqual(calls.map(({ argv }) => argv), [
+    ["npm", "run", "check"],
+    ["npm", "test"],
+    ["swift", "test", "--package-path", "ios/AlfredKit"],
+    ["xcodegen", "generate", "--spec", "ios/project.yml"],
+    ["xcodebuild", "-project", "ios/Alfred.xcodeproj", "-scheme", "Alfred", "-destination", "generic/platform=iOS Simulator",
+      "-derivedDataPath", "ios/build", "CODE_SIGNING_ALLOWED=NO", "build"],
+  ]);
+  for (const call of calls) {
+    assert.equal(call.session, "one");
+    assert.deepEqual(call.env, {});
+  }
+});
+
+test("the scratch service stays separate through the queued signed build and pairs only the UI run", async () => {
+  const { runner, calls } = syntheticRunner();
+  const devices = new Set<string>();
+  const pairing = async () => {
+    assert.equal(calls.length, 2);
+    devices.add(scratchPairing.device.token);
+    return scratchPairing;
+  };
+  const run = runner.run;
+  runner.run = async (session, argv, env) => {
+    if (argv.includes("test-without-building")) {
+      const client = JSON.parse(env.TEST_RUNNER_ALFRED_PAIRING!);
+      assert.ok(devices.delete(client.device.token));
+    } else {
+      assert.equal(devices.size, 0);
+    }
+    return run(session, argv, env);
+  };
+  await reviewIOS(runner, commit, { kind: "ui", group: "ChatUITests", pairing });
+  assert.equal(devices.size, 0);
+  const queue = ["simq", "run", "--device", "sim-1", "--", "xcodebuild"];
+  const project = ["-project", "ios/Alfred.xcodeproj", "-scheme", "Alfred", "-destination", "id=sim-1", "-derivedDataPath", "ios/build"];
+  assert.deepEqual(calls, [
+    { session: "one", argv: ["xcodegen", "generate", "--spec", "ios/project.yml"], env: {} },
+    { session: "one", argv: [...queue, "build-for-testing", ...project], env: {} },
+    {
+      session: "one",
+      argv: [...queue, "test-without-building", ...project, "-only-testing:AlfredUITests/ChatUITests", "-collect-test-diagnostics", "never"],
+      env: { TEST_RUNNER_ALFRED_PAIRING: JSON.stringify(scratchPairing) },
+    },
+  ]);
+});
+
+test("app tests need the approved queue device, package tests need neither a device nor pairing", async () => {
+  const { runner, lease, calls } = syntheticRunner();
+  lease.udid = "";
+  await assert.rejects(reviewIOS(runner, commit, { kind: "app" }), /pending/);
+  assert.deepEqual(calls, []);
+  await reviewIOS(runner, commit, { kind: "package" });
+  assert.deepEqual(calls, [{ session: "one", argv: ["swift", "test", "--package-path", "ios/AlfredKit"], env: {} }]);
+  const app = syntheticRunner();
+  await reviewIOS(app.runner, commit, { kind: "app" });
+  const last = app.calls.at(-1);
+  assert.ok(last);
+  assert.deepEqual(last.argv.slice(0, 7), ["simq", "run", "--device", "sim-1", "--", "xcodebuild", "test-without-building"]);
+  assert.ok(last.argv.includes("-only-testing:AlfredTests"));
+  assert.deepEqual(last.env, {});
+});
+
+test("a UI review never passes a service configuration or a non-scratch pairing to the runner", async () => {
+  for (const value of [undefined, { ...scratchPairing, workspace: "scratch" }, { ...scratchPairing, server: "https://example.test" }]) {
+    const { runner, calls } = syntheticRunner();
+    await assert.rejects(reviewIOS(runner, commit, {
+      kind: "ui", group: "ChatUITests", pairing: async () => value,
+    }), /pending/);
+    assert.equal(calls.length, 2);
+    for (const call of calls) assert.deepEqual(call.env, {});
+  }
+});
+
+test("recheck the session after generation and while the service provides pairing", async () => {
+  const { runner, lease, calls } = syntheticRunner();
+  const run = runner.run;
+  runner.run = async (...args) => {
+    const status = await run(...args);
+    lease.session = "replacement";
+    return status;
+  };
+  await assert.rejects(reviewIOS(runner, commit, { kind: "app" }), /pending/);
+  assert.equal(calls.length, 1);
+  const ui = syntheticRunner();
+  await assert.rejects(reviewIOS(ui.runner, commit, {
+    kind: "ui",
+    group: "ChatUITests",
+    async pairing() {
+      ui.lease.isolated = false;
+      return scratchPairing;
+    },
+  }), /pending/);
+  assert.equal(ui.calls.length, 2);
+});
+
+test("a failed build stops the review with its exit status, before pairing or tests", async () => {
+  const ui = { kind: "ui", group: "ChatUITests", pairing: async () => assert.fail("build failed") } as const;
+  for (const check of [{ kind: "contract" }, ui] as const) {
+    const { runner, calls } = syntheticRunner();
+    const run = runner.run;
+    runner.run = async (session, argv, env) => {
+      const status = await run(session, argv, env);
+      return argv.includes("xcodebuild") ? 65 : status;
+    };
+    await assert.rejects(reviewIOS(runner, commit, check), /65/);
+    assert.ok(calls.at(-1)?.argv.includes("xcodebuild"));
+    assert.ok(!calls.some(({ argv }) => argv.includes("test-without-building")));
+  }
 });
