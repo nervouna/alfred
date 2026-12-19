@@ -129,7 +129,7 @@ async function run(identity: Identity, mode: Mode, shard: string, dir: string, s
     console.log(`stage ${value.phase}/${value.session?.phase ?? "missing"}, elapsed ${value.elapsedMs}ms, queue exit ${value.queueExit}`);
     writeFileSync(join(dir, shard + ".json"), JSON.stringify(value), { flag: "wx" });
   }
-  need(checkShard(identity, source, mode, shard, report));
+  need(source && checkShard(identity, source, mode, shard, report));
 }
 
 async function reconcile(identity: Identity, mode: Mode, dir: string, signal: AbortSignal) {
