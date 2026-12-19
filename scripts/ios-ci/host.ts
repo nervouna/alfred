@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { account, candidateCommand } from "./isolation.ts";
 import { setTimeout } from "node:timers/promises";
 import { output } from "./process.ts";
@@ -78,9 +78,12 @@ const generated = new Set([
 ]);
 
 export function digest(dir: string, kind: "source" | "base" | "controller" | "generated"): string {
+  const absolute = resolve(dir);
+  const root = join(realpathSync(dirname(absolute)), basename(absolute));
+  need(lstatSync(root).isDirectory());
   const hash = createHash("sha256");
   function visit(entry: string) {
-    const full = join(dir, entry);
+    const full = join(root, entry);
     if (kind === "generated") need(realpathSync(full) === full);
     const stat = lstatSync(full);
     if (kind === "source" && (entry === "ios/build" || entry === "ios/Alfred.xcodeproj")) {
@@ -97,7 +100,7 @@ export function digest(dir: string, kind: "source" | "base" | "controller" | "ge
       for (const name of readdirSync(full).sort()) visit(join(entry, name));
     } else if (stat.isSymbolicLink() && kind === "controller" && entry.startsWith("node_modules/")) {
       const target = realpathSync(full);
-      need(target.startsWith(dir + "/node_modules/"));
+      need(target.startsWith(root + "/node_modules/"));
       hash.update(target);
     } else {
       need(stat.isFile());

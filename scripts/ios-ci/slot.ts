@@ -5,6 +5,7 @@ import { drivePush, fixture, withFixture } from "./driver.ts";
 import { device, digest, environment, hosted, need, status, type Slot } from "./host.ts";
 import { inventory, pushes, selections, type Selection } from "./inventory.ts";
 import { account, candidateCommand, cleanScratch, handOff, invocation, verifyBoundary } from "./isolation.ts";
+import { receiveInput } from "./live.ts";
 import { output, start } from "./process.ts";
 import { bundle, diagnostics, type Session, type TestResult } from "./results.ts";
 import { eventIdentity, hostedRunner } from "./session.ts";
@@ -27,7 +28,7 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     const boundary = await verifyBoundary(root, current);
     need(boundary === facts.boundary);
     const event = JSON.parse(readFileSync(process.env.GITHUB_EVENT_PATH!, "utf8"));
-    const identity = eventIdentity(process.env, event);
+    const identity = eventIdentity(process.env, event, mode);
     session.phase = "queue";
     await status(root, developer, current, facts);
     session.phase = "device";
@@ -85,6 +86,11 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     return session.buildExit;
   });
   session.queueMs = started - slot.queued;
+  let key: string | undefined;
+  if (groups.some(group => group.live)) {
+    need(await builder.verify(facts.head, "hosted"));
+    key = await receiveInput(root, facts.session, signal);
+  }
   await reviewIOS(builder, facts.head, { kind: "hosted", stage: "prepare" });
 
   async function test(group: Selection, row: TestResult, dir: string, pairing?: unknown) {
@@ -126,6 +132,7 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     try {
       await reviewIOS(runner, facts.head, {
         kind: "hosted", stage: "test", selector, bundle: path, pushDir, pairing: async () => pairing,
+        profile: group.live ? "openai" : undefined,
       });
     } catch {
       if (row.exit === null || row.exit === 0) throw new Error("Test dispatch failed");
@@ -173,12 +180,15 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
       } else {
         need(await builder.verify(facts.head, "hosted"));
         session.phase = "fixture";
-        const service = fixture(state, group.seeds, signal, 55 * 60_000);
+        if (group.live) need(key);
+        const paid = group.live && key ? { key, plan: group.live } : undefined;
+        const service = fixture(state, group.seeds, signal, 55 * 60_000, paid);
         try {
           await withFixture(service, signal, async (pairing, active) => {
             current = active;
             await test(group, row, dir, pairing);
           });
+          if (service.live) row.live = service.live.finish();
         } finally {
           row.serviceExit = await service.finished;
           current = signal;

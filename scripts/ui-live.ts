@@ -2,13 +2,12 @@ import { randomUUID } from "node:crypto";
 
 import type { Query, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { OPENAI_PRICING } from "../src/agent/pricing.ts";
+import { liveModel as model, maxRequests, maxServices } from "./ios-ci/inventory.ts";
 
-const model = "gpt-6-luna";
 const runBudget = 0.3;
-const serviceBudget = 3 / 8;
+const serviceBudget = 3 / maxServices;
 const contextWindow = 1_050_000;
 const maxOutput = 4096;
-const maxRequests = 32;
 const invalid = "invalid live UI interaction";
 
 function upperCostUsd(input: number, output: number) {
