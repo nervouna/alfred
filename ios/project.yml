@@ -141,6 +141,25 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ENABLE_APP_SANDBOX: NO
 
+  AlfredMacWindowTests:
+    type: application
+    platform: macOS
+    sources:
+      - path: AlfredMac
+        excludes: [Info.plist, AlfredMac.entitlements, MacAppDelegate.swift]
+      - path: AlfredMacWindowTests
+      - path: SharedUI
+    dependencies:
+      - package: AlfredKit
+      - package: AlfredKit
+        product: AlfredAppCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.alfred.mac.windowtests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGNING_ALLOWED: NO
+        DEVELOPMENT_TEAM: ""
+
   AlfredMacTests:
     type: bundle.unit-test
     platform: macOS
@@ -213,3 +232,7 @@ schemes:
     test:
       targets:
         - AlfredMacTests
+  AlfredMacWindowTests:
+    build:
+      targets:
+        AlfredMacWindowTests: all

@@ -1,0 +1,107 @@
+name: Mac UI
+
+on:
+  workflow_call:
+    outputs:
+      sha:
+        value: ${{ jobs.window.outputs.sha }}
+      attempt:
+        value: ${{ jobs.window.outputs.attempt }}
+      seconds:
+        value: ${{ jobs.window.outputs.seconds }}
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/mac-ui.yml"
+      - "ios/AlfredMac*/**"
+      - "ios/AlfredKit/**"
+      - "ios/SharedUI/**"
+      - "ios/Config/**"
+      - "ios/project.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  window:
+    if: >-
+      (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
+      ((github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main')
+    runs-on: xcode-27
+    timeout-minutes: 20
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    outputs:
+      sha: ${{ steps.test.outputs.sha }}
+      attempt: ${{ steps.test.outputs.attempt }}
+      seconds: ${{ steps.test.outputs.seconds }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+      - name: Check revision and install XcodeGen
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$HEAD_SHA" ]]
+          echo "testCommandF $HEAD_SHA"
+          brew install xcodegen >/dev/null 2>&1
+      - name: Build and run testCommandF
+        id: test
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "$RUNNER_TEMP/mac-ui.XXXXXXXX")
+          trap 'rm -rf "$scratch"' EXIT
+          mkdir "$scratch/home" "$scratch/tmp"
+          clean=(env -i PATH="$PATH" PWD="$PWD" USER="$USER" LANG=en_US.UTF-8 HOME="$scratch/home" TMPDIR="$scratch/tmp/")
+          diagnose() {
+            echo "$1 failed"
+            grep -Eo 'MacAppDelegate[.]swift:[0-9]+:[0-9]+: error|[Pp]ermission denied|[Nn]o such file or directory|[Ii]nvalid project spec|[Mm]issing required key|[Uu]nknown option|[Cc]ould not resolve package dependencies|[Uu]nable to find a destination|[Cc]annot find|[Nn]o such module|[Tt]ype of expression is ambiguous|[Mm]ain actor-isolated|[Cc]annot convert|[Uu]nknown error|[Uu]nknown argument' "$scratch/log" | sort -u | head -20 || true
+            exit 1
+          }
+          echo 'Generating Mac test project'
+          "${clean[@]}" xcodegen generate --spec ios/project.yml >"$scratch/log" 2>&1 || diagnose XcodeGen
+          echo "Building AlfredMacWindowTests"
+          "${clean[@]}" xcodebuild -project ios/Alfred.xcodeproj -scheme AlfredMacWindowTests \
+            -destination 'platform=macOS' -configuration Debug -derivedDataPath "$scratch/build" \
+            CODE_SIGNING_ALLOWED=NO build >"$scratch/log" 2>&1 || diagnose xcodebuild
+          app="$scratch/build/Build/Products/Debug/AlfredMacWindowTests.app/Contents/MacOS/AlfredMacWindowTests"
+          python3 - "$app" "$scratch" <<'PY'
+          import os
+          import subprocess
+          import sys
+          import time
+
+          def passed(status, evidence):
+              return status == 0 and evidence == b"testCommandF passed\n"
+
+          if passed(0, b"") or passed(0, b"testCommandF failed focus\n") or passed(1, b"testCommandF passed\n"):
+              sys.exit("Invalid evidence accepted")
+          print("Rejected missing evidence, failed evidence and unsuccessful exit")
+          app, scratch = sys.argv[1:]
+          home = scratch + "/home"
+          env = dict(HOME=home, TMPDIR=scratch + "/tmp/", LANG="en_US.UTF-8",
+                     RUNNER_ENVIRONMENT=os.environ["RUNNER_ENVIRONMENT"])
+          start = time.monotonic()
+          try:
+              result = subprocess.run(app, cwd=scratch, env=env, capture_output=True, timeout=90)
+          except subprocess.TimeoutExpired:
+              sys.exit("testCommandF timed out")
+          seconds = round(time.monotonic() - start, 3)
+          if not passed(result.returncode, result.stdout):
+              for stage in ["window", "activation", "chat", "composer", "command", "focus", "input"]:
+                  if result.stdout == f"testCommandF failed {stage}\n".encode():
+                      sys.exit(f"testCommandF failed at {stage} in {seconds}s")
+              sys.exit(f"testCommandF missing or invalid evidence, exit {result.returncode} in {seconds}s")
+          sha = os.environ["HEAD_SHA"]
+          print(f"testCommandF passed at {sha} in {seconds}s")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as outputs:
+              print(f"sha={sha}", file=outputs)
+              print(f"attempt={os.environ['GITHUB_RUN_ATTEMPT']}", file=outputs)
+              print(f"seconds={seconds}", file=outputs)
+          PY
