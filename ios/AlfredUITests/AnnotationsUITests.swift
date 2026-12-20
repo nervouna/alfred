@@ -271,14 +271,18 @@ final class AnnotationsUITests: XCTestCase {
         XCTAssertTrue(wait(timeout: patience) { input.value as? String == text }, "the composer did not hold the complete request")
         XCTAssertTrue(button.waitForExistence(timeout: patience), "no Send button for the draft")
 
+        dismissKeyboard(above: field, in: app)
+        XCTAssertTrue(staysTrue { input.value as? String == text }, "the complete draft did not survive keyboard dismissal")
+        XCTAssertTrue(button.wait(for: \.isEnabled, toEqual: true, timeout: patience), "Send stayed disabled")
+        XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: patience), "Send stayed out of reach")
         XCTAssertTrue(settledFrames {
-            guard keyboardIsUp(in: app), button.exists, button.isEnabled, button.isHittable,
-                  input.value as? String == text else { return nil }
-            let target = button.frame
-            let keys = keyboard.frame
-            guard !target.isEmpty, target.maxY <= keys.minY else { return nil }
-            return [field.frame, target, keys]
-        }, "Send did not settle above the keyboard with the complete draft")
+            guard field.exists, button.exists, button.isEnabled, button.isHittable else { return nil }
+            return [field.frame, button.frame]
+        }, "the composer and tappable Send button did not settle")
+        XCTAssertFalse(keyboardIsUp(in: app), "the keyboard returned before sending")
+        XCTAssertTrue(input.value as? String == text, "the draft changed before sending")
+        let target = button.frame
+        XCTAssertTrue(!target.isEmpty && app.windows.firstMatch.frame.contains(target), "Send is outside the window")
 
         let stored = app.descendants(matching: .any).matching(
             NSPredicate(format: "identifier BEGINSWITH 'message.in.' AND NOT (identifier IN %@) AND label == %@", known, text)
@@ -295,6 +299,23 @@ final class AnnotationsUITests: XCTestCase {
             let value = input.value as? String ?? ""
             return value.isEmpty || value == "消息"
         }, "the composer did not clear after sending")
+    }
+
+    @MainActor
+    private func dismissKeyboard(above field: XCUIElement, in app: XCUIApplication) {
+        let avatar = element("chat.header.avatar", in: app)
+        let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0))
+        let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.98))
+        for _ in 0..<3 where keyboardIsUp(in: app) {
+            let upper = avatar.frame.maxY
+            let lower = min(field.frame.minY, app.keyboards.firstMatch.frame.minY)
+            XCTAssertLessThan(upper, lower, "no visible message area above the draft")
+            let offset = (upper + lower) / 2 - app.frame.minY
+            let start = top.withOffset(CGVector(dx: 0, dy: offset))
+            start.press(forDuration: 0.1, thenDragTo: bottom)
+            if wait(timeout: 5, until: { !keyboardIsUp(in: app) }) { return }
+        }
+        XCTAssertFalse(keyboardIsUp(in: app), "the keyboard stayed up after dragging the message list")
     }
 
     @MainActor
