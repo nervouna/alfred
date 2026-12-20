@@ -10,7 +10,7 @@ import { eventIdentity, hostedRunner, type Facts } from "../scripts/ios-ci/sessi
 import { drivePush, withFixture, type Service } from "../scripts/ios-ci/driver.ts";
 import { start } from "../scripts/ios-ci/process.ts";
 import { inventory, selections } from "../scripts/ios-ci/inventory.ts";
-import { dispatchTest } from "../scripts/ios-ci/slot.ts";
+import { dispatchTest, importMedia } from "../scripts/ios-ci/slot.ts";
 import type { TestResult } from "../scripts/ios-ci/results.ts";
 
 const sha = "a".repeat(40);
@@ -326,12 +326,15 @@ test("a missing, failed or interrupted import stops dispatch and still closes th
       },
     };
     const dispatch = withFixture(service, controller.signal, async (value, active) => {
-      const runner = hostedRunner(facts, async () => facts, async argv => {
+      const runner = hostedRunner(facts, async () => facts, argv => {
         calls.push(argv[0]!);
-        if (exit === null) throw new Error("Missing result");
-        if (exit === 143) controller.abort();
-        row.mediaExit = exit;
-        return exit;
+        return importMedia(row, async timeout => {
+          assert.equal(timeout, 300_000);
+          await assert.rejects(importMedia(row, async () => calls.push("overlap")));
+          if (exit === null) throw new Error("Missing result");
+          if (exit === 143) controller.abort();
+          return exit;
+        });
       });
       await dispatchTest(row, () => reviewIOS(runner, sha, {
         kind: "hosted", stage: "test", selector: row.selector, bundle: "result", pairing: async () => value,
@@ -340,6 +343,7 @@ test("a missing, failed or interrupted import stops dispatch and still closes th
       active.throwIfAborted();
     });
     await assert.rejects(dispatch);
+    await assert.rejects(importMedia(row, async () => calls.push("duplicate")));
     assert.deepEqual(calls, ["xcrun", "stop"]);
     assert.equal(row.mediaExit, exit);
     assert.equal(row.exit, null);

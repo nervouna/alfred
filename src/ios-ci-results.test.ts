@@ -28,9 +28,10 @@ function green(shard: string, mode: "full" | "cold" = "full"): Report {
   const tests = selections(source, mode, shard).map(({ selector, ids }) => {
     const { tree, summary } = raw(ids);
     const push = selector.includes("/PushUITests/");
+    const media = selector.endsWith("/ShareUITests") ? { mediaExit: 0, mediaMs: 7 } : { mediaExit: null };
     return {
       selector, exit: 0, elapsedMs: 10, serviceExit: selector === "AlfredTests" ? null : 0,
-      mediaExit: selector.endsWith("/ShareUITests") ? 0 : null,
+      ...media,
       pushes: push ? Array(selector.includes("FollowTheForeground") ? 5 : 1).fill(0) : [],
       done: push, bundle: bundle(tree, summary, ids, deviceId), locations: [],
     };
@@ -136,7 +137,7 @@ test("only a single successful Share import timed within its row and shard quali
   const tests = report.session!.tests;
   const share = tests.find(row => row.selector.endsWith("/ShareUITests"))!;
   const accepted = () => checkShard(identity, source, "full", "documents", report);
-  const original = { ...share, mediaMs: 7 };
+  const original = { ...share };
   for (const change of [
     { mediaMs: undefined }, { mediaMs: 0 }, { mediaMs: 11 }, { mediaMs: 300_001, elapsedMs: 320_000 },
     { mediaExit: undefined }, { mediaExit: null }, { mediaExit: 1 }, { mediaExit: 124 }, { mediaExit: 143 },
@@ -148,6 +149,8 @@ test("only a single successful Share import timed within its row and shard quali
   Object.assign(share, original, { mediaMs: 234_000, elapsedMs: 240_000 });
   assert.equal(accepted(), true);
   report.elapsedMs = 200_000;
+  assert.equal(accepted(), false);
+  report.elapsedMs = 240_000;
   assert.equal(accepted(), false);
   report.elapsedMs = 400_000;
   tests.reverse();
