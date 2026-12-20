@@ -38,7 +38,7 @@ function green(shard: string, mode: "full" | "cold" = "full"): Report {
   });
   return {
     ...identity, mode, shard, model: "ui-fixture", started: 1234, elapsedMs: 10000, minimumFreeBytes: 10_000_000,
-    phase: "complete", xcode: "27.2", sdk: "27.2", setupMs: 10, queueExit: 0, cleaned: true,
+    phase: "complete", xcode: "27.2", sdk: "27.2", setupMs: 10, toolchainMs: 2, queueExit: 0, cleaned: true,
     initialization: { elapsedMs: 7, exit: 0, verified: true },
     session: {
       phase: "complete", queueMs: 100, generateExit: 0, buildExit: 0, buildMs: 300, locations: [], tests,
@@ -182,6 +182,23 @@ test("an import timeout before XCTest retains the duration, exit and service cle
   assert.equal(result.ok, false);
   assert.match(result.lines.join("\n"), /media 300025ms, exit 124/);
   assert.match(result.lines.join("\n"), /failed group AlfredUITests\/ShareUITests, exit null, service exit 0/);
+});
+
+test("toolchain discovery and initialization must both fit inside setup", () => {
+  for (const rows of [cold, reports]) {
+    const first = rows[0]!;
+    const result = (toolchainMs: unknown) => aggregate(identity, source, first.mode, [
+      { ...first, toolchainMs }, ...rows.slice(1),
+    ]);
+    const measured = result(2);
+    assert.equal(measured.ok, true);
+    assert.match(measured.lines.join("\n"), /toolchain 2ms/);
+    for (const invalid of [undefined, null, "private", -1, 0, 0.5, 4, Number.MAX_SAFE_INTEGER + 1]) {
+      const rejected = result(invalid);
+      assert.equal(rejected.ok, false);
+      assert.doesNotMatch(rejected.lines.join("\n"), /private/);
+    }
+  }
 });
 
 test("every shard requires verified initialization counted inside setup and wall time", () => {
