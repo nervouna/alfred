@@ -38,6 +38,7 @@ function green(shard: string, mode: "full" | "cold" = "full"): Report {
   return {
     ...identity, mode, shard, model: "ui-fixture", started: 1234, elapsedMs: 10000, minimumFreeBytes: 10_000_000,
     phase: "complete", xcode: "27.2", sdk: "27.2", setupMs: 10, queueExit: 0, cleaned: true,
+    initialization: { elapsedMs: 7, exit: 0, verified: true },
     session: { phase: "complete", queueMs: 100, generateExit: 0, buildExit: 0, buildMs: 300, locations: [], tests },
   };
 }
@@ -71,6 +72,7 @@ test("live acceptance requires each paid group on one trusted SHA, with only the
   ]);
   const accepted = (values: unknown[]) => aggregate(main, source, "live", values).ok;
   assert.equal(accepted(rows), true);
+  assert.equal(accepted([{ ...rows[0], initialization: null }, ...rows.slice(1)]), false);
   assert.equal(accepted(reports), false);
   assert.equal(aggregate(main, source, "full", rows).ok, false);
   assert.equal(aggregate(identity, source, "live", rows.map(row => ({ ...row, ...identity }))).ok, false);
@@ -111,6 +113,38 @@ test("the full plan covers both targets exactly once and cold trials stay indepe
   assert.equal(aggregate(identity, source, "cold", cold).ok, true);
   assert.equal(aggregate(identity, source, "full", cold).ok, false);
   assert.equal(aggregate(identity, source, "full", reports).ok, true);
+});
+
+test("every shard requires verified initialization counted inside setup and wall time", () => {
+  for (const rows of [cold, reports]) {
+    const first = rows[0]!;
+    const result = aggregate(identity, source, first.mode, rows);
+    assert.equal(result.ok, true);
+    assert.match(result.lines.join("\n"), /initialization 7ms, exit 0, verified true/);
+    assert.equal(result.wallMs, 10000);
+    for (const initialization of [
+      undefined, null, {}, { exit: 0, verified: true }, { elapsedMs: 7, verified: true },
+      { elapsedMs: 7, exit: 0 }, { elapsedMs: 7, exit: 0, verified: false },
+      { elapsedMs: 7, exit: 124, verified: true }, { elapsedMs: 7, exit: null, verified: true },
+      { elapsedMs: 11, exit: 0, verified: true }, { elapsedMs: 0, exit: 0, verified: true },
+      { elapsedMs: 7, exit: 0, verified: true, raw: "private" },
+    ]) {
+      const invalid = aggregate(identity, source, first.mode, [{ ...first, initialization }, ...rows.slice(1)]);
+      assert.equal(invalid.ok, false);
+      assert.doesNotMatch(invalid.lines.join("\n"), /private/);
+    }
+    assert.equal(checkShard(identity, source, first.mode, first.shard, { ...first, elapsedMs: 9 }), false);
+  }
+});
+
+test("failed initialization retains its own duration and exit without a test session", () => {
+  const failed = {
+    ...cold[0], phase: "initialization", reason: "queue-job", cleaned: false, queueExit: null, session: null,
+    initialization: { elapsedMs: 7, exit: 124, verified: false },
+  };
+  const result = aggregate(identity, source, "cold", [failed, ...cold.slice(1)]);
+  assert.equal(result.ok, false);
+  assert.match(result.lines.join("\n"), /initialization 7ms, exit 124, verified false/);
 });
 
 test("unlisted classes, unsupported declarations and omitted groups cannot disappear from the inventory", () => {

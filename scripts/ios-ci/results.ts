@@ -122,7 +122,7 @@ export const sessionSchema = z.strictObject({
 });
 export const reportSchema = z.strictObject({
   ...diagnostic.shape,
-  phase: z.enum(["isolation", "base", "source", "inventory", "toolchain", "xcodegen", "queue", "session",
+  phase: z.enum(["isolation", "base", "source", "inventory", "toolchain", "xcodegen", "queue", "initialization", "session",
     "cleanup", "report", "complete"]),
   xcode: z.string().regex(/^27\.\d+(?:\.\d+)?$/).nullable(),
   sdk: z.string().regex(/^27\.\d+$/).nullable(),
@@ -130,6 +130,7 @@ export const reportSchema = z.strictObject({
   run: z.string().regex(/^\d+$/), attempt: z.string().regex(/^\d+$/),
   mode: z.enum(["full", "cold", "live"]), shard: z.string().regex(/^[a-z0-9-]+$/),
   model: z.enum(["ui-fixture", liveModel]), started: count, elapsedMs: count, minimumFreeBytes: count,
+  initialization: z.strictObject({ elapsedMs: count, exit: exit.nullable(), verified: z.boolean() }).nullable(),
   setupMs: count, queueExit: exit.nullable(), cleaned: z.boolean(), session: sessionSchema.nullable(),
 });
 export type Report = z.infer<typeof reportSchema>;
@@ -164,7 +165,9 @@ export function checkShard(identity: Identity, source: Inventory, mode: Mode, sh
   const report = reportSchema.safeParse(value).data;
   if (!report || report.mode !== mode || report.shard !== shard) return false;
   if (report.head !== identity.head || report.base !== identity.base || report.run !== identity.run || report.attempt !== identity.attempt) return false;
-  const { session } = report;
+  const { session, initialization } = report;
+  if (!initialization?.verified || initialization.exit !== 0 || initialization.elapsedMs === 0 ||
+      initialization.elapsedMs > report.setupMs || report.setupMs > report.elapsedMs) return false;
   if (report.reason || session?.reason || report.statusExit !== undefined || session?.statusExit !== undefined) return false;
   if (!report.cleaned || report.queueExit !== 0 || !session || session.buildExit !== 0 || session.generateExit !== 0) return false;
   if (!report.xcode || !report.sdk || report.phase !== "complete" || session.phase !== "complete") return false;
@@ -175,9 +178,15 @@ export function checkShard(identity: Identity, source: Inventory, mode: Mode, sh
     expected.every((group, index) => passed(session.tests[index]!, group));
 }
 
+function initializationSummary({ initialization }: Report) {
+  if (!initialization) return "initialization missing";
+  return `initialization ${initialization.elapsedMs}ms, exit ${initialization.exit}, verified ${initialization.verified}`;
+}
+
 export function queueSummary(report: Report) {
   const { session } = report;
   const lines = [
+    initializationSummary(report),
     `stage ${report.phase}/${session?.phase ?? "missing"}, queue exit ${report.queueExit}, generation exit ${session?.generateExit ?? null}, build exit ${session?.buildExit ?? null}, cleaned ${report.cleaned}`,
     `list timeouts ${(report.listTimeouts ?? 0) + (session?.listTimeouts ?? 0)}`,
   ];
@@ -212,6 +221,7 @@ export function aggregate(identity: Identity, source: Inventory, mode: Mode, val
     lines.push(`${shard} ${valid ? "passed" : "failed"} ${report.elapsedMs}ms, Xcode ${report.xcode}, SDK ${report.sdk}, minimum free ${report.minimumFreeBytes} bytes`);
     lines.push(`setup ${report.setupMs}ms, queue ${session?.queueMs ?? 0}ms, build ${session?.buildMs ?? 0}ms`);
     if (!valid || report.listTimeouts || session?.listTimeouts) lines.push(...queueSummary(report));
+    else lines.push(initializationSummary(report));
     const tests = session?.tests ?? [];
     const failures = tests.filter((row, index) => !passed(row, expected[index]!));
     if (!valid) {

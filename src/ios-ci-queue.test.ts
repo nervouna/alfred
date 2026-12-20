@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { reviewIOS } from "../scripts/review-ios.ts";
-import { observeQueue, status } from "../scripts/ios-ci/host.ts";
+import { initializeSimulator } from "../scripts/ios-ci/cli.ts";
+import { observeQueue, queueEnvironment, status } from "../scripts/ios-ci/host.ts";
 import { hostedRunner } from "../scripts/ios-ci/session.ts";
 import { dispatchTest } from "../scripts/ios-ci/slot.ts";
 import type { Diagnostic, TestResult } from "../scripts/ios-ci/results.ts";
@@ -19,6 +20,127 @@ const busy = idle.replace("slot 1: free", [
 const footer = "booted simulators no slot holds (0):\n";
 const timeout = { exit: 125, text: busy, error: "simq: `xcrun simctl list devices -j` did not finish within 1m; CoreSimulator may be stuck\n" };
 const ready = { exit: 0, text: busy + footer, error: "" };
+
+test("the status process allows transport time beyond the listing deadline and still rejects 124", async () => {
+  const deadlines: number[] = [];
+  const progress: Diagnostic = {};
+  await assert.rejects(observeQueue(AbortSignal.timeout(1000), progress, async timeoutMs => {
+    deadlines.push(timeoutMs);
+    return { ...ready, exit: 124 };
+  }, holder, () => holder));
+  assert.deepEqual(deadlines, [120_000]);
+  assert.deepEqual(progress, { reason: "status-timeout", statusExit: 124 });
+});
+
+function simulation(failure = "", exit = 0) {
+  const device = "iPhone 18 Pro (device)";
+  const target = { developer: "developer", sdk: "27.2", udid: holder.udid };
+  const root = "/synthetic";
+  const cancel = new AbortController();
+  const steps: string[] = [];
+  const report: Parameters<typeof initializeSimulator>[4] = {
+    started: Date.now() - 1000, phase: "queue", setupMs: 0, initialization: null,
+  };
+  const tools: NonNullable<Parameters<typeof initializeSimulator>[5]> = {
+    async status(dir, developer, signal, progress, lease) {
+      assert.equal(dir, root);
+      assert.equal(developer, target.developer);
+      assert.equal(lease, undefined);
+      assert.equal(signal.aborted, false);
+      const stage = steps.includes("run") ? "released" : "idle";
+      steps.push(stage);
+      const text = failure === stage ? busy : idle;
+      await observeQueue(signal, progress, async () => ({ ...ready, text: text + footer }));
+    },
+    async device(developer, sdk, state) {
+      assert.deepEqual([developer, sdk, state], [target.developer, target.sdk, "Shutdown"]);
+      const stage = steps.includes("run") ? "stopped" : "original";
+      steps.push(stage);
+      if (failure === "unverified" && stage === "stopped") throw new Error("private");
+      return failure === stage ? "other" : holder.udid;
+    },
+    async verifyBoundary() {
+      const stage = steps.includes("run") ? "after" : "before";
+      steps.push(stage);
+      return failure === stage ? "changed" : facts.boundary;
+    },
+    verifyQueue(dir) {
+      assert.equal(dir, root);
+      steps.push("pin");
+      if (failure === "pin") throw new Error("private");
+      return "/synthetic/simq";
+    },
+    start(argv, options) {
+      steps.push("run");
+      assert.deepEqual(argv, ["/synthetic/simq", "run", "--device", holder.udid, "--time-limit", "120s", "--", "/usr/bin/true"]);
+      assert.deepEqual(options.env, queueEnvironment(root, target.developer));
+      assert.equal(options.input, undefined);
+      assert.equal(options.cwd, root);
+      assert.equal(options.timeout, 600_000);
+      assert.equal(options.grace, 165_000);
+      assert.equal(options.signal, cancel.signal);
+      if (failure === "abort") cancel.abort();
+      if (failure === "launch") throw new Error("private");
+      if (failure === "oversize") options.error?.("x".repeat(4096));
+      options.error?.("simq: got slot 1\nsimq: booting " + device + "\nsimq: booted in 146s\n");
+      if (failure !== "missing") options.error?.("simq: shut down " + (failure === "wrong" ? "other" : device) + "\n");
+      if (failure === "contradiction") options.error?.("simq: could not shut down private\n");
+      options.error?.("simq: released slot " + (failure === "slot" ? "2" : "1") + " after 3m\n");
+      return { active: () => false, finished: Promise.resolve(exit), stop: async () => exit };
+    },
+  };
+  async function run() {
+    await initializeSimulator(root, target, facts.boundary, cancel.signal, report, tools);
+    steps.push("handoff");
+  }
+  if (failure === "cancel") cancel.abort();
+  return { steps, report, run };
+}
+
+test("a single empty slot initializes only the verified device before handoff", async t => {
+  let time = 1000;
+  t.mock.method(Date, "now", () => time += 10);
+  const { steps, report, run } = simulation();
+  await run();
+  assert.deepEqual(steps, ["idle", "original", "before", "pin", "run", "released", "stopped", "after", "handoff"]);
+  assert.equal(report.initialization?.verified, true);
+  assert.equal(report.initialization?.exit, 0);
+  assert.ok(report.initialization!.elapsedMs >= 10);
+  assert.ok(report.setupMs >= 1000 + report.initialization!.elapsedMs);
+  await assert.rejects(run());
+  assert.equal(steps.filter(step => step === "run").length, 1);
+});
+
+test("an unverified prerequisite, interrupted slot or failed release never hands off or retries", async () => {
+  for (const failure of ["idle", "original", "before", "pin", "cancel"]) {
+    const { steps, report, run } = simulation(failure);
+    await assert.rejects(run());
+    assert.ok(!steps.includes("run") && !steps.includes("handoff"));
+    assert.equal(report.initialization?.verified, false);
+  }
+  for (const failure of [
+    "released", "stopped", "after", "unverified", "abort", "launch", "missing", "wrong", "slot", "contradiction", "oversize",
+  ]) {
+    const { steps, report, run } = simulation(failure);
+    await assert.rejects(run(), failure);
+    assert.ok(!steps.includes("handoff"), failure);
+    assert.equal(report.initialization?.verified, false);
+    assert.doesNotMatch(JSON.stringify(report), /private|simq|synthetic/);
+    assert.ok(steps.includes("released"), failure);
+  }
+  const interrupted = simulation("released", 124);
+  await assert.rejects(interrupted.run());
+  assert.equal(interrupted.report.initialization?.exit, 124);
+  assert.equal(interrupted.report.reason, "slot");
+  for (const exit of [1, 124, 125, 143]) {
+    const { steps, report, run } = simulation("", exit);
+    await assert.rejects(run());
+    await assert.rejects(run());
+    assert.equal(report.initialization?.exit, exit);
+    assert.equal(report.initialization?.verified, false);
+    assert.deepEqual(steps.slice(4), ["run", "released", "stopped"]);
+  }
+});
 
 test("missing queue integrity evidence blocks even the first observation", async () => {
   const progress: Diagnostic = {};
