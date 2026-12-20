@@ -145,7 +145,9 @@ test("failed initialization retains its own duration and exit without a test ses
   const result = aggregate(identity, source, "cold", [failed, ...cold.slice(1)]);
   assert.equal(result.ok, false);
   assert.match(result.lines.join("\n"), /initialization 7ms, exit 124, verified false/);
-  for (const reason of ["acquisition", "boot", "shutdown", "shutdown-failed", "shutdown-timeout", "release", "extra-output", "private"]) {
+  for (const reason of [
+    "acquisition", "boot", "readiness", "shutdown", "shutdown-failed", "shutdown-timeout", "release", "extra-output", "private",
+  ]) {
     const blocked = { ...failed, reason, initialization: { elapsedMs: 7, exit: 0, verified: false } };
     const result = aggregate(identity, source, "cold", [blocked, ...cold.slice(1)]);
     assert.equal(result.ok, false);

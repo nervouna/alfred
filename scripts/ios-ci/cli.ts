@@ -16,6 +16,7 @@ import { eventIdentity, type Identity } from "./session.ts";
 
 type Simulator = Pick<Slot, "developer" | "sdk"> & { udid: string };
 const releaseLimitMs = 7 * 60_000;
+const readinessSeconds = 480;
 
 async function verifyIdle(
   root: string, { developer, sdk, udid }: Simulator, signal: AbortSignal, progress: Diagnostic, tools = { status, device },
@@ -27,7 +28,25 @@ async function verifyIdle(
   delete progress.reason;
 }
 
-function verifyInitialization(text: string, udid: string, progress: Diagnostic) {
+function verifyReadiness(receipt: string, slot: string) {
+  need(receipt.length < 2048 && receipt.endsWith("\n" + slot + "\n"));
+  let stable = 0;
+  let remaining = readinessSeconds;
+  for (const line of receipt.split("\n").slice(0, -2)) {
+    const sample = /^sample ([0-5]) (\d{1,3})$/.exec(line);
+    need(sample && stable < 5);
+    const count = Number(sample[1]);
+    const elapsed = Number(sample[2]);
+    need(elapsed <= remaining);
+    remaining -= elapsed + 5;
+    if (elapsed > 3) need(count === 0);
+    else need(count === 1 || count === stable + 1);
+    stable = count;
+  }
+  need(stable === 5);
+}
+
+function verifyInitialization(text: string, receipt: string, udid: string, progress: Diagnostic) {
   const label = "iPhone 18 Pro (" + udid + ")";
   const lines = text.replace(/\n$/, "").split("\n");
   progress.reason = "extra-output";
@@ -46,6 +65,8 @@ function verifyInitialization(text: string, udid: string, progress: Diagnostic) 
   need(shutdown === "simq: shut down " + label);
   progress.reason = "release";
   need(text.endsWith("\n") && /^simq: released slot ([12]) after \d+[sm]$/.exec(lines[4] ?? "")?.[1] === slot);
+  progress.reason = "readiness";
+  verifyReadiness(receipt, slot);
   delete progress.reason;
 }
 
@@ -64,21 +85,27 @@ export async function initializeSimulator(
     await verifyIdle(root, target, signal, report, tools);
     need(await tools.verifyBoundary(root, signal, report, boundary) === boundary);
     const file = tools.verifyQueue(root, report);
-    const argv = [file, "run", "--device", target.udid, "--time-limit", "120s", "--", "/usr/bin/true"];
+    const argv = [
+      file, "run", "--device", target.udid, "--time-limit", readinessSeconds + "s", "--",
+      "/bin/bash", join(import.meta.dirname, "readiness.sh"), target.udid, join(root, "bin/xcrun"),
+    ];
     let text = "";
+    let receipt = "";
     report.reason = "queue-job";
     try {
       stage.exit = await tools.start(argv, {
-        cwd: root, env: queueEnvironment(root, target.developer), signal, timeout: 10 * 60_000, grace: 165_000,
+        cwd: root, env: queueEnvironment(root, target.developer), signal, timeout: 18 * 60_000, grace: 165_000,
         error(chunk) { text += chunk.slice(0, 4096 - text.length); },
+        output(chunk) { receipt += chunk.slice(0, 2048 - receipt.length); },
       }).finished;
     } finally {
       await verifyIdle(root, target, AbortSignal.timeout(releaseLimitMs), report, tools);
       report.reason = "queue-job";
     }
     signal.throwIfAborted();
+    if (/^simq: booted in \d+s$/m.test(text)) report.reason = "readiness";
     need(stage.exit === 0);
-    verifyInitialization(text, target.udid, report);
+    verifyInitialization(text, receipt, target.udid, report);
     report.reason = "boundary";
     need(await tools.verifyBoundary(root, signal, report, boundary) === boundary);
     signal.throwIfAborted();
