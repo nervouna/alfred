@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { reviewIOS, type IOSReviewRunner } from "../review-ios.ts";
 import { drivePush, fixture, withFixture } from "./driver.ts";
@@ -118,8 +118,12 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     const { selector, ids } = group;
     const path = join(dir, "result.xcresult");
     const pushDir = pushes.has(selector) ? join(dir, "push") : undefined;
-    if (pushDir) mkdirSync(pushDir);
     await handOff(dir, current);
+    function pushCommand(command: string[]) {
+      verifyOwner(holder, session);
+      const entry = invocation(developer, "/", command, {});
+      return output(entry.argv, { cwd: "/", env, signal: current, timeout: 5000 });
+    }
     const runner: IOSReviewRunner = hostedRunner(facts, inspect, async (argv, extra) => {
       if (argv[0] === "xcrun") {
         session.phase = "share";
@@ -127,22 +131,27 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
         return row.mediaExit;
       }
       need(!existsSync(path));
+      if (pushDir) await pushCommand(["/bin/mkdir", "-m", "755", pushDir]);
       session.phase = "test";
       const timeout = selector === "AlfredTests" ? 20 * 60_000 : 50 * 60_000;
       const child = launch(argv, extra, timeout, row.locations);
       try {
         if (pushDir) {
           session.phase = "push";
-          await drivePush(selector, pushDir, row.pushes, async file => {
-            const lease = await runner.verify(facts.head, "hosted");
-            session.phase = "push";
-            need(lease?.queued && child.active());
-            const read = candidateCommand(developer, ["/bin/cat", file]);
-            JSON.parse(await output(read, { cwd: "/", env, signal: current, timeout: 5000 }));
-            need(child.active());
+          const send = (file: string) => {
+            verifyOwner(holder, session);
             const command = ["xcrun", "simctl", "push", facts.udid, "com.example.alfred", file];
             return launch(command, {}, 30_000, row.locations).finished;
-          }, child.active, current);
+          };
+          await drivePush(selector, pushDir, row.pushes, send, child.active, current, 500, {
+            uid: account.uid,
+            async verify() {
+              const lease = await runner.verify(facts.head, "hosted");
+              session.phase = "push";
+              need(lease?.queued && lease.session === facts.session && lease.udid === facts.udid);
+            },
+            execute: pushCommand,
+          });
           row.done = true;
         }
         return await child.finished;

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { join } from "node:path";
 import { test } from "node:test";
 import { reviewIOS } from "../scripts/review-ios.ts";
 import { initializeSimulator } from "../scripts/ios-ci/cli.ts";
@@ -20,6 +22,20 @@ const busy = idle.replace("slot 1: free", [
 const footer = "booted simulators no slot holds (0):\n";
 const timeout = { exit: 125, text: busy, error: "simq: `xcrun simctl list devices -j` did not finish within 1m; CoreSimulator may be stuck\n" };
 const ready = { exit: 0, text: busy + footer, error: "" };
+const samples = "sample 0 234\nsample 0 14\nsample 1 2\nsample 2 1\nsample 3 0\nsample 4 1\nsample 5 1\n1\n";
+const readinessScript = join(import.meta.dirname, "../scripts/ios-ci/readiness.sh");
+
+test("the readiness script requires the selected device and a valid lease before querying the simulator", () => {
+  execFileSync("/bin/bash", ["-n", readinessScript]);
+  for (const [device, slot] of [["other", "1"], [holder.udid, "3"]] as const) {
+    const result = spawnSync("/bin/bash", [readinessScript, holder.udid, "/bin/false"], {
+      env: { SIMQ_DEVICE: device, SIMQ_SLOT: slot }, timeout: 2000, encoding: "utf8",
+    });
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.equal(result.stderr, "");
+  }
+});
 
 test("the status process allows transport time beyond the listing deadline and still rejects 124", async () => {
   const deadlines: number[] = [];
@@ -32,7 +48,7 @@ test("the status process allows transport time beyond the listing deadline and s
   assert.deepEqual(progress, { reason: "status-timeout", statusExit: 124 });
 });
 
-function simulation(failure = "", exit = 0) {
+function simulation(failure = "", exit = 0, readiness = samples) {
   const device = "iPhone 18 Pro (device)";
   const target = { developer: "developer", sdk: "27.2", udid: holder.udid };
   const root = "/synthetic";
@@ -72,20 +88,36 @@ function simulation(failure = "", exit = 0) {
     },
     start(argv, options) {
       steps.push("run");
-      assert.deepEqual(argv, ["/synthetic/simq", "run", "--device", holder.udid, "--time-limit", "120s", "--", "/usr/bin/true"]);
+      assert.deepEqual(argv, [
+        "/synthetic/simq", "run", "--device", holder.udid, "--time-limit", "480s", "--",
+        "/bin/bash", readinessScript, holder.udid, "/synthetic/bin/xcrun",
+      ]);
       assert.deepEqual(options.env, queueEnvironment(root, target.developer));
       assert.equal(options.input, undefined);
       assert.equal(options.cwd, root);
-      assert.equal(options.timeout, 600_000);
+      assert.equal(options.timeout, 1_080_000);
       assert.equal(options.grace, 165_000);
       assert.equal(options.signal, cancel.signal);
       if (failure === "abort") cancel.abort();
       if (failure === "launch") throw new Error("private");
       if (failure === "oversize") options.error?.("x".repeat(4096));
-      options.error?.("simq: got slot 1\nsimq: booting " + device + "\nsimq: booted in 146s\n");
-      if (failure !== "missing") options.error?.("simq: shut down " + (failure === "wrong" ? "other" : device) + "\n");
+      options.error?.("simq: got slot " + (failure === "acquire" ? "3" : "1") + "\n");
+      options.error?.("simq: booting " + (failure === "boot" ? "other" : device) + "\n");
+      options.error?.("simq: booted in " + (failure === "duration" ? "private" : "146s") + "\n");
+      options.output?.(readiness.slice(0, 6));
+      options.output?.(readiness.slice(6));
+      if (failure === "shutdown-timeout" || failure === "shutdown-failed") {
+        const reason = failure === "shutdown-timeout" ? "`xcrun simctl shutdown device` did not finish within 2m" :
+          "`xcrun simctl shutdown` failed: private";
+        options.error?.("simq: could not shut down " + device + ": " + reason + ". `simq status` lists it while it stays up; " +
+          "shut it down with `xcrun simctl shutdown device`.\n");
+      } else if (failure !== "missing") {
+        options.error?.("simq: shut down " + (failure === "wrong" ? "other" : device) + "\n");
+      }
       if (failure === "contradiction") options.error?.("simq: could not shut down private\n");
-      options.error?.("simq: released slot " + (failure === "slot" ? "2" : "1") + " after 3m\n");
+      if (failure === "extra") options.error?.("private\n");
+      const duration = failure === "incomplete" ? "private" : "3m\n";
+      options.error?.("simq: released slot " + (failure === "slot" ? "2" : "1") + " after " + duration);
       return { active: () => false, finished: Promise.resolve(exit), stop: async () => exit };
     },
   };
@@ -97,7 +129,7 @@ function simulation(failure = "", exit = 0) {
   return { steps, report, run };
 }
 
-test("a single empty slot initializes only the verified device before handoff", async t => {
+test("a single preparation slot initializes only the verified device before handoff", async t => {
   let time = 1000;
   t.mock.method(Date, "now", () => time += 10);
   const { steps, report, run } = simulation();
@@ -138,8 +170,47 @@ test("an unverified prerequisite, interrupted slot or failed release never hands
     await assert.rejects(run());
     assert.equal(report.initialization?.exit, exit);
     assert.equal(report.initialization?.verified, false);
+    assert.equal(report.reason, "readiness");
     assert.deepEqual(steps.slice(4), ["run", "released", "stopped"]);
   }
+});
+
+test("a zero command exit and idle postconditions cannot hide a failed shutdown or ambiguous receipt", async () => {
+  for (const [failure, reason] of [
+    ["acquire", "acquisition"], ["boot", "boot"], ["duration", "boot"], ["incomplete", "release"],
+    ["shutdown-timeout", "shutdown-timeout"], ["shutdown-failed", "shutdown-failed"], ["wrong", "shutdown"],
+    ["missing", "shutdown"], ["slot", "release"], ["extra", "extra-output"], ["contradiction", "extra-output"],
+  ] as const) {
+    const { steps, report, run } = simulation(failure);
+    await assert.rejects(run(), failure);
+    assert.equal(report.initialization?.exit, 0);
+    assert.equal(report.initialization?.verified, false);
+    assert.equal(report.reason, reason);
+    assert.deepEqual(steps.slice(4), ["run", "released", "stopped"]);
+    assert.doesNotMatch(JSON.stringify(report), /private|simq|synthetic|device/);
+  }
+});
+
+test("only five consecutive responsive observations from the acquired slot allow handoff", async () => {
+  for (const invalid of [
+    "", "sample 5 1\n1\n", samples.slice(0, -1), samples + "private\n", samples + samples, "sample 0 350\n" + samples,
+    samples.replace("sample 2 1", "sample 2 7"), samples.replace("sample 3 0", "sample 1 0"),
+    samples.replace("sample 4 1\n", ""), samples.replace("5 1\n1\n", "5 1\n2\n"), "x".repeat(2048) + samples,
+  ]) {
+    const { run, report, steps } = simulation("", 0, invalid);
+    await assert.rejects(run());
+    await assert.rejects(run());
+    assert.deepEqual(steps.slice(4), ["run", "released", "stopped"]);
+    assert.equal(report.initialization?.verified, false);
+    assert.equal(report.reason, "readiness");
+    assert.doesNotMatch(JSON.stringify(report), /sample|private|simq|synthetic/);
+  }
+  const changed = simulation("", 0, "sample 1 1\nsample 2 1\nsample 1 3\n" + samples);
+  await changed.run();
+  assert.equal(changed.report.initialization?.verified, true);
+  const slow = simulation("", 0, "sample 0 131\nsample 0 5\nsample 0 10\nsample 1 3\nsample 2 1\nsample 3 0\nsample 4 0\nsample 5 1\n1\n");
+  await slow.run();
+  assert.equal(slow.report.initialization?.verified, true);
 });
 
 test("missing queue integrity evidence blocks even the first observation", async () => {
