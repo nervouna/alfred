@@ -169,7 +169,7 @@ final class IdeasUITests: XCTestCase {
         // The tier is named by the model the instance runs it on (`Claude Haiku 5.5`, `haiku` before the settings are read).
         let tier = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "haiku")).firstMatch
         tapWhenSettled(tier, in: app)
-        XCTAssertTrue(tier.wait(for: \.isSelected, toEqual: true, timeout: patience), "Haiku was not selected")
+        XCTAssertTrue(tier.wait(for: \.isSelected, toEqual: true, timeout: patience), "the requested model tier was not selected")
         let budget = element("task.form.budget", in: app)
         let done = app.buttons["完成"].firstMatch
         try focusBudget(budget, tier: tier, done: done, in: app)

@@ -123,20 +123,32 @@ final class ChatUITests: XCTestCase {
         XCTAssertGreaterThan(send.frame.midX, input.frame.midX, "the send button should be at the trailing edge")
 
         // Three lines: the field grows, and both buttons stay at the bottom, by the last line.
+        let keyboard = app.keyboards.firstMatch
         for line in ["二", "三"] {
+            waitUntilStill(keyboard, field, input)
+            XCTAssertTrue(keyboardIsUp(in: app), "the keyboard disappeared before Shift-Return")
+            assertDraft(draft, in: input)
             input.typeKey("\n", modifierFlags: .shift)
             draft += "\n"
             assertDraft(draft, in: input)
             XCTAssertEqual(sent.count, 0, "Shift-Return sent the draft")
             waitUntilStill(field, input)
             if !keyboardIsUp(in: app) {
-                input.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.85)).tap()
+                let frame = input.frame
+                XCTAssertTrue(!frame.isEmpty && app.windows.firstMatch.frame.contains(frame), "the input is outside the window")
+                input.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85)).tap()
                 XCTAssertTrue(wait(timeout: patience) { keyboardIsUp(in: app) }, "the keyboard did not return")
             }
+            waitUntilStill(keyboard, field, input)
+            XCTAssertTrue(keyboardIsUp(in: app), "the keyboard disappeared before typing the next line")
+            assertDraft(draft, in: input)
             input.typeText(line)
             draft += line
             assertDraft(draft, in: input)
         }
+        waitUntilStill(keyboard, field, input)
+        XCTAssertTrue(keyboardIsUp(in: app), "the keyboard disappeared after typing the third line")
+        assertDraft(draft, in: input)
         let mic = app.buttons["mic"]
         XCTAssertTrue(mic.exists, "the microphone should stay beside a draft\n\(app.debugDescription)")
         XCTAssertTrue(wait(timeout: patience) { field.frame.height > 44 + 20 }, "the three-line field did not grow")
