@@ -110,6 +110,23 @@ function simulator(version: string, udid = "A".repeat(36)) {
   return { runtime, phone, ready };
 }
 
+test("same-version simulator families select the only supported phone in either order", async () => {
+  const { runtime, phone } = simulator("27.2");
+  const pro = { ...runtime, supportedDeviceTypes: [{ name: phone.name, identifier: "pro" }] };
+  const duo = { ...runtime, identifier: "other.iOS-27-2", supportedDeviceTypes: [{ name: "iPhone Duo", identifier: "duo" }] };
+  const devices = {
+    [pro.identifier]: [{ ...phone, deviceTypeIdentifier: "pro" }],
+    [duo.identifier]: [{ ...simulator("27.2", "B".repeat(36)).phone, name: "iPhone Duo", deviceTypeIdentifier: "duo" }],
+  };
+  for (const runtimes of [[duo, pro], [pro, duo]]) {
+    const scan = discovery([{ runtimes, devices: {} }, { runtimes, devices }]);
+    const target = await scan.run();
+    assert.equal(target.runtime, pro.identifier);
+    assert.equal(target.udid, phone.udid);
+    assert.deepEqual(scan.lists, ["27.2", "27.2"]);
+  }
+});
+
 test("initial discovery waits for the requested runtime and phone, but never accepts an unverified device", async () => {
   const { runtime, phone, ready } = simulator("27.2");
   const { udid } = phone;
