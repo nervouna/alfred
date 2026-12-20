@@ -184,6 +184,27 @@ test("an import timeout before XCTest retains the duration, exit and service cle
   assert.match(result.lines.join("\n"), /failed group AlfredUITests\/ShareUITests, exit null, service exit 0/);
 });
 
+test("a push failure blocks a green row and keeps only fixed handoff evidence after cleanup", () => {
+  const report = green("notifications");
+  const row = report.session!.tests[0]!;
+  const failure = { phase: "payload", cause: "timeout", elapsedMs: 5005, exit: 124, running: true };
+  Object.assign(row, { handoff: failure });
+  assert.equal(checkShard(identity, source, "full", "notifications", report), false);
+  Object.assign(report, { phase: "cleanup", reason: "cleanup", cleaned: false, queueExit: 1 });
+  Object.assign(row, { exit: 65, serviceExit: 1, elapsedMs: 6000, pushes: [], done: false, bundle: null });
+  const summary = () => aggregate(identity, source, "full", [report]).lines.join("\n");
+  assert.match(summary(), /push payload timeout 5005ms, exit 124, test running true/);
+  assert.match(summary(), /exit 65, service exit 1/);
+  assert.match(summary(), /controller reason cleanup/);
+  for (const field of [
+    { phase: "private" }, { cause: "private" }, { raw: "private" }, { exit: 256 }, { elapsedMs: -1 }, { running: 1 },
+  ]) {
+    Object.assign(row, { handoff: { ...failure, ...field } });
+    assert.match(summary(), /notifications missing, duplicate or invalid report/);
+    assert.doesNotMatch(summary(), /private/);
+  }
+});
+
 test("toolchain discovery and initialization must both fit inside setup", () => {
   for (const rows of [cold, reports]) {
     const first = rows[0]!;
