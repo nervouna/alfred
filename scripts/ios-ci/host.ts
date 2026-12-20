@@ -260,25 +260,69 @@ export async function status(root: string, developer: string, signal: AbortSigna
   }, holder);
 }
 
-interface Runtime { identifier: string; isAvailable: boolean; version: string }
-interface Device { name: string; udid: string; isAvailable: boolean; state: string; dataPath: string }
+interface Runtime {
+  identifier: string;
+  isAvailable: boolean;
+  version: string;
+  supportedDeviceTypes?: { name: string; identifier: string }[];
+}
+interface Device {
+  name: string;
+  udid: string;
+  isAvailable: boolean;
+  state: string;
+  dataPath: string;
+  deviceTypeIdentifier?: string;
+}
 interface Listing { runtimes: Runtime[]; devices: Record<string, Device[]> }
+
+const phoneName = "iPhone 18 Pro";
+
+function supportsPhone(runtime: Runtime, phones: Device[], multiple: boolean) {
+  if (runtime.supportedDeviceTypes === undefined) {
+    need(!multiple && phones.every(phone => phone.deviceTypeIdentifier === undefined));
+    return true;
+  }
+  const supported = runtime.supportedDeviceTypes;
+  need(supported.length > 0);
+  for (const type of supported) {
+    need(typeof type.name === "string" && type.name.length > 0);
+    need(typeof type.identifier === "string" && type.identifier.length > 0);
+  }
+  const types = supported.filter(type => type.name === phoneName);
+  if (!types.length) {
+    need(!phones.length);
+    return false;
+  }
+  need(types.length === 1);
+  const type = types[0]!.identifier;
+  need(supported.filter(row => row.identifier === type).length === 1);
+  need(phones.every(phone => phone.deviceTypeIdentifier === type));
+  return true;
+}
 
 function matchDevice(data: Listing, sdk: string, state: "Booted" | "Shutdown", progress: Diagnostic) {
   const matches = data.runtimes.filter(row => row.isAvailable === true && row.identifier.includes(".iOS-") && row.version === sdk);
-  need(matches.length <= 1);
-  const runtime = matches[0];
-  if (!runtime) return;
+  if (!matches.length) return;
+  progress.reason = "runtime";
+  need(new Set(matches.map(row => row.identifier)).size === matches.length);
+  let selected: { runtime: string; phones: Device[] } | undefined;
+  for (const runtime of matches) {
+    const devices = data.devices[runtime.identifier] ?? [];
+    const phones = devices.filter(row => row.isAvailable === true && row.name === phoneName);
+    if (!supportsPhone(runtime, phones, matches.length > 1)) continue;
+    need(!selected);
+    selected = { runtime: runtime.identifier, phones };
+  }
   progress.reason = "simulator";
-  const devices = data.devices[runtime.identifier] ?? [];
-  const phones = devices.filter(row => row.isAvailable === true && row.name === "iPhone 18 Pro");
-  if (!phones.length) return;
+  if (!selected?.phones.length) return;
+  const { phones, runtime } = selected;
   need(phones.length === 1);
   const phone = phones[0]!;
   need(phone.state === state && /^[A-F0-9-]{36}$/i.test(phone.udid));
   need(phone.dataPath === join(account.home, "Library/Developer/CoreSimulator/Devices", phone.udid, "data"));
   delete progress.reason;
-  return { udid: phone.udid, runtime: runtime.identifier };
+  return { udid: phone.udid, runtime };
 }
 
 export async function waitForDevice<T extends { sdk: string }>(
