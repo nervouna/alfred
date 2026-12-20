@@ -108,9 +108,9 @@ final class SettingsUITests: XCTestCase {
 
         // The model and the caps change: the caps are typed, a value no step of the old steppers reached.
         choose(named("Opus"), from: "settings.model", in: app)
-        type("3", into: "settings.dailyBudget", in: app)
+        try type("3", into: "settings.dailyBudget", in: app)
         XCTAssertTrue(wait(timeout: patience) { dollars(daily) == 3 }, "the cap does not show $3: \(text(of: daily))\n\(app.debugDescription)")
-        type("40", into: "settings.monthlyBudget", in: app)
+        try type("40", into: "settings.monthlyBudget", in: app)
         XCTAssertTrue(wait(timeout: patience) { dollars(monthly) == 40 }, "the monthly cap does not show $40: \(text(of: monthly))\n\(app.debugDescription)")
         XCTAssertTrue(wait(timeout: patience) { text(of: element("settings.model", in: app)).contains("Opus") }, "the model does not show Opus")
         snapshot("2a-changed")
@@ -245,7 +245,7 @@ final class SettingsUITests: XCTestCase {
         XCTAssertTrue(daily.waitForExistence(timeout: patience), "the settings did not load\n\(app.debugDescription)")
         let before = try XCTUnwrap(dollars(daily), "the daily cap shows no amount: \(text(of: daily))")
 
-        type("101", into: "settings.dailyBudget", in: app)
+        try type("101", into: "settings.dailyBudget", in: app)
         let refusal = element("settings.dailyBudget.refusal", in: app)
         XCTAssertTrue(refusal.waitForExistence(timeout: patience), "no refusal under the cap\n\(app.debugDescription)")
         XCTAssertTrue(refusal.label.contains("$1.00") && refusal.label.contains("$100.00"), "the refusal does not say the range: \(refusal.label)")
@@ -305,16 +305,33 @@ final class SettingsUITests: XCTestCase {
 
     /// Types `amount` into the cap field `id`, replacing what it holds, and leaves the field with 完成.
     @MainActor
-    private func type(_ amount: String, into id: String, in app: XCUIApplication) {
+    private func type(_ amount: String, into id: String, in app: XCUIApplication) throws {
         let field = element(id, in: app)
         scrollBetweenBars(field, in: app)
-        tapWhenSettled(field, in: app)
+        let current = try XCTUnwrap(dollars(field), "the cap did not show a dollar amount")
+        let formatted = String(format: "$%.2f", current)
+        let editable = String(format: "%g", current)
+        let title = id == "settings.dailyBudget" ? "每日上限" : "每月上限"
+        let bar = app.navigationBars["设置"]
+        let tabs = app.tabBars.firstMatch
         let done = app.buttons["完成"].firstMatch
-        XCTAssertTrue(done.waitForExistence(timeout: patience), "the field \(id) opened no decimal keyboard\n\(app.debugDescription)")
+        XCTAssertEqual(field.value as? String, formatted, "the cap did not start in display format")
+        focusBudgetField(field, showing: formatted, done: done, in: app, timeout: patience, tapX: 0.99) { frame in
+            guard bar.exists, tabs.exists, tabs.buttons["设置"].isSelected, field.label == title,
+                  frame.minY >= bar.frame.maxY, frame.maxY <= tabs.frame.minY else { return nil }
+            return [bar.frame, tabs.frame]
+        }
+        XCTAssertTrue(wait(timeout: patience) { field.value as? String == editable }, "the cap did not switch to the plain amount")
+        XCTAssertTrue(done.waitForExistence(timeout: patience), "the field \(id) opened no decimal keyboard")
+        waitForEditingKeyboard(at: field, in: app, timeout: patience)
+        XCTAssertTrue(done.wait(for: \.isHittable, toEqual: true, timeout: patience), "the cap field lost focus")
+        XCTAssertEqual(field.value as? String, editable, "the plain amount changed before editing")
         // The field starts from the plain number; the cursor lands at its end.
-        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 12) + amount)
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: editable.count) + amount)
+        XCTAssertTrue(wait(timeout: patience) { field.value as? String == amount }, "the cap field did not hold the typed amount")
         tapWhenSettled(done, in: app)
         XCTAssertTrue(done.waitForNonExistence(timeout: patience), "the keyboard of \(id) stayed up")
+        XCTAssertTrue(wait(timeout: patience) { !keyboardIsUp(in: app) }, "the decimal pad stayed up")
     }
 
     /// A row scrolled between the bars, with what it says and its value. The list builds a row only once it is scrolled to,

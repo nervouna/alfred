@@ -24,6 +24,60 @@ func keyboardIsUp(in app: XCUIApplication) -> Bool {
 }
 
 @MainActor
+private func waitForInput(timeout: TimeInterval, until condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+        if condition() { return true }
+        usleep(250_000)
+    }
+    return condition()
+}
+
+@MainActor
+func focusBudgetField(_ field: XCUIElement, showing initial: String, done: XCUIElement, in app: XCUIApplication,
+                      timeout: TimeInterval, tapX: CGFloat, context: (CGRect) -> [CGRect]?) {
+    let window = app.windows.firstMatch.frame
+    func idleFrames() -> [CGRect]? {
+        guard let snapshot = try? field.snapshot(), snapshot.isEnabled, snapshot.value as? String == initial,
+              !snapshot.frame.isEmpty, window.contains(snapshot.frame), field.isHittable,
+              let frames = context(snapshot.frame), !keyboardIsUp(in: app), !done.exists else { return nil }
+        return frames + [snapshot.frame]
+    }
+
+    var previous: [CGRect]?
+    var steady = 0
+    XCTAssertTrue(waitForInput(timeout: timeout) {
+        let frames = idleFrames()
+        steady = frames != nil && frames == previous ? steady + 1 : 0
+        previous = frames
+        return steady >= 3
+    }, "the budget field did not settle in the expected screen")
+    field.coordinate(withNormalizedOffset: CGVector(dx: tapX, dy: 0.5)).tap()
+    let changed = waitForInput(timeout: 5) { idleFrames() != previous }
+    if !changed, idleFrames() == previous {
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.5)).tap()
+    }
+}
+
+@MainActor
+func waitForEditingKeyboard(at field: XCUIElement, in app: XCUIApplication, timeout: TimeInterval) {
+    let keyboard = app.keyboards.firstMatch
+    let window = app.windows.firstMatch.frame
+    var previous: [CGRect] = []
+    let settled = waitForInput(timeout: timeout) {
+        guard let keys = (try? keyboard.snapshot())?.frame, keys.intersects(window),
+              let input = (try? field.snapshot())?.frame, !input.isEmpty, input.maxY <= keys.minY else {
+            previous = []
+            return false
+        }
+        let frames = [keys, input]
+        defer { previous = frames }
+        return frames == previous
+    }
+    XCTAssertTrue(settled, "the keyboard did not settle below \(field.identifier)")
+}
+
+@MainActor
 @discardableResult
 func allowAlfredNotifications(waiting seconds: TimeInterval = 0) -> Bool {
     let alert = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch

@@ -174,7 +174,7 @@ final class IdeasUITests: XCTestCase {
         let done = app.buttons["完成"].firstMatch
         try focusBudget(budget, tier: tier, done: done, in: app)
         XCTAssertTrue(done.waitForExistence(timeout: patience), "the budget field did not focus the decimal pad")
-        waitForKeyboard(at: budget, in: app)
+        waitForEditingKeyboard(at: budget, in: app, timeout: patience)
         XCTAssertTrue(done.wait(for: \.isHittable, toEqual: true, timeout: patience), "the budget field lost focus")
         try replaceText(in: budget, with: "0.3")
         tapWhenSettled(done, in: app)
@@ -185,7 +185,7 @@ final class IdeasUITests: XCTestCase {
         let brief = element("task.form.brief", in: app)
         scrollClearOfKeyboard(brief, in: app)
         brief.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.9)).tap()
-        waitForKeyboard(at: brief, in: app)
+        waitForEditingKeyboard(at: brief, in: app, timeout: patience)
         XCTAssertFalse(done.exists, "the decimal pad returned instead of the brief editor")
         try replaceText(in: brief, with: note)
         XCTAssertTrue(now.isSelected, "the kind changed while the form was edited")
@@ -468,47 +468,11 @@ final class IdeasUITests: XCTestCase {
         let bar = app.navigationBars["采纳想法"]
         let window = app.windows.firstMatch.frame
 
-        func idleFrames() -> [CGRect]? {
-            guard bar.exists, tier.exists, tier.isSelected, budget.exists, budget.isEnabled, budget.isHittable,
-                  budget.value as? String == initial else { return nil }
-            let tierFrame = tier.frame
-            let frame = budget.frame
-            guard !frame.isEmpty, window.contains(frame), frame.minY >= bar.frame.maxY,
-                  frame.maxY <= window.maxY - bottomInset, !keyboardIsUp(in: app), !done.exists else { return nil }
-            return [tierFrame, frame]
+        focusBudgetField(budget, showing: initial, done: done, in: app, timeout: patience, tapX: 0.5) { frame in
+            guard bar.exists, tier.exists, tier.isSelected, frame.minY >= bar.frame.maxY,
+                  frame.maxY <= window.maxY - bottomInset else { return nil }
+            return [tier.frame]
         }
-
-        var previous: [CGRect]?
-        var steady = 0
-        XCTAssertTrue(wait(timeout: patience) {
-            let frames = idleFrames()
-            steady = frames != nil && frames == previous ? steady + 1 : 0
-            previous = frames
-            return steady >= 3
-        }, "the selected tier and reachable budget field did not settle")
-        budget.tap()
-        let changed = wait(timeout: 5) { idleFrames() != previous }
-        if !changed {
-            budget.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)).tap()
-        }
-    }
-
-    @MainActor
-    private func waitForKeyboard(at field: XCUIElement, in app: XCUIApplication) {
-        let keyboard = app.keyboards.firstMatch
-        let window = app.windows.firstMatch.frame
-        var previous: [CGRect] = []
-        let settled = wait(timeout: patience) {
-            guard let keys = (try? keyboard.snapshot())?.frame, keys.intersects(window),
-                  let input = (try? field.snapshot())?.frame, !input.isEmpty, input.maxY <= keys.minY else {
-                previous = []
-                return false
-            }
-            let frames = [keys, input]
-            defer { previous = frames }
-            return frames == previous
-        }
-        XCTAssertTrue(settled, "the keyboard did not settle below \(field.identifier)")
     }
 
     @MainActor
