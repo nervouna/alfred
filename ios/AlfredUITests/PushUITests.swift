@@ -6,7 +6,7 @@ import XCTest
 /// that directory to the app. The test writes `payload.json` itself, with the event id of a message in the chat.
 ///
 /// Each test ends the loop with `done`, so each runs on a loop of its own (`-only-testing` one test, a fresh push
-/// directory). The question test asks Alfred a question, which costs a fraction of a cent (haiku).
+/// directory).
 ///
 /// Like the other UI tests it needs a running `scripts/app-dev.ts` (`ALFRED_PAIRING`) and skips itself without one.
 @MainActor
@@ -15,6 +15,7 @@ final class PushUITests: XCTestCase {
     private let modelPatience: TimeInterval = 120
     private let bannerText = "UI test push"
     private let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+    private var markers: [String: Marker] = [:]
 
     /// With the chat on screen a notification shows nothing; on another tab it shows a banner; and one that arrives
     /// while the app is in the background, tapped, opens the chat at the message it names.
@@ -59,13 +60,15 @@ final class PushUITests: XCTestCase {
         // new simulator, and an unanswered question means no notification at all.
         allowAlfredNotifications(waiting: 15)
         dismissKeyboard(in: app)
-        push(1, handshake)
+        _ = try await push(1, handshake, waitingForBanner: 0) { _ in
+            XCTFail("a notification was shown over the chat during delivery")
+        }
         XCTAssertFalse(banner().waitForExistence(timeout: 8), "a notification was shown over the chat\n\(springboard.debugDescription)")
 
         // Another tab is on screen: the notification shows as a banner.
         app.tabBars.buttons["任务"].tap()
-        push(2, handshake)
-        XCTAssertTrue(banner().waitForExistence(timeout: patience), "no banner over the tasks tab\n\(springboard.debugDescription)")
+        let visible = try await push(2, handshake, waitingForBanner: patience)
+        XCTAssertTrue(visible, "no banner over the tasks tab\n\(springboard.debugDescription)")
         XCTAssertTrue(banner().waitForNonExistence(timeout: patience), "the banner stayed")
 
         // The app is in the background: the notification is shown by the system, and tapping it opens the chat at the
@@ -74,10 +77,8 @@ final class PushUITests: XCTestCase {
         for round in 0..<3 {
             if round > 0 { app.tabBars.buttons["任务"].tap() }
             XCUIDevice.shared.press(.home)
-            push(3 + round, handshake)
-            let tapped = banner()
-            XCTAssertTrue(tapped.waitForExistence(timeout: patience), "no banner on the home screen (tap \(round + 1))\n\(springboard.debugDescription)")
-            tapped.tap()
+            let tapped = try await push(3 + round, handshake, waitingForBanner: patience) { $0.tap() }
+            XCTAssertTrue(tapped, "no banner on the home screen (tap \(round + 1))\n\(springboard.debugDescription)")
 
             XCTAssertTrue(app.wait(for: .runningForeground, timeout: patience), "the app did not come to the foreground (tap \(round + 1))")
             XCTAssertTrue(app.tabBars.buttons["对话"].isSelected, "the chat tab is not selected (tap \(round + 1))\n\(app.debugDescription)")
@@ -85,7 +86,7 @@ final class PushUITests: XCTestCase {
             XCTAssertTrue(wait(timeout: patience) { isOnScreen(reply, in: app) }, "the chat did not scroll to the message (tap \(round + 1))\n\(app.debugDescription)")
         }
 
-        FileManager.default.createFile(atPath: URL(filePath: handshake).appending(path: "done").path, contents: nil)
+        try finish(handshake)
     }
 
     /// A question that Alfred asks is pushed with its answer actions, the way the server does. The owner pulls the banner
@@ -98,7 +99,6 @@ final class PushUITests: XCTestCase {
             throw XCTSkip("ALFRED_PAIRING and ALFRED_PUSH_DIR are not set: see the iOS README for the push check")
         }
         continueAfterFailure = false
-        addTeardownBlock { FileManager.default.createFile(atPath: URL(filePath: handshake).appending(path: "done").path, contents: nil) }
 
         let app = alfredApp()
         app.launch()
@@ -142,17 +142,24 @@ final class PushUITests: XCTestCase {
         // The first push after a simulator boots is often not shown at all (a plain one was lost the same way), and a
         // banner is gone within seconds, so the push is made up to four times, and the banner is pulled open by
         // coordinates, at once, without resolving it first.
-        let shown = banner()
         let action = springboard.buttons["选 2"]
-        for attempt in 1...4 where !action.exists {
-            push(attempt, handshake)
-            guard shown.waitForExistence(timeout: 10) else { continue }
-            let from = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1))
-            from.press(forDuration: 0.1, thenDragTo: springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)))
-            _ = action.waitForExistence(timeout: 5)
+        var tapped = false
+        for attempt in 1...4 {
+            XCTAssertFalse(action.exists, "a previous notification action is still present")
+            let shown = try await push(attempt, handshake, waitingForBanner: 10) { _ in
+                let from = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1))
+                from.press(forDuration: 0.1, thenDragTo: springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)))
+                guard action.waitForExistence(timeout: 5) else { return }
+                XCTAssertTrue(action.exists, "the banner lost its action 选 2")
+                action.tap()
+                tapped = true
+            }
+            if tapped { break }
+            if shown {
+                XCTAssertTrue(banner().waitForNonExistence(timeout: patience), "the previous question banner stayed")
+            }
         }
-        XCTAssertTrue(action.exists, "the banner shows no action 选 2\n\(springboard.debugDescription)")
-        action.tap()
+        XCTAssertTrue(tapped, "the banner shows no action 选 2\n\(springboard.debugDescription)")
 
         // The answer reaches Alfred, the run goes on with it, and the app was never in front.
         let answered = try await events(pairing: pairing, timeout: patience) { $0["type"] as? String == "question.answered" && ($0["data"] as? [String: Any])?["id"] as? String == questionId }
@@ -171,13 +178,93 @@ final class PushUITests: XCTestCase {
         app.activate()
         XCTAssertTrue(app.tabBars.buttons["任务"].waitForExistence(timeout: patience), "the app did not come back\n\(app.debugDescription)")
         XCTAssertTrue(app.tabBars.buttons["任务"].isSelected, "the action changed the tab\n\(app.debugDescription)")
+        try finish(handshake)
     }
 
     // MARK: The driver
 
-    /// Asks the driver for push number `n`.
-    private func push(_ n: Int, _ handshake: String) {
-        FileManager.default.createFile(atPath: URL(filePath: handshake).appending(path: "ready-\(n)").path, contents: nil)
+    private enum HandoffFailure: Error {
+        case invalidMarker(String)
+        case changedMarker(String)
+        case staleOrOutOfOrder
+        case missingAcknowledgement(Int)
+    }
+
+    private struct Marker: Equatable {
+        let number: UInt64
+        let created: Date
+        let modified: Date
+
+        init(_ url: URL) throws {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  attributes[.size] as? Int == 0, attributes[.referenceCount] as? Int == 1,
+                  let number = attributes[.systemFileNumber] as? UInt64,
+                  let created = attributes[.creationDate] as? Date,
+                  let modified = attributes[.modificationDate] as? Date else {
+                throw HandoffFailure.invalidMarker(url.lastPathComponent)
+            }
+            self.number = number
+            self.created = created
+            self.modified = modified
+        }
+    }
+
+    private func checkMarkers(in directory: URL, expecting next: String? = nil) throws -> Marker? {
+        var names = Set(try FileManager.default.contentsOfDirectory(atPath: directory.path))
+        guard names.remove("payload.json") != nil else { throw HandoffFailure.invalidMarker("payload.json") }
+        let received = next.flatMap { names.remove($0) }
+        guard names == Set(markers.keys) else { throw HandoffFailure.staleOrOutOfOrder }
+        for (name, previous) in markers {
+            guard try Marker(directory.appending(path: name)) == previous else {
+                throw HandoffFailure.changedMarker(name)
+            }
+        }
+        guard let received else { return nil }
+        return try Marker(directory.appending(path: received))
+    }
+
+    private func push(
+        _ n: Int, _ handshake: String, waitingForBanner timeout: TimeInterval,
+        onBanner: (XCUIElement) -> Void = { _ in }
+    ) async throws -> Bool {
+        let directory = URL(filePath: handshake)
+        let shown = banner()
+        XCTAssertFalse(shown.exists, "a previous banner is still present before push \(n)")
+        guard markers.count == 2 * (n - 1) else { throw HandoffFailure.staleOrOutOfOrder }
+        _ = try checkMarkers(in: directory)
+        let ready = directory.appending(path: "ready-\(n)")
+        let sent = "sent-\(n)"
+        try Data().write(to: ready, options: .withoutOverwriting)
+        let request = try Marker(ready)
+        markers[ready.lastPathComponent] = request
+        let deadline = ContinuousClock.now.advanced(by: .seconds(180))
+        var observed = false
+        while true {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw HandoffFailure.missingAcknowledgement(n) }
+            if !observed, shown.exists {
+                observed = true
+                onBanner(shown)
+            }
+            if let acknowledgement = try checkMarkers(in: directory, expecting: sent) {
+                guard acknowledgement.created > request.created else { throw HandoffFailure.staleOrOutOfOrder }
+                markers[sent] = acknowledgement
+                break
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        if !observed, timeout > 0, shown.waitForExistence(timeout: timeout) {
+            observed = true
+            onBanner(shown)
+        }
+        return observed
+    }
+
+    private func finish(_ handshake: String) throws {
+        let directory = URL(filePath: handshake)
+        _ = try checkMarkers(in: directory)
+        try Data().write(to: directory.appending(path: "done"), options: .withoutOverwriting)
     }
 
     /// The banner for the test's notification, on the home screen or over an app.

@@ -54,6 +54,8 @@ EOF
 xcrun simctl push <udid> com.example.alfred payload.json
 ```
 
+For `PushUITests` the host sends each requested push once and creates a fresh `sent-<n>` only on success. The test watches the banner while it waits for that acknowledgement. The host separately verifies its delivery count and the final `done` marker. See `app-test` for the driver protocol.
+
 ## Share Extension
 
 Shares one web page, PDF or image: the activation rule in `project.yml` lets through exactly one item with exactly one such attachment. A page is one `message.send` (the note, a blank line, the title cut to 300 characters, the address); only `http` and `https` are pages. A PDF or image is copied by the file system into the extension's scratch area (never read into memory, an extension has little of it), uploaded with `upload(fileAt:)` and named in a `message.send`. A retry keeps the client id and uploads nothing twice (`ShareModel`).
