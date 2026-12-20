@@ -167,11 +167,12 @@ final class IdeasUITests: XCTestCase {
         snapshot("4a-accept-once")
 
         // The tier is named by the model the instance runs it on (`Claude Haiku 5.5`, `haiku` before the settings are read).
-        tapWhenSettled(app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "haiku")).firstMatch, in: app)
+        let tier = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "haiku")).firstMatch
+        tapWhenSettled(tier, in: app)
+        XCTAssertTrue(tier.wait(for: \.isSelected, toEqual: true, timeout: patience), "Haiku was not selected")
         let budget = element("task.form.budget", in: app)
         let done = app.buttons["完成"].firstMatch
-        scrollClearOfKeyboard(budget, in: app)
-        tapWhenSettled(budget, in: app)
+        try focusBudget(budget, tier: tier, done: done, in: app)
         XCTAssertTrue(done.waitForExistence(timeout: patience), "the budget field did not focus the decimal pad")
         waitForKeyboard(at: budget, in: app)
         XCTAssertTrue(done.wait(for: \.isHittable, toEqual: true, timeout: patience), "the budget field lost focus")
@@ -434,7 +435,7 @@ final class IdeasUITests: XCTestCase {
     /// screen when no keyboard is up), and waits for the scroll to stop. XCUITest counts a field under the keyboard as
     /// hittable, so the frames decide: a tap there would land on the keyboard.
     @MainActor
-    private func scrollClearOfKeyboard(_ field: XCUIElement, in app: XCUIApplication) {
+    private func scrollClearOfKeyboard(_ field: XCUIElement, in app: XCUIApplication, bottomInset: CGFloat = 0) {
         let bar = app.navigationBars["采纳想法"]
         XCTAssertTrue(bar.waitForExistence(timeout: patience), "the form has no navigation bar\n\(app.debugDescription)")
         XCTAssertTrue(find(field, in: app, timeout: patience), "the form did not show the field")
@@ -442,7 +443,7 @@ final class IdeasUITests: XCTestCase {
         var steady = 0
         let clear = wait(timeout: patience) {
             let frame = field.frame
-            let bottom = keyboardIsUp(in: app) ? app.keyboards.firstMatch.frame.minY : app.frame.maxY
+            let bottom = keyboardIsUp(in: app) ? app.keyboards.firstMatch.frame.minY : app.frame.maxY - bottomInset
             if frame.minY < bar.frame.maxY {
                 app.swipeDown()
                 steady = 0
@@ -456,6 +457,40 @@ final class IdeasUITests: XCTestCase {
             return steady >= 2
         }
         XCTAssertTrue(clear, "the field did not scroll clear of the keyboard\n\(app.debugDescription)")
+    }
+
+    @MainActor
+    private func focusBudget(_ budget: XCUIElement, tier: XCUIElement, done: XCUIElement, in app: XCUIApplication) throws {
+        XCTAssertTrue(wait(timeout: patience) { !keyboardIsUp(in: app) && !done.exists }, "the form was already editing")
+        let bottomInset: CGFloat = 44
+        scrollClearOfKeyboard(budget, in: app, bottomInset: bottomInset)
+        let initial = try XCTUnwrap(budget.value as? String)
+        let bar = app.navigationBars["采纳想法"]
+        let window = app.windows.firstMatch.frame
+
+        func idleFrames() -> [CGRect]? {
+            guard bar.exists, tier.exists, tier.isSelected, budget.exists, budget.isEnabled, budget.isHittable,
+                  budget.value as? String == initial else { return nil }
+            let tierFrame = tier.frame
+            let frame = budget.frame
+            guard !frame.isEmpty, window.contains(frame), frame.minY >= bar.frame.maxY,
+                  frame.maxY <= window.maxY - bottomInset, !keyboardIsUp(in: app), !done.exists else { return nil }
+            return [tierFrame, frame]
+        }
+
+        var previous: [CGRect]?
+        var steady = 0
+        XCTAssertTrue(wait(timeout: patience) {
+            let frames = idleFrames()
+            steady = frames != nil && frames == previous ? steady + 1 : 0
+            previous = frames
+            return steady >= 3
+        }, "the selected tier and reachable budget field did not settle")
+        budget.tap()
+        let changed = wait(timeout: 5) { idleFrames() != previous }
+        if !changed {
+            budget.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)).tap()
+        }
     }
 
     @MainActor
