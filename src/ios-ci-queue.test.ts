@@ -82,7 +82,9 @@ function simulation(failure = "", exit = 0) {
       if (failure === "abort") cancel.abort();
       if (failure === "launch") throw new Error("private");
       if (failure === "oversize") options.error?.("x".repeat(4096));
-      options.error?.("simq: got slot 1\nsimq: booting " + device + "\nsimq: booted in 146s\n");
+      options.error?.("simq: got slot " + (failure === "acquire" ? "3" : "1") + "\n");
+      options.error?.("simq: booting " + (failure === "boot" ? "other" : device) + "\n");
+      options.error?.("simq: booted in " + (failure === "duration" ? "private" : "146s") + "\n");
       if (failure === "shutdown-timeout" || failure === "shutdown-failed") {
         const reason = failure === "shutdown-timeout" ? "`xcrun simctl shutdown device` did not finish within 2m" :
           "`xcrun simctl shutdown` failed: private";
@@ -93,7 +95,8 @@ function simulation(failure = "", exit = 0) {
       }
       if (failure === "contradiction") options.error?.("simq: could not shut down private\n");
       if (failure === "extra") options.error?.("private\n");
-      options.error?.("simq: released slot " + (failure === "slot" ? "2" : "1") + " after 3m\n");
+      const duration = failure === "incomplete" ? "private" : "3m\n";
+      options.error?.("simq: released slot " + (failure === "slot" ? "2" : "1") + " after " + duration);
       return { active: () => false, finished: Promise.resolve(exit), stop: async () => exit };
     },
   };
@@ -152,6 +155,7 @@ test("an unverified prerequisite, interrupted slot or failed release never hands
 
 test("a zero command exit and idle postconditions cannot hide a failed shutdown or ambiguous receipt", async () => {
   for (const [failure, reason] of [
+    ["acquire", "acquisition"], ["boot", "boot"], ["duration", "boot"], ["incomplete", "release"],
     ["shutdown-timeout", "shutdown-timeout"], ["shutdown-failed", "shutdown-failed"], ["wrong", "shutdown"],
     ["missing", "shutdown"], ["slot", "release"], ["extra", "extra-output"], ["contradiction", "extra-output"],
   ] as const) {

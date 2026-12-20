@@ -27,13 +27,26 @@ async function verifyIdle(
   delete progress.reason;
 }
 
-function verifyInitialization(text: string, udid: string) {
+function verifyInitialization(text: string, udid: string, progress: Diagnostic) {
   const label = "iPhone 18 Pro (" + udid + ")";
-  const lines = text.split("\n").filter(line => line.startsWith("simq: "));
-  const slot = /^simq: got slot ([12])(?: after \S+)?$/.exec(lines[0]!)?.[1];
-  need(slot && lines.length === 5 && lines[1] === "simq: booting " + label);
-  need(lines[2]?.startsWith("simq: booted in ") && lines[3] === "simq: shut down " + label);
-  need(lines[4]?.startsWith("simq: released slot " + slot + " after "));
+  const lines = text.replace(/\n$/, "").split("\n");
+  progress.reason = "extra-output";
+  need(text.length < 4096 && lines.length <= 5);
+  progress.reason = "acquisition";
+  const slot = /^simq: got slot ([12])(?: after \d+[sm])?$/.exec(lines[0]!)?.[1];
+  need(slot);
+  progress.reason = "boot";
+  need(lines[1] === "simq: booting " + label && /^simq: booted in \d+s$/.test(lines[2] ?? ""));
+  const shutdown = lines[3] ?? "";
+  progress.reason = "shutdown";
+  if (shutdown.startsWith("simq: could not shut down " + label + ": ")) {
+    progress.reason = shutdown.includes("`xcrun simctl shutdown " + udid + "` did not finish within 2m") ?
+      "shutdown-timeout" : "shutdown-failed";
+  }
+  need(shutdown === "simq: shut down " + label);
+  progress.reason = "release";
+  need(text.endsWith("\n") && /^simq: released slot ([12]) after \d+[sm]$/.exec(lines[4] ?? "")?.[1] === slot);
+  delete progress.reason;
 }
 
 export async function initializeSimulator(
@@ -57,7 +70,7 @@ export async function initializeSimulator(
     try {
       stage.exit = await tools.start(argv, {
         cwd: root, env: queueEnvironment(root, target.developer), signal, timeout: 10 * 60_000, grace: 165_000,
-        error(chunk) { if (text.length < 4096) text += chunk; },
+        error(chunk) { text += chunk.slice(0, 4096 - text.length); },
       }).finished;
     } finally {
       await verifyIdle(root, target, AbortSignal.timeout(releaseLimitMs), report, tools);
@@ -65,9 +78,8 @@ export async function initializeSimulator(
     }
     signal.throwIfAborted();
     need(stage.exit === 0);
-    report.reason = "evidence";
-    need(text.length < 4096);
-    verifyInitialization(text, target.udid);
+    verifyInitialization(text, target.udid, report);
+    report.reason = "boundary";
     need(await tools.verifyBoundary(root, signal, report, boundary) === boundary);
     signal.throwIfAborted();
     delete report.reason;

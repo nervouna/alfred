@@ -2,7 +2,7 @@ name: Disposable simulator bootstrap
 on:
   pull_request:
     branches: [main]
-    types: [opened]
+    types: [synchronize]
 permissions: {}
 jobs:
   bootstrap:
@@ -10,14 +10,15 @@ jobs:
       github.repository == 'nervouna/alfred' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.draft &&
+      github.event.number == 686 &&
       github.head_ref == '685-verify-hosted-bootstrap' &&
       github.run_attempt == '1'
     runs-on: xcode-27
-    timeout-minutes: 25
+    timeout-minutes: 38
     strategy:
       fail-fast: false
       matrix:
-        probe: [original, observe-1, observe-2]
+        probe: [stable-1, stable-2, stable-3]
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
@@ -56,8 +57,7 @@ jobs:
           const report = { started: Date.now(), setupMs: 0, phase: "queue", initialization: null };
           const cancel = new AbortController();
           for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(name, () => cancel.abort());
-          const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(15 * 60000)]);
-          const observe = process.env.PROBE !== "original";
+          const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(28 * 60000)]);
           const mark = phase => console.log("stage", phase, Date.now() - report.started);
           let text = "";
           let receipt = "";
@@ -96,18 +96,35 @@ jobs:
               start(argv, opts) {
                 need(!running && argv.at(-1) === "/usr/bin/true");
                 running = true;
-                if (observe) {
-                  const check = [
-                    'test "$SIMQ_DEVICE" = "$1"',
-                    'test "$SIMQ_SLOT" = 1 || test "$SIMQ_SLOT" = 2',
-                    '"$2" simctl listapps "$1" | /usr/bin/plutil -lint - >/dev/null',
-                    'printf "%s\\n" "$SIMQ_SLOT"',
-                  ].join("\n");
-                  argv.splice(-1, 1, "/bin/bash", "-euo", "pipefail", "-c", check, "ready", udid, join(root, "bin/xcrun"));
-                }
+                const check = [
+                  'test "$SIMQ_DEVICE" = "$1"',
+                  'test "$SIMQ_SLOT" = 1 || test "$SIMQ_SLOT" = 2',
+                  'stable=0',
+                  'previous=""',
+                  'while ((stable < 5)); do',
+                  '  before=$SECONDS',
+                  '  apps=$("$2" simctl listapps "$1" | /usr/bin/plutil -convert xml1 -o - - | /usr/bin/grep "<key>com[.]apple[.]" | /usr/bin/sort)',
+                  '  test -n "$apps"',
+                  '  if ((SECONDS - before > 3)); then',
+                  '    stable=0',
+                  '  elif [[ "$apps" != "$previous" ]]; then',
+                  '    stable=1',
+                  '  else',
+                  '    stable=$((stable + 1))',
+                  '  fi',
+                  '  previous=$apps',
+                  '  printf "sample %d %d\\n" "$stable" "$((SECONDS - before))"',
+                  '  if ((stable < 5)); then /bin/sleep 5; fi',
+                  'done',
+                  'printf "%s\\n" "$SIMQ_SLOT"',
+                ].join("\n");
+                need(argv[5] === "120s");
+                argv[5] = "480s";
+                argv.splice(-1, 1, "/bin/bash", "-euo", "pipefail", "-c", check, "ready", udid, join(root, "bin/xcrun"));
                 mark("start");
                 return start(argv, {
                   ...opts,
+                  timeout: 18 * 60000,
                   error(chunk) {
                     opts.error(chunk);
                     const previous = text.split("\n").length;
@@ -123,8 +140,9 @@ jobs:
                     }
                   },
                   output(chunk) {
-                    receipt += chunk.slice(0, 32 - receipt.length);
-                    mark("observation");
+                    const ready = receipt.includes("sample 5 ");
+                    receipt += chunk.slice(0, 2048 - receipt.length);
+                    if (!ready && receipt.includes("sample 5 ")) mark("ready");
                   },
                 });
               },
@@ -135,7 +153,8 @@ jobs:
             need(slot && lines.length === 6 && lines[5] === "" && text.length < 4096);
             need(/^simq: booted in \d+s$/.test(lines[2]));
             need(/^simq: released slot [12] after \d+[sm]$/.test(lines[4]));
-            need(receipt === (observe ? slot + "\n" : ""));
+            need(receipt.length < 2048 && /^(?:sample [0-4] \d{1,3}\n)*sample 5 [0-3]\n[12]\n$/.test(receipt));
+            need(receipt.endsWith(slot + "\n"));
             need(report.initialization.verified);
             mark("verified");
           } catch {
@@ -143,6 +162,10 @@ jobs:
             process.exitCode = 1;
           } finally {
             const { exit, elapsedMs } = report.initialization ?? {};
+            for (const line of receipt.split("\n")) {
+              const sample = /^sample ([0-5]) (\d{1,3})$/.exec(line);
+              if (sample) console.log("sample", Number(sample[1]), Number(sample[2]));
+            }
             console.log("initialization", exit ?? -1, elapsedMs ?? 0);
             const reasons = ["account", "executor", "policy", "boundary", "device", "runtime", "simulator", "queue-integrity", "slot",
               "status", "status-timeout", "list-timeout", "queue-job", "evidence"];
