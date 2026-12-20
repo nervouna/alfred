@@ -9,6 +9,7 @@ interface Options {
   input?: string;
   output?: (chunk: string) => void;
   error?: (chunk: string) => void;
+  onTimeout?: () => void;
 }
 
 export function start(argv: string[], options: Options) {
@@ -22,7 +23,7 @@ export function start(argv: string[], options: Options) {
   child.stderr?.setEncoding("utf8").on("data", error!);
   let active = true;
   let interrupted: number | undefined;
-  child.stdin?.on("error", () => { interrupted = 1; });
+  child.stdin?.on("error", () => { interrupted ??= 1; });
   child.stdin?.end(options.input);
   let escalation: NodeJS.Timeout | undefined;
   function stop() {
@@ -33,11 +34,14 @@ export function start(argv: string[], options: Options) {
     return finished;
   }
   function cancel() {
-    interrupted = 143;
+    interrupted ??= 143;
     void stop();
   }
   const timer = setTimeout(() => {
-    interrupted = 124;
+    if (interrupted === undefined) {
+      interrupted = 124;
+      options.onTimeout?.();
+    }
     void stop();
   }, timeout);
   const finished = new Promise<number>(resolve => {
@@ -52,15 +56,32 @@ export function start(argv: string[], options: Options) {
     });
   });
   signal?.addEventListener("abort", cancel, { once: true });
-  return { active: () => active, stop, finished };
+  return { active: () => active && !escalation, stop, finished };
+}
+
+export class CommandFailure extends Error {
+  readonly exit: number;
+  readonly timedOut: boolean;
+
+  constructor(exit: number, timedOut: boolean, message = "Command failed") {
+    super(message);
+    this.exit = exit;
+    this.timedOut = timedOut;
+  }
 }
 
 export async function output(argv: string[], options: Options): Promise<string> {
   let text = "";
-  const child = start(argv, { ...options, output(chunk) {
-    if (text.length < 8_388_608) text += chunk;
-  } });
+  let timedOut = false;
+  const child = start(argv, {
+    ...options,
+    onTimeout() { timedOut = true; },
+    output(chunk) {
+      if (text.length < 8_388_608) text += chunk;
+    },
+  });
   const code = await child.finished;
-  if (code !== 0 || text.length >= 8_388_608) throw new Error("Command failed");
+  if (code !== 0) throw new CommandFailure(code, timedOut);
+  if (text.length >= 8_388_608) throw new Error("Command failed");
   return text.trim();
 }

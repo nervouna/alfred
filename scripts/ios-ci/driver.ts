@@ -3,8 +3,8 @@ import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { PairingSchema } from "../../src/api/schema.ts";
 import { pushes, type LivePlan } from "./inventory.ts";
-import { start } from "./process.ts";
-import { liveEvidence, type TestResult } from "./results.ts";
+import { CommandFailure, start } from "./process.ts";
+import { liveEvidence, type PushFailure, type TestResult } from "./results.ts";
 
 export interface Service {
   finished: Promise<number>;
@@ -137,6 +137,7 @@ interface PushHost {
   uid: number;
   verify(): Promise<void>;
   execute(argv: string[]): Promise<string>;
+  failed(failure: PushFailure): void;
 }
 
 const markerCommand = `
@@ -163,6 +164,7 @@ if action == "verify":
         if len(data) > 65536:
             sys.exit(1)
         json.loads(data.decode("utf8"), parse_constant=sys.exit)
+    print("verified")
 else:
     fd = os.open(action, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     info = os.fstat(fd)
@@ -170,14 +172,7 @@ else:
     print(f"{info.st_ino}:{info.st_ctime_ns}")
 `;
 
-export async function drivePush(
-  selector: string, dir: string, exits: number[], send: (file: string) => Promise<number>,
-  active: () => boolean, signal: AbortSignal, interval = 500, host?: PushHost,
-) {
-  const limits = pushes.get(selector);
-  if (!limits) throw new Error("Unknown push protocol");
-  if (exits.length) throw new Error("Stale push history");
-  const [min, max] = limits;
+function pushFiles(dir: string, active: () => boolean, signal: AbortSignal, host?: PushHost) {
   const root = lstatSync(dir, { bigint: true });
   if (!root.isDirectory() || (host && root.uid !== BigInt(host.uid))) throw new Error("Invalid push directory");
   const history: Record<string, string> = {};
@@ -214,36 +209,81 @@ export async function drivePush(
     return files;
   }
 
-  while (true) {
-    const next = exits.length + 1;
-    const ready = "ready-" + next;
-    const files = markers(next <= max ? ready : undefined);
-    if (files.includes(ready)) {
+  return { record, markers, command, history };
+}
+
+export function pushFailure(
+  phase: PushFailure["phase"], started: number, error: unknown, signal: AbortSignal, running: boolean | null,
+): PushFailure {
+  const failure: PushFailure = { phase, cause: "invalid", running, elapsedMs: Date.now() - started };
+  if (error instanceof CommandFailure) failure.exit = error.exit;
+  if (error instanceof CommandFailure && error.timedOut) failure.cause = "timeout";
+  else if (signal.aborted) failure.cause = "cancelled";
+  else if (failure.exit !== undefined) failure.cause = "exit";
+  else if (running === false) failure.cause = "test-exit";
+  return failure;
+}
+
+export async function drivePush(
+  selector: string, dir: string, exits: number[], send: (file: string, onTimeout: () => void) => Promise<number>,
+  active: () => boolean, signal: AbortSignal, interval = 500, host?: PushHost,
+) {
+  let phase: PushFailure["phase"] = "markers";
+  let started = Date.now();
+  function begin(step: PushFailure["phase"], since = Date.now()) {
+    phase = step;
+    started = since;
+  }
+  try {
+    const limits = pushes.get(selector);
+    if (!limits) throw new Error("Unknown push protocol");
+    if (exits.length) throw new Error("Stale push history");
+    const [min, max] = limits;
+    const { record, markers, command, history } = pushFiles(dir, active, signal, host);
+    let waiting = started;
+    while (true) {
+      const next = exits.length + 1;
+      const ready = "ready-" + next;
+      begin("markers");
+      const files = markers(next <= max ? ready : undefined);
+      if (!files.includes(ready)) {
+        if (files.includes("done")) {
+          if (exits.length < min) throw new Error("Incomplete push");
+          record("done");
+          return;
+        }
+        begin(exits.length >= min ? "completion" : "markers", waiting);
+        if (!active()) throw new Error("Missing completion marker");
+        await setTimeout(interval, undefined, { signal });
+        continue;
+      }
       if (!active() || files.includes("done")) throw new Error("Late push");
       record(ready);
       record("payload.json");
       if (host) {
+        begin("session");
         await host.verify();
-        await command("verify");
+        begin("payload");
+        if (await command("verify") !== "verified") throw new Error("Missing verification");
+        begin("markers");
         if (!active() || markers().includes("done")) throw new Error("Late push");
       }
-      const code = await send(join(dir, "payload.json"));
+      begin("send");
+      let timedOut = false;
+      const code = await send(join(dir, "payload.json"), () => { timedOut = true; });
       exits.push(code);
-      if (code !== 0) throw new Error("Push failed");
+      if (code !== 0 || timedOut) throw new CommandFailure(code, timedOut, "Push failed");
       if (host) {
+        begin("acknowledge");
         const sent = "sent-" + next;
         const id = await command(sent);
-        if (!id) throw new Error("Missing acknowledgement");
+        if (!/^\d+:\d+$/.test(id)) throw new Error("Missing acknowledgement");
         history[sent] = id;
       }
-      continue;
+      waiting = Date.now();
     }
-    if (files.includes("done")) {
-      if (exits.length < min) throw new Error("Incomplete push");
-      record("done");
-      return;
-    }
-    if (!active()) throw new Error("Missing completion marker");
-    await setTimeout(interval, undefined, { signal });
+  } catch (error) {
+    host?.failed(pushFailure(phase, started, error, signal, active()));
+    throw error;
   }
 }

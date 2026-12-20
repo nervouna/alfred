@@ -101,11 +101,17 @@ export const liveEvidence = z.strictObject({
   model: z.literal(liveModel), requests: count.min(1).max(maxRequests), answers: count.min(1).max(maxRequests), stopped: count.max(1),
 }).refine(value => value.requests >= value.answers + value.stopped);
 const locations = z.array(z.string().regex(/^[\w+.-]+\.swift:\d{1,6}$/)).max(20);
+const handoff = z.strictObject({
+  phase: z.enum(["markers", "session", "payload", "send", "acknowledge", "completion"]),
+  cause: z.enum(["invalid", "exit", "timeout", "cancelled", "test-exit"]),
+  elapsedMs: count, exit: exit.optional(), running: z.boolean().nullable(),
+});
+export type PushFailure = z.infer<typeof handoff>;
 const testSchema = z.strictObject({
   selector: z.string().regex(/^(?:AlfredTests|AlfredUITests\/\w+UITests(?:\/test\w+)?)$/),
   elapsedMs: count, exit: exit.nullable(), serviceExit: exit.nullable(), mediaExit: exit.nullable(), mediaMs: count.optional(),
   done: z.boolean(), pushes: z.array(exit).max(5), bundle: evidence.nullable(), locations,
-  live: liveEvidence.optional(),
+  live: liveEvidence.optional(), handoff: handoff.optional(),
 });
 const reason = z.enum([
   "host", "account", "executor", "policy", "boundary", "session", "source", "runtime", "simulator",
@@ -143,7 +149,7 @@ export type Session = z.infer<typeof sessionSchema>;
 export type TestResult = z.infer<typeof testSchema>;
 
 function passed(row: TestResult, { ids, selector, live }: Selection): boolean {
-  if (row.selector !== selector || row.exit !== 0) return false;
+  if (row.selector !== selector || row.exit !== 0 || row.handoff) return false;
   if (row.live?.answers !== live?.answers || row.live?.stopped !== live?.stopped) return false;
   if (row.serviceExit !== (selector === "AlfredTests" ? null : 0)) return false;
   if (selector === "AlfredUITests/ShareUITests") {
@@ -212,6 +218,11 @@ export function queueSummary(report: Report) {
   for (const [label, item] of [["controller", report], ["session", session]] as const) {
     if (item?.reason) lines.push(label + " reason " + item.reason);
     if (item?.statusExit !== undefined) lines.push(label + " status exit " + item.statusExit);
+  }
+  for (const row of session?.tests ?? []) {
+    if (!row.handoff) continue;
+    const { phase, cause, elapsedMs, exit, running } = row.handoff;
+    lines.push(`push ${phase} ${cause} ${elapsedMs}ms, exit ${exit ?? null}, test running ${running}, sends ${row.pushes.length}`);
   }
   return lines;
 }

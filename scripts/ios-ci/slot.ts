@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { reviewIOS, type IOSReviewRunner } from "../review-ios.ts";
-import { drivePush, fixture, withFixture } from "./driver.ts";
+import { drivePush, fixture, pushFailure, withFixture } from "./driver.ts";
 import { device, digest, environment, hosted, need, sessionLimitMs, status, verifyOwner, verifyPostBuild, type Slot } from "./host.ts";
 import { inventory, pushes, selections, type Selection } from "./inventory.ts";
 import { account, candidateCommand, cleanScratch, handOff, invocation, verifyBoundary } from "./isolation.ts";
@@ -84,7 +84,7 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
       isolated: boundary === facts.boundary, scratch: lstatSync(app).uid === account.uid, queue: udid === facts.udid };
   }
 
-  function launch(argv: string[], extra: Record<string, string>, timeout: number, lines: string[]) {
+  function launch(argv: string[], extra: Record<string, string>, timeout: number, lines: string[], onTimeout?: () => void) {
     let tail = "";
     function scan(chunk: string) {
       const text = tail + chunk;
@@ -98,7 +98,7 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     const [tool, ...args] = argv;
     const executable = tool === "xcodegen" ? "/opt/homebrew/bin/xcodegen" : "/usr/bin/" + tool;
     const entry = invocation(developer, app, [executable, ...args], extra);
-    return start(entry.argv, { env, cwd: "/", input: entry.input, signal: current, timeout, output: scan, error: scan });
+    return start(entry.argv, { env, cwd: "/", input: entry.input, signal: current, timeout, onTimeout, output: scan, error: scan });
   }
 
   const builder = hostedRunner(facts, inspect, async (argv, extra) => {
@@ -132,10 +132,10 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     const path = join(dir, "result.xcresult");
     const pushDir = pushes.has(selector) ? join(dir, "push") : undefined;
     await handOff(dir, current);
-    function pushCommand(command: string[]) {
+    function pushCommand(command: string[], timeout: number) {
       verifyOwner(holder, session);
       const entry = invocation(developer, "/", command, {});
-      return output(entry.argv, { cwd: "/", env, signal: current, timeout: 5000 });
+      return output(entry.argv, { cwd: "/", env, signal: current, timeout });
     }
     const runner: IOSReviewRunner = hostedRunner(facts, inspect, async (argv, extra) => {
       if (argv[0] === "xcrun") {
@@ -147,17 +147,26 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
         need(row.mediaExit === 0 && row.mediaMs && row.mediaMs <= mediaLimitMs);
       }
       need(!existsSync(path));
-      if (pushDir) await pushCommand(["/bin/mkdir", "-m", "755", pushDir]);
+      if (pushDir) {
+        session.phase = "push";
+        const before = Date.now();
+        try {
+          await pushCommand(["/bin/mkdir", "-m", "755", pushDir], 5000);
+        } catch (error) {
+          row.handoff = pushFailure("markers", before, error, current, null);
+          throw error;
+        }
+      }
       session.phase = "test";
       const timeout = selector === "AlfredTests" ? 20 * 60_000 : 50 * 60_000;
       const child = launch(argv, extra, timeout, row.locations);
       try {
         if (pushDir) {
           session.phase = "push";
-          const send = (file: string) => {
+          const send = (file: string, onTimeout: () => void) => {
             verifyOwner(holder, session);
             const command = ["xcrun", "simctl", "push", facts.udid, "com.example.alfred", file];
-            return launch(command, {}, 30_000, row.locations).finished;
+            return launch(command, {}, 30_000, row.locations, onTimeout).finished;
           };
           await drivePush(selector, pushDir, row.pushes, send, child.active, current, 500, {
             uid: account.uid,
@@ -166,7 +175,8 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
               session.phase = "push";
               need(lease?.queued && lease.session === facts.session && lease.udid === facts.udid);
             },
-            execute: pushCommand,
+            execute: command => pushCommand(command, 30_000),
+            failed(failure) { row.handoff = failure; },
           });
           row.done = true;
         }
