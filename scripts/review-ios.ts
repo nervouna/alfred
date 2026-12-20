@@ -84,7 +84,7 @@ export async function reviewIOS(runner: IOSReviewRunner | undefined, commit: str
   if (kind === "hosted") {
     const options = [...target, "-parallel-testing-enabled", "NO"];
     if (check.stage === "prepare") {
-      await run(["xcodebuild", "build-for-testing", ...options]);
+      await run(["xcodebuild", "build-for-testing", ...options, "-jobs", "2"]);
       return;
     }
     const { selector, pushDir } = check;

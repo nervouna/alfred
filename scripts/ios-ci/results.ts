@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { postBuildLimitMs, sessionLimitMs } from "./host.ts";
 import { liveModel, matrix, maxRequests, pushes, selections, type Inventory, type Mode, type Selection } from "./inventory.ts";
 import type { Identity } from "./session.ts";
 
@@ -110,6 +111,7 @@ const reason = z.enum([
   "host", "account", "executor", "policy", "boundary", "session", "source", "runtime", "simulator",
   "queue-integrity", "status", "status-timeout", "list-timeout", "slot", "device", "queue-job", "evidence", "cleanup",
   "acquisition", "boot", "readiness", "shutdown", "shutdown-timeout", "shutdown-failed", "release", "extra-output",
+  "post-build-read", "post-build-timeout", "post-build-cancelled",
 ]);
 const diagnostic = z.strictObject({
   reason: reason.optional(), statusExit: exit.optional(), listTimeouts: count.max(1000).optional(),
@@ -118,8 +120,9 @@ export type Diagnostic = z.infer<typeof diagnostic>;
 export const sessionSchema = z.strictObject({
   ...diagnostic.shape,
   phase: z.enum(["isolation", "queue", "device", "controller", "source", "generated", "derived-data",
-    "generation", "build", "reset", "fixture", "share", "push", "test", "bundle", "cleanup", "complete"]),
+    "generation", "build", "post-build", "reset", "fixture", "share", "push", "test", "bundle", "cleanup", "complete"]),
   queueMs: count, generateExit: exit.nullable(), buildExit: exit.nullable(), buildMs: count,
+  postBuild: z.strictObject({ elapsedMs: count, verified: z.boolean() }).optional(),
   locations, tests: z.array(testSchema),
 });
 export const reportSchema = z.strictObject({
@@ -178,10 +181,11 @@ export function checkShard(identity: Identity, source: Inventory, mode: Mode, sh
   const expected = selections(source, mode, shard);
   if (mode === "live" && (identity.head !== identity.base || identity.attempt !== "1")) return false;
   if (report.model !== (expected.some(group => group.live) ? liveModel : "ui-fixture")) return false;
-  if (shard === "documents") {
-    const testsMs = session.tests.reduce((sum, row) => sum + row.elapsedMs, 0);
-    if (report.setupMs + session.queueMs + session.buildMs + testsMs > report.elapsedMs) return false;
-  }
+  const { postBuild } = session;
+  if (!postBuild?.verified || !postBuild.elapsedMs || postBuild.elapsedMs >= postBuildLimitMs) return false;
+  const handoffMs = report.setupMs + session.queueMs + session.buildMs + postBuild.elapsedMs;
+  const testsMs = session.tests.reduce((sum, row) => sum + row.elapsedMs, 0);
+  if (handoffMs >= sessionLimitMs || handoffMs + testsMs > report.elapsedMs) return false;
   return known(source, expected, session) && expected.length === session.tests.length &&
     expected.every((group, index) => passed(session.tests[index]!, group));
 }
@@ -191,10 +195,16 @@ function initializationSummary({ initialization }: Report) {
   return `initialization ${initialization.elapsedMs}ms, exit ${initialization.exit}, verified ${initialization.verified}`;
 }
 
+function postBuildSummary({ session }: Report) {
+  const stage = session?.postBuild;
+  return stage ? `post-build ${stage.elapsedMs}ms, verified ${stage.verified}` : "post-build missing";
+}
+
 export function queueSummary(report: Report) {
   const { session } = report;
   const lines = [
     initializationSummary(report),
+    postBuildSummary(report),
     `stage ${report.phase}/${session?.phase ?? "missing"}, queue exit ${report.queueExit}, generation exit ${session?.generateExit ?? null}, build exit ${session?.buildExit ?? null}, cleaned ${report.cleaned}`,
     `list timeouts ${(report.listTimeouts ?? 0) + (session?.listTimeouts ?? 0)}`,
   ];
@@ -229,7 +239,7 @@ export function aggregate(identity: Identity, source: Inventory, mode: Mode, val
     lines.push(`${shard} ${valid ? "passed" : "failed"} ${report.elapsedMs}ms, Xcode ${report.xcode}, SDK ${report.sdk}, minimum free ${report.minimumFreeBytes} bytes`);
     lines.push(`setup ${report.setupMs}ms, queue ${session?.queueMs ?? 0}ms, build ${session?.buildMs ?? 0}ms`);
     if (!valid || report.listTimeouts || session?.listTimeouts) lines.push(...queueSummary(report));
-    else lines.push(initializationSummary(report));
+    else lines.push(initializationSummary(report), postBuildSummary(report));
     const tests = session?.tests ?? [];
     const failures = tests.filter((row, index) => !passed(row, expected[index]!));
     if (!valid) {
