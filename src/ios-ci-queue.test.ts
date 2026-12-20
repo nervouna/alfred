@@ -90,13 +90,13 @@ function simulation(failure = "", exit = 0, readiness = samples) {
     start(argv, options) {
       steps.push("run");
       assert.deepEqual(argv, [
-        "/synthetic/simq", "run", "--device", holder.udid, "--time-limit", "480s", "--",
+        "/synthetic/simq", "run", "--device", holder.udid, "--time-limit", "780s", "--",
         "/bin/bash", readinessScript, holder.udid, "/synthetic/bin/xcrun",
       ]);
       assert.deepEqual(options.env, queueEnvironment(root, target.developer));
       assert.equal(options.input, undefined);
       assert.equal(options.cwd, root);
-      assert.equal(options.timeout, 1_080_000);
+      assert.equal(options.timeout, 1_380_000);
       assert.equal(options.grace, 165_000);
       assert.equal(options.signal, cancel.signal);
       if (failure === "abort") cancel.abort();
@@ -192,9 +192,25 @@ test("a zero command exit and idle postconditions cannot hide a failed shutdown 
   }
 });
 
+test("the preparation budget includes slow readings and every gap before the five responsive samples", async () => {
+  const readings = "sample 1 1\nsample 2 1\nsample 3 1\nsample 4 1\nsample 5 1\n1\n";
+  const complete = simulation("", 0, "sample 0 749\n" + readings);
+  await complete.run();
+  assert.equal(complete.report.initialization?.verified, true);
+  assert.equal(complete.steps.at(-1), "handoff");
+  for (const [seconds, exit] of [[751, 0], [749, 124]] as const) {
+    const blocked = simulation("", exit, "sample 0 " + seconds + "\n" + readings);
+    await assert.rejects(blocked.run());
+    assert.deepEqual(blocked.steps.slice(4), ["run", "released", "stopped"]);
+    assert.equal(blocked.report.reason, "readiness");
+    assert.equal(blocked.report.initialization?.exit, exit);
+    assert.equal(blocked.report.initialization?.verified, false);
+  }
+});
+
 test("only five consecutive responsive observations from the acquired slot allow handoff", async () => {
   for (const invalid of [
-    "", "sample 5 1\n1\n", samples.slice(0, -1), samples + "private\n", samples + samples, "sample 0 350\n" + samples,
+    "", "sample 5 1\n1\n", samples.slice(0, -1), samples + "private\n", samples + samples, "sample 0 650\n" + samples,
     samples.replace("sample 2 1", "sample 2 7"), samples.replace("sample 3 0", "sample 1 0"),
     samples.replace("sample 4 1\n", ""), samples.replace("5 1\n1\n", "5 1\n2\n"), "x".repeat(2048) + samples,
   ]) {

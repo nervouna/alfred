@@ -184,6 +184,23 @@ test("an import timeout before XCTest retains the duration, exit and service cle
   assert.match(result.lines.join("\n"), /failed group AlfredUITests\/ShareUITests, exit null, service exit 0/);
 });
 
+test("toolchain discovery and initialization must both fit inside setup", () => {
+  for (const rows of [cold, reports]) {
+    const first = rows[0]!;
+    const result = (toolchainMs: unknown) => aggregate(identity, source, first.mode, [
+      { ...first, toolchainMs }, ...rows.slice(1),
+    ]);
+    const measured = result(2);
+    assert.equal(measured.ok, true);
+    assert.match(measured.lines.join("\n"), /toolchain 2ms/);
+    for (const invalid of [undefined, null, "private", -1, 0, 0.5, 4, Number.MAX_SAFE_INTEGER + 1]) {
+      const rejected = result(invalid);
+      assert.equal(rejected.ok, false);
+      assert.doesNotMatch(rejected.lines.join("\n"), /private/);
+    }
+  }
+});
+
 test("every shard requires verified initialization counted inside setup and wall time", () => {
   for (const rows of [cold, reports]) {
     const first = rows[0]!;
