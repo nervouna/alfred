@@ -108,6 +108,7 @@ const testSchema = z.strictObject({
 const reason = z.enum([
   "host", "account", "executor", "policy", "boundary", "session", "source", "runtime", "simulator",
   "queue-integrity", "status", "status-timeout", "list-timeout", "slot", "device", "queue-job", "evidence", "cleanup",
+  "acquisition", "boot", "readiness", "shutdown", "shutdown-timeout", "shutdown-failed", "release", "extra-output",
 ]);
 const diagnostic = z.strictObject({
   reason: reason.optional(), statusExit: exit.optional(), listTimeouts: count.max(1000).optional(),
