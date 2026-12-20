@@ -74,7 +74,7 @@ function simulation(failure = "", exit = 0, readiness = samples) {
       const stage = steps.includes("run") ? "stopped" : "original";
       steps.push(stage);
       if (failure === "unverified" && stage === "stopped") throw new Error("private");
-      return { runtime: target.runtime, udid: failure === stage ? "other" : holder.udid };
+      return { sdk, runtime: target.runtime, udid: failure === stage ? "other" : holder.udid };
     },
     async verifyBoundary() {
       const stage = steps.includes("run") ? "after" : "before";

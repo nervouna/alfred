@@ -136,7 +136,7 @@ export const reportSchema = z.strictObject({
   mode: z.enum(["full", "cold", "live"]), shard: z.string().regex(/^[a-z0-9-]+$/),
   model: z.enum(["ui-fixture", liveModel]), started: count, elapsedMs: count, minimumFreeBytes: count,
   initialization: z.strictObject({ elapsedMs: count, exit: exit.nullable(), verified: z.boolean() }).nullable(),
-  setupMs: count, queueExit: exit.nullable(), cleaned: z.boolean(), session: sessionSchema.nullable(),
+  setupMs: count, toolchainMs: count, queueExit: exit.nullable(), cleaned: z.boolean(), session: sessionSchema.nullable(),
 });
 export type Report = z.infer<typeof reportSchema>;
 export type Session = z.infer<typeof sessionSchema>;
@@ -173,8 +173,8 @@ export function checkShard(identity: Identity, source: Inventory, mode: Mode, sh
   if (!report || report.mode !== mode || report.shard !== shard) return false;
   if (report.head !== identity.head || report.base !== identity.base || report.run !== identity.run || report.attempt !== identity.attempt) return false;
   const { session, initialization } = report;
-  if (!initialization?.verified || initialization.exit !== 0 || initialization.elapsedMs === 0 ||
-      initialization.elapsedMs > report.setupMs || report.setupMs > report.elapsedMs) return false;
+  if (!initialization?.verified || initialization.exit !== 0 || initialization.elapsedMs === 0 || !report.toolchainMs ||
+      report.toolchainMs + initialization.elapsedMs > report.setupMs || report.setupMs > report.elapsedMs) return false;
   if (report.reason || session?.reason || report.statusExit !== undefined || session?.statusExit !== undefined) return false;
   if (!report.cleaned || report.queueExit !== 0 || !session || session.buildExit !== 0 || session.generateExit !== 0) return false;
   if (!report.xcode || !report.sdk || report.phase !== "complete" || session.phase !== "complete") return false;
@@ -203,6 +203,7 @@ function postBuildSummary({ session }: Report) {
 export function queueSummary(report: Report) {
   const { session } = report;
   const lines = [
+    `toolchain ${report.toolchainMs}ms`,
     initializationSummary(report),
     postBuildSummary(report),
     `stage ${report.phase}/${session?.phase ?? "missing"}, queue exit ${report.queueExit}, generation exit ${session?.generateExit ?? null}, build exit ${session?.buildExit ?? null}, cleaned ${report.cleaned}`,
@@ -239,7 +240,7 @@ export function aggregate(identity: Identity, source: Inventory, mode: Mode, val
     lines.push(`${shard} ${valid ? "passed" : "failed"} ${report.elapsedMs}ms, Xcode ${report.xcode}, SDK ${report.sdk}, minimum free ${report.minimumFreeBytes} bytes`);
     lines.push(`setup ${report.setupMs}ms, queue ${session?.queueMs ?? 0}ms, build ${session?.buildMs ?? 0}ms`);
     if (!valid || report.listTimeouts || session?.listTimeouts) lines.push(...queueSummary(report));
-    else lines.push(initializationSummary(report), postBuildSummary(report));
+    else lines.push(`toolchain ${report.toolchainMs}ms`, initializationSummary(report), postBuildSummary(report));
     const tests = session?.tests ?? [];
     const failures = tests.filter((row, index) => !passed(row, expected[index]!));
     if (!valid) {

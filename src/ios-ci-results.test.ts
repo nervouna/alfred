@@ -38,7 +38,7 @@ function green(shard: string, mode: "full" | "cold" = "full"): Report {
   });
   return {
     ...identity, mode, shard, model: "ui-fixture", started: 1234, elapsedMs: 10000, minimumFreeBytes: 10_000_000,
-    phase: "complete", xcode: "27.2", sdk: "27.2", setupMs: 10, queueExit: 0, cleaned: true,
+    phase: "complete", xcode: "27.2", sdk: "27.2", setupMs: 10, toolchainMs: 2, queueExit: 0, cleaned: true,
     initialization: { elapsedMs: 7, exit: 0, verified: true },
     session: {
       phase: "complete", queueMs: 100, generateExit: 0, buildExit: 0, buildMs: 300, locations: [], tests,

@@ -16,7 +16,7 @@ import { eventIdentity, type Identity } from "./session.ts";
 
 type Simulator = Pick<Slot, "developer" | "sdk" | "runtime"> & { udid: string };
 const releaseLimitMs = 7 * 60_000;
-const readinessSeconds = 480;
+const readinessSeconds = 13 * 60;
 
 async function verifyIdle(
   root: string, { developer, sdk, udid, runtime }: Simulator, signal: AbortSignal, progress: Diagnostic, tools = { status, device },
@@ -94,7 +94,7 @@ export async function initializeSimulator(
     report.reason = "queue-job";
     try {
       stage.exit = await tools.start(argv, {
-        cwd: root, env: queueEnvironment(root, target.developer), signal, timeout: 18 * 60_000, grace: 165_000,
+        cwd: root, env: queueEnvironment(root, target.developer), signal, timeout: (readinessSeconds + 600) * 1000, grace: 165_000,
         error(chunk) { text += chunk.slice(0, 4096 - text.length); },
         output(chunk) { receipt += chunk.slice(0, 2048 - receipt.length); },
       }).finished;
@@ -135,7 +135,12 @@ async function execute(root: string, scratch: string, report: Report, cancel: Ab
   const expected = selections(source, mode, shard);
   need(expected.some(item => item.live) === Boolean(key));
   report.phase = "toolchain";
-  const target = await toolchain(signal, report);
+  const before = Date.now();
+  const target = await toolchain(signal, report).finally(() => {
+    const end = Date.now();
+    report.toolchainMs = end - before;
+    report.setupMs = end - started;
+  });
   const { developer, xcode, sdk, udid, runtime } = target;
   report.xcode = xcode;
   report.sdk = sdk;
@@ -245,7 +250,7 @@ async function run(identity: Identity, mode: Mode, shard: string, dir: string, s
   const report: Report = {
     phase: "isolation", xcode: null, sdk: null,
     ...identity, mode, shard, model: key ? liveModel : "ui-fixture", started: Date.now(), minimumFreeBytes: Number.MAX_SAFE_INTEGER,
-    elapsedMs: 0, setupMs: 0, initialization: null, queueExit: null, session: null, cleaned: false,
+    elapsedMs: 0, setupMs: 0, toolchainMs: 0, initialization: null, queueExit: null, session: null, cleaned: false,
   };
   function sample() {
     const { bsize, bavail } = statfsSync(root);
