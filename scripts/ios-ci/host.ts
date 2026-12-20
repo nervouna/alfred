@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
+import fs, { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { account, candidateCommand } from "./isolation.ts";
 import { setTimeout } from "node:timers/promises";
@@ -99,6 +99,24 @@ export function digest(dir: string, kind: "source" | "base" | "controller" | "ge
   const root = join(realpathSync(dirname(absolute)), basename(absolute));
   need(lstatSync(root).isDirectory());
   const hash = createHash("sha256");
+  const buffer = Buffer.alloc(256 * 1024);
+  function hashFile(file: string, stat: fs.Stats) {
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const opened = fs.fstatSync(fd);
+      need(opened.isFile() && opened.dev === stat.dev && opened.ino === stat.ino && opened.size === stat.size);
+      let remaining = stat.size;
+      while (remaining > 0) {
+        const length = Math.min(buffer.length, remaining);
+        need(fs.readSync(fd, buffer, 0, length, null) === length);
+        hash.update(buffer.subarray(0, length));
+        remaining -= length;
+      }
+      need(fs.readSync(fd, buffer, 0, 1, null) === 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
   function visit(entry: string) {
     const full = join(root, entry);
     if (kind === "generated") need(realpathSync(full) === full);
@@ -122,7 +140,7 @@ export function digest(dir: string, kind: "source" | "base" | "controller" | "ge
     } else {
       need(stat.isFile());
       hash.update(String(stat.size) + "\0");
-      hash.update(readFileSync(full));
+      hashFile(full, stat);
     }
   }
   if (kind === "generated") {
@@ -195,7 +213,7 @@ const listTimeout = "simq: `xcrun simctl list devices -j` did not finish within 
 type Observation = { exit: number; text: string; error: string };
 
 export async function observeQueue(
-  signal: AbortSignal, progress: Diagnostic, read: () => Promise<Observation>, holder?: Holder, owner = queueOwner,
+  signal: AbortSignal, progress: Diagnostic, read: (timeoutMs: number) => Promise<Observation>, holder?: Holder, owner = queueOwner,
 ) {
   for (let attempt = 1; attempt <= 2; attempt++) {
     progress.reason = "status";
@@ -203,7 +221,7 @@ export async function observeQueue(
     if (holder) verifyOwner(holder, progress, owner());
     delete progress.statusExit;
     progress.reason = "status";
-    const { exit, text, error } = await read();
+    const { exit, text, error } = await read(120_000);
     progress.statusExit = exit;
     signal.throwIfAborted();
     if (holder) verifyOwner(holder, progress, owner());
@@ -224,13 +242,13 @@ export async function observeQueue(
 }
 
 export async function status(root: string, developer: string, signal: AbortSignal, progress: Diagnostic, holder?: Holder) {
-  await observeQueue(signal, progress, async () => {
+  await observeQueue(signal, progress, async timeout => {
     const file = verifyQueue(root, progress);
     progress.reason = "status";
     let text = "";
     let error = "";
     const child = start([file, "status"], {
-      env: queueEnvironment(root, developer), cwd: root, signal, timeout: 70_000,
+      env: queueEnvironment(root, developer), cwd: root, signal, timeout,
       output(chunk) { if (text.length < 65_536) text += chunk; },
       error(chunk) { if (error.length < 1024) error += chunk; },
     });
