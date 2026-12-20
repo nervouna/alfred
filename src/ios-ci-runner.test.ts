@@ -4,14 +4,14 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { reviewIOS } from "../scripts/review-ios.ts";
-import { checkQueue, digest, environment, prepareWorkspace, toolchain, waitForDevice } from "../scripts/ios-ci/host.ts";
+import { checkQueue, digest, environment, prepareWorkspace, toolchain, verifyPostBuild, waitForDevice } from "../scripts/ios-ci/host.ts";
 import { account, boundaryProof, candidateCommand, invocation } from "../scripts/ios-ci/isolation.ts";
 import { eventIdentity, hostedRunner, type Facts } from "../scripts/ios-ci/session.ts";
 import { drivePush, withFixture, type Service } from "../scripts/ios-ci/driver.ts";
 import { start, type output } from "../scripts/ios-ci/process.ts";
 import { inventory, selections } from "../scripts/ios-ci/inventory.ts";
 import { dispatchTest, importMedia } from "../scripts/ios-ci/slot.ts";
-import type { TestResult } from "../scripts/ios-ci/results.ts";
+import type { Session, TestResult } from "../scripts/ios-ci/results.ts";
 
 const sha = "a".repeat(40);
 const identity = { base: "b".repeat(40), head: sha, run: "11", attempt: "1" };
@@ -110,20 +110,96 @@ function simulator(version: string, udid = "A".repeat(36)) {
   return { runtime, phone, ready };
 }
 
+function families(version: string) {
+  const { runtime, phone } = simulator(version);
+  const proType = { name: phone.name, identifier: "pro" };
+  const duoType = { name: "iPhone Duo", identifier: "duo" };
+  const pro = { ...runtime, supportedDeviceTypes: [proType] };
+  const duo = { ...runtime, identifier: "other." + runtime.identifier, supportedDeviceTypes: [duoType] };
+  const target = { ...phone, deviceTypeIdentifier: proType.identifier };
+  const other = { ...simulator(version, "B".repeat(36)).phone, name: duoType.name, deviceTypeIdentifier: duoType.identifier };
+  const devices = { [pro.identifier]: [target], [duo.identifier]: [other] };
+  return { pro, duo, target, other, devices };
+}
+
 test("same-version simulator families select the only supported phone in either order", async () => {
-  const { runtime, phone } = simulator("27.2");
-  const pro = { ...runtime, supportedDeviceTypes: [{ name: phone.name, identifier: "pro" }] };
-  const duo = { ...runtime, identifier: "other.iOS-27-2", supportedDeviceTypes: [{ name: "iPhone Duo", identifier: "duo" }] };
-  const devices = {
-    [pro.identifier]: [{ ...phone, deviceTypeIdentifier: "pro" }],
-    [duo.identifier]: [{ ...simulator("27.2", "B".repeat(36)).phone, name: "iPhone Duo", deviceTypeIdentifier: "duo" }],
-  };
+  const { pro, duo, target, devices } = families("27.2");
   for (const runtimes of [[duo, pro], [pro, duo]]) {
     const scan = discovery([{ runtimes, devices: {} }, { runtimes, devices }]);
-    const target = await scan.run();
-    assert.equal(target.runtime, pro.identifier);
-    assert.equal(target.udid, phone.udid);
+    const selected = await scan.run();
+    assert.equal(selected.runtime, pro.identifier);
+    assert.equal(selected.udid, target.udid);
     assert.deepEqual(scan.lists, ["27.2", "27.2"]);
+  }
+  const fallback = simulator("27.0", "C".repeat(36));
+  const both = { runtimes: [duo, fallback.runtime, pro], devices: { ...fallback.ready.devices, ...devices } };
+  assert.equal((await discovery([both]).run()).sdk, "27.2");
+});
+
+test("confirmation under the selected Xcode rejects conflicting family data without a second choice", async () => {
+  const { pro, duo, target, other, devices } = families("27.0");
+  const runtimes = [pro, duo];
+  const initial = { runtimes: [duo, pro], devices };
+  const confirmed = discovery([initial, { runtimes, devices }]);
+  assert.equal((await confirmed.run()).runtime, pro.identifier);
+  assert.deepEqual(confirmed.lists, ["27.2", "27.0"]);
+  const rival = { ...pro, identifier: duo.identifier };
+  const second = { ...other, name: target.name, deviceTypeIdentifier: target.deviceTypeIdentifier };
+  const missing = { ...duo, supportedDeviceTypes: undefined };
+  const onlyPro = { [pro.identifier]: [target] };
+  const conflict = { name: other.name, identifier: target.deviceTypeIdentifier };
+  for (const invalid of [
+    { runtimes: [pro, pro, duo], devices },
+    { runtimes: [pro, { ...duo, identifier: pro.identifier }], devices: onlyPro },
+    { runtimes: [pro, missing], devices: onlyPro },
+    { runtimes: [missing, pro], devices },
+    { runtimes: [pro, { ...duo, supportedDeviceTypes: [] }], devices: onlyPro },
+    { runtimes: [pro, { ...duo, supportedDeviceTypes: [{}] }], devices: onlyPro },
+    { runtimes: [pro, rival], devices: onlyPro },
+    { runtimes: [pro, rival], devices: { ...devices, [rival.identifier]: [second] } },
+    { runtimes: [{ ...pro, supportedDeviceTypes: [...pro.supportedDeviceTypes, conflict] }, duo], devices },
+    { runtimes, devices: { ...devices, [duo.identifier]: [second] } },
+    { runtimes, devices: { ...devices, [pro.identifier]: [{ ...target, deviceTypeIdentifier: "duo" }] } },
+    { runtimes, devices: { ...devices, [pro.identifier]: [target, second] } },
+    { runtimes, devices: { ...devices, [pro.identifier]: [{ ...target, udid: "invalid" }] } },
+  ]) {
+    const first = discovery([invalid, initial, initial]);
+    await assert.rejects(first.run());
+    assert.deepEqual(first.lists, ["27.2"]);
+    const changed = discovery([initial, invalid, initial]);
+    await assert.rejects(changed.run());
+    assert.deepEqual(changed.lists, ["27.2", "27.0"]);
+  }
+});
+
+test("the post-build read requires the same booted phone and family", async t => {
+  let now = 1000;
+  t.mock.method(Date, "now", () => now);
+  const { pro, duo, target, other } = families("27.2");
+  const slot = { developer: "developer", sdk: pro.version, runtime: pro.identifier, started: now };
+  const lease = { pid: 34, slot: "1", session: "session", udid: target.udid };
+  const phone = { ...target, state: "Booted" };
+  const runtimes = [duo, pro];
+  const devices = { [duo.identifier]: [other], [pro.identifier]: [phone] };
+  const ready = { runtimes, devices };
+  const changed = { ...pro, identifier: "new." + pro.identifier };
+  for (const scan of [
+    ready,
+    { runtimes: [duo, pro, pro], devices },
+    { runtimes: [duo, changed], devices: { [changed.identifier]: [phone] } },
+    { runtimes, devices: { ...devices, [pro.identifier]: [phone, phone] } },
+    { runtimes, devices: { ...devices, [pro.identifier]: [{ ...phone, deviceTypeIdentifier: "duo" }] } },
+    { runtimes, devices: { ...devices, [duo.identifier]: [phone] } },
+  ]) {
+    const session: Session = { phase: "build", queueMs: 1, generateExit: 0, buildExit: 0, buildMs: 1, tests: [], locations: [] };
+    const read = async () => {
+      now++;
+      return JSON.stringify(scan);
+    };
+    const verify = verifyPostBuild(slot, lease, session, AbortSignal.timeout(1000), read, () => lease);
+    if (scan === ready) await verify;
+    else await assert.rejects(verify);
+    assert.deepEqual(session.postBuild, { elapsedMs: 1, verified: scan === ready });
   }
 });
 
