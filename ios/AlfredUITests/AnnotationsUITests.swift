@@ -261,7 +261,8 @@ final class AnnotationsUITests: XCTestCase {
         let input = element("composer", in: app)
         let field = element("composer.field", in: app)
         let keyboard = app.keyboards.firstMatch
-        let button = app.buttons["发送"]
+        let buttons = app.buttons.matching(NSPredicate(format: "identifier == 'send'"))
+        let button = buttons.firstMatch
         input.tap()
         XCTAssertTrue(settledFrames {
             guard keyboardIsUp(in: app), field.exists else { return nil }
@@ -273,21 +274,28 @@ final class AnnotationsUITests: XCTestCase {
 
         dismissKeyboard(above: field, in: app)
         XCTAssertTrue(staysTrue { input.value as? String == text }, "the complete draft did not survive keyboard dismissal")
+        XCTAssertEqual(buttons.count, 1, "expected one Send button")
+        XCTAssertEqual(button.label, "发送", "the Send button has the wrong label")
         XCTAssertTrue(button.wait(for: \.isEnabled, toEqual: true, timeout: patience), "Send stayed disabled")
-        XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: patience), "Send stayed out of reach")
+        var target = CGRect.zero
         XCTAssertTrue(settledFrames {
-            guard field.exists, button.exists, button.isEnabled, button.isHittable else { return nil }
-            return [field.frame, button.frame]
-        }, "the composer and tappable Send button did not settle")
+            guard let composer = try? field.snapshot(), let send = try? button.snapshot(),
+                  send.isEnabled, !send.frame.isEmpty else { return nil }
+            target = send.frame
+            return [composer.frame, target]
+        }, "the composer and enabled Send button did not settle")
         XCTAssertFalse(keyboardIsUp(in: app), "the keyboard returned before sending")
         XCTAssertTrue(input.value as? String == text, "the draft changed before sending")
-        let target = button.frame
-        XCTAssertTrue(!target.isEmpty && app.windows.firstMatch.frame.contains(target), "Send is outside the window")
+        let center = CGPoint(x: target.midX, y: target.midY)
+        XCTAssertTrue(field.frame.contains(center), "the Send button center is outside the composer")
+        XCTAssertTrue(app.windows.firstMatch.frame.contains(target), "Send is outside the window")
 
         let stored = app.descendants(matching: .any).matching(
             NSPredicate(format: "identifier BEGINSWITH 'message.in.' AND NOT (identifier IN %@) AND label == %@", known, text)
         )
-        button.tap()
+        let origin = app.frame.origin
+        let offset = CGVector(dx: center.x - origin.x, dy: center.y - origin.y)
+        app.coordinate(withNormalizedOffset: .zero).withOffset(offset).tap()
         var count = 0
         XCTAssertTrue(wait(timeout: patience) {
             count = stored.count
