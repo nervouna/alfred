@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout } from "node:timers/promises";
 import { drivePush } from "../scripts/ios-ci/driver.ts";
+import { output } from "../scripts/ios-ci/process.ts";
+import { dispatchTest } from "../scripts/ios-ci/slot.ts";
+import type { TestResult } from "../scripts/ios-ci/results.ts";
 
 const foreground = "AlfredUITests/PushUITests/testNotificationsFollowTheForegroundRuleAndATapOpensTheChatAtItsMessage";
 const question = "AlfredUITests/PushUITests/testTappingAnActionOfAQuestionNotificationAnswersItInTheBackground";
@@ -16,7 +20,38 @@ function setup(t: TestContext) {
   const exits: number[] = [];
   writeFileSync(join(dir, "payload.json"), "{}");
   marker("ready-1");
-  return { dir, marker, has, exits };
+  const cancel = new AbortController();
+  const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(10_000)]);
+  const events: string[] = [];
+  const host = {
+    active: true,
+    async verify() {
+      events.push("verify");
+      await setTimeout(5, undefined, { signal });
+    },
+    async send(file: string) {
+      assert.equal(file, join(dir, "payload.json"));
+      events.push("send");
+      await setTimeout(5, undefined, { signal });
+      assert.equal(has("sent-" + (exits.length + 1)), false);
+      return 0;
+    },
+    async execute(argv: string[]) {
+      const result = await output(argv, { cwd: "/", env: {}, signal, timeout: 2000 });
+      const last = argv.at(-1)!;
+      if (last.startsWith("sent-")) {
+        assert.equal(has(last), true);
+        assert.equal(last, "sent-" + exits.length);
+        assert.equal(exits.at(-1), 0);
+        events.push(last);
+        host.advance();
+      }
+      return result;
+    },
+    advance() { marker("done"); },
+  };
+  const drive = (selector = question) => drivePush(selector, dir, exits, host.send, () => host.active, signal, 1, host);
+  return { dir, marker, has, exits, events, host, drive, cancel };
 }
 
 test("a stale acknowledgement blocks the first delivery", async t => {
@@ -40,4 +75,99 @@ test("a missing ready marker cannot complete a five-send history", async t => {
     return 0;
   }, () => true, AbortSignal.timeout(2000), 1));
   assert.deepEqual(exits, [0, 0, 0, 0, 0]);
+});
+
+test("the UI can advance as soon as each verified delivery is acknowledged", async t => {
+  for (const count of [5, 1, 4]) {
+    const { drive, host, events, exits, marker } = setup(t);
+    host.advance = () => marker(exits.length === count ? "done" : "ready-" + (exits.length + 1));
+    await drive(count === 5 ? foreground : question);
+    assert.deepEqual(exits, Array(count).fill(0));
+    const expected = [];
+    for (let n = 1; n <= count; n++) expected.push("verify", "send", "sent-" + n);
+    assert.deepEqual(events, expected);
+  }
+});
+
+test("four acknowledgements still block the next group when XCTest succeeds", async t => {
+  const { drive, host, marker, exits } = setup(t);
+  const row: TestResult = {
+    selector: foreground, exit: 0, done: false, serviceExit: 0, elapsedMs: 0, mediaExit: null,
+    pushes: exits, bundle: null, locations: [],
+  };
+  host.advance = () => marker(exits.length === 4 ? "done" : "ready-" + (exits.length + 1));
+  await assert.rejects(dispatchTest(row, async () => {
+    await drive(foreground);
+    row.done = true;
+  }), /Incomplete push/);
+  assert.deepEqual(exits, [0, 0, 0, 0]);
+  assert.equal(row.done, false);
+  assert.equal(row.exit, 0);
+});
+
+test("delivery and acknowledgement failures keep the original exit and never retry", async t => {
+  for (const code of [65, 0]) {
+    const { host, drive, has, events, exits } = setup(t);
+    const execute = host.execute;
+    host.execute = async argv => {
+      if (argv.at(-1) === "sent-1") throw new Error("Acknowledgement failed");
+      return execute(argv);
+    };
+    const send = host.send;
+    host.send = async file => {
+      await send(file);
+      return code;
+    };
+    await assert.rejects(drive(), code ? /Push failed/ : /Acknowledgement failed/);
+    assert.deepEqual(exits, [code]);
+    assert.deepEqual(events, ["verify", "send"]);
+    assert.equal(has("sent-1"), false);
+  }
+});
+
+test("premature markers during verification or delivery block the handoff", async t => {
+  for (const name of ["ready-2", "done", "sent-1"]) {
+    for (const stage of ["verify", "send"]) {
+      const { drive, host, marker, exits, events } = setup(t);
+      if (stage === "verify") host.verify = async () => marker(name);
+      else host.send = async () => {
+        marker(name);
+        return 0;
+      };
+      await assert.rejects(drive());
+      assert.deepEqual(exits, stage === "verify" ? [] : [0]);
+      assert.equal(events.includes("sent-1"), false);
+    }
+  }
+});
+
+test("replacement, missing or linked markers cannot finish an acknowledged history", async t => {
+  for (const change of ["replace", "missing", "link"]) {
+    const { drive, host, marker, dir, exits } = setup(t);
+    host.advance = () => {
+      const sent = join(dir, "sent-1");
+      renameSync(sent, join(dir, "old"));
+      if (change === "replace") marker("sent-1");
+      if (change === "link") symlinkSync("old", sent);
+      marker("done");
+    };
+    await assert.rejects(drive());
+    assert.deepEqual(exits, [0]);
+  }
+});
+
+test("session loss, cancellation and test exit stop pending work", async t => {
+  for (const stage of ["session", "cancel", "exit", "missing done"]) {
+    const { drive, host, exits, has, cancel } = setup(t);
+    if (stage === "session") host.verify = async () => { throw new Error("Session changed"); };
+    if (stage === "cancel") host.send = async () => {
+      cancel.abort();
+      return 0;
+    };
+    if (stage === "exit") host.verify = async () => { host.active = false; };
+    if (stage === "missing done") host.advance = () => { host.active = false; };
+    await assert.rejects(drive());
+    assert.deepEqual(exits, ["cancel", "missing done"].includes(stage) ? [0] : []);
+    assert.equal(has("sent-1"), stage === "missing done");
+  }
 });
