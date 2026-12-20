@@ -111,7 +111,8 @@ test("initial discovery waits for the requested runtime and phone, but never acc
   const scans = [{ runtimes: [], devices: {} }, { runtimes: [runtime], devices: {} }, ready];
   const signal = AbortSignal.timeout(1000);
   const progress = {};
-  assert.equal(await waitForDevice("27.2", "Shutdown", signal, async () => scans.shift()!, progress, 1), udid);
+  const found = await waitForDevice("27.2", "Shutdown", signal, async () => scans.shift()!, progress, 1);
+  assert.deepEqual(found, { udid, runtime: runtime.identifier });
   assert.deepEqual(progress, {});
   for (const phones of [[phone, phone], [{ ...phone, dataPath: "wrong" }], [{ ...phone, state: "Booted" }]]) {
     const list = async () => ({ runtimes: [runtime], devices: { [runtime.identifier]: phones } });

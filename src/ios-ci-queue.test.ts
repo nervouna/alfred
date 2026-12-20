@@ -4,10 +4,11 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { reviewIOS } from "../scripts/review-ios.ts";
 import { initializeSimulator } from "../scripts/ios-ci/cli.ts";
-import { observeQueue, queueEnvironment, status } from "../scripts/ios-ci/host.ts";
+import { environment, observeQueue, queueEnvironment, sessionLimitMs, status, verifyPostBuild } from "../scripts/ios-ci/host.ts";
+import { account, candidateCommand } from "../scripts/ios-ci/isolation.ts";
 import { hostedRunner } from "../scripts/ios-ci/session.ts";
 import { dispatchTest } from "../scripts/ios-ci/slot.ts";
-import type { Diagnostic, TestResult } from "../scripts/ios-ci/results.ts";
+import type { Diagnostic, Session, TestResult } from "../scripts/ios-ci/results.ts";
 
 const holder = { pid: 34, slot: "1", session: "original", udid: "device" };
 const facts = {
@@ -50,7 +51,7 @@ test("the status process allows transport time beyond the listing deadline and s
 
 function simulation(failure = "", exit = 0, readiness = samples) {
   const device = "iPhone 18 Pro (device)";
-  const target = { developer: "developer", sdk: "27.2", udid: holder.udid };
+  const target = { developer: "developer", sdk: "27.2", runtime: "host.iOS-27-2", udid: holder.udid };
   const root = "/synthetic";
   const cancel = new AbortController();
   const steps: string[] = [];
@@ -73,7 +74,7 @@ function simulation(failure = "", exit = 0, readiness = samples) {
       const stage = steps.includes("run") ? "stopped" : "original";
       steps.push(stage);
       if (failure === "unverified" && stage === "stopped") throw new Error("private");
-      return failure === stage ? "other" : holder.udid;
+      return { runtime: target.runtime, udid: failure === stage ? "other" : holder.udid };
     },
     async verifyBoundary() {
       const stage = steps.includes("run") ? "after" : "before";
@@ -211,6 +212,123 @@ test("only five consecutive responsive observations from the acquired slot allow
   const slow = simulation("", 0, "sample 0 131\nsample 0 5\nsample 0 10\nsample 1 3\nsample 2 1\nsample 3 0\nsample 4 0\nsample 5 1\n1\n");
   await slow.run();
   assert.equal(slow.report.initialization?.verified, true);
+});
+
+function handoff(clock: { now: number }, failure = "", duration = 10, remaining = sessionLimitMs) {
+  const runtime = { identifier: "host.iOS-27-2", version: "27.2", isAvailable: true };
+  const lease = { ...holder, udid: "A".repeat(36) };
+  const target = {
+    developer: "developer", sdk: runtime.version, runtime: runtime.identifier, started: clock.now - sessionLimitMs + remaining,
+  };
+  const session: Session = { phase: "build", queueMs: 100, generateExit: 0, buildExit: 0, buildMs: 500, tests: [], locations: [] };
+  const cancel = new AbortController();
+  const steps: string[] = [];
+  const owner = { ...lease };
+  if (failure === "cancel") cancel.abort();
+  if (failure === "session") owner.session = "other";
+  if (failure === "build") session.buildExit = 65;
+  const read: NonNullable<Parameters<typeof verifyPostBuild>[4]> = async (argv, options) => {
+    steps.push("list");
+    assert.deepEqual(argv, candidateCommand(target.developer, ["/usr/bin/xcrun", "simctl", "list", "-j"]));
+    assert.deepEqual(options.env, environment(target.developer));
+    assert.equal(options.cwd, "/");
+    assert.equal(options.input, undefined);
+    assert.equal(options.timeout, Math.min(300_000, remaining));
+    assert.equal(options.signal?.aborted, false);
+    clock.now += duration;
+    if (failure === "abort") cancel.abort();
+    if (failure === "owner") owner.pid++;
+    if (failure === "slot") owner.slot = "2";
+    if (failure === "changed") owner.session = "other";
+    if (failure === "error") throw new Error("private");
+    if (failure === "malformed") return "private";
+    if (failure === "runtime") runtime.identifier = "other.iOS-27-2";
+    if (failure === "sdk") runtime.version = "27.1";
+    const udid = failure === "device" ? "B".repeat(36) : lease.udid;
+    const phone = {
+      name: "iPhone 18 Pro", isAvailable: failure !== "unavailable", udid,
+      state: failure === "state" ? "Shutdown" : "Booted",
+      dataPath: failure === "path" ? "private" : join(account.home, "Library/Developer/CoreSimulator/Devices", udid, "data"),
+    };
+    const phones = failure === "missing" ? [] : [phone];
+    if (failure === "duplicate") phones.push(phone);
+    const runtimes = failure === "ambiguous" ? [runtime, runtime] : [runtime];
+    return JSON.stringify({ runtimes, devices: { [runtime.identifier]: phones } });
+  };
+  async function run() {
+    await verifyPostBuild(target, lease, session, cancel.signal, read, () => owner);
+    const inspect = async () => {
+      await observeQueue(cancel.signal, session, async () => {
+        steps.push("status");
+        const value = failure === "125" ? timeout : ready;
+        const text = value.text.replace("(device)", "(" + lease.udid + ")");
+        return { ...value, text, exit: failure === "124" ? 124 : value.exit };
+      }, lease, () => owner);
+      return { ...facts, udid: lease.udid };
+    };
+    const runner = hostedRunner({ ...facts, udid: lease.udid }, inspect, async () => {
+      steps.push("test");
+      return 0;
+    });
+    await runner.verify(facts.head, "hosted");
+    steps.push("service");
+    await reviewIOS(runner, facts.head, {
+      kind: "hosted", stage: "test", selector: "AlfredUITests/ChatUITests", bundle: "result",
+      pairing: async () => ({
+        version: 1, server: "http://127.0.0.1:8787", access: { clientId: "app-dev.access", clientSecret: "synthetic" },
+        device: { id: "abc234", token: "x".repeat(43) },
+      }),
+    });
+  }
+  return { run, session, steps };
+}
+
+test("one fresh restricted read precedes normal queue verification even on a slow device", async t => {
+  const clock = { now: sessionLimitMs };
+  t.mock.method(Date, "now", () => clock.now);
+  for (const duration of [10, 234_000]) {
+    const { run, session, steps } = handoff(clock, "", duration);
+    await run();
+    assert.deepEqual(steps, ["list", "status", "service", "status", "status", "status", "test"]);
+    assert.deepEqual(session.postBuild, { elapsedMs: duration, verified: true });
+    await assert.rejects(run());
+    assert.equal(steps.length, 7);
+  }
+  for (const failure of ["124", "125"]) {
+    const { run, session, steps } = handoff(clock, failure);
+    await assert.rejects(run());
+    assert.deepEqual(steps, failure === "125" ? ["list", "status", "status"] : ["list", "status"]);
+    assert.equal(session.statusExit, Number(failure));
+  }
+});
+
+test("a failed build, cancelled slot or unverified response cannot reach services or tests", async t => {
+  const clock = { now: sessionLimitMs };
+  t.mock.method(Date, "now", () => clock.now);
+  for (const failure of ["build", "session", "cancel", "expired"]) {
+    const { run, session, steps } = handoff(clock, failure, 10, failure === "expired" ? 0 : sessionLimitMs);
+    await assert.rejects(run(), failure);
+    assert.deepEqual(steps, []);
+    assert.equal(session.buildExit, failure === "build" ? 65 : 0);
+    assert.equal(session.buildMs, 500);
+  }
+  for (const failure of [
+    "abort", "owner", "slot", "changed", "error", "malformed", "runtime", "sdk", "device", "unavailable",
+    "state", "path", "missing", "duplicate", "ambiguous", "timeout", "overall",
+  ]) {
+    const duration = failure === "timeout" ? 300_001 : 10;
+    const { run, session, steps } = handoff(clock, failure, duration, failure === "overall" ? 10 : sessionLimitMs);
+    await assert.rejects(run(), failure);
+    await assert.rejects(run());
+    assert.deepEqual(steps, ["list"], failure);
+    assert.deepEqual(session.postBuild, { elapsedMs: duration, verified: false });
+    assert.equal(session.buildExit, 0);
+    assert.equal(session.buildMs, 500);
+    assert.equal(session.phase, "post-build");
+    assert.ok(session.reason);
+    if (failure === "timeout" || failure === "overall") assert.equal(session.reason, "post-build-timeout");
+    assert.doesNotMatch(JSON.stringify(session), /private|AAAA|BBBB|original|developer/);
+  }
 });
 
 test("missing queue integrity evidence blocks even the first observation", async () => {
