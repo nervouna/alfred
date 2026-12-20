@@ -1,0 +1,164 @@
+name: Inspect push handoff
+on:
+  pull_request:
+    branches: [main]
+    types: [opened]
+permissions: {}
+jobs:
+  inspect:
+    if: >-
+      github.repository == 'nervouna/alfred' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.base.sha == '03ebdaedbd5ea1339feb3f53a671b101cd86e94e' &&
+      github.head_ref == '697-trace-push-handoff' &&
+      github.run_attempt == '1'
+    runs-on: xcode-27
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+          token: ""
+      - name: Measure restricted marker calls on the public base
+        shell: bash
+        run: |
+          exec 3>&1 >/dev/null 2>&1
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]]
+          [[ -z "$(ls -A "$GITHUB_WORKSPACE")" ]]
+          base=03ebdaedbd5ea1339feb3f53a671b101cd86e94e
+          trial="$(mktemp -d "$RUNNER_TEMP/probe.XXXXXXXX")"
+          trap 'rm -rf "$trial"' EXIT
+          cd "$trial"
+          mkdir -m 700 home
+          export HOME="$trial/home"
+          curl -fsS --max-time 90 "https://codeload.github.com/nervouna/alfred/tar.gz/$base" -o base.tgz
+          tar -xzf base.tgz
+          cd "alfred-$base"
+          env -i HOME="$HOME" PATH="$PATH" npm ci --ignore-scripts --no-fund --no-audit --cache "$trial/npm"
+          env -i HOME="$HOME" PATH="$PATH" GITHUB_ACTIONS=true GITHUB_WORKSPACE="$GITHUB_WORKSPACE" \
+            RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_TEMP="$RUNNER_TEMP" RUNNER_OS="$RUNNER_OS" \
+            RUNNER_ARCH="$RUNNER_ARCH" node --input-type=module >&3 <<'JS'
+          import { chmodSync, existsSync, mkdtempSync, readdirSync, rmdirSync, rmSync } from "node:fs";
+          import { join } from "node:path";
+          import { drivePush } from "./scripts/ios-ci/driver.ts";
+          import { environment, hosted, need } from "./scripts/ios-ci/host.ts";
+          import { pushes } from "./scripts/ios-ci/inventory.ts";
+          import { account, cleanScratch, handOff, invocation, prepareBoundary } from "./scripts/ios-ci/isolation.ts";
+          import { start } from "./scripts/ios-ci/process.ts";
+          const root = mkdtempSync("/private/tmp/at-");
+          const scratch = mkdtempSync("/private/tmp/ios-");
+          const cancel = new AbortController();
+          for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(name, () => cancel.abort());
+          const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(480000)]);
+          async function exercise(developer, selector, count) {
+            const dir = mkdtempSync(join(scratch, "test-"));
+            chmodSync(dir, 0o755);
+            await handOff(dir, signal);
+            const push = join(dir, "push");
+            const options = { cwd: "/", env: environment(developer), signal };
+            const has = name => existsSync(join(push, name));
+            async function run(phase, command) {
+              const before = Date.now();
+              const { argv } = invocation(developer, "/", command, {});
+              let text = "";
+              const exit = await start(argv, { ...options, timeout: 5000, output(chunk) {
+                text += chunk.slice(0, 128);
+              }}).finished;
+              console.log(phase, "exit", exit, "ms", Date.now() - before);
+              need(exit === 0 && text.length < 128);
+              return text.trim();
+            }
+            await run("prepare", ["/bin/mkdir", "-m", "755", push]);
+            const swift = `
+              import Foundation
+              let dir = URL(filePath: ProcessInfo.processInfo.environment["TEST_RUNNER_ALFRED_PUSH_DIR"]!)
+              try JSONSerialization.data(withJSONObject: ["eventId": 1]).write(to: dir.appending(path: "payload.json"))
+              for n in 1...${count} {
+                let ready = dir.appending(path: "ready-" + String(n))
+                let sent = dir.appending(path: "sent-" + String(n))
+                guard !FileManager.default.fileExists(atPath: sent.path) else { exit(21) }
+                try Data().write(to: ready, options: .withoutOverwriting)
+                let deadline = ContinuousClock.now.advanced(by: .seconds(180))
+                while !FileManager.default.fileExists(atPath: sent.path) {
+                  guard ContinuousClock.now < deadline else { exit(22) }
+                  Thread.sleep(forTimeInterval: 0.1)
+                }
+                let request = try FileManager.default.attributesOfItem(atPath: ready.path)
+                let ack = try FileManager.default.attributesOfItem(atPath: sent.path)
+                guard let a = request[.creationDate] as? Date, let b = ack[.creationDate] as? Date,
+                      b > a, ack[.size] as? Int == 0, ack[.referenceCount] as? Int == 1 else { exit(23) }
+              }
+              try Data().write(to: dir.appending(path: "done"), options: .withoutOverwriting)
+            `;
+            const { argv } = invocation(developer, "/", ["/usr/bin/xcrun", "swift", "-e", swift], { TEST_RUNNER_ALFRED_PUSH_DIR: push });
+            const writer = start(argv, { ...options, timeout: 240000 });
+            const exits = [];
+            let leases = 0;
+            let validated = 0;
+            let confirmed = 0;
+            const send = async file => {
+              need(file === join(push, "payload.json") && validated === confirmed + 1 && !has("sent-" + validated));
+              await run("send", ["/usr/bin/true"]);
+              return 0;
+            };
+            try {
+              await drivePush(selector, push, exits, send, writer.active, signal, 500, {
+                uid: account.uid,
+                async verify() {
+                  need(leases === confirmed && has("ready-" + (leases + 1)));
+                  console.log("lease", ++leases);
+                },
+                async execute(command) {
+                  const action = command.at(-1);
+                  if (action === "verify") {
+                    need(leases === validated + 1);
+                    const result = await run("payload", command);
+                    validated++;
+                    return result;
+                  }
+                  need(action === "sent-" + (confirmed + 1) && exits.length === validated && exits.at(-1) === 0);
+                  const result = await run("acknowledge", command);
+                  need(has(action) && /^\d+:\d+$/.test(result));
+                  console.log("confirmed", ++confirmed);
+                  return result;
+                },
+              });
+              need(await writer.finished === 0 && confirmed === count && exits.length === count && has("done"));
+              console.log("complete", count);
+            } finally {
+              console.log("writer", await writer.stop(), "sends", exits.length, "confirmed", confirmed);
+              await cleanScratch(dir);
+              rmdirSync(dir);
+            }
+          }
+          try {
+            need(hosted(process.env));
+            chmodSync(scratch, 0o711);
+            await prepareBoundary(root, signal, {});
+            console.log("account verified");
+            const names = readdirSync("/Applications").filter(name => /^Xcode_27\.\d+(?:\.\d+)?\.app$/.test(name));
+            const name = names.find(n => n === "Xcode_27.2.app") ?? names.sort().at(-1);
+            need(name);
+            const developer = "/Applications/" + name + "/Contents/Developer";
+            const [foreground, question] = pushes.keys();
+            for (const [selector, count] of [[question, 1], [foreground, 5], [question, 4]]) {
+              signal.throwIfAborted();
+              console.log("begin", count);
+              try {
+                await exercise(developer, selector, count);
+              } catch {
+                console.log("blocked", count);
+                process.exitCode = 1;
+              }
+            }
+          } catch {
+            console.log("setup failed");
+            process.exitCode = 1;
+          } finally {
+            rmSync(root, { recursive: true, force: true });
+            rmdirSync(scratch);
+          }
+          JS

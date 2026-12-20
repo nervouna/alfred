@@ -23,9 +23,11 @@ function setup(t: TestContext) {
   const cancel = new AbortController();
   const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(10_000)]);
   const events: string[] = [];
+  const failures: unknown[] = [];
   const host = {
     uid: process.getuid!(),
     active: true,
+    failed(failure: unknown) { failures.push(failure); },
     async verify() {
       events.push("verify");
       await setTimeout(5, undefined, { signal });
@@ -54,8 +56,41 @@ function setup(t: TestContext) {
     advance() { marker("done"); },
   };
   const drive = (selector = question) => drivePush(selector, dir, exits, host.send, () => host.active, signal, 1, host);
-  return { dir, marker, has, exits, events, host, drive, cancel };
+  return { dir, marker, has, exits, events, host, drive, cancel, failures };
 }
+
+test("the first unconfirmed push step survives cancellation, early exit and a host stop", async t => {
+  for (const [phase, cause, running] of [
+    ["markers", "invalid", true],
+    ["session", "invalid", true],
+    ["payload", "exit", true],
+    ["payload", "timeout", true],
+    ["send", "exit", true],
+    ["acknowledge", "cancelled", true],
+    ["completion", "test-exit", false],
+  ] as const) {
+    const { host, drive, marker, cancel, exits, failures } = setup(t);
+    if (phase === "markers") marker("sent-1");
+    if (phase === "session") host.verify = async () => { throw new Error("private"); };
+    if (phase === "payload") {
+      host.execute = () => output(["/bin/sh", "-c", cause === "timeout" ? "exec sleep 5" : "exit 19"],
+        { cwd: "/", env: {}, timeout: cause === "timeout" ? 50 : 2000 });
+    }
+    if (phase === "send") host.send = async () => 65;
+    if (phase === "acknowledge") host.send = async () => {
+      cancel.abort();
+      return 0;
+    };
+    if (phase === "completion") host.advance = () => { host.active = false; };
+    await assert.rejects(drive());
+    assert.equal(failures.length, 1);
+    assert.partialDeepStrictEqual(failures[0], { phase, cause, running });
+    if (phase === "payload") assert.partialDeepStrictEqual(failures[0], { exit: cause === "timeout" ? 124 : 19 });
+    assert.doesNotMatch(JSON.stringify(failures), /private|payload\.json|sleep/);
+    const expected = ["acknowledge", "completion"].includes(phase) ? [0] : [];
+    assert.deepEqual(exits, phase === "send" ? [65] : expected);
+  }
+});
 
 test("a stale acknowledgement blocks the first delivery", async t => {
   const { dir, marker, exits } = setup(t);
