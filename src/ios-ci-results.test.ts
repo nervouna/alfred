@@ -66,8 +66,8 @@ test("live acceptance requires each paid group on one trusted SHA, with only the
     }
   }
   assert.deepEqual(paid, [
-    "AlfredUITests/ChatUITests", "AlfredUITests/TasksUITests", "AlfredUITests/AnnotationsUITests",
-    "AlfredUITests/ShareUITests", "AlfredUITests/RunsUITests", "AlfredUITests/QuestionsUITests",
+    "AlfredUITests/ChatUITests", "AlfredUITests/TasksUITests", "AlfredUITests/ShareUITests",
+    "AlfredUITests/AnnotationsUITests", "AlfredUITests/RunsUITests", "AlfredUITests/QuestionsUITests",
     "AlfredUITests/BotsUITests", "AlfredUITests/PushUITests/testTappingAnActionOfAQuestionNotificationAnswersItInTheBackground",
   ]);
   const accepted = (values: unknown[]) => aggregate(main, source, "live", values).ok;
@@ -113,6 +113,68 @@ test("the full plan covers both targets exactly once and cold trials stay indepe
   assert.equal(aggregate(identity, source, "cold", cold).ok, true);
   assert.equal(aggregate(identity, source, "full", cold).ok, false);
   assert.equal(aggregate(identity, source, "full", reports).ok, true);
+});
+
+test("Share runs first with both methods and preserves document seeds and live requirements", () => {
+  for (const mode of ["full", "live"] as const) {
+    const groups = selections(source, mode, "documents");
+    assert.deepEqual(groups.map(group => group.selector), [
+      "AlfredUITests/ShareUITests", "AlfredUITests/DocumentsUITests", "AlfredUITests/AnnotationsUITests",
+    ]);
+    assert.deepEqual(groups[0]!.ids, [
+      "AlfredUITests/ShareUITests/testAPhotoSharedFromPhotosArrivesAsAMessageWithItsFile",
+      "AlfredUITests/ShareUITests/testWithoutAPairingTheSheetAsksToPairFirst",
+    ]);
+    assert.deepEqual(groups.map(group => group.seeds), [[], ["--seed-documents"], ["--seed-documents"]]);
+    const live = [{ answers: 1, stopped: 0 }, undefined, { answers: 2, stopped: 0 }];
+    assert.deepEqual(groups.map(group => group.live), mode === "live" ? live : [undefined, undefined, undefined]);
+  }
+});
+
+test("only a single successful Share import timed within its row and shard qualifies", () => {
+  const report = green("documents");
+  const tests = report.session!.tests;
+  const share = tests.find(row => row.selector.endsWith("/ShareUITests"))!;
+  const accepted = () => checkShard(identity, source, "full", "documents", report);
+  const original = { ...share, mediaMs: 7 };
+  for (const change of [
+    { mediaMs: undefined }, { mediaMs: 0 }, { mediaMs: 11 }, { mediaMs: 300_001, elapsedMs: 320_000 },
+    { mediaExit: undefined }, { mediaExit: null }, { mediaExit: 1 }, { mediaExit: 124 }, { mediaExit: 143 },
+  ]) {
+    Object.assign(share, original, change);
+    report.elapsedMs = 400_000;
+    assert.equal(accepted(), false);
+  }
+  Object.assign(share, original, { mediaMs: 234_000, elapsedMs: 240_000 });
+  assert.equal(accepted(), true);
+  report.elapsedMs = 200_000;
+  assert.equal(accepted(), false);
+  report.elapsedMs = 400_000;
+  tests.reverse();
+  assert.equal(accepted(), false);
+  tests.reverse();
+  tests.push(share);
+  assert.equal(accepted(), false);
+  tests.pop();
+  const documents = tests.find(row => row.selector.endsWith("/DocumentsUITests"))!;
+  Object.assign(documents, { mediaMs: 1 });
+  assert.equal(accepted(), false);
+  documents.mediaExit = 0;
+  assert.equal(accepted(), false);
+});
+
+test("an import timeout before XCTest retains the duration, exit and service cleanup", () => {
+  const report = green("documents");
+  const session = report.session!;
+  const share = session.tests.find(row => row.selector.endsWith("/ShareUITests"))!;
+  Object.assign(report, { phase: "session", elapsedMs: 350_000, queueExit: 1 });
+  Object.assign(share, { mediaExit: 124, mediaMs: 300_025, elapsedMs: 305_000, exit: null, bundle: null });
+  session.phase = "share";
+  session.tests = [share];
+  const result = aggregate(identity, source, "full", [report]);
+  assert.equal(result.ok, false);
+  assert.match(result.lines.join("\n"), /media 300025ms, exit 124/);
+  assert.match(result.lines.join("\n"), /failed group AlfredUITests\/ShareUITests, exit null, service exit 0/);
 });
 
 test("every shard requires verified initialization counted inside setup and wall time", () => {
