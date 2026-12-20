@@ -73,6 +73,7 @@ test("live acceptance requires each paid group on one trusted SHA, with only the
   ]);
   const accepted = (values: unknown[]) => aggregate(main, source, "live", values).ok;
   assert.equal(accepted(rows), true);
+  assert.equal(accepted([{ ...rows[0], session: { ...rows[0]!.session, postBuild: undefined } }, ...rows.slice(1)]), false);
   assert.equal(accepted([{ ...rows[0], initialization: null }, ...rows.slice(1)]), false);
   assert.equal(accepted(reports), false);
   assert.equal(aggregate(main, source, "full", rows).ok, false);
@@ -200,6 +201,42 @@ test("every shard requires verified initialization counted inside setup and wall
     }
     assert.equal(checkShard(identity, source, first.mode, first.shard, { ...first, elapsedMs: 9 }), false);
   }
+});
+
+test("each shard requires one verified post-build observation inside its own time budget", () => {
+  for (const rows of [cold, reports]) {
+    const first = rows[0]!;
+    const session = first.session!;
+    const result = (postBuild: unknown, elapsedMs = 400_000) => aggregate(identity, source, first.mode, [
+      { ...first, elapsedMs, session: { ...session, postBuild } }, ...rows.slice(1),
+    ]);
+    const slow = { elapsedMs: 234_000, verified: true };
+    assert.equal(result(slow).ok, true);
+    for (const evidence of [
+      undefined, null, {}, [slow, slow], { ...slow, verified: false }, { elapsedMs: 23 }, { verified: true },
+      { ...slow, elapsedMs: 0 }, { ...slow, elapsedMs: 300_001 }, { ...slow, raw: "private" },
+    ]) {
+      const invalid = result(evidence);
+      assert.equal(invalid.ok, false);
+      assert.doesNotMatch(invalid.lines.join("\n"), /private/);
+    }
+    assert.equal(result(slow, slow.elapsedMs + first.setupMs + session.queueMs + session.buildMs).ok, false);
+  }
+});
+
+test("a post-build timeout retains the successful build and reports no device details", () => {
+  const first = cold[0]!;
+  const session = {
+    ...first.session, phase: "post-build", reason: "post-build-timeout", tests: [],
+    postBuild: { elapsedMs: 300_021, verified: false },
+  };
+  const failed = { ...first, session, queueExit: 1, phase: "session", elapsedMs: 400_000 };
+  const result = aggregate(identity, source, "cold", [failed, ...cold.slice(1)]);
+  assert.equal(result.ok, false);
+  const text = result.lines.join("\n");
+  for (const part of ["build 300ms", "build exit 0", "stage session/post-build", "post-build 300021ms, verified false",
+    "session reason post-build-timeout", "last none"]) assert.ok(text.includes(part), part);
+  assert.ok(!text.includes(deviceId));
 });
 
 test("failed initialization retains its own duration and exit without a test session", () => {

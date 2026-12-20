@@ -268,6 +268,11 @@ test("one signed build feeds independent tests, adding media only for Share and 
     ["xcodegen", "generate"], ["xcodebuild", "build-for-testing"], ["xcodebuild", "test-without-building"],
     ["xcrun", "simctl"], ["xcodebuild", "test-without-building"],
   ]);
+  assert.deepEqual(calls[1]!.argv, [
+    "xcodebuild", "build-for-testing", "-project", "ios/Alfred.xcodeproj", "-scheme", "Alfred",
+    "-destination", "id=device", "-derivedDataPath", "ios/build", "-parallel-testing-enabled", "NO", "-jobs", "2",
+  ]);
+  for (const { argv } of calls.slice(2)) assert.ok(!argv.includes("-jobs"));
   assert.ok(calls[3]!.argv.includes("addmedia"));
   for (const { argv, env } of calls.slice(0, -1)) {
     assert.deepEqual(env, {});
