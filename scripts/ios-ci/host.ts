@@ -11,6 +11,7 @@ import type { Mode } from "./inventory.ts";
 export const queueRevision = "c434342d1acd9c33dead1c36b1072d1459d9c2c8";
 export const sessionLimitMs = 85 * 60_000;
 export const postBuildLimitMs = 5 * 60_000;
+const discoveryLimitMs = 150_000;
 const queueHash = "1b719365847ab4155af8b91098aeaa81b4d6447d9aeb4600c9396819ee841c3e";
 export const path = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
@@ -261,31 +262,39 @@ export async function status(root: string, developer: string, signal: AbortSigna
 
 interface Runtime { identifier: string; isAvailable: boolean; version: string }
 interface Device { name: string; udid: string; isAvailable: boolean; state: string; dataPath: string }
+interface Listing { runtimes: Runtime[]; devices: Record<string, Device[]> }
 
-export async function waitForDevice(
-  sdk: string, state: "Booted" | "Shutdown", signal: AbortSignal,
-  list: () => Promise<{ runtimes: Runtime[]; devices: Record<string, Device[]> }>,
-  progress: Diagnostic = {}, interval = 2000,
+function matchDevice(data: Listing, sdk: string, state: "Booted" | "Shutdown", progress: Diagnostic) {
+  const matches = data.runtimes.filter(row => row.isAvailable === true && row.identifier.includes(".iOS-") && row.version === sdk);
+  need(matches.length <= 1);
+  const runtime = matches[0];
+  if (!runtime) return;
+  progress.reason = "simulator";
+  const devices = data.devices[runtime.identifier] ?? [];
+  const phones = devices.filter(row => row.isAvailable === true && row.name === "iPhone 18 Pro");
+  if (!phones.length) return;
+  need(phones.length === 1);
+  const phone = phones[0]!;
+  need(phone.state === state && /^[A-F0-9-]{36}$/i.test(phone.udid));
+  need(phone.dataPath === join(account.home, "Library/Developer/CoreSimulator/Devices", phone.udid, "data"));
+  delete progress.reason;
+  return { udid: phone.udid, runtime: runtime.identifier };
+}
+
+export async function waitForDevice<T extends { sdk: string }>(
+  targets: T[], state: "Booted" | "Shutdown", signal: AbortSignal,
+  list: () => Promise<Listing>, progress: Diagnostic = {}, interval = 2000,
 ) {
   for (;;) {
     signal.throwIfAborted();
     progress.reason = "runtime";
     const data = await list();
     signal.throwIfAborted();
-    const matches = data.runtimes.filter(row => row.isAvailable === true && row.identifier.includes(".iOS-") && row.version === sdk);
-    need(matches.length <= 1);
-    const runtime = matches[0];
-    if (runtime) progress.reason = "simulator";
-    const devices = runtime ? data.devices[runtime.identifier] : undefined;
-    const phones = devices?.filter(row => row.isAvailable === true && row.name === "iPhone 18 Pro") ?? [];
-    if (runtime && phones.length === 1) {
-      const phone = phones[0]!;
-      need(phone.state === state && /^[A-F0-9-]{36}$/i.test(phone.udid));
-      need(phone.dataPath === join(account.home, "Library/Developer/CoreSimulator/Devices", phone.udid, "data"));
-      delete progress.reason;
-      return { udid: phone.udid, runtime: runtime.identifier };
+    for (const target of targets) {
+      const match = matchDevice(data, target.sdk, state, progress);
+      if (match) return { ...target, ...match };
     }
-    need(state === "Shutdown" && phones.length === 0);
+    need(state === "Shutdown");
     await setTimeout(interval, undefined, { signal });
   }
 }
@@ -294,11 +303,16 @@ function listCommand(developer: string) {
   return candidateCommand(developer, ["/usr/bin/xcrun", "simctl", "list", "-j"]);
 }
 
+async function listDevices(developer: string, signal: AbortSignal, read = output): Promise<Listing> {
+  const opts = { cwd: "/", env: environment(developer), signal, timeout: 120_000 };
+  const data = JSON.parse(await read(listCommand(developer), opts));
+  signal.throwIfAborted();
+  return data;
+}
+
 export async function device(developer: string, sdk: string, state: "Booted" | "Shutdown", signal: AbortSignal, progress?: Diagnostic) {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(150_000)]);
-  const opts = { cwd: "/", env: environment(developer), signal: deadline, timeout: 120_000 };
-  const argv = listCommand(developer);
-  return waitForDevice(sdk, state, deadline, async () => JSON.parse(await output(argv, opts)), progress);
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(discoveryLimitMs)]);
+  return waitForDevice([{ sdk }], state, deadline, () => listDevices(developer, deadline), progress);
 }
 
 export async function verifyPostBuild(
@@ -314,7 +328,7 @@ export async function verifyPostBuild(
     signal.throwIfAborted();
     need(timeout > 0);
     verifyOwner(holder, session, owner());
-    const found = await waitForDevice(target.sdk, "Booted", signal, async () => {
+    const found = await waitForDevice([{ sdk: target.sdk }], "Booted", signal, async () => {
       session.reason = "post-build-read";
       const text = await read(listCommand(target.developer), { cwd: "/", env: environment(target.developer), signal, timeout });
       const data = JSON.parse(text);
@@ -334,26 +348,43 @@ export async function verifyPostBuild(
   session.postBuild.verified = true;
 }
 
-export async function toolchain(signal: AbortSignal, progress: Diagnostic) {
-  const names = readdirSync("/Applications").filter(name => /^Xcode_27\.\d+(?:\.\d+)?\.app$/.test(name)).sort().reverse();
+export async function toolchain(
+  signal: AbortSignal, progress: Diagnostic, installed = readdirSync("/Applications"), read = output, interval = 2000,
+) {
+  const names = installed.filter(name => /^Xcode_27\.\d+(?:\.\d+)?\.app$/.test(name)).sort().reverse();
   const preferred = "Xcode_27.2.app";
-  const attempted = new Set<string>();
+  const targets: { developer: string; xcode: string; sdk: string }[] = [];
   for (const name of new Set([preferred, ...names])) {
+    signal.throwIfAborted();
     if (!names.includes(name)) continue;
     const developer = "/Applications/" + name + "/Contents/Developer";
     const opts = { cwd: "/", env: environment(developer), signal, timeout: 90_000 };
     try {
-      const version = await output(["/usr/bin/xcodebuild", "-version"], opts);
+      const version = await read(["/usr/bin/xcodebuild", "-version"], opts);
+      signal.throwIfAborted();
       const xcode = /^Xcode (27\.\d+(?:\.\d+)?)\s/.exec(version)?.[1];
-      const sdk = await output(["/usr/bin/xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"], opts);
+      const sdk = await read(["/usr/bin/xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"], opts);
       need(xcode && /^27\.\d+$/.test(sdk));
-      if (attempted.has(sdk)) continue;
-      attempted.add(sdk);
-      const simulator = await device(developer, sdk, "Shutdown", signal, progress);
-      return { developer, xcode, sdk, ...simulator };
+      if (targets.some(target => target.sdk === sdk)) continue;
+      const target = { developer, xcode, sdk };
+      if (sdk === "27.2") targets.unshift(target);
+      else targets.push(target);
     } catch {
       signal.throwIfAborted();
     }
   }
-  throw new Error("Missing Xcode or simulator");
+  const first = targets[0];
+  need(first);
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(discoveryLimitMs)]);
+  const list = () => listDevices(first.developer, deadline, read);
+  const selected = await waitForDevice(targets, "Shutdown", deadline, list, progress, interval);
+  if (selected.developer !== first.developer) {
+    progress.reason = "runtime";
+    const data = await listDevices(selected.developer, deadline, read);
+    const confirmed = matchDevice(data, selected.sdk, "Shutdown", progress);
+    progress.reason = "device";
+    need(confirmed && confirmed.udid === selected.udid && confirmed.runtime === selected.runtime);
+    delete progress.reason;
+  }
+  return selected;
 }

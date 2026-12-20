@@ -4,11 +4,11 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { reviewIOS } from "../scripts/review-ios.ts";
-import { checkQueue, digest, prepareWorkspace, waitForDevice } from "../scripts/ios-ci/host.ts";
+import { checkQueue, digest, environment, prepareWorkspace, toolchain, waitForDevice } from "../scripts/ios-ci/host.ts";
 import { account, boundaryProof, candidateCommand, invocation } from "../scripts/ios-ci/isolation.ts";
 import { eventIdentity, hostedRunner, type Facts } from "../scripts/ios-ci/session.ts";
 import { drivePush, withFixture, type Service } from "../scripts/ios-ci/driver.ts";
-import { start } from "../scripts/ios-ci/process.ts";
+import { start, type output } from "../scripts/ios-ci/process.ts";
 import { inventory, selections } from "../scripts/ios-ci/inventory.ts";
 import { dispatchTest, importMedia } from "../scripts/ios-ci/slot.ts";
 import type { TestResult } from "../scripts/ios-ci/results.ts";
@@ -100,28 +100,126 @@ test("only the two empty Xcode package directories are prepared before the sourc
   assert.throws(() => prepareWorkspace(root, prepared.base));
 });
 
-test("initial discovery waits for the requested runtime and phone, but never accepts an unverified device", async () => {
-  const runtime = { identifier: "host.iOS-27-2", isAvailable: true, version: "27.2" };
-  const udid = "A".repeat(36);
+function simulator(version: string, udid = "A".repeat(36)) {
+  const runtime = { identifier: "host.iOS-" + version.replace(".", "-"), isAvailable: true, version };
   const phone = {
     name: "iPhone 18 Pro", udid, isAvailable: true, state: "Shutdown",
     dataPath: join(account.home, "Library/Developer/CoreSimulator/Devices", udid, "data"),
   };
   const ready = { runtimes: [runtime], devices: { [runtime.identifier]: [phone] } };
+  return { runtime, phone, ready };
+}
+
+test("initial discovery waits for the requested runtime and phone, but never accepts an unverified device", async () => {
+  const { runtime, phone, ready } = simulator("27.2");
+  const { udid } = phone;
   const scans = [{ runtimes: [], devices: {} }, { runtimes: [runtime], devices: {} }, ready];
   const signal = AbortSignal.timeout(1000);
   const progress = {};
-  const found = await waitForDevice("27.2", "Shutdown", signal, async () => scans.shift()!, progress, 1);
-  assert.deepEqual(found, { udid, runtime: runtime.identifier });
+  const targets = [{ sdk: "27.2" }];
+  const found = await waitForDevice(targets, "Shutdown", signal, async () => scans.shift()!, progress, 1);
+  assert.deepEqual(found, { sdk: "27.2", udid, runtime: runtime.identifier });
   assert.deepEqual(progress, {});
   for (const phones of [[phone, phone], [{ ...phone, dataPath: "wrong" }], [{ ...phone, state: "Booted" }]]) {
     const list = async () => ({ runtimes: [runtime], devices: { [runtime.identifier]: phones } });
-    await assert.rejects(waitForDevice("27.2", "Shutdown", signal, list, progress, 1));
+    await assert.rejects(waitForDevice(targets, "Shutdown", signal, list, progress, 1));
   }
   const absent = async () => ({ runtimes: [], devices: {} });
-  await assert.rejects(waitForDevice("27.2", "Booted", signal, absent));
-  await assert.rejects(waitForDevice("27.2", "Shutdown", AbortSignal.timeout(30), absent, progress, 1));
+  await assert.rejects(waitForDevice(targets, "Booted", signal, absent));
+  await assert.rejects(waitForDevice(targets, "Shutdown", AbortSignal.timeout(30), absent, progress, 1));
   assert.deepEqual(progress, { reason: "runtime" });
+});
+
+function discovery(scans: unknown[], versions: Record<string, string> = {}) {
+  const cancel = new AbortController();
+  const names = ["Xcode_27.0.app", "Xcode_27.2.app", "Xcode_27.3.app", "Xcode_26.4.app"];
+  const lists: string[] = [];
+  const signals = new Set<AbortSignal>();
+  const read: typeof output = async (argv, options) => {
+    const developer = options.env.DEVELOPER_DIR!;
+    const version = /Xcode_(27\.\d)\.app/.exec(developer)?.[1];
+    assert.ok(version);
+    assert.deepEqual(options.env, environment(developer));
+    if (argv[0] === "/usr/bin/xcodebuild") return "Xcode " + version + "\nBuild version test";
+    if (argv[0] === "/usr/bin/xcrun") {
+      assert.deepEqual(argv.slice(1), ["--sdk", "iphonesimulator", "--show-sdk-version"]);
+      return versions[version] ?? version;
+    }
+    assert.deepEqual(argv, candidateCommand(developer, ["/usr/bin/xcrun", "simctl", "list", "-j"]));
+    assert.equal(options.timeout, 120_000);
+    signals.add(options.signal!);
+    lists.push(version);
+    assert.ok(scans.length);
+    const scan = scans.shift();
+    if (scan === "abort") cancel.abort();
+    return JSON.stringify(scan);
+  };
+  const run = () => toolchain(cancel.signal, {}, names, read, 1);
+  return { lists, signals, run, cancel };
+}
+
+test("one discovery window uses a ready fallback immediately and checks it under its own Xcode", async () => {
+  const { ready, phone, runtime } = simulator("27.0");
+  const fallback = discovery([ready, ready]);
+  assert.deepEqual(await fallback.run(), {
+    developer: "/Applications/Xcode_27.0.app/Contents/Developer", xcode: "27.0", sdk: "27.0",
+    udid: phone.udid, runtime: runtime.identifier,
+  });
+  assert.deepEqual(fallback.lists, ["27.2", "27.0"]);
+  assert.equal(fallback.signals.size, 1);
+
+  const preferred = simulator("27.2", "B".repeat(36));
+  const both = { runtimes: [...ready.runtimes, preferred.runtime], devices: { ...ready.devices, ...preferred.ready.devices } };
+  const late = discovery([{ runtimes: [], devices: {} }, { runtimes: both.runtimes, devices: {} }, both]);
+  assert.equal((await late.run()).udid, preferred.phone.udid);
+  assert.deepEqual(late.lists, ["27.2", "27.2", "27.2"]);
+  assert.equal(late.signals.size, 1);
+  const actual = discovery([both, both], { "27.2": "26.4", "27.3": "27.2" });
+  const selected = await actual.run();
+  assert.deepEqual([selected.xcode, selected.sdk, selected.udid], ["27.3", "27.2", preferred.phone.udid]);
+});
+
+test("a failed discovery or changed handoff never retries another toolchain", async () => {
+  const { runtime, phone, ready } = simulator("27.0");
+  const other = simulator("27.0", "B".repeat(36));
+  const stale = { ...runtime, identifier: "other.iOS-27-0" };
+  for (const invalid of [
+    { runtimes: [runtime, runtime], devices: ready.devices },
+    { runtimes: [runtime], devices: { [runtime.identifier]: [phone, other.phone] } },
+    { runtimes: [runtime], devices: { [runtime.identifier]: [{ ...phone, dataPath: "wrong" }] } },
+    { runtimes: [runtime], devices: { [runtime.identifier]: [{ ...phone, state: "Booted" }] } },
+    "abort",
+  ]) {
+    const attempt = discovery([invalid, ready, ready]);
+    await assert.rejects(attempt.run());
+    assert.deepEqual(attempt.lists, ["27.2"]);
+  }
+  for (const invalid of [
+    other.ready, { runtimes: [stale], devices: { [stale.identifier]: [phone] } },
+    { runtimes: [], devices: {} }, "abort",
+  ]) {
+    const attempt = discovery([ready, invalid, ready]);
+    await assert.rejects(attempt.run());
+    assert.deepEqual(attempt.lists, ["27.2", "27.0"]);
+  }
+});
+
+test("absent SDKs share one 150 second deadline and cancellation stops even the first probe", async t => {
+  const cancelled = discovery([]);
+  cancelled.cancel.abort();
+  await assert.rejects(cancelled.run());
+  assert.deepEqual(cancelled.lists, []);
+  const durations: number[] = [];
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    durations.push(ms);
+    return timeout(20);
+  });
+  const missing = discovery(Array(100).fill({ runtimes: [], devices: {} }));
+  await assert.rejects(missing.run(), { name: /AbortError|TimeoutError/ });
+  assert.deepEqual(durations, [150_000]);
+  assert.equal(missing.signals.size, 1);
+  assert.ok(missing.lists.every(version => version === "27.2"));
 });
 
 test("a snapshot cannot drift, import links or hide changed controller dependencies", t => {
