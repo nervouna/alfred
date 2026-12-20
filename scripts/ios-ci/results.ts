@@ -94,6 +94,7 @@ export function diagnostics(text: string, source: Inventory): string[] {
   return [...lines];
 }
 
+export const mediaLimitMs = 5 * 60_000;
 const exit = z.int().min(0).max(255);
 export const liveEvidence = z.strictObject({
   model: z.literal(liveModel), requests: count.min(1).max(maxRequests), answers: count.min(1).max(maxRequests), stopped: count.max(1),
@@ -101,7 +102,7 @@ export const liveEvidence = z.strictObject({
 const locations = z.array(z.string().regex(/^[\w+.-]+\.swift:\d{1,6}$/)).max(20);
 const testSchema = z.strictObject({
   selector: z.string().regex(/^(?:AlfredTests|AlfredUITests\/\w+UITests(?:\/test\w+)?)$/),
-  elapsedMs: count, exit: exit.nullable(), serviceExit: exit.nullable(), mediaExit: exit.nullable(),
+  elapsedMs: count, exit: exit.nullable(), serviceExit: exit.nullable(), mediaExit: exit.nullable(), mediaMs: count.optional(),
   done: z.boolean(), pushes: z.array(exit).max(5), bundle: evidence.nullable(), locations,
   live: liveEvidence.optional(),
 });
@@ -142,7 +143,9 @@ function passed(row: TestResult, { ids, selector, live }: Selection): boolean {
   if (row.selector !== selector || row.exit !== 0) return false;
   if (row.live?.answers !== live?.answers || row.live?.stopped !== live?.stopped) return false;
   if (row.serviceExit !== (selector === "AlfredTests" ? null : 0)) return false;
-  if (row.mediaExit !== (selector.endsWith("/ShareUITests") ? 0 : null)) return false;
+  if (selector === "AlfredUITests/ShareUITests") {
+    if (row.mediaExit !== 0 || !row.mediaMs || row.mediaMs > mediaLimitMs || row.mediaMs > row.elapsedMs) return false;
+  } else if (row.mediaExit !== null || row.mediaMs !== undefined) return false;
   const [min, max] = pushes.get(selector) ?? [0, 0];
   if (row.done !== (min > 0) || row.pushes.length < min || row.pushes.length > max || row.pushes.some(code => code !== 0)) return false;
   const summary = row.bundle?.summary;
@@ -175,6 +178,10 @@ export function checkShard(identity: Identity, source: Inventory, mode: Mode, sh
   const expected = selections(source, mode, shard);
   if (mode === "live" && (identity.head !== identity.base || identity.attempt !== "1")) return false;
   if (report.model !== (expected.some(group => group.live) ? liveModel : "ui-fixture")) return false;
+  if (shard === "documents") {
+    const testsMs = session.tests.reduce((sum, row) => sum + row.elapsedMs, 0);
+    if (report.setupMs + session.queueMs + session.buildMs + testsMs > report.elapsedMs) return false;
+  }
   return known(source, expected, session) && expected.length === session.tests.length &&
     expected.every((group, index) => passed(session.tests[index]!, group));
 }
@@ -239,6 +246,7 @@ export function aggregate(identity: Identity, source: Inventory, mode: Mode, val
       const cases = row.bundle?.cases ?? [];
       const count = cases.filter(item => item.result === "Passed").length;
       lines.push(`${group.selector} ${count}/${group.ids.length} ${row.elapsedMs}ms exit ${row.exit} ${row.bundle?.issue ?? (passed(row, group) ? "passed" : "failed")}`);
+      if (row.mediaMs !== undefined) lines.push(`media ${row.mediaMs}ms, exit ${row.mediaExit}`);
       if (group.live) lines.push(row.live ? `${row.live.model} answers ${row.live.answers}, stopped ${row.live.stopped}` : "missing live evidence");
       if (row.locations.length) lines.push(row.locations.join(" "));
       for (const item of cases) if (item.result !== "Passed") lines.push(item.id + " " + item.result);

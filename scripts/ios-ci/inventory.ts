@@ -17,7 +17,7 @@ const plans: Record<string, Record<string, string[]>> = {
   ideas: { IdeasUITests: ["--seed-ideas"], TasksUITests: [] },
   header: { ChatHeaderUITests: [], DraftReopenUITests: ["--seed-draft"], ChatScrollLongChatUITests: ["--seed-long-chat"] },
   search: { ChatScrollUITests: [], ChatSearchUITests: ["--seed-bot", "--seed-chat"], WholeMessageUITests: ["--seed-long-message"] },
-  documents: { DocumentsUITests: ["--seed-documents"], AnnotationsUITests: ["--seed-documents"], ShareUITests: [] },
+  documents: { ShareUITests: [], DocumentsUITests: ["--seed-documents"], AnnotationsUITests: ["--seed-documents"] },
   commands: { RunsUITests: [], QuestionsUITests: [], BotsUITests: ["--seed-bot"] },
   notifications: { PushUITests: [], ProfileUITests: [] },
 };

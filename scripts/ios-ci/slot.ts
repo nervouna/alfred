@@ -7,8 +7,20 @@ import { inventory, pushes, selections, type Selection } from "./inventory.ts";
 import { account, candidateCommand, cleanScratch, handOff, invocation, verifyBoundary } from "./isolation.ts";
 import { receiveInput } from "./live.ts";
 import { output, start } from "./process.ts";
-import { bundle, diagnostics, type Session, type TestResult } from "./results.ts";
+import { bundle, diagnostics, mediaLimitMs, type Session, type TestResult } from "./results.ts";
 import { eventIdentity, hostedRunner } from "./session.ts";
+
+export async function importMedia(row: TestResult, run: (timeout: number) => Promise<number>) {
+  need(row.selector === "AlfredUITests/ShareUITests" && row.exit === null && row.mediaExit === null && row.mediaMs === undefined);
+  row.mediaMs = 0;
+  const before = Date.now();
+  try {
+    row.mediaExit = await run(mediaLimitMs);
+    return row.mediaExit;
+  } finally {
+    row.mediaMs = Date.now() - before;
+  }
+}
 
 export async function dispatchTest(row: TestResult, run: () => Promise<void>) {
   try {
@@ -126,9 +138,12 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     }
     const runner: IOSReviewRunner = hostedRunner(facts, inspect, async (argv, extra) => {
       if (argv[0] === "xcrun") {
+        need(session.tests.length === 1 && Object.keys(extra).length === 0);
         session.phase = "share";
-        row.mediaExit = await launch(argv, extra, 60_000, row.locations).finished;
-        return row.mediaExit;
+        return importMedia(row, timeout => launch(argv, {}, timeout, row.locations).finished);
+      }
+      if (selector === "AlfredUITests/ShareUITests") {
+        need(row.mediaExit === 0 && row.mediaMs && row.mediaMs <= mediaLimitMs);
       }
       need(!existsSync(path));
       if (pushDir) await pushCommand(["/bin/mkdir", "-m", "755", pushDir]);

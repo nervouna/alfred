@@ -9,6 +9,9 @@ import { account, boundaryProof, candidateCommand, invocation } from "../scripts
 import { eventIdentity, hostedRunner, type Facts } from "../scripts/ios-ci/session.ts";
 import { drivePush, withFixture, type Service } from "../scripts/ios-ci/driver.ts";
 import { start } from "../scripts/ios-ci/process.ts";
+import { inventory, selections } from "../scripts/ios-ci/inventory.ts";
+import { dispatchTest, importMedia } from "../scripts/ios-ci/slot.ts";
+import type { TestResult } from "../scripts/ios-ci/results.ts";
 
 const sha = "a".repeat(40);
 const identity = { base: "b".repeat(40), head: sha, run: "11", attempt: "1" };
@@ -277,6 +280,74 @@ test("one signed build feeds independent tests, adding media only for Share and 
   const failed = hostedRunner(facts, async () => facts, async () => 65);
   await assert.rejects(reviewIOS(failed, sha, share), /65/);
   await assert.rejects(reviewIOS(runner, sha, { ...share, pairing: async () => ({ ...pairing, server: "http://127.0.0.1:8787@other" }) }));
+});
+
+test("a verified import with no test environment precedes the first XCTest in both documents plans", async () => {
+  const source = inventory(".");
+  for (const mode of ["full", "live"] as const) {
+    const calls: string[] = [];
+    const runner = hostedRunner(facts, async () => facts, async (argv, env) => {
+      calls.push(argv[1]!);
+      if (argv[0] === "xcrun") {
+        assert.deepEqual(argv, ["xcrun", "simctl", "addmedia", facts.udid, "ios/Alfred/Avatar/Clips/still.png"]);
+        assert.deepEqual(env, {});
+        assert.equal(invocation("sdk", "/tmp/app", argv, env).input, undefined);
+      } else if (argv[1] === "test-without-building") {
+        assert.equal(env.TEST_RUNNER_ALFRED_PAIRING, JSON.stringify(pairing));
+      }
+      return 0;
+    });
+    await reviewIOS(runner, sha, prepare);
+    for (const { selector, live } of selections(source, mode, "documents")) {
+      await reviewIOS(runner, sha, {
+        kind: "hosted", stage: "test", selector, bundle: "result", pairing: async () => pairing,
+        profile: live ? "openai" : undefined,
+      });
+    }
+    assert.deepEqual(calls, [
+      "generate", "build-for-testing", "simctl", "test-without-building", "test-without-building", "test-without-building",
+    ]);
+  }
+});
+
+test("a missing, failed or interrupted import stops dispatch and still closes the service", async () => {
+  for (const exit of [null, 1, 124, 143]) {
+    const row: TestResult = {
+      selector: "AlfredUITests/ShareUITests", exit: null, serviceExit: null, mediaExit: null, elapsedMs: 0,
+      done: false, pushes: [], bundle: null, locations: [],
+    };
+    const calls: string[] = [];
+    const controller = new AbortController();
+    const service: Service = {
+      pairing: Promise.resolve(pairing), finished: new Promise(() => {}),
+      stop: async () => {
+        calls.push("stop");
+        return 0;
+      },
+    };
+    const dispatch = withFixture(service, controller.signal, async (value, active) => {
+      const runner = hostedRunner(facts, async () => facts, argv => {
+        calls.push(argv[0]!);
+        return importMedia(row, async timeout => {
+          assert.equal(timeout, 300_000);
+          await assert.rejects(importMedia(row, async () => calls.push("overlap")));
+          if (exit === null) throw new Error("Missing result");
+          if (exit === 143) controller.abort();
+          return exit;
+        });
+      });
+      await dispatchTest(row, () => reviewIOS(runner, sha, {
+        kind: "hosted", stage: "test", selector: row.selector, bundle: "result", pairing: async () => value,
+      }));
+      calls.push("next");
+      active.throwIfAborted();
+    });
+    await assert.rejects(dispatch);
+    await assert.rejects(importMedia(row, async () => calls.push("duplicate")));
+    assert.deepEqual(calls, ["xcrun", "stop"]);
+    assert.equal(row.mediaExit, exit);
+    assert.equal(row.exit, null);
+  }
 });
 
 test("the driver sends each requested push once and rejects gaps, failed delivery and an absent completion", async t => {
