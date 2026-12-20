@@ -83,8 +83,16 @@ function simulation(failure = "", exit = 0) {
       if (failure === "launch") throw new Error("private");
       if (failure === "oversize") options.error?.("x".repeat(4096));
       options.error?.("simq: got slot 1\nsimq: booting " + device + "\nsimq: booted in 146s\n");
-      if (failure !== "missing") options.error?.("simq: shut down " + (failure === "wrong" ? "other" : device) + "\n");
+      if (failure === "shutdown-timeout" || failure === "shutdown-failed") {
+        const reason = failure === "shutdown-timeout" ? "`xcrun simctl shutdown device` did not finish within 2m" :
+          "`xcrun simctl shutdown` failed: private";
+        options.error?.("simq: could not shut down " + device + ": " + reason + ". `simq status` lists it while it stays up; " +
+          "shut it down with `xcrun simctl shutdown device`.\n");
+      } else if (failure !== "missing") {
+        options.error?.("simq: shut down " + (failure === "wrong" ? "other" : device) + "\n");
+      }
       if (failure === "contradiction") options.error?.("simq: could not shut down private\n");
+      if (failure === "extra") options.error?.("private\n");
       options.error?.("simq: released slot " + (failure === "slot" ? "2" : "1") + " after 3m\n");
       return { active: () => false, finished: Promise.resolve(exit), stop: async () => exit };
     },
@@ -139,6 +147,21 @@ test("an unverified prerequisite, interrupted slot or failed release never hands
     assert.equal(report.initialization?.exit, exit);
     assert.equal(report.initialization?.verified, false);
     assert.deepEqual(steps.slice(4), ["run", "released", "stopped"]);
+  }
+});
+
+test("a zero command exit and idle postconditions cannot hide a failed shutdown or ambiguous receipt", async () => {
+  for (const [failure, reason] of [
+    ["shutdown-timeout", "shutdown-timeout"], ["shutdown-failed", "shutdown-failed"], ["wrong", "shutdown"],
+    ["missing", "shutdown"], ["slot", "release"], ["extra", "extra-output"], ["contradiction", "extra-output"],
+  ] as const) {
+    const { steps, report, run } = simulation(failure);
+    await assert.rejects(run(), failure);
+    assert.equal(report.initialization?.exit, 0);
+    assert.equal(report.initialization?.verified, false);
+    assert.equal(report.reason, reason);
+    assert.deepEqual(steps.slice(4), ["run", "released", "stopped"]);
+    assert.doesNotMatch(JSON.stringify(report), /private|simq|synthetic|device/);
   }
 });
 
