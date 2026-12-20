@@ -4,12 +4,13 @@ import { basename, dirname, join, resolve } from "node:path";
 import { account, candidateCommand } from "./isolation.ts";
 import { setTimeout } from "node:timers/promises";
 import { output, start } from "./process.ts";
-import type { Diagnostic } from "./results.ts";
+import type { Diagnostic, Session } from "./results.ts";
 import type { Facts } from "./session.ts";
 import type { Mode } from "./inventory.ts";
 
 export const queueRevision = "c434342d1acd9c33dead1c36b1072d1459d9c2c8";
 export const sessionLimitMs = 85 * 60_000;
+export const postBuildLimitMs = 5 * 60_000;
 const queueHash = "1b719365847ab4155af8b91098aeaa81b4d6447d9aeb4600c9396819ee841c3e";
 export const path = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
@@ -22,6 +23,7 @@ export type Slot = {
   scratch: string;
   app: string;
   sdk: string;
+  runtime: string;
   developer: string;
   started: number;
   queued: number;
@@ -270,27 +272,66 @@ export async function waitForDevice(
     progress.reason = "runtime";
     const data = await list();
     signal.throwIfAborted();
-    const runtime = data.runtimes.find(row => row.isAvailable && row.identifier.includes(".iOS-") && row.version === sdk);
+    const matches = data.runtimes.filter(row => row.isAvailable === true && row.identifier.includes(".iOS-") && row.version === sdk);
+    need(matches.length <= 1);
+    const runtime = matches[0];
     if (runtime) progress.reason = "simulator";
     const devices = runtime ? data.devices[runtime.identifier] : undefined;
-    const phones = devices?.filter(row => row.isAvailable && row.name === "iPhone 18 Pro") ?? [];
-    if (phones.length === 1) {
+    const phones = devices?.filter(row => row.isAvailable === true && row.name === "iPhone 18 Pro") ?? [];
+    if (runtime && phones.length === 1) {
       const phone = phones[0]!;
       need(phone.state === state && /^[A-F0-9-]{36}$/i.test(phone.udid));
       need(phone.dataPath === join(account.home, "Library/Developer/CoreSimulator/Devices", phone.udid, "data"));
       delete progress.reason;
-      return phone.udid;
+      return { udid: phone.udid, runtime: runtime.identifier };
     }
     need(state === "Shutdown" && phones.length === 0);
     await setTimeout(interval, undefined, { signal });
   }
 }
 
+function listCommand(developer: string) {
+  return candidateCommand(developer, ["/usr/bin/xcrun", "simctl", "list", "-j"]);
+}
+
 export async function device(developer: string, sdk: string, state: "Booted" | "Shutdown", signal: AbortSignal, progress?: Diagnostic) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(150_000)]);
   const opts = { cwd: "/", env: environment(developer), signal: deadline, timeout: 120_000 };
-  const argv = candidateCommand(developer, ["/usr/bin/xcrun", "simctl", "list", "-j"]);
+  const argv = listCommand(developer);
   return waitForDevice(sdk, state, deadline, async () => JSON.parse(await output(argv, opts)), progress);
+}
+
+export async function verifyPostBuild(
+  target: Pick<Slot, "developer" | "sdk" | "runtime" | "started">, holder: Holder, session: Session, signal: AbortSignal,
+  read = output, owner = queueOwner,
+) {
+  need(session.generateExit === 0 && session.buildExit === 0 && !session.postBuild);
+  session.phase = "post-build";
+  const before = Date.now();
+  const timeout = Math.min(postBuildLimitMs, target.started + sessionLimitMs - before);
+  session.postBuild = { elapsedMs: 0, verified: false };
+  try {
+    signal.throwIfAborted();
+    need(timeout > 0);
+    verifyOwner(holder, session, owner());
+    const found = await waitForDevice(target.sdk, "Booted", signal, async () => {
+      session.reason = "post-build-read";
+      const text = await read(listCommand(target.developer), { cwd: "/", env: environment(target.developer), signal, timeout });
+      const data = JSON.parse(text);
+      session.reason = "runtime";
+      return data;
+    }, session);
+    verifyOwner(holder, session, owner());
+    session.reason = "device";
+    need(found.udid === holder.udid && found.runtime === target.runtime);
+    delete session.reason;
+  } finally {
+    session.postBuild.elapsedMs = Date.now() - before;
+    if (signal.aborted) session.reason = "post-build-cancelled";
+    else if (session.postBuild.elapsedMs >= timeout) session.reason = "post-build-timeout";
+  }
+  need(!session.reason && session.postBuild.elapsedMs > 0);
+  session.postBuild.verified = true;
 }
 
 export async function toolchain(signal: AbortSignal, progress: Diagnostic) {
@@ -308,7 +349,8 @@ export async function toolchain(signal: AbortSignal, progress: Diagnostic) {
       need(xcode && /^27\.\d+$/.test(sdk));
       if (attempted.has(sdk)) continue;
       attempted.add(sdk);
-      return { developer, xcode, sdk, udid: await device(developer, sdk, "Shutdown", signal, progress) };
+      const simulator = await device(developer, sdk, "Shutdown", signal, progress);
+      return { developer, xcode, sdk, ...simulator };
     } catch {
       signal.throwIfAborted();
     }
