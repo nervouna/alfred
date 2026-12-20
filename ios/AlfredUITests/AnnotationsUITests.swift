@@ -282,8 +282,10 @@ final class AnnotationsUITests: XCTestCase {
             let valid = checkGeometry(layout, editing: true)
             if draft.count == 1 {
                 XCTAssertTrue(valid, "invalid geometry after the first character")
+            } else if layout.measurement?.contains("expanded") == true {
+                XCTAssertTrue(valid, "invalid geometry after the composer grew beyond a single row")
             } else {
-                XCTAssertTrue(valid, "invalid geometry while extending the draft")
+                XCTAssertTrue(valid, "invalid geometry while extending the draft without measured row growth")
             }
             XCTAssertTrue(layout.insideHorizontally, "Send left the composer horizontally while typing")
             XCTAssertTrue(layout.insideVertically, "Send left the composer vertically while typing")
@@ -372,10 +374,14 @@ final class AnnotationsUITests: XCTestCase {
     @MainActor
     private func settledSend(in app: XCUIApplication, holding draft: String, line: UInt = #line) throws -> SendLayout {
         var layout: SendLayout?
+        let measurementDeadline = Date().addingTimeInterval(5)
         XCTAssertTrue(settledFrames {
             let next = sendLayout(in: app, holding: draft)
             defer { layout = next }
             guard next?.measurement == layout?.measurement else { return nil }
+            if Date() < measurementDeadline {
+                guard let reading = next?.measurement, !reading.contains("missing-"), !reading.contains("empty-") else { return nil }
+            }
             return next?.frames
         }, "the composer and enabled Send button did not settle with the expected draft", line: line)
         return try XCTUnwrap(layout)
@@ -417,8 +423,12 @@ final class AnnotationsUITests: XCTestCase {
             return false
         }
         let positions = Set(measurement.split(separator: " "))
+        XCTAssertTrue(check(!positions.contains("missing-field")), "no SwiftUI composer frame")
+        XCTAssertTrue(check(!positions.contains("empty-field")), "empty SwiftUI composer frame")
+        XCTAssertTrue(check(!positions.contains("missing-send")), "no SwiftUI Send frame")
+        XCTAssertTrue(check(!positions.contains("empty-send")), "empty SwiftUI Send frame")
         guard positions.contains("measured") else {
-            XCTFail("the SwiftUI geometry probe could not measure all controls")
+            if valid { XCTFail("incomplete SwiftUI composer measurement") }
             return false
         }
         XCTAssertTrue(check(!positions.contains("above")), "SwiftUI places Send above the composer")
@@ -430,6 +440,14 @@ final class AnnotationsUITests: XCTestCase {
         XCTAssertTrue(check(!positions.contains("input")), "SwiftUI places the input outside the composer")
         let agrees = positions.contains("above") == above && positions.contains("below") == below
         XCTAssertTrue(check(agrees), "SwiftUI and accessibility disagree on the vertical position of Send")
+        if !valid {
+            XCTAssertTrue(!positions.contains("missing-bar"), "no bottom bar measurement for the invalid layout")
+            XCTAssertTrue(!positions.contains("empty-bar"), "empty bottom bar in the invalid layout")
+            XCTAssertTrue(!positions.contains("missing-attachment"), "no attachment measurement for the invalid layout")
+            XCTAssertTrue(!positions.contains("empty-attachment"), "empty attachment in the invalid layout")
+            XCTAssertTrue(!positions.contains("missing-input"), "no input measurement for the invalid layout")
+            XCTAssertTrue(!positions.contains("empty-input"), "empty input in the invalid layout")
+        }
         return valid
     }
 
