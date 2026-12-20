@@ -11,10 +11,76 @@ import { inventory, liveMatrix, liveModel, matrix, selections, type Inventory, t
 import { account, candidateCommand, cleanScratch, handOff, prepareBoundary, verifyBoundary } from "./isolation.ts";
 import { serveInput, takeInput } from "./live.ts";
 import { output, start } from "./process.ts";
-import { aggregate, checkShard, known, queueSummary, reportSchema, sessionSchema, type Report } from "./results.ts";
+import { aggregate, checkShard, known, queueSummary, reportSchema, sessionSchema, type Diagnostic, type Report } from "./results.ts";
 import { eventIdentity, type Identity } from "./session.ts";
 
-async function execute(root: string, scratch: string, report: Report, signal: AbortSignal, key?: string): Promise<Inventory> {
+type Simulator = Pick<Slot, "developer" | "sdk"> & { udid: string };
+const releaseLimitMs = 7 * 60_000;
+
+async function verifyIdle(
+  root: string, { developer, sdk, udid }: Simulator, signal: AbortSignal, progress: Diagnostic, tools = { status, device },
+) {
+  await tools.status(root, developer, signal, progress);
+  const stopped = await tools.device(developer, sdk, "Shutdown", signal, progress);
+  progress.reason = "device";
+  need(stopped === udid);
+  delete progress.reason;
+}
+
+function verifyInitialization(text: string, udid: string) {
+  const label = "iPhone 18 Pro (" + udid + ")";
+  const lines = text.split("\n").filter(line => line.startsWith("simq: "));
+  const slot = /^simq: got slot ([12])(?: after \S+)?$/.exec(lines[0]!)?.[1];
+  need(slot && lines.length === 5 && lines[1] === "simq: booting " + label);
+  need(lines[2]?.startsWith("simq: booted in ") && lines[3] === "simq: shut down " + label);
+  need(lines[4]?.startsWith("simq: released slot " + slot + " after "));
+}
+
+export async function initializeSimulator(
+  root: string, target: Simulator, boundary: string, signal: AbortSignal,
+  report: Diagnostic & Pick<Report, "started" | "phase" | "setupMs" | "initialization">,
+  tools = { status, device, verifyBoundary, verifyQueue, start },
+) {
+  need(report.initialization === null);
+  const started = Date.now();
+  report.phase = "initialization";
+  report.initialization = { elapsedMs: 0, exit: null, verified: false };
+  const stage = report.initialization;
+  try {
+    signal.throwIfAborted();
+    await verifyIdle(root, target, signal, report, tools);
+    need(await tools.verifyBoundary(root, signal, report, boundary) === boundary);
+    const file = tools.verifyQueue(root, report);
+    const argv = [file, "run", "--device", target.udid, "--time-limit", "120s", "--", "/usr/bin/true"];
+    let text = "";
+    report.reason = "queue-job";
+    try {
+      stage.exit = await tools.start(argv, {
+        cwd: root, env: queueEnvironment(root, target.developer), signal, timeout: 10 * 60_000, grace: 165_000,
+        error(chunk) { if (text.length < 4096) text += chunk; },
+      }).finished;
+    } finally {
+      await verifyIdle(root, target, AbortSignal.timeout(releaseLimitMs), report, tools);
+      report.reason = "queue-job";
+    }
+    signal.throwIfAborted();
+    need(stage.exit === 0);
+    report.reason = "evidence";
+    need(text.length < 4096);
+    verifyInitialization(text, target.udid);
+    need(await tools.verifyBoundary(root, signal, report, boundary) === boundary);
+    signal.throwIfAborted();
+    delete report.reason;
+    stage.verified = true;
+  } finally {
+    const end = Date.now();
+    stage.elapsedMs = end - started;
+    report.setupMs = end - report.started;
+  }
+}
+
+async function execute(root: string, scratch: string, report: Report, cancel: AbortSignal, key?: string): Promise<Inventory> {
+  const signal = AbortSignal.any([cancel, AbortSignal.timeout(report.started + sessionLimitMs - Date.now())]);
   report.reason = "host";
   need(hosted(process.env));
   const boundary = await prepareBoundary(root, signal, report);
@@ -30,7 +96,8 @@ async function execute(root: string, scratch: string, report: Report, signal: Ab
   const expected = selections(source, mode, shard);
   need(expected.some(item => item.live) === Boolean(key));
   report.phase = "toolchain";
-  const { developer, xcode, sdk, udid } = await toolchain(signal, report);
+  const target = await toolchain(signal, report);
+  const { developer, xcode, sdk, udid } = target;
   report.xcode = xcode;
   report.sdk = sdk;
   const env = environment(developer);
@@ -48,6 +115,7 @@ async function execute(root: string, scratch: string, report: Report, signal: Ab
   }
   await output(["/opt/homebrew/bin/xcodegen", "--version"], opts);
   await output(candidateCommand(developer, ["/usr/bin/defaults", "write", "com.apple.iphonesimulator", "ConnectHardwareKeyboard", "-bool", "false"]), { ...opts, cwd: "/" });
+  await initializeSimulator(root, target, boundary, signal, report);
   report.phase = "source";
   const prepared = prepareWorkspace(app, original);
   report.phase = "isolation";
@@ -73,13 +141,12 @@ async function execute(root: string, scratch: string, report: Report, signal: Ab
   ];
   let text = "";
   report.reason = "queue-job";
-  const remaining = started + sessionLimitMs - Date.now();
-  need(remaining > 0);
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(remaining)]);
-  const close = key ? await serveInput(root, facts.session, key, deadline) : undefined;
+  need(started + sessionLimitMs > Date.now());
+  signal.throwIfAborted();
+  const close = key ? await serveInput(root, facts.session, key, signal) : undefined;
   try {
     const command = start(argv, {
-      cwd: process.cwd(), env: context, signal, timeout: started + 87 * 60_000 - Date.now(), grace: 165_000,
+      cwd: process.cwd(), env: context, signal: cancel, timeout: started + 87 * 60_000 - Date.now(), grace: 165_000,
       output(chunk) {
         if (text.length < 1_048_576) text += chunk;
       },
@@ -88,14 +155,7 @@ async function execute(root: string, scratch: string, report: Report, signal: Ab
   } finally {
     await close?.();
   }
-  await finishQueue(report, text, source, async () => {
-    const cleanup = AbortSignal.timeout(90_000);
-    await status(root, developer, cleanup, report);
-    const stopped = await device(developer, sdk, "Shutdown", cleanup, report);
-    report.reason = "device";
-    need(stopped === udid);
-    delete report.reason;
-  });
+  await finishQueue(report, text, source, () => verifyIdle(root, target, AbortSignal.timeout(releaseLimitMs), report));
   return source;
 }
 
@@ -146,7 +206,7 @@ async function run(identity: Identity, mode: Mode, shard: string, dir: string, s
   const report: Report = {
     phase: "isolation", xcode: null, sdk: null,
     ...identity, mode, shard, model: key ? liveModel : "ui-fixture", started: Date.now(), minimumFreeBytes: Number.MAX_SAFE_INTEGER,
-    elapsedMs: 0, setupMs: 0, queueExit: null, session: null, cleaned: false,
+    elapsedMs: 0, setupMs: 0, initialization: null, queueExit: null, session: null, cleaned: false,
   };
   function sample() {
     const { bsize, bavail } = statfsSync(root);

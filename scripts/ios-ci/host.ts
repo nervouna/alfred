@@ -213,7 +213,7 @@ const listTimeout = "simq: `xcrun simctl list devices -j` did not finish within 
 type Observation = { exit: number; text: string; error: string };
 
 export async function observeQueue(
-  signal: AbortSignal, progress: Diagnostic, read: () => Promise<Observation>, holder?: Holder, owner = queueOwner,
+  signal: AbortSignal, progress: Diagnostic, read: (timeoutMs: number) => Promise<Observation>, holder?: Holder, owner = queueOwner,
 ) {
   for (let attempt = 1; attempt <= 2; attempt++) {
     progress.reason = "status";
@@ -221,7 +221,7 @@ export async function observeQueue(
     if (holder) verifyOwner(holder, progress, owner());
     delete progress.statusExit;
     progress.reason = "status";
-    const { exit, text, error } = await read();
+    const { exit, text, error } = await read(120_000);
     progress.statusExit = exit;
     signal.throwIfAborted();
     if (holder) verifyOwner(holder, progress, owner());
@@ -242,13 +242,13 @@ export async function observeQueue(
 }
 
 export async function status(root: string, developer: string, signal: AbortSignal, progress: Diagnostic, holder?: Holder) {
-  await observeQueue(signal, progress, async () => {
+  await observeQueue(signal, progress, async timeout => {
     const file = verifyQueue(root, progress);
     progress.reason = "status";
     let text = "";
     let error = "";
     const child = start([file, "status"], {
-      env: queueEnvironment(root, developer), cwd: root, signal, timeout: 70_000,
+      env: queueEnvironment(root, developer), cwd: root, signal, timeout,
       output(chunk) { if (text.length < 65_536) text += chunk; },
       error(chunk) { if (error.length < 1024) error += chunk; },
     });
