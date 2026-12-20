@@ -125,7 +125,7 @@ final class AnnotationsUITests: XCTestCase {
         let first = "苹果很甜。"
         let request = "用 Write 在 \(path) 里写下这份 Markdown：第一行是 # 水果清单 \(tag)，空一行，下一行是 \(first)，再空一行，最后一行是 香蕉很软。 写好后用 deliver 把它发给我，然后只回复“发了”"
         let beforeAsk = settledMessageIds(in: app)
-        send(request, after: beforeAsk, in: app)
+        try send(request, after: beforeAsk, in: app)
         XCTAssertTrue(newReply(beforeAsk, containing: "发了", in: app).waitForExistence(timeout: modelPatience), "no new delivery reply from Alfred")
         let chips = app.descendants(matching: .any).matching(identifier: "file.chip.\(path)")
         XCTAssertTrue(chips.firstMatch.waitForExistence(timeout: patience), "no file chip for the requested note")
@@ -257,7 +257,7 @@ final class AnnotationsUITests: XCTestCase {
     }
 
     @MainActor
-    private func send(_ text: String, after known: [String], in app: XCUIApplication) {
+    private func send(_ text: String, after known: [String], in app: XCUIApplication) throws {
         let input = element("composer", in: app)
         let field = element("composer.field", in: app)
         let keyboard = app.keyboards.firstMatch
@@ -268,32 +268,44 @@ final class AnnotationsUITests: XCTestCase {
             guard keyboardIsUp(in: app), field.exists else { return nil }
             return [field.frame, keyboard.frame]
         }, "the keyboard and composer did not settle before typing")
-        input.typeText(text)
-        XCTAssertTrue(wait(timeout: patience) { input.value as? String == text }, "the composer did not hold the complete request")
-        XCTAssertTrue(button.waitForExistence(timeout: patience), "no Send button for the draft")
+        var draft = ""
+        var remaining = text[...]
+        while !remaining.isEmpty {
+            let length = draft.isEmpty ? 1 : 16
+            let part = remaining.prefix(length)
+            input.typeText(String(part))
+            draft.append(contentsOf: part)
+            remaining = remaining.dropFirst(length)
+            XCTAssertTrue(wait(timeout: patience) { input.value as? String == draft }, "the draft did not match the typed prefix")
+            XCTAssertTrue(button.waitForExistence(timeout: patience), "no Send button for the draft")
+            let layout = try settledSend(in: field, holding: draft)
+            XCTAssertTrue(layout.insideHorizontally, "Send left the composer horizontally while typing")
+            XCTAssertTrue(layout.insideVertically, "Send left the composer vertically while typing")
+        }
+        XCTAssertTrue(input.value as? String == text, "the composer did not hold the complete request")
 
         dismissKeyboard(above: field, in: app)
         XCTAssertTrue(staysTrue { input.value as? String == text }, "the complete draft did not survive keyboard dismissal")
         XCTAssertEqual(buttons.count, 1, "expected one Send button")
         XCTAssertEqual(button.label, "发送", "the Send button has the wrong label")
         XCTAssertTrue(button.wait(for: \.isEnabled, toEqual: true, timeout: patience), "Send stayed disabled")
-        var target = CGRect.zero
-        XCTAssertTrue(settledFrames {
-            guard let composer = try? field.snapshot(), let send = try? button.snapshot(),
-                  send.isEnabled, !send.frame.isEmpty else { return nil }
-            target = send.frame
-            return [composer.frame, target]
-        }, "the composer and enabled Send button did not settle")
-        XCTAssertFalse(keyboardIsUp(in: app), "the keyboard returned before sending")
+        let layout = try settledSend(in: field, holding: text)
+        XCTAssertTrue(layout.insideHorizontally, "Send left the composer horizontally after keyboard dismissal")
+        XCTAssertTrue(layout.insideVertically, "Send left the composer vertically after keyboard dismissal")
         XCTAssertTrue(input.value as? String == text, "the draft changed before sending")
-        let center = CGPoint(x: target.midX, y: target.midY)
-        XCTAssertTrue(field.frame.contains(center), "the Send button center is outside the composer")
-        XCTAssertTrue(app.windows.firstMatch.frame.contains(target), "Send is outside the window")
 
         let stored = app.descendants(matching: .any).matching(
             NSPredicate(format: "identifier BEGINSWITH 'message.in.' AND NOT (identifier IN %@) AND label == %@", known, text)
         )
         let origin = app.frame.origin
+        let window = app.windows.firstMatch.frame
+        XCTAssertTrue(window.contains(layout.button), "the settled Send button is outside the window")
+        XCTAssertFalse(keyboardIsUp(in: app), "the keyboard returned before sending")
+        let current = try XCTUnwrap(sendLayout(in: field, holding: text), "the complete draft or Send button disappeared")
+        XCTAssertTrue(sameFrames(layout.frames, current.frames), "the composer moved before sending")
+        let center = CGPoint(x: current.button.midX, y: current.button.midY)
+        XCTAssertTrue(current.field.contains(center), "the Send button center is outside the composer")
+        XCTAssertTrue(window.contains(current.button), "Send is outside the window")
         let offset = CGVector(dx: center.x - origin.x, dy: center.y - origin.y)
         app.coordinate(withNormalizedOffset: .zero).withOffset(offset).tap()
         var count = 0
@@ -307,6 +319,39 @@ final class AnnotationsUITests: XCTestCase {
             let value = input.value as? String ?? ""
             return value.isEmpty || value == "消息"
         }, "the composer did not clear after sending")
+    }
+
+    private struct SendLayout {
+        let field: CGRect
+        let button: CGRect
+
+        var frames: [CGRect] { [field, button] }
+        var insideHorizontally: Bool { (field.minX..<field.maxX).contains(button.midX) }
+        var insideVertically: Bool { (field.minY..<field.maxY).contains(button.midY) }
+    }
+
+    @MainActor
+    private func sendLayout(in field: XCUIElement, holding draft: String) -> SendLayout? {
+        func elements(in view: any XCUIElementSnapshot) -> [any XCUIElementSnapshot] {
+            [view] + view.children.flatMap { elements(in: $0) }
+        }
+        guard let composer = try? field.snapshot() else { return nil }
+        let views = elements(in: composer)
+        let buttons = views.filter { $0.elementType == .button && $0.identifier == "send" }
+        guard buttons.count == 1, let send = buttons.first, send.isEnabled, send.label == "发送",
+              !send.frame.isEmpty, !composer.frame.isEmpty,
+              views.contains(where: { $0.identifier == "composer" && $0.value as? String == draft }) else { return nil }
+        return SendLayout(field: composer.frame, button: send.frame)
+    }
+
+    @MainActor
+    private func settledSend(in field: XCUIElement, holding draft: String, line: UInt = #line) throws -> SendLayout {
+        var layout: SendLayout?
+        XCTAssertTrue(settledFrames {
+            layout = sendLayout(in: field, holding: draft)
+            return layout?.frames
+        }, "the composer and enabled Send button did not settle with the expected draft", line: line)
+        return try XCTUnwrap(layout)
     }
 
     @MainActor
@@ -332,10 +377,15 @@ final class AnnotationsUITests: XCTestCase {
         return staysTrue {
             let current = sample()
             defer { previous = current }
-            guard let current, let last = previous, current.count == last.count else { return false }
-            return zip(current, last).allSatisfy {
-                $0.insetBy(dx: -0.5, dy: -0.5).contains($1) && $1.insetBy(dx: -0.5, dy: -0.5).contains($0)
-            }
+            guard let current, let last = previous else { return false }
+            return sameFrames(current, last)
+        }
+    }
+
+    private func sameFrames(_ current: [CGRect], _ last: [CGRect]) -> Bool {
+        guard current.count == last.count else { return false }
+        return zip(current, last).allSatisfy {
+            $0.insetBy(dx: -0.5, dy: -0.5).contains($1) && $1.insetBy(dx: -0.5, dy: -0.5).contains($0)
         }
     }
 
