@@ -12,7 +12,7 @@ on:
 permissions: {}
 
 jobs:
-  plan:
+  metadata:
     if: &dispatch >-
       github.repository == 'nervouna/alfred' &&
       github.event_name == 'workflow_dispatch' && inputs.mode == 'live' &&
@@ -20,8 +20,51 @@ jobs:
       github.workflow_sha == github.sha &&
       github.workflow_ref == 'nervouna/alfred/.github/workflows/ui-live.yml@refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: read
+    outputs:
+      timing: ${{ steps.dispatch.outputs.timing }}
+    steps:
+      - id: dispatch
+        env:
+          ACTIONS_READ_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          node --input-type=module <<'METADATA' >> "$GITHUB_OUTPUT"
+          const { GITHUB_RUN_ID: id, GITHUB_RUN_ATTEMPT: attempt, HEAD_SHA: head, ACTIONS_READ_TOKEN: token } = process.env;
+          try {
+            if (!token || !/^[1-9]\d*$/.test(id) || !/^[1-9]\d*$/.test(attempt) || !/^[a-f0-9]{40}$/.test(head)) throw new Error();
+            const url = "https://api.github.com/repos/nervouna/alfred/actions/runs/" + id + "/attempts/" + attempt;
+            const response = await fetch(url, {
+              headers: { Authorization: "Bearer " + token, Accept: "application/vnd.github+json" },
+              redirect: "error", signal: AbortSignal.timeout(30000),
+            });
+            if (response.status !== 200) throw new Error();
+            const run = await response.json();
+            if (!Number.isSafeInteger(run.id) || String(run.id) !== id ||
+                !Number.isSafeInteger(run.run_attempt) || String(run.run_attempt) !== attempt || run.head_sha !== head) throw new Error();
+            const timestamp = run.run_attempt === 1 ? run.created_at : run.run_started_at;
+            const started = Date.parse(timestamp);
+            const canonical = new Date(started).toISOString();
+            const age = Date.now() - started;
+            if ((timestamp !== canonical && timestamp !== canonical.replace(".000Z", "Z")) ||
+                age < 0 || age >= 35 * 86400000) throw new Error();
+            console.log("timing=" + id + ":" + attempt + ":" + started);
+          } catch {
+            console.error("Cannot verify the dispatch time for this run, attempt and head");
+            process.exitCode = 1;
+          }
+          METADATA
+
+  plan:
+    needs: metadata
+    if: *dispatch
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
+      timing: ${{ needs.metadata.outputs.timing }}
       fixture: ${{ steps.plan.outputs.fixture }}
       provider: ${{ steps.plan.outputs.provider }}
     steps:
@@ -173,17 +216,17 @@ jobs:
           GATE
       - name: Measure elapsed time since dispatch
         if: always() && needs.plan.result == 'success' && github.run_attempt == '1'
+        env:
+          TIMING: ${{ needs.plan.outputs.timing }}
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsS --retry 2 --max-time 30 \
-            "https://api.github.com/repos/nervouna/alfred/actions/runs/$GITHUB_RUN_ID/attempts/1" \
-            -o "$RUNNER_TEMP/timing.json"
-          node --input-type=module <<'JS' | tee -a "$GITHUB_STEP_SUMMARY"
-          import { readFileSync } from "node:fs";
-          const run = JSON.parse(readFileSync(process.env.RUNNER_TEMP + "/timing.json", "utf8"));
-          const elapsed = Date.now() - Date.parse(run.created_at);
-          if (String(run.id) !== process.env.GITHUB_RUN_ID || run.run_attempt !== 1 ||
-              !Number.isFinite(elapsed) || elapsed < 0) throw new Error("No matching dispatch time");
+          node --input-type=module <<'ELAPSED' | tee -a "$GITHUB_STEP_SUMMARY"
+          const match = /^([1-9]\d*):([1-9]\d*):([1-9]\d*)$/.exec(process.env.TIMING);
+          if (!match || match[1] !== process.env.GITHUB_RUN_ID || match[2] !== process.env.GITHUB_RUN_ATTEMPT) {
+            throw new Error("Missing or stale dispatch identity");
+          }
+          const elapsed = Date.now() - Number(match[3]);
+          if (!Number.isSafeInteger(elapsed) || elapsed < 0 || elapsed >= 35 * 86400000) throw new Error("Invalid dispatch time");
           console.log("Dispatch to summary including queue (ms)", elapsed);
-          JS
+          ELAPSED

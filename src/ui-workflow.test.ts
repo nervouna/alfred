@@ -6,6 +6,85 @@ import { test } from "node:test";
 const workflow = readFileSync(new URL("../.github/workflows/ui.yml", import.meta.url), "utf8");
 const live = readFileSync(new URL("../.github/workflows/ui-live.yml", import.meta.url), "utf8");
 
+function inlineScript(source: string, name: string) {
+  const match = new RegExp("<<'" + name + "'[^\\n]*\\n([\\s\\S]*?)\\n          " + name + "\\n").exec(source);
+  assert.ok(match?.[1]);
+  return match[1];
+}
+
+test("only an isolated read-only metadata job receives the ephemeral run token", () => {
+  for (const source of [workflow, live]) {
+    const job = source.split("\n  metadata:\n")[1]!.split("\n  plan:\n")[0]!;
+    assert.match(job, /runs-on: ubuntu-latest/);
+    assert.match(job, /permissions:\n      actions: read\n    outputs:/);
+    assert.match(job, /steps:\n      - id: dispatch\n        env:\n          ACTIONS_READ_TOKEN: \$\{\{ github\.token \}\}/);
+    assert.equal(source.match(/github\.token/g)?.length, 1);
+    assert.equal(source.match(/actions: read/g)?.length, 1);
+    assert.doesNotMatch(job, /uses:|checkout|artifact|secrets\.|environment:|scripts\/|npm |ALFRED_OPENAI_API_KEY/);
+    assert.doesNotMatch(source.replace(job, ""), /ACTIONS_READ_TOKEN|api\.github\.com|timing\.json/);
+    assert.match(source, /plan:\n    needs: metadata\n    if: \*dispatch/);
+    assert.ok(job.includes("timing: ${{ steps.dispatch.outputs.timing }}"));
+    assert.ok(source.includes("timing: ${{ needs.metadata.outputs.timing }}"));
+    assert.ok(source.includes("TIMING: ${{ needs.plan.outputs.timing }}"));
+    for (const script of ["METADATA", "ELAPSED"]) {
+      assert.equal(inlineScript(source, script), inlineScript(workflow, script));
+    }
+  }
+  assert.ok(live.includes("HEAD_SHA: ${{ github.sha }}"));
+  assert.match(live, /metadata:\n    if: &dispatch/);
+  assert.equal(workflow.split("startsWith(needs.plan.outputs.timing, format('{0}:{1}:', github.run_id, github.run_attempt))").length, 3);
+  assert.match(workflow, /mac:\n    needs: plan\n    if: \*full/);
+});
+
+test("dispatch timing binds the public API response to this attempt and PR head before publishing", () => {
+  const head = "a".repeat(40);
+  const merge = "b".repeat(40);
+  const now = Date.parse("2026-12-20T00:00:00Z");
+  const run = { id: 12, run_attempt: 1, head_sha: head, created_at: "2026-12-19T23:58:00Z", run_started_at: "2026-12-19T23:59:00Z" };
+  const code = inlineScript(workflow, "METADATA");
+  function query(change: Record<string, unknown>, attempt = "1", status = 200, token = "synthetic") {
+    const setup = [
+      "Date.now = () => " + now + ";",
+      "globalThis.fetch = async (url, options) => {",
+      '  if (url !== "https://api.github.com/repos/nervouna/alfred/actions/runs/12/attempts/" + process.env.GITHUB_RUN_ATTEMPT ||',
+      '      options.redirect !== "error" || options.headers.Authorization !== "Bearer synthetic") throw new Error();',
+      "  return { status: " + status + ", json: async () => (" + JSON.stringify({ ...run, ...change }) + ") };",
+      "};",
+    ];
+    return spawnSync(process.execPath, ["--input-type=module"], {
+      input: setup.join("\n") + "\n" + code, encoding: "utf8",
+      env: { GITHUB_RUN_ID: "12", GITHUB_RUN_ATTEMPT: attempt, HEAD_SHA: head, GITHUB_SHA: merge, ACTIONS_READ_TOKEN: token },
+    });
+  }
+  assert.equal(query({}).stdout, "timing=12:1:" + (now - 120000) + "\n");
+  assert.equal(query({ run_attempt: 2 }, "2").stdout, "timing=12:2:" + (now - 60000) + "\n");
+  for (const result of [
+    query({ id: 13 }), query({ run_attempt: 2 }), query({ head_sha: merge }), query({ head_sha: null }),
+    query({ created_at: null }), query({ created_at: "invalid" }), query({ created_at: "2020-01-01T00:00:00Z" }),
+    query({ created_at: "2026-12-20T00:00:01Z" }), query({ run_attempt: 2, run_started_at: null }, "2"),
+    query({}, "1", 403), query({}, "1", 302), query({}, "1", 200, ""),
+  ]) {
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.doesNotMatch(result.stderr, /synthetic|2026-12-19/);
+  }
+});
+
+test("the final summary rejects inherited timing from a previous attempt", () => {
+  const code = inlineScript(workflow, "ELAPSED");
+  const now = Date.now();
+  function measure(timing: string) {
+    return spawnSync(process.execPath, ["--input-type=module"], {
+      input: "Date.now = () => " + now + ";\n" + code, encoding: "utf8",
+      env: { GITHUB_RUN_ID: "12", GITHUB_RUN_ATTEMPT: "2", TIMING: timing },
+    });
+  }
+  assert.equal(measure("12:2:" + (now - 30000)).stdout, "Dispatch to summary including queue (ms) 30000\n");
+  for (const value of ["", "12:2:1", "12:2:bad", "12:2:" + (now + 1), "13:2:" + now, "12:1:" + now]) {
+    assert.equal(measure(value).status, 1);
+  }
+});
+
 test("every maintained PR and main push use the credential-free base controller", () => {
   assert.match(workflow, /pull_request:\n    branches: \[main\]\n  push:\n    branches: \[main\]\n  workflow_dispatch:/);
   assert.match(workflow, /options: \[full, cold\]/);

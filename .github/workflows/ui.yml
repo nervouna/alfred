@@ -21,16 +21,59 @@ env:
   HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
 
 jobs:
-  plan:
-    if: >-
+  metadata:
+    if: &dispatch >-
       github.repository == 'nervouna/alfred' &&
       ((github.event_name == 'pull_request' && github.base_ref == 'main' &&
+        github.event.pull_request.head.sha != '' &&
         github.event.pull_request.head.repo.full_name == github.repository) ||
        (github.ref == 'refs/heads/main' && (github.event_name == 'push' ||
         (github.event_name == 'workflow_dispatch' && (inputs.mode == 'full' || inputs.mode == 'cold')))))
     runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: read
+    outputs:
+      timing: ${{ steps.dispatch.outputs.timing }}
+    steps:
+      - id: dispatch
+        env:
+          ACTIONS_READ_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          node --input-type=module <<'METADATA' >> "$GITHUB_OUTPUT"
+          const { GITHUB_RUN_ID: id, GITHUB_RUN_ATTEMPT: attempt, HEAD_SHA: head, ACTIONS_READ_TOKEN: token } = process.env;
+          try {
+            if (!token || !/^[1-9]\d*$/.test(id) || !/^[1-9]\d*$/.test(attempt) || !/^[a-f0-9]{40}$/.test(head)) throw new Error();
+            const url = "https://api.github.com/repos/nervouna/alfred/actions/runs/" + id + "/attempts/" + attempt;
+            const response = await fetch(url, {
+              headers: { Authorization: "Bearer " + token, Accept: "application/vnd.github+json" },
+              redirect: "error", signal: AbortSignal.timeout(30000),
+            });
+            if (response.status !== 200) throw new Error();
+            const run = await response.json();
+            if (!Number.isSafeInteger(run.id) || String(run.id) !== id ||
+                !Number.isSafeInteger(run.run_attempt) || String(run.run_attempt) !== attempt || run.head_sha !== head) throw new Error();
+            const timestamp = run.run_attempt === 1 ? run.created_at : run.run_started_at;
+            const started = Date.parse(timestamp);
+            const canonical = new Date(started).toISOString();
+            const age = Date.now() - started;
+            if ((timestamp !== canonical && timestamp !== canonical.replace(".000Z", "Z")) ||
+                age < 0 || age >= 35 * 86400000) throw new Error();
+            console.log("timing=" + id + ":" + attempt + ":" + started);
+          } catch {
+            console.error("Cannot verify the dispatch time for this run, attempt and head");
+            process.exitCode = 1;
+          }
+          METADATA
+
+  plan:
+    needs: metadata
+    if: *dispatch
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
+      timing: ${{ needs.metadata.outputs.timing }}
       full: ${{ steps.plan.outputs.full }}
       cold: ${{ steps.plan.outputs.cold }}
     steps:
@@ -102,7 +145,9 @@ jobs:
 
   simulator:
     needs: plan
-    if: needs.plan.outputs.full != ''
+    if: &full >-
+      needs.plan.outputs.full != '' &&
+      startsWith(needs.plan.outputs.timing, format('{0}:{1}:', github.run_id, github.run_attempt))
     runs-on: xcode-27
     timeout-minutes: 115
     strategy:
@@ -133,7 +178,9 @@ jobs:
 
   cold:
     needs: plan
-    if: needs.plan.outputs.cold != ''
+    if: >-
+      needs.plan.outputs.cold != '' &&
+      startsWith(needs.plan.outputs.timing, format('{0}:{1}:', github.run_id, github.run_attempt))
     runs-on: xcode-27
     timeout-minutes: 115
     strategy:
@@ -146,7 +193,7 @@ jobs:
 
   mac:
     needs: plan
-    if: needs.plan.outputs.full != ''
+    if: *full
     permissions:
       contents: read
     uses: ./.github/workflows/mac-ui.yml
@@ -207,21 +254,20 @@ jobs:
           GATE
       - name: Measure elapsed time since dispatch
         if: always() && needs.plan.result == 'success'
+        env:
+          TIMING: ${{ needs.plan.outputs.timing }}
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsS --retry 2 --max-time 30 \
-            "https://api.github.com/repos/nervouna/alfred/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
-            -o "$RUNNER_TEMP/timing.json"
-          node --input-type=module <<'JS' | tee -a "$GITHUB_STEP_SUMMARY"
-          import { readFileSync } from "node:fs";
-          const run = JSON.parse(readFileSync(process.env.RUNNER_TEMP + "/timing.json", "utf8"));
-          const started = run.run_attempt === 1 ? run.created_at : run.run_started_at;
-          const elapsed = Date.now() - Date.parse(started);
-          if (String(run.id) !== process.env.GITHUB_RUN_ID || String(run.run_attempt) !== process.env.GITHUB_RUN_ATTEMPT ||
-              !Number.isFinite(elapsed) || elapsed < 0) throw new Error("No matching dispatch time");
+          node --input-type=module <<'ELAPSED' | tee -a "$GITHUB_STEP_SUMMARY"
+          const match = /^([1-9]\d*):([1-9]\d*):([1-9]\d*)$/.exec(process.env.TIMING);
+          if (!match || match[1] !== process.env.GITHUB_RUN_ID || match[2] !== process.env.GITHUB_RUN_ATTEMPT) {
+            throw new Error("Missing or stale dispatch identity");
+          }
+          const elapsed = Date.now() - Number(match[3]);
+          if (!Number.isSafeInteger(elapsed) || elapsed < 0 || elapsed >= 35 * 86400000) throw new Error("Invalid dispatch time");
           console.log("Dispatch to summary including queue (ms)", elapsed);
-          JS
+          ELAPSED
 
   trials:
     needs: [plan, cold]
