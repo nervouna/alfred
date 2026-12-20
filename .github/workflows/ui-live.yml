@@ -1,0 +1,232 @@
+name: Live UI
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Run live acceptance using OpenAI GPT-6 Luna on main
+        type: choice
+        options: [live]
+        required: true
+
+permissions: {}
+
+jobs:
+  metadata:
+    if: &dispatch >-
+      github.repository == 'nervouna/alfred' &&
+      github.event_name == 'workflow_dispatch' && inputs.mode == 'live' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == '1' &&
+      github.workflow_sha == github.sha &&
+      github.workflow_ref == 'nervouna/alfred/.github/workflows/ui-live.yml@refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: read
+    outputs:
+      timing: ${{ steps.dispatch.outputs.timing }}
+    steps:
+      - id: dispatch
+        env:
+          ACTIONS_READ_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          node --input-type=module <<'METADATA' >> "$GITHUB_OUTPUT"
+          const { GITHUB_RUN_ID: id, GITHUB_RUN_ATTEMPT: attempt, HEAD_SHA: head, ACTIONS_READ_TOKEN: token } = process.env;
+          try {
+            if (!token || !/^[1-9]\d*$/.test(id) || !/^[1-9]\d*$/.test(attempt) || !/^[a-f0-9]{40}$/.test(head)) throw new Error();
+            const url = "https://api.github.com/repos/nervouna/alfred/actions/runs/" + id + "/attempts/" + attempt;
+            const response = await fetch(url, {
+              headers: { Authorization: "Bearer " + token, Accept: "application/vnd.github+json" },
+              redirect: "error", signal: AbortSignal.timeout(30000),
+            });
+            if (response.status !== 200) throw new Error();
+            const run = await response.json();
+            if (!Number.isSafeInteger(run.id) || String(run.id) !== id ||
+                !Number.isSafeInteger(run.run_attempt) || String(run.run_attempt) !== attempt || run.head_sha !== head) throw new Error();
+            const timestamp = run.run_attempt === 1 ? run.created_at : run.run_started_at;
+            const started = Date.parse(timestamp);
+            const canonical = new Date(started).toISOString();
+            const age = Date.now() - started;
+            if ((timestamp !== canonical && timestamp !== canonical.replace(".000Z", "Z")) ||
+                age < 0 || age >= 35 * 86400000) throw new Error();
+            console.log("timing=" + id + ":" + attempt + ":" + started);
+          } catch {
+            console.error("Cannot verify the dispatch time for this run, attempt and head");
+            process.exitCode = 1;
+          }
+          METADATA
+
+  plan:
+    needs: metadata
+    if: *dispatch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      timing: ${{ needs.metadata.outputs.timing }}
+      fixture: ${{ steps.plan.outputs.fixture }}
+      provider: ${{ steps.plan.outputs.provider }}
+    steps:
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+          token: ""
+      - &controller
+        name: Install the dispatched main controller
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$GITHUB_SHA" == "$GITHUB_WORKFLOW_SHA" && "$GITHUB_REF" == refs/heads/main && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          cd "$RUNNER_TEMP"
+          curl -fsS --retry 2 --max-time 120 "https://codeload.github.com/nervouna/alfred/tar.gz/$GITHUB_SHA" -o base.tgz
+          mkdir controller
+          tar -xzf base.tgz -C controller
+          [[ "$(ls -A controller)" == "alfred-$GITHUB_SHA" && ! -L "controller/alfred-$GITHUB_SHA" ]]
+          cd "controller/alfred-$GITHUB_SHA"
+          npm ci --ignore-scripts --no-fund --no-audit --cache "$(mktemp -d "$RUNNER_TEMP/npm.XXXXXXXX")"
+          echo "CONTROLLER=$PWD" >> "$GITHUB_ENV"
+      - name: Separate model-dependent shards
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$CONTROLLER"
+          node scripts/ios-ci/cli.ts matrix live > "$RUNNER_TEMP/plan.json"
+          fixture=$(jq -ce '[.[] | select(.live == false)] | select(length > 0)' "$RUNNER_TEMP/plan.json")
+          provider=$(jq -ce '[.[] | select(.live == true)] | select(length > 0)' "$RUNNER_TEMP/plan.json")
+          echo "fixture=$fixture" >> "$GITHUB_OUTPUT"
+          echo "provider=$provider" >> "$GITHUB_OUTPUT"
+
+  fixture:
+    needs: plan
+    if: *dispatch
+    runs-on: xcode-27
+    timeout-minutes: 115
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.fixture) }}
+    env:
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - *node
+      - *controller
+      - name: Run groups without provider requests
+        if: matrix.live == false
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$CONTROLLER"
+          exec node scripts/ios-ci/cli.ts run live "$SHARD" "$RUNNER_TEMP/reports"
+      - &upload
+        name: Save validated case evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ui-live-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/reports/${{ matrix.shard }}.json
+          if-no-files-found: error
+          retention-days: 14
+
+  provider:
+    needs: plan
+    if: *dispatch
+    environment: ui-live
+    runs-on: xcode-27
+    timeout-minutes: 115
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.provider) }}
+    env:
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - *node
+      - *controller
+      - name: Run the protected controller
+        if: matrix.live == true
+        env:
+          ALFRED_OPENAI_API_KEY: ${{ secrets.ALFRED_OPENAI_API_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$CONTROLLER"
+          exec node scripts/ios-ci/cli.ts run live "$SHARD" "$RUNNER_TEMP/reports"
+      - *upload
+
+  mac:
+    needs: plan
+    if: *dispatch
+    permissions:
+      contents: read
+    uses: ./.github/workflows/mac-ui.yml
+
+  live:
+    needs: [plan, fixture, provider, mac]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Require a first dispatch on main
+        env:
+          PLAN: ${{ needs.plan.result }}
+        run: test "$PLAN" = success && test "$GITHUB_RUN_ATTEMPT" = 1
+      - *node
+      - *controller
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: ui-live-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/reports
+          merge-multiple: true
+      - name: Reconcile every group with its expected provider activity
+        id: aggregate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$CONTROLLER"
+          mkdir -p "$RUNNER_TEMP/reports"
+          echo '<pre>' >> "$GITHUB_STEP_SUMMARY"
+          trap 'echo "</pre>" >> "$GITHUB_STEP_SUMMARY"' EXIT
+          node scripts/ios-ci/cli.ts aggregate live "$RUNNER_TEMP/reports" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Require all groups and the Mac window on the same dispatch
+        if: always()
+        env:
+          FIXTURE: ${{ needs.fixture.result }}
+          PROVIDER: ${{ needs.provider.result }}
+          RECONCILED: ${{ steps.aggregate.outcome }}
+          MAC: ${{ needs.mac.result }}
+          MAC_SHA: ${{ needs.mac.outputs.sha }}
+          MAC_ATTEMPT: ${{ needs.mac.outputs.attempt }}
+          MAC_SECONDS: ${{ needs.mac.outputs.seconds }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'GATE' | tee -a "$GITHUB_STEP_SUMMARY"
+          const env = process.env;
+          if (env.FIXTURE !== "success" || env.PROVIDER !== "success" || env.RECONCILED !== "success" ||
+              env.MAC !== "success" || env.MAC_SHA !== env.GITHUB_SHA || env.MAC_ATTEMPT !== "1" ||
+              !/^\d+(\.\d+)?$/.test(env.MAC_SECONDS) || !Number.isFinite(Number(env.MAC_SECONDS))) {
+            throw new Error("Incomplete or stale live acceptance");
+          }
+          console.log("testCommandF passed in", env.MAC_SECONDS, "seconds");
+          GATE
+      - name: Measure elapsed time since dispatch
+        if: always() && needs.plan.result == 'success' && github.run_attempt == '1'
+        env:
+          TIMING: ${{ needs.plan.outputs.timing }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'ELAPSED' | tee -a "$GITHUB_STEP_SUMMARY"
+          const match = /^([1-9]\d*):([1-9]\d*):([1-9]\d*)$/.exec(process.env.TIMING);
+          if (!match || match[1] !== process.env.GITHUB_RUN_ID || match[2] !== process.env.GITHUB_RUN_ATTEMPT) {
+            throw new Error("Missing or stale dispatch identity");
+          }
+          const elapsed = Date.now() - Number(match[3]);
+          if (!Number.isSafeInteger(elapsed) || elapsed < 0 || elapsed >= 35 * 86400000) throw new Error("Invalid dispatch time");
+          console.log("Dispatch to summary including queue (ms)", elapsed);
+          ELAPSED

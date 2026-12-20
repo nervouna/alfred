@@ -1,0 +1,281 @@
+name: UI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Run all UI checks or three fresh app and Settings trials
+        type: choice
+        options: [full, cold]
+        required: true
+        default: full
+
+permissions: {}
+
+env:
+  BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+  HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  metadata:
+    if: &dispatch >-
+      github.repository == 'nervouna/alfred' &&
+      ((github.event_name == 'pull_request' && github.base_ref == 'main' &&
+        github.event.pull_request.head.sha != '' &&
+        github.event.pull_request.head.repo.full_name == github.repository) ||
+       (github.ref == 'refs/heads/main' && (github.event_name == 'push' ||
+        (github.event_name == 'workflow_dispatch' && (inputs.mode == 'full' || inputs.mode == 'cold')))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: read
+    outputs:
+      timing: ${{ steps.dispatch.outputs.timing }}
+    steps:
+      - id: dispatch
+        env:
+          ACTIONS_READ_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          node --input-type=module <<'METADATA' >> "$GITHUB_OUTPUT"
+          const { GITHUB_RUN_ID: id, GITHUB_RUN_ATTEMPT: attempt, HEAD_SHA: head, ACTIONS_READ_TOKEN: token } = process.env;
+          try {
+            if (!token || !/^[1-9]\d*$/.test(id) || !/^[1-9]\d*$/.test(attempt) || !/^[a-f0-9]{40}$/.test(head)) throw new Error();
+            const url = "https://api.github.com/repos/nervouna/alfred/actions/runs/" + id + "/attempts/" + attempt;
+            const response = await fetch(url, {
+              headers: { Authorization: "Bearer " + token, Accept: "application/vnd.github+json" },
+              redirect: "error", signal: AbortSignal.timeout(30000),
+            });
+            if (response.status !== 200) throw new Error();
+            const run = await response.json();
+            if (!Number.isSafeInteger(run.id) || String(run.id) !== id ||
+                !Number.isSafeInteger(run.run_attempt) || String(run.run_attempt) !== attempt || run.head_sha !== head) throw new Error();
+            const timestamp = run.run_attempt === 1 ? run.created_at : run.run_started_at;
+            const started = Date.parse(timestamp);
+            const canonical = new Date(started).toISOString();
+            const age = Date.now() - started;
+            if ((timestamp !== canonical && timestamp !== canonical.replace(".000Z", "Z")) ||
+                age < 0 || age >= 35 * 86400000) throw new Error();
+            console.log("timing=" + id + ":" + attempt + ":" + started);
+          } catch {
+            console.error("Cannot verify the dispatch time for this run, attempt and head");
+            process.exitCode = 1;
+          }
+          METADATA
+
+  plan:
+    needs: metadata
+    if: *dispatch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      timing: ${{ needs.metadata.outputs.timing }}
+      full: ${{ steps.plan.outputs.full }}
+      cold: ${{ steps.plan.outputs.cold }}
+    steps:
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+          token: ""
+      - &controller
+        name: Install the public base controller
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$BASE_SHA" =~ ^[a-f0-9]{40}$ && "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]]
+          cd "$RUNNER_TEMP"
+          curl -fsS --retry 2 --max-time 120 "https://codeload.github.com/nervouna/alfred/tar.gz/$BASE_SHA" -o base.tgz
+          mkdir controller
+          tar -xzf base.tgz -C controller
+          [[ "$(ls -A controller)" == "alfred-$BASE_SHA" && ! -L "controller/alfred-$BASE_SHA" ]]
+          cd "controller/alfred-$BASE_SHA"
+          npm ci --ignore-scripts --no-fund --no-audit --cache "$(mktemp -d "$RUNNER_TEMP/npm.XXXXXXXX")"
+          echo "CONTROLLER=$PWD" >> "$GITHUB_ENV"
+      - name: Select the complete plan and any cold trials
+        id: plan
+        env:
+          REQUEST: ${{ inputs.mode || 'full' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$CONTROLLER"
+          if [[ "$REQUEST" == full ]]; then
+            full=$(node scripts/ios-ci/cli.ts matrix full)
+            echo "full=$full" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            changes=$(node --input-type=module <<'JS'
+          import { existsSync, readFileSync } from "node:fs";
+          import { join } from "node:path";
+          import { snapshot } from "./scripts/ios-ci/host.ts";
+          const app = await snapshot(join(process.env.RUNNER_TEMP, "source"), process.env.HEAD_SHA, AbortSignal.timeout(180000));
+          const files = [
+            "ios/AlfredTests/ChatHeaderTests.swift", "ios/AlfredTests/ChatLiveEventCostTests.swift",
+            "ios/AlfredUITests/AlfredApp.swift", "ios/AlfredUITests/SettingsUITests.swift",
+          ];
+          console.log(files.some(file => !existsSync(join(app, file)) || !readFileSync(file).equals(readFileSync(join(app, file)))));
+          JS
+            )
+          fi
+          if [[ "$REQUEST" == cold || "${changes:-false}" == true ]]; then
+            cold=$(node scripts/ios-ci/cli.ts matrix cold)
+            echo "cold=$cold" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Check both workflow documents before dispatch
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_root="$CONTROLLER"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            source_root="$RUNNER_TEMP/source/alfred-$HEAD_SHA"
+          fi
+          ruby -ryaml -e 'ARGV.each do |file|
+            begin
+              YAML.safe_load_file(file, aliases: true).fetch("jobs")
+            rescue StandardError
+              abort "Invalid UI workflow YAML"
+            end
+          end' "$source_root"/.github/workflows/ui*.yml
+
+  simulator:
+    needs: plan
+    if: &full >-
+      needs.plan.outputs.full != '' &&
+      startsWith(needs.plan.outputs.timing, format('{0}:{1}:', github.run_id, github.run_attempt))
+    runs-on: xcode-27
+    timeout-minutes: 115
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.full) }}
+    env:
+      MODE: full
+    steps: &run
+      - *node
+      - *controller
+      - name: Run the selected groups once
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          cd "$CONTROLLER"
+          node scripts/ios-ci/cli.ts run "$MODE" "$SHARD" "$RUNNER_TEMP/reports"
+      - name: Save validated case evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ui-${{ env.MODE }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/reports/${{ matrix.shard }}.json
+          if-no-files-found: error
+          retention-days: 14
+
+  cold:
+    needs: plan
+    if: >-
+      needs.plan.outputs.cold != '' &&
+      startsWith(needs.plan.outputs.timing, format('{0}:{1}:', github.run_id, github.run_attempt))
+    runs-on: xcode-27
+    timeout-minutes: 115
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.cold) }}
+    env:
+      MODE: cold
+    steps: *run
+
+  mac:
+    needs: plan
+    if: *full
+    permissions:
+      contents: read
+    uses: ./.github/workflows/mac-ui.yml
+
+  ui:
+    needs: [plan, simulator, mac]
+    if: always() && (github.event_name != 'workflow_dispatch' || inputs.mode != 'cold')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MODE: full
+      PLAN: ${{ needs.plan.result }}
+      MOBILE: ${{ needs.simulator.result }}
+      MAC: ${{ needs.mac.result }}
+      MAC_SHA: ${{ needs.mac.outputs.sha }}
+      MAC_ATTEMPT: ${{ needs.mac.outputs.attempt }}
+      MAC_SECONDS: ${{ needs.mac.outputs.seconds }}
+    steps: &summarize
+      - name: Require a trusted plan
+        run: test "$PLAN" = success
+      - *node
+      - *controller
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: ui-${{ env.MODE }}-${{ github.run_id }}-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/reports
+          merge-multiple: true
+      - name: Reconcile the first pass with the exact source inventory
+        id: aggregate
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$CONTROLLER"
+          mkdir -p "$RUNNER_TEMP/reports"
+          echo '<pre>' >> "$GITHUB_STEP_SUMMARY"
+          trap 'echo "</pre>" >> "$GITHUB_STEP_SUMMARY"' EXIT
+          node scripts/ios-ci/cli.ts aggregate "$MODE" "$RUNNER_TEMP/reports" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check all upstream results and the Mac window
+        if: always()
+        env:
+          RECONCILED: ${{ steps.aggregate.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'GATE' | tee -a "$GITHUB_STEP_SUMMARY"
+          const env = process.env;
+          if (!["full", "cold"].includes(env.MODE)) throw new Error("Unknown UI mode");
+          if (env.PLAN !== "success" || env.MOBILE !== "success" || env.RECONCILED !== "success") {
+            throw new Error("Missing or unsuccessful simulator checks");
+          }
+          if (env.MODE === "full") {
+            if (env.MAC !== "success" || env.MAC_SHA !== env.HEAD_SHA || env.MAC_ATTEMPT !== env.GITHUB_RUN_ATTEMPT ||
+                !/^\d+(\.\d+)?$/.test(env.MAC_SECONDS) || !Number.isFinite(Number(env.MAC_SECONDS))) {
+              throw new Error("Missing, unsuccessful or stale Mac window check");
+            }
+            console.log("testCommandF passed in", env.MAC_SECONDS, "seconds");
+          }
+          GATE
+      - name: Measure elapsed time since dispatch
+        if: always() && needs.plan.result == 'success'
+        env:
+          TIMING: ${{ needs.plan.outputs.timing }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'ELAPSED' | tee -a "$GITHUB_STEP_SUMMARY"
+          const match = /^([1-9]\d*):([1-9]\d*):([1-9]\d*)$/.exec(process.env.TIMING);
+          if (!match || match[1] !== process.env.GITHUB_RUN_ID || match[2] !== process.env.GITHUB_RUN_ATTEMPT) {
+            throw new Error("Missing or stale dispatch identity");
+          }
+          const elapsed = Date.now() - Number(match[3]);
+          if (!Number.isSafeInteger(elapsed) || elapsed < 0 || elapsed >= 35 * 86400000) throw new Error("Invalid dispatch time");
+          console.log("Dispatch to summary including queue (ms)", elapsed);
+          ELAPSED
+
+  trials:
+    needs: [plan, cold]
+    if: always() && (needs.plan.outputs.cold != '' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'cold'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      MODE: cold
+      PLAN: ${{ needs.plan.result }}
+      MOBILE: ${{ needs.cold.result }}
+    steps: *summarize

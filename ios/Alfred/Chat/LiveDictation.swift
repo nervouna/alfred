@@ -7,6 +7,11 @@ import Speech
 @MainActor
 struct LiveDictation: DictationSystem {
     func availability(for locale: Locale) async -> DictationAvailability {
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-AlfredTestComposerLayout") {
+            return .supported(locale, installed: true)
+        }
+        #endif
         guard SpeechTranscriber.isAvailable, let supported = await SpeechTranscriber.supportedLocale(equivalentTo: locale) else {
             return .unsupported
         }

@@ -686,19 +686,8 @@ final class MemoryUITests: XCTestCase {
         pairAlfred(app, pairing: pairing)
         XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience))
         XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
-        answerNotificationPrompt()
+        allowAlfredNotifications(waiting: 3)
         return app
-    }
-
-    /// Answers the system's request to send notifications, which the app makes once after it is installed and which keeps
-    /// the app's controls from being hittable until it is answered.
-    @MainActor
-    private func answerNotificationPrompt() {
-        let alert = XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts.firstMatch
-        guard alert.waitForExistence(timeout: 3) else { return }
-        let allow = alert.buttons.matching(NSPredicate(format: "label IN %@", ["Allow", "允许"])).firstMatch
-        (allow.exists ? allow : alert.buttons.firstMatch).tap()
-        XCTAssertTrue(alert.waitForNonExistence(timeout: patience), "the notification prompt stayed")
     }
 
     // MARK: Waiting

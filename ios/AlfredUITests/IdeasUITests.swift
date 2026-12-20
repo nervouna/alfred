@@ -166,13 +166,27 @@ final class IdeasUITests: XCTestCase {
         XCTAssertLessThan(now.frame.minX, app.buttons["每天"].frame.minX, "立即 does not lead the kinds")
         snapshot("4a-accept-once")
 
-        // Take haiku and set the cap before the brief is edited, while no keyboard is up: a keyboard covers the model
-        // picker and the cap, and a tap on a field under it does not focus it. The brief sits above the keyboard, so it
-        // goes last.
         // The tier is named by the model the instance runs it on (`Claude Haiku 5.5`, `haiku` before the settings are read).
         tapWhenSettled(app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "haiku")).firstMatch, in: app)
-        replaceText(in: element("task.form.budget", in: app), with: "0.3", app: app)
-        replaceText(in: element("task.form.brief", in: app), with: note, app: app, tappingAt: CGVector(dx: 0.9, dy: 0.9))
+        let budget = element("task.form.budget", in: app)
+        let done = app.buttons["完成"].firstMatch
+        scrollClearOfKeyboard(budget, in: app)
+        tapWhenSettled(budget, in: app)
+        XCTAssertTrue(done.waitForExistence(timeout: patience), "the budget field did not focus the decimal pad")
+        waitForKeyboard(at: budget, in: app)
+        XCTAssertTrue(done.wait(for: \.isHittable, toEqual: true, timeout: patience), "the budget field lost focus")
+        try replaceText(in: budget, with: "0.3")
+        tapWhenSettled(done, in: app)
+        XCTAssertTrue(done.waitForNonExistence(timeout: patience), "the budget field kept focus")
+        XCTAssertTrue(wait(timeout: patience) { !keyboardIsUp(in: app) }, "the decimal pad stayed up")
+        XCTAssertEqual(budget.value as? String, "0.3", "the budget changed when editing ended")
+
+        let brief = element("task.form.brief", in: app)
+        scrollClearOfKeyboard(brief, in: app)
+        brief.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.9)).tap()
+        waitForKeyboard(at: brief, in: app)
+        XCTAssertFalse(done.exists, "the decimal pad returned instead of the brief editor")
+        try replaceText(in: brief, with: note)
         XCTAssertTrue(now.isSelected, "the kind changed while the form was edited")
         snapshot("4b-edited")
         tapWhenSettled(element("task.form.save", in: app), in: app)
@@ -252,7 +266,7 @@ final class IdeasUITests: XCTestCase {
         let app = try launchPaired()
         openTab("想法", in: app)
         XCTAssertTrue(element("ideas.generate", in: app).waitForExistence(timeout: patience), "the toolbar has no 现在想想\n\(app.debugDescription)")
-        try XCTSkipIf(
+        XCTAssertFalse(
             wait(timeout: 3) { app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'idea.card.'")).count > 0 },
             "ideas are still open: this check needs the tests before it to have closed them"
         )
@@ -423,12 +437,12 @@ final class IdeasUITests: XCTestCase {
     private func scrollClearOfKeyboard(_ field: XCUIElement, in app: XCUIApplication) {
         let bar = app.navigationBars["采纳想法"]
         XCTAssertTrue(bar.waitForExistence(timeout: patience), "the form has no navigation bar\n\(app.debugDescription)")
+        XCTAssertTrue(find(field, in: app, timeout: patience), "the form did not show the field")
         var previous: CGRect?
         var steady = 0
         let clear = wait(timeout: patience) {
             let frame = field.frame
-            let keyboard = app.keyboards.firstMatch
-            let bottom = keyboard.exists ? keyboard.frame.minY : app.frame.maxY
+            let bottom = keyboardIsUp(in: app) ? app.keyboards.firstMatch.frame.minY : app.frame.maxY
             if frame.minY < bar.frame.maxY {
                 app.swipeDown()
                 steady = 0
@@ -436,7 +450,7 @@ final class IdeasUITests: XCTestCase {
                 app.swipeUp()
                 steady = 0
             } else {
-                steady = frame == previous ? steady + 1 : 0
+                steady = field.isHittable && !frame.isEmpty && frame == previous ? steady + 1 : 0
             }
             previous = frame
             return steady >= 2
@@ -444,20 +458,29 @@ final class IdeasUITests: XCTestCase {
         XCTAssertTrue(clear, "the field did not scroll clear of the keyboard\n\(app.debugDescription)")
     }
 
-    /// Puts `text` in a field in place of what it holds. A field the keyboard covers (the one from the field typed in
-    /// before) is scrolled clear of it first: a tap on the keyboard focuses nothing. The tap lands at `offset` in the
-    /// field, past the end of the text for the brief, so the cursor does too.
     @MainActor
-    private func replaceText(
-        in field: XCUIElement,
-        with text: String,
-        app: XCUIApplication,
-        tappingAt offset: CGVector = CGVector(dx: 0.5, dy: 0.5)
-    ) {
-        scrollClearOfKeyboard(field, in: app)
-        field.coordinate(withNormalizedOffset: offset).tap()
-        let held = (field.value as? String)?.count ?? 0
-        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: held) + text)
+    private func waitForKeyboard(at field: XCUIElement, in app: XCUIApplication) {
+        let keyboard = app.keyboards.firstMatch
+        let window = app.windows.firstMatch.frame
+        var previous: [CGRect] = []
+        let settled = wait(timeout: patience) {
+            guard let keys = (try? keyboard.snapshot())?.frame, keys.intersects(window),
+                  let input = (try? field.snapshot())?.frame, !input.isEmpty, input.maxY <= keys.minY else {
+                previous = []
+                return false
+            }
+            let frames = [keys, input]
+            defer { previous = frames }
+            return frames == previous
+        }
+        XCTAssertTrue(settled, "the keyboard did not settle below \(field.identifier)")
+    }
+
+    @MainActor
+    private func replaceText(in field: XCUIElement, with text: String) throws {
+        let held = try XCTUnwrap(field.value as? String)
+        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: held.count) + text)
+        XCTAssertTrue(wait(timeout: patience) { field.value as? String == text }, "the replacement in \(field.identifier) did not match")
     }
 
     // MARK: Screenshots
