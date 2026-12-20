@@ -2,7 +2,7 @@ import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } f
 import { join } from "node:path";
 import { reviewIOS, type IOSReviewRunner } from "../review-ios.ts";
 import { drivePush, fixture, withFixture } from "./driver.ts";
-import { device, digest, environment, hosted, need, sessionLimitMs, status, verifyOwner, type Slot } from "./host.ts";
+import { device, digest, environment, hosted, need, sessionLimitMs, status, verifyOwner, verifyPostBuild, type Slot } from "./host.ts";
 import { inventory, pushes, selections, type Selection } from "./inventory.ts";
 import { account, candidateCommand, cleanScratch, handOff, invocation, verifyBoundary } from "./isolation.ts";
 import { receiveInput } from "./live.ts";
@@ -61,9 +61,9 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     const identity = eventIdentity(process.env, event, mode);
     delete session.reason;
     session.phase = "device";
-    const udid = await device(developer, sdk, "Booted", current, session);
+    const { udid, runtime } = await device(developer, sdk, "Booted", current, session);
     session.reason = "device";
-    need(udid === facts.udid);
+    need(udid === facts.udid && runtime === slot.runtime);
     delete session.reason;
     session.phase = "generated";
     need(lstatSync(root).isDirectory() && lstatSync(app).isDirectory() && lstatSync(app).uid === account.uid);
@@ -125,6 +125,7 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     key = await receiveInput(root, facts.session, signal);
   }
   await reviewIOS(builder, facts.head, { kind: "hosted", stage: "prepare" });
+  await verifyPostBuild(slot, holder, session, signal);
 
   async function test(group: Selection, row: TestResult, dir: string, pairing?: unknown) {
     const { selector, ids } = group;

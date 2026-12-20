@@ -111,7 +111,8 @@ test("initial discovery waits for the requested runtime and phone, but never acc
   const scans = [{ runtimes: [], devices: {} }, { runtimes: [runtime], devices: {} }, ready];
   const signal = AbortSignal.timeout(1000);
   const progress = {};
-  assert.equal(await waitForDevice("27.2", "Shutdown", signal, async () => scans.shift()!, progress, 1), udid);
+  const found = await waitForDevice("27.2", "Shutdown", signal, async () => scans.shift()!, progress, 1);
+  assert.deepEqual(found, { udid, runtime: runtime.identifier });
   assert.deepEqual(progress, {});
   for (const phones of [[phone, phone], [{ ...phone, dataPath: "wrong" }], [{ ...phone, state: "Booted" }]]) {
     const list = async () => ({ runtimes: [runtime], devices: { [runtime.identifier]: phones } });
@@ -268,6 +269,11 @@ test("one signed build feeds independent tests, adding media only for Share and 
     ["xcodegen", "generate"], ["xcodebuild", "build-for-testing"], ["xcodebuild", "test-without-building"],
     ["xcrun", "simctl"], ["xcodebuild", "test-without-building"],
   ]);
+  assert.deepEqual(calls[1]!.argv, [
+    "xcodebuild", "build-for-testing", "-project", "ios/Alfred.xcodeproj", "-scheme", "Alfred",
+    "-destination", "id=device", "-derivedDataPath", "ios/build", "-parallel-testing-enabled", "NO", "-jobs", "2",
+  ]);
+  for (const { argv } of calls.slice(2)) assert.ok(!argv.includes("-jobs"));
   assert.ok(calls[3]!.argv.includes("addmedia"));
   for (const { argv, env } of calls.slice(0, -1)) {
     assert.deepEqual(env, {});

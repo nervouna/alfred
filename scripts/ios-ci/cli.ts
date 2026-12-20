@@ -14,17 +14,17 @@ import { output, start } from "./process.ts";
 import { aggregate, checkShard, known, queueSummary, reportSchema, sessionSchema, type Diagnostic, type Report } from "./results.ts";
 import { eventIdentity, type Identity } from "./session.ts";
 
-type Simulator = Pick<Slot, "developer" | "sdk"> & { udid: string };
+type Simulator = Pick<Slot, "developer" | "sdk" | "runtime"> & { udid: string };
 const releaseLimitMs = 7 * 60_000;
 const readinessSeconds = 480;
 
 async function verifyIdle(
-  root: string, { developer, sdk, udid }: Simulator, signal: AbortSignal, progress: Diagnostic, tools = { status, device },
+  root: string, { developer, sdk, udid, runtime }: Simulator, signal: AbortSignal, progress: Diagnostic, tools = { status, device },
 ) {
   await tools.status(root, developer, signal, progress);
   const stopped = await tools.device(developer, sdk, "Shutdown", signal, progress);
   progress.reason = "device";
-  need(stopped === udid);
+  need(stopped.udid === udid && stopped.runtime === runtime);
   delete progress.reason;
 }
 
@@ -136,7 +136,7 @@ async function execute(root: string, scratch: string, report: Report, cancel: Ab
   need(expected.some(item => item.live) === Boolean(key));
   report.phase = "toolchain";
   const target = await toolchain(signal, report);
-  const { developer, xcode, sdk, udid } = target;
+  const { developer, xcode, sdk, udid, runtime } = target;
   report.xcode = xcode;
   report.sdk = sdk;
   const env = environment(developer);
@@ -166,7 +166,7 @@ async function execute(root: string, scratch: string, report: Report, cancel: Ab
     base, head, run, attempt, udid, session: randomUUID(), source: prepared.source,
     controller: digest(process.cwd(), "controller"), queue: true, boundary, isolated: !!boundary, scratch: lstatSync(app).uid === account.uid,
   };
-  const slot: Slot = { root, scratch, app, prepared: prepared.base, developer, sdk, facts, mode, shard, started, queued: Date.now() };
+  const slot: Slot = { root, scratch, app, prepared: prepared.base, developer, sdk, runtime, facts, mode, shard, started, queued: Date.now() };
   report.setupMs = slot.queued - started;
   const context: NodeJS.ProcessEnv = { ...queueEnvironment(root, developer), SIMQ_SESSION: facts.session };
   for (const key of [
