@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -24,6 +24,7 @@ function setup(t: TestContext) {
   const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(10_000)]);
   const events: string[] = [];
   const host = {
+    uid: process.getuid!(),
     active: true,
     async verify() {
       events.push("verify");
@@ -37,10 +38,12 @@ function setup(t: TestContext) {
       return 0;
     },
     async execute(argv: string[]) {
+      assert.deepEqual(argv.slice(0, 4), ["/usr/bin/python3", "-I", "-S", "-c"]);
+      assert.equal(argv.includes("{}"), false);
       const result = await output(argv, { cwd: "/", env: {}, signal, timeout: 2000 });
       const last = argv.at(-1)!;
       if (last.startsWith("sent-")) {
-        assert.equal(has(last), true);
+        assert.equal(lstatSync(join(dir, last)).mode & 0o777, 0o600);
         assert.equal(last, "sent-" + exits.length);
         assert.equal(exits.at(-1), 0);
         events.push(last);
@@ -154,6 +157,37 @@ test("replacement, missing or linked markers cannot finish an acknowledged histo
     await assert.rejects(drive());
     assert.deepEqual(exits, [0]);
   }
+});
+
+test("a different owner or linked destination cannot receive an acknowledgement", async t => {
+  const wrong = setup(t);
+  wrong.host.uid++;
+  await assert.rejects(wrong.drive(), /Invalid push directory/);
+  assert.deepEqual(wrong.events, []);
+
+  const { host, drive, dir, exits, has } = setup(t);
+  const execute = host.execute;
+  host.execute = async argv => {
+    if (argv.at(-1) === "sent-1") symlinkSync("target", join(dir, "sent-1"));
+    return execute(argv);
+  };
+  await assert.rejects(drive(), /Command failed/);
+  assert.equal(has("target"), false);
+  assert.deepEqual(exits, [0]);
+});
+
+test("validation keeps malformed payloads out of the command line and diagnostics", async t => {
+  const { dir, host, drive, exits, has } = setup(t);
+  const synthetic = "synthetic-invalid-payload";
+  writeFileSync(join(dir, "payload.json"), synthetic);
+  const execute = host.execute;
+  host.execute = async argv => {
+    assert.equal(argv.join(" ").includes(synthetic), false);
+    return execute(argv);
+  };
+  await assert.rejects(drive(), { message: "Command failed" });
+  assert.deepEqual(exits, []);
+  assert.equal(has("sent-1"), false);
 });
 
 test("session loss, cancellation and test exit stop pending work", async t => {

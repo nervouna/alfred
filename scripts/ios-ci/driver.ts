@@ -1,9 +1,9 @@
-import { mkdirSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout } from "node:timers/promises";
 import { PairingSchema } from "../../src/api/schema.ts";
 import { pushes, type LivePlan } from "./inventory.ts";
-import { output, start } from "./process.ts";
+import { start } from "./process.ts";
 import { liveEvidence, type TestResult } from "./results.ts";
 
 export interface Service {
@@ -134,38 +134,40 @@ export async function withFixture(service: Service, signal: AbortSignal, run: (p
 }
 
 interface PushHost {
+  uid: number;
   verify(): Promise<void>;
   execute(argv: string[]): Promise<string>;
 }
 
 const markerCommand = `
-const fs = require("node:fs");
-const [dir, expected, action] = process.argv.slice(1);
-const root = fs.lstatSync(dir, { bigint: true });
-if (!root.isDirectory() || root.uid !== BigInt(process.getuid())) process.exit(1);
-process.chdir(dir);
-if (fs.statSync(".", { bigint: true }).ino !== root.ino) process.exit(1);
-const files = { directory: root.dev + "-" + root.ino };
-function record(name) {
-  const stat = fs.lstatSync(name, { bigint: true });
-  if (!stat.isFile() || stat.uid !== root.uid || stat.nlink !== 1n) process.exit(1);
-  if (name === "payload.json") {
-    if (!stat.size || stat.size > 65536n) process.exit(1);
-  } else if (stat.size) process.exit(1);
-  files[name] = stat.ino + "-" + stat.ctimeNs;
-}
-for (const name of fs.readdirSync(".").sort()) {
-  if (name === "done" || name.startsWith("ready-") || name.startsWith("sent-")) record(name);
-}
-if (files["ready-1"]) record("payload.json");
-if (expected && expected !== JSON.stringify(files)) process.exit(1);
-if (action === "verify") {
-  JSON.parse(fs.readFileSync("payload.json", "utf8"));
-} else if (action) {
-  fs.writeFileSync(action, "", { flag: "wx", mode: 0o600 });
-  record(action);
-}
-console.log(JSON.stringify(files));
+import json, os, sys
+
+path, inode, snapshot, action = sys.argv[1:]
+directory = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+root = os.fstat(directory)
+if root.st_ino != int(inode) or root.st_uid != os.getuid():
+    sys.exit(1)
+os.fchdir(directory)
+expected = json.loads(snapshot)
+for name in os.listdir():
+    if name not in expected and (name == "done" or name.startswith(("ready-", "sent-"))):
+        sys.exit(1)
+for name, identity in expected.items():
+    info = os.lstat(name)
+    if f"{info.st_ino}:{info.st_ctime_ns}" != identity:
+        sys.exit(1)
+if action == "verify":
+    fd = os.open("payload.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as payload:
+        data = payload.read(65537)
+        if len(data) > 65536:
+            sys.exit(1)
+        json.loads(data.decode("utf8"), parse_constant=sys.exit)
+else:
+    fd = os.open(action, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    info = os.fstat(fd)
+    os.close(fd)
+    print(f"{info.st_ino}:{info.st_ctime_ns}")
 `;
 
 export async function drivePush(
@@ -176,48 +178,69 @@ export async function drivePush(
   if (!limits) throw new Error("Unknown push protocol");
   if (exits.length) throw new Error("Stale push history");
   const [min, max] = limits;
-  const payload = join(dir, "payload.json");
-  let history: Record<string, string> = {};
-  async function inspect(action?: string): Promise<Record<string, string>> {
+  const root = lstatSync(dir, { bigint: true });
+  if (!root.isDirectory() || (host && root.uid !== BigInt(host.uid))) throw new Error("Invalid push directory");
+  const history: Record<string, string> = {};
+
+  function record(name: string) {
+    const stat = lstatSync(join(dir, name), { bigint: true });
+    if (!stat.isFile() || stat.uid !== root.uid || stat.nlink !== 1n) throw new Error("Invalid push file");
+    if (name === "payload.json") {
+      if (!stat.size || stat.size > 65536n) throw new Error("Missing payload");
+    } else if (stat.size) throw new Error("Unexpected marker");
+    const id = stat.ino + ":" + stat.ctimeNs;
+    if (history[name] && history[name] !== id) throw new Error("Changed push history");
+    history[name] = id;
+  }
+
+  function command(action: string) {
     signal.throwIfAborted();
-    const argv = [process.execPath, "-e", markerCommand, dir];
-    if (action) {
-      if (!host || !active()) throw new Error("Late push");
-      argv.push(JSON.stringify(history), action);
+    if (!host || !active()) throw new Error("Late push");
+    const args = [dir, String(root.ino), JSON.stringify(history), action];
+    return host.execute(["/usr/bin/python3", "-I", "-S", "-c", markerCommand, ...args]);
+  }
+
+  function markers(ready?: string) {
+    signal.throwIfAborted();
+    const current = lstatSync(dir, { bigint: true });
+    if (!current.isDirectory() || current.ino !== root.ino || current.dev !== root.dev ||
+        current.uid !== root.uid || (current.mode & 0o022n)) throw new Error("Changed push directory");
+    const files = readdirSync(dir);
+    for (const name of Object.keys(history)) record(name);
+    for (const name of files) {
+      if (!name.startsWith("ready-") && !name.startsWith("sent-")) continue;
+      if (!history[name] && name !== ready) throw new Error("Unexpected marker");
     }
-    const result = host ? await host.execute(argv) : await output(argv, { cwd: "/", env: {}, signal, timeout: 5000 });
-    signal.throwIfAborted();
-    const files = JSON.parse(result);
-    if (!files.directory || (action?.startsWith("sent-") && !files[action])) throw new Error("Missing push evidence");
     return files;
   }
+
   while (true) {
-    const files = await inspect();
-    for (const [name, id] of Object.entries(history)) {
-      if (files[name] !== id) throw new Error("Changed push history");
-    }
     const next = exits.length + 1;
     const ready = "ready-" + next;
-    for (const name of Object.keys(files)) {
-      if (history[name] || name === "directory" || name === "payload.json" || name === "done") continue;
-      if (name !== ready || next > max) throw new Error("Unexpected marker");
-    }
-    history = files;
-    if (files[ready]) {
-      if (!active() || files.done) throw new Error("Late push");
+    const files = markers(next <= max ? ready : undefined);
+    if (files.includes(ready)) {
+      if (!active() || files.includes("done")) throw new Error("Late push");
+      record(ready);
+      record("payload.json");
       if (host) {
         await host.verify();
-        await inspect("verify");
-        if (!active()) throw new Error("Late push");
+        await command("verify");
+        if (!active() || markers().includes("done")) throw new Error("Late push");
       }
-      const code = await send(payload);
+      const code = await send(join(dir, "payload.json"));
       exits.push(code);
       if (code !== 0) throw new Error("Push failed");
-      if (host) history = await inspect("sent-" + next);
+      if (host) {
+        const sent = "sent-" + next;
+        const id = await command(sent);
+        if (!id) throw new Error("Missing acknowledgement");
+        history[sent] = id;
+      }
       continue;
     }
-    if (files.done) {
+    if (files.includes("done")) {
       if (exits.length < min) throw new Error("Incomplete push");
+      record("done");
       return;
     }
     if (!active()) throw new Error("Missing completion marker");

@@ -131,7 +131,7 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
         return row.mediaExit;
       }
       need(!existsSync(path));
-      if (pushDir) await pushCommand(["/bin/mkdir", "-m", "700", pushDir]);
+      if (pushDir) await pushCommand(["/bin/mkdir", "-m", "755", pushDir]);
       session.phase = "test";
       const timeout = selector === "AlfredTests" ? 20 * 60_000 : 50 * 60_000;
       const child = launch(argv, extra, timeout, row.locations);
@@ -144,6 +144,7 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
             return launch(command, {}, 30_000, row.locations).finished;
           };
           await drivePush(selector, pushDir, row.pushes, send, child.active, current, 500, {
+            uid: account.uid,
             async verify() {
               const lease = await runner.verify(facts.head, "hosted");
               session.phase = "push";
