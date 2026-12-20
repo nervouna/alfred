@@ -90,7 +90,14 @@ final class ChatUITests: XCTestCase {
         app.launchArguments.append("-AlfredTestComposerLayout")
         app.launch()
         pairAlfred(app, pairing: pairing)
-        XCTAssertTrue(composer(in: app).waitForExistence(timeout: patience), "the chat did not appear\n\(app.debugDescription)")
+        let input = composer(in: app)
+        XCTAssertTrue(input.waitForExistence(timeout: patience), "the chat did not appear\n\(app.debugDescription)")
+        XCTAssertTrue(app.staticTexts["连接中…"].waitForNonExistence(timeout: patience), "the stream never connected")
+        waitUntilStable { messageIds(in: app).count }
+        let known = messageIds(in: app)
+        let sent = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier BEGINSWITH 'message.in.' AND NOT (identifier IN %@)", known)
+        )
 
         let field = app.descendants(matching: .any).matching(identifier: "composer.field").firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: patience), "no composer.field\n\(app.debugDescription)")
@@ -104,35 +111,56 @@ final class ChatUITests: XCTestCase {
         XCTAssertFalse(send.exists, "the send button should not exist while the field is blank\n\(app.debugDescription)")
 
         // Something typed: the send button appears, inside the field and at its trailing edge.
-        composer(in: app).tap()
-        composer(in: app).typeText("你好")
+        input.tap()
+        XCTAssertTrue(wait(timeout: patience) { keyboardIsUp(in: app) }, "the keyboard did not appear")
+        var draft = "你好"
+        input.typeText(draft)
+        assertDraft(draft, in: input)
         XCTAssertTrue(send.waitForExistence(timeout: patience), "no send button after typing\n\(app.debugDescription)")
         waitUntilStill(field, attach, send)
         assertInside(attach, field)
         assertInside(send, field)
-        XCTAssertGreaterThan(send.frame.midX, composer(in: app).frame.midX, "the send button should be at the trailing edge")
+        XCTAssertGreaterThan(send.frame.midX, input.frame.midX, "the send button should be at the trailing edge")
 
         // Three lines: the field grows, and both buttons stay at the bottom, by the last line.
-        composer(in: app).typeText("\n二\n三")
-        waitUntilStill(field, attach, send)
+        for line in ["二", "三"] {
+            input.typeKey("\n", modifierFlags: .shift)
+            draft += "\n"
+            assertDraft(draft, in: input)
+            XCTAssertEqual(sent.count, 0, "Shift-Return sent the draft")
+            waitUntilStill(field, input)
+            if !keyboardIsUp(in: app) {
+                input.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.85)).tap()
+                XCTAssertTrue(wait(timeout: patience) { keyboardIsUp(in: app) }, "the keyboard did not return")
+            }
+            input.typeText(line)
+            draft += line
+            assertDraft(draft, in: input)
+        }
+        let mic = app.buttons["mic"]
+        XCTAssertTrue(mic.exists, "the microphone should stay beside a draft\n\(app.debugDescription)")
+        XCTAssertTrue(wait(timeout: patience) { field.frame.height > 44 + 20 }, "the three-line field did not grow")
+        waitUntilStill(field, attach, send, mic)
+        XCTAssertEqual(input.value as? String, "你好\n二\n三")
+        XCTAssertEqual(sent.count, 0, "editing the three-line draft sent a message")
         XCTAssertGreaterThan(field.frame.height, 44 + 20, "the field should grow with the text")
         assertInside(attach, field)
         assertInside(send, field)
         XCTAssertEqual(attach.frame.maxY, field.frame.maxY, accuracy: 2, "the attach button should stay at the bottom")
         XCTAssertEqual(send.frame.maxY, field.frame.maxY, accuracy: 2, "the send button should stay at the bottom")
-        let mic = app.buttons["mic"]
-        XCTAssertTrue(mic.exists, "the microphone should stay beside a draft\n\(app.debugDescription)")
         assertInside(mic, field)
         XCTAssertLessThanOrEqual(mic.frame.maxX, send.frame.minX + 1, "the microphone should be on the send button's leading side")
 
         // Blank again: the microphone takes the send button's place, inside the field at its trailing edge.
-        clear(composer(in: app))
+        clear(input)
+        assertDraft("", in: input)
         XCTAssertTrue(send.waitForNonExistence(timeout: patience), "the send button stayed after the field was cleared")
         XCTAssertTrue(mic.waitForExistence(timeout: patience), "no microphone in the blank field\n\(app.debugDescription)")
         waitUntilStill(field, attach, mic)
         assertInside(mic, field)
-        XCTAssertGreaterThan(mic.frame.midX, composer(in: app).frame.midX, "the microphone should be at the trailing edge")
+        XCTAssertGreaterThan(mic.frame.midX, input.frame.midX, "the microphone should be at the trailing edge")
         XCTAssertEqual(mic.label, "点按或按住说话")
+        XCTAssertEqual(sent.count, 0, "clearing the draft sent a message")
     }
 
     /// The blank composer shows the microphone (`mic`) in the send button's place; once text is typed the send button
@@ -157,15 +185,26 @@ final class ChatUITests: XCTestCase {
         let send = app.buttons["发送"]
         XCTAssertTrue(mic.waitForExistence(timeout: patience), "no microphone in the blank composer\n\(app.debugDescription)")
         XCTAssertFalse(send.exists)
-        waitUntilStill(field, mic)
+        let input = composer(in: app)
+        let keyboard = app.keyboards.firstMatch
+        input.tap()
+        XCTAssertTrue(wait(timeout: patience) { keyboardIsUp(in: app) }, "the keyboard did not appear")
+        waitUntilStill(keyboard, field, mic)
+        XCTAssertTrue(keyboardIsUp(in: app))
+        assertDraft("", in: input)
+        XCTAssertFalse(send.exists)
         snapshot("composer-mic")
+        let keyboardTop = keyboard.frame.minY
         let micPlace = mic.frame
 
-        composer(in: app).tap()
-        composer(in: app).typeText("你好")
+        input.typeText("你好")
+        assertDraft("你好", in: input)
         XCTAssertTrue(send.waitForExistence(timeout: patience), "no send button after typing\n\(app.debugDescription)")
         XCTAssertTrue(mic.exists, "the microphone went once text was typed\n\(app.debugDescription)")
-        waitUntilStill(field, send, mic)
+        XCTAssertTrue(wait(timeout: patience) { keyboardIsUp(in: app) }, "the keyboard went away while editing")
+        waitUntilStill(keyboard, field, send, mic)
+        XCTAssertTrue(keyboardIsUp(in: app))
+        XCTAssertEqual(keyboard.frame.minY, keyboardTop, accuracy: 1, "the keyboard changed position")
         snapshot("composer-send")
         assertInside(mic, field)
         assertInside(send, field)
@@ -175,9 +214,18 @@ final class ChatUITests: XCTestCase {
         XCTAssertEqual(send.frame.midX, micPlace.midX, accuracy: 1, "the send button should take the microphone's place")
         XCTAssertEqual(send.frame.midY, micPlace.midY, accuracy: 1, "the send button should take the microphone's place")
 
-        clear(composer(in: app))
+        clear(input)
+        assertDraft("", in: input)
         XCTAssertTrue(mic.waitForExistence(timeout: patience), "the microphone did not come back once the text was deleted")
         XCTAssertFalse(send.exists)
+    }
+
+    @MainActor
+    private func assertDraft(_ expected: String, in input: XCUIElement, line: UInt = #line) {
+        XCTAssertTrue(wait(timeout: patience) {
+            let value = input.value as? String ?? ""
+            return value == expected || (expected.isEmpty && value == "消息")
+        }, "the composer did not hold \(expected.debugDescription)", line: line)
     }
 
     /// Deletes the text of a text view from its end (`.forwardDelete` types U+F728).
@@ -203,6 +251,7 @@ final class ChatUITests: XCTestCase {
             steady = still ? steady + 1 : 0
             last = now
         }
+        XCTAssertEqual(steady, 3, "the composer layout did not settle")
     }
 
     /// `inner`'s frame is inside `outer`'s, allowing a point for rounding.
