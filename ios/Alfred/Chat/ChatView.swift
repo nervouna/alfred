@@ -953,6 +953,49 @@ private struct TaskRunBanners: View {
     }
 }
 
+#if DEBUG && targetEnvironment(simulator)
+private enum ComposerBounds: PreferenceKey {
+    enum Part: Hashable {
+        case field, input, attachment, send
+    }
+
+    static let enabled = ProcessInfo.processInfo.arguments.contains("-AlfredMeasureAnnotationComposer")
+    typealias Value = [Part: Anchor<CGRect>]
+    static var defaultValue: Value { [:] }
+
+    static func reduce(value: inout Value, nextValue: () -> Value) {
+        value.merge(nextValue()) { _, next in next }
+    }
+
+    static func classification(_ bounds: Value, in bar: GeometryProxy) -> String {
+        guard let container = bounds[.field], let editor = bounds[.input],
+              let leading = bounds[.attachment], let trailing = bounds[.send] else { return "missing" }
+        let field = bar[container]
+        let input = bar[editor]
+        let attachment = bar[leading]
+        let send = bar[trailing]
+        guard !field.isEmpty, !input.isEmpty, !attachment.isEmpty, !send.isEmpty else { return "empty" }
+        var result = ["measured"]
+        if send.midY < field.minY { result.append("above") }
+        if send.midY >= field.maxY { result.append("below") }
+        if !(field.minX..<field.maxX).contains(send.midX) { result.append("side") }
+        if !CGRect(origin: .zero, size: bar.size).contains(send) { result.append("outsideBar") }
+        if abs(attachment.maxY - field.maxY) > 2 { result.append("attachment") }
+        if abs(send.maxY - attachment.maxY) > 2 { result.append("row") }
+        if !field.contains(CGPoint(x: input.midX, y: input.midY)) { result.append("input") }
+        return result.joined(separator: " ")
+    }
+}
+
+private extension View {
+    func measureComposer(_ part: ComposerBounds.Part) -> some View {
+        anchorPreference(key: ComposerBounds.self, value: .bounds) { anchor in
+            ComposerBounds.enabled ? [part: anchor] : [:]
+        }
+    }
+}
+#endif
+
 private struct Composer: View {
     /// The text being typed is the model's (`composerText`), so 讨论 can add an idea to it from another tab.
     @Bindable var model: AppModel
@@ -1015,9 +1058,27 @@ private struct Composer: View {
                 TaskRunBanners(model: model, botId: botId)
             }
             field
+                #if DEBUG && targetEnvironment(simulator)
+                .measureComposer(.field)
+                #endif
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
+        #if DEBUG && targetEnvironment(simulator)
+        .overlayPreferenceValue(ComposerBounds.self) { bounds in
+            if ComposerBounds.enabled {
+                GeometryReader { bar in
+                    Color.clear
+                        .frame(width: 4, height: 4)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityIdentifier("annotation.composer.geometry")
+                        .accessibilityLabel("Composer layout")
+                        .accessibilityValue(Text(verbatim: ComposerBounds.classification(bounds, in: bar)))
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        #endif
         .task { await model.refreshDictation() }
         // The microphone is on, and a reply is read aloud, only while the app is in front.
         .onChange(of: scenePhase) { _, phase in
@@ -1083,6 +1144,9 @@ private struct Composer: View {
             }
             HStack(alignment: .bottom, spacing: 0) {
                 attachButton
+                    #if DEBUG && targetEnvironment(simulator)
+                    .measureComposer(.attachment)
+                    #endif
                 ZStack(alignment: .leading) {
                     TextField("消息", text: $model.composerText, axis: .vertical)
                         .lineLimit(1...6)
@@ -1101,6 +1165,9 @@ private struct Composer: View {
                         // Hidden, not removed, while a dictation shows: the field keeps its focus and the keyboard stays.
                         .opacity(liveTranscript == nil ? 1 : 0)
                         .allowsHitTesting(liveTranscript == nil)
+                        #if DEBUG && targetEnvironment(simulator)
+                        .measureComposer(.input)
+                        #endif
                     if let liveTranscript {
                         Text(liveTranscript)
                             .lineLimit(1...6)
@@ -1207,6 +1274,9 @@ private struct Composer: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("发送")
                 .accessibilityIdentifier("send")
+                #if DEBUG && targetEnvironment(simulator)
+                .measureComposer(.send)
+                #endif
                 .transition(.scale.combined(with: .opacity))
             }
         }
