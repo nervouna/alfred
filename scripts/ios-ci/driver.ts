@@ -213,11 +213,10 @@ function pushFiles(dir: string, active: () => boolean, signal: AbortSignal, host
 }
 
 export function pushFailure(
-  phase: PushFailure["phase"], started: number, error: unknown, signal: AbortSignal, running: boolean | null, sendExit?: number,
+  phase: PushFailure["phase"], started: number, error: unknown, signal: AbortSignal, running: boolean | null,
 ): PushFailure {
   const failure: PushFailure = { phase, cause: "invalid", running, elapsedMs: Date.now() - started };
   if (error instanceof CommandFailure) failure.exit = error.exit;
-  else if (phase === "send" && sendExit) failure.exit = sendExit;
   if (error instanceof CommandFailure && error.timedOut) failure.cause = "timeout";
   else if (signal.aborted) failure.cause = "cancelled";
   else if (failure.exit !== undefined) failure.cause = "exit";
@@ -226,7 +225,7 @@ export function pushFailure(
 }
 
 export async function drivePush(
-  selector: string, dir: string, exits: number[], send: (file: string) => Promise<number>,
+  selector: string, dir: string, exits: number[], send: (file: string, onTimeout: () => void) => Promise<number>,
   active: () => boolean, signal: AbortSignal, interval = 500, host?: PushHost,
 ) {
   let phase: PushFailure["phase"] = "markers";
@@ -270,9 +269,10 @@ export async function drivePush(
         if (!active() || markers().includes("done")) throw new Error("Late push");
       }
       begin("send");
-      const code = await send(join(dir, "payload.json"));
+      let timedOut = false;
+      const code = await send(join(dir, "payload.json"), () => { timedOut = true; });
       exits.push(code);
-      if (code !== 0) throw new Error("Push failed");
+      if (code !== 0 || timedOut) throw new CommandFailure(code, timedOut, "Push failed");
       if (host) {
         begin("acknowledge");
         const sent = "sent-" + next;
@@ -283,7 +283,7 @@ export async function drivePush(
       waiting = Date.now();
     }
   } catch (error) {
-    host?.failed(pushFailure(phase, started, error, signal, active(), exits.at(-1)));
+    host?.failed(pushFailure(phase, started, error, signal, active()));
     throw error;
   }
 }

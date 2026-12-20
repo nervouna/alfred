@@ -63,8 +63,8 @@ export class CommandFailure extends Error {
   readonly exit: number;
   readonly timedOut: boolean;
 
-  constructor(exit: number, timedOut: boolean) {
-    super("Command failed");
+  constructor(exit: number, timedOut: boolean, message = "Command failed") {
+    super(message);
     this.exit = exit;
     this.timedOut = timedOut;
   }

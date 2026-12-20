@@ -84,7 +84,7 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
       isolated: boundary === facts.boundary, scratch: lstatSync(app).uid === account.uid, queue: udid === facts.udid };
   }
 
-  function launch(argv: string[], extra: Record<string, string>, timeout: number, lines: string[]) {
+  function launch(argv: string[], extra: Record<string, string>, timeout: number, lines: string[], onTimeout?: () => void) {
     let tail = "";
     function scan(chunk: string) {
       const text = tail + chunk;
@@ -98,7 +98,7 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
     const [tool, ...args] = argv;
     const executable = tool === "xcodegen" ? "/opt/homebrew/bin/xcodegen" : "/usr/bin/" + tool;
     const entry = invocation(developer, app, [executable, ...args], extra);
-    return start(entry.argv, { env, cwd: "/", input: entry.input, signal: current, timeout, output: scan, error: scan });
+    return start(entry.argv, { env, cwd: "/", input: entry.input, signal: current, timeout, onTimeout, output: scan, error: scan });
   }
 
   const builder = hostedRunner(facts, inspect, async (argv, extra) => {
@@ -163,10 +163,10 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
       try {
         if (pushDir) {
           session.phase = "push";
-          const send = (file: string) => {
+          const send = (file: string, onTimeout: () => void) => {
             verifyOwner(holder, session);
             const command = ["xcrun", "simctl", "push", facts.udid, "com.example.alfred", file];
-            return launch(command, {}, 30_000, row.locations).finished;
+            return launch(command, {}, 30_000, row.locations, onTimeout).finished;
           };
           await drivePush(selector, pushDir, row.pushes, send, child.active, current, 500, {
             uid: account.uid,

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout } from "node:timers/promises";
 import { drivePush } from "../scripts/ios-ci/driver.ts";
-import { output } from "../scripts/ios-ci/process.ts";
+import { output, start } from "../scripts/ios-ci/process.ts";
 import { dispatchTest } from "../scripts/ios-ci/slot.ts";
 import type { TestResult } from "../scripts/ios-ci/results.ts";
 
@@ -103,6 +103,35 @@ test("a cancelled helper cannot publish a send or a successful acknowledgement",
   assert.deepEqual(exits, []);
   assert.equal(has("sent-1"), false);
   assert.partialDeepStrictEqual(failures[0], { phase: "payload", cause: "cancelled", exit: 143 });
+});
+
+test("a send preserves its first exit, timeout or cancellation when the test is stopped", async t => {
+  for (const cause of ["exit", "timeout", "cancelled"]) {
+    const { host, dir, exits, events, cancel, failures, has } = setup(t);
+    const exit = cause === "cancelled" ? 143 : 124;
+    const send = async (file: string, onTimeout: () => void) => {
+      await host.send(file);
+      const command = cause === "exit" ? ["/bin/sh", "-c", "exit 124"] : ["/bin/sleep", "5"];
+      const child = start(command, {
+        cwd: "/", env: {}, signal: cancel.signal, timeout: cause === "timeout" ? 50 : 2000, onTimeout,
+      });
+      if (cause === "cancelled") cancel.abort();
+      return child.finished;
+    };
+    await assert.rejects(async () => {
+      try {
+        await drivePush(question, dir, exits, send, () => host.active, cancel.signal, 1, host);
+      } finally {
+        host.active = false;
+        cancel.abort();
+      }
+    }, /Push failed/);
+    assert.deepEqual(events, ["verify", "send"]);
+    assert.deepEqual(exits, [exit]);
+    assert.equal(has("sent-1"), false);
+    assert.equal(failures.length, 1);
+    assert.partialDeepStrictEqual(failures[0], { phase: "send", cause, exit, running: true });
+  }
 });
 
 test("an unexpected helper response never confirms validation or delivery", async t => {
