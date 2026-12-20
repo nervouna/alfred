@@ -1,0 +1,152 @@
+name: Disposable simulator bootstrap
+on:
+  pull_request:
+    branches: [main]
+    types: [opened]
+permissions: {}
+jobs:
+  bootstrap:
+    if: >-
+      github.repository == 'nervouna/alfred' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.draft &&
+      github.head_ref == '685-verify-hosted-bootstrap' &&
+      github.run_attempt == '1'
+    runs-on: xcode-27
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        probe: [original, observe-1, observe-2]
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+          token: ""
+      - name: Verify the public controller with no application
+        shell: bash
+        env:
+          PROBE: ${{ matrix.probe }}
+        run: |
+          exec 3>&1 >/dev/null 2>&1
+          set -euo pipefail
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == ARM64 ]]
+          [[ -z "$(ls -A "$GITHUB_WORKSPACE")" ]]
+          base=03cce43b6d444ae879327f469bf5beeea52fc57c
+          trial="$(mktemp -d "$RUNNER_TEMP/probe.XXXXXXXX")"
+          trap 'rm -rf "$trial"' EXIT
+          cd "$trial"
+          mkdir -m 700 home
+          export HOME="$trial/home"
+          curl -fsS --retry 2 --max-time 90 "https://codeload.github.com/nervouna/alfred/tar.gz/$base" -o base.tgz
+          tar -xzf base.tgz
+          cd "alfred-$base"
+          env -i HOME="$HOME" PATH="$PATH" npm ci --ignore-scripts --no-fund --no-audit --cache "$trial/npm"
+          env -i HOME="$HOME" PATH="$PATH" GITHUB_ACTIONS=true GITHUB_WORKSPACE="$GITHUB_WORKSPACE" \
+            RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" RUNNER_TEMP="$RUNNER_TEMP" RUNNER_OS="$RUNNER_OS" \
+            RUNNER_ARCH="$RUNNER_ARCH" PROBE="$PROBE" node --input-type=module >&3 <<'JS'
+          import { mkdtempSync, rmSync } from "node:fs";
+          import { join } from "node:path";
+          import { initializeSimulator } from "./scripts/ios-ci/cli.ts";
+          import { device, download, environment, hosted, need, queueRevision, status, toolchain, verifyQueue } from "./scripts/ios-ci/host.ts";
+          import { candidateCommand, prepareBoundary, verifyBoundary } from "./scripts/ios-ci/isolation.ts";
+          import { output, start } from "./scripts/ios-ci/process.ts";
+          const root = mkdtempSync("/private/tmp/at-");
+          const report = { started: Date.now(), setupMs: 0, phase: "queue", initialization: null };
+          const cancel = new AbortController();
+          for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(name, () => cancel.abort());
+          const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(15 * 60000)]);
+          const observe = process.env.PROBE !== "original";
+          const mark = phase => console.log("stage", phase, Date.now() - report.started);
+          let text = "";
+          let receipt = "";
+          let running = false;
+          try {
+            mark("host");
+            need(hosted(process.env));
+            const boundary = await prepareBoundary(root, signal, report);
+            mark("account");
+            const target = await toolchain(signal, report);
+            const { developer, udid } = target;
+            const options = { cwd: "/", env: environment(developer), signal, timeout: 60000 };
+            mark("toolchain");
+            const direct = await start(["/bin/sh", "-c", "exit 37"], options).finished;
+            mark("direct");
+            const wrapped = await start(candidateCommand(developer, ["/bin/sh", "-c", "exit 37"]), options).finished;
+            console.log("status comparison", direct, wrapped);
+            need(direct === 37 && wrapped === direct);
+            mark("wrapped");
+            await download("https://raw.githubusercontent.com/nervouna/agent-workflows/" + queueRevision + "/skills/simq/bin/simq", join(root, "simq"), signal);
+            verifyQueue(root, report);
+            await output(candidateCommand(developer, ["/usr/bin/defaults", "write", "com.apple.iphonesimulator", "ConnectHardwareKeyboard", "-bool", "false"]), options);
+            mark("prerequisites");
+            const tools = {
+              verifyQueue, verifyBoundary,
+              async status(...args) {
+                await status(...args);
+                mark(running ? "released-free" : "free");
+              },
+              async device(...args) {
+                const id = await device(...args);
+                need(id === udid);
+                mark(running ? "stopped" : "original");
+                return id;
+              },
+              start(argv, opts) {
+                need(!running && argv.at(-1) === "/usr/bin/true");
+                running = true;
+                if (observe) {
+                  const check = [
+                    'test "$SIMQ_DEVICE" = "$1"',
+                    'test "$SIMQ_SLOT" = 1 || test "$SIMQ_SLOT" = 2',
+                    '"$2" simctl listapps "$1" | /usr/bin/plutil -lint - >/dev/null',
+                    'printf "%s\\n" "$SIMQ_SLOT"',
+                  ].join("\n");
+                  argv.splice(-1, 1, "/bin/bash", "-euo", "pipefail", "-c", check, "ready", udid, join(root, "bin/xcrun"));
+                }
+                mark("start");
+                return start(argv, {
+                  ...opts,
+                  error(chunk) {
+                    opts.error(chunk);
+                    const previous = text.split("\n").length;
+                    text += chunk.slice(0, 4096 - text.length);
+                    for (const line of text.split("\n").slice(previous - 1, -1)) {
+                      if (line.startsWith("simq: got slot ")) mark("acquired");
+                      else if (line.startsWith("simq: booting ")) mark("booting");
+                      else if (line.startsWith("simq: booted in ")) mark("booted");
+                      else if (line.startsWith("simq: shut down ")) mark("shutdown");
+                      else if (line.startsWith("simq: could not shut down ")) mark(line.includes("did not finish within 2m") ? "shutdown-timeout" : "shutdown-failed");
+                      else if (line.startsWith("simq: released slot ")) mark("released");
+                      else mark("extra");
+                    }
+                  },
+                  output(chunk) {
+                    receipt += chunk.slice(0, 32 - receipt.length);
+                    mark("observation");
+                  },
+                });
+              },
+            };
+            await initializeSimulator(root, target, boundary, signal, report, tools);
+            const lines = text.split("\n");
+            const slot = /^simq: got slot ([12])(?: after \d+[sm])?$/.exec(lines[0])?.[1];
+            need(slot && lines.length === 6 && lines[5] === "" && text.length < 4096);
+            need(/^simq: booted in \d+s$/.test(lines[2]));
+            need(/^simq: released slot [12] after \d+[sm]$/.test(lines[4]));
+            need(receipt === (observe ? slot + "\n" : ""));
+            need(report.initialization.verified);
+            mark("verified");
+          } catch {
+            mark("blocked");
+            process.exitCode = 1;
+          } finally {
+            const { exit, elapsedMs } = report.initialization ?? {};
+            console.log("initialization", exit ?? -1, elapsedMs ?? 0);
+            const reasons = ["account", "executor", "policy", "boundary", "device", "runtime", "simulator", "queue-integrity", "slot",
+              "status", "status-timeout", "list-timeout", "queue-job", "evidence"];
+            if (reasons.includes(report.reason)) console.log("reason", report.reason);
+            rmSync(root, { recursive: true, force: true });
+          }
+          JS
