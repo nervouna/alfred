@@ -123,11 +123,12 @@ final class AnnotationsUITests: XCTestCase {
         let tag = String(Int(Date().timeIntervalSince1970) % 100_000)
         let path = "notes/fruit-\(tag).md"
         let first = "苹果很甜。"
-        let beforeAsk = messageIds(in: app)
-        send("用 Write 在 \(path) 里写下这份 Markdown：第一行是 # 水果清单 \(tag)，空一行，下一行是 \(first)，再空一行，最后一行是 香蕉很软。 写好后用 deliver 把它发给我，然后只回复“发了”", in: app)
-        XCTAssertTrue(newReply(beforeAsk, containing: "发了", in: app).waitForExistence(timeout: modelPatience), "Alfred did not deliver the note\n\(app.debugDescription)")
+        let request = "用 Write 在 \(path) 里写下这份 Markdown：第一行是 # 水果清单 \(tag)，空一行，下一行是 \(first)，再空一行，最后一行是 香蕉很软。 写好后用 deliver 把它发给我，然后只回复“发了”"
+        let beforeAsk = settledMessageIds(in: app)
+        send(request, after: beforeAsk, in: app)
+        XCTAssertTrue(newReply(beforeAsk, containing: "发了", in: app).waitForExistence(timeout: modelPatience), "no new delivery reply from Alfred")
         let chips = app.descendants(matching: .any).matching(identifier: "file.chip.\(path)")
-        XCTAssertTrue(chips.firstMatch.waitForExistence(timeout: patience), "no file chip for \(path)\n\(app.debugDescription)")
+        XCTAssertTrue(chips.firstMatch.waitForExistence(timeout: patience), "no file chip for the requested note")
         let chip = try XCTUnwrap(chips.allElementsBoundByIndex.last)
         chip.tap()
 
@@ -245,11 +246,77 @@ final class AnnotationsUITests: XCTestCase {
     // MARK: Chat
 
     @MainActor
-    private func send(_ text: String, in app: XCUIApplication) {
-        let field = element("composer", in: app)
-        field.tap()
-        field.typeText(text)
-        app.buttons["发送"].tap()
+    private func settledMessageIds(in app: XCUIApplication) -> [String] {
+        var previous = messageIds(in: app)
+        XCTAssertTrue(staysTrue {
+            let current = messageIds(in: app)
+            defer { previous = current }
+            return current == previous && !app.staticTexts["连接中…"].exists
+        }, "the initial conversation did not settle")
+        return previous
+    }
+
+    @MainActor
+    private func send(_ text: String, after known: [String], in app: XCUIApplication) {
+        let input = element("composer", in: app)
+        let field = element("composer.field", in: app)
+        let keyboard = app.keyboards.firstMatch
+        let button = app.buttons["发送"]
+        input.tap()
+        XCTAssertTrue(settledFrames {
+            guard keyboardIsUp(in: app), field.exists else { return nil }
+            return [field.frame, keyboard.frame]
+        }, "the keyboard and composer did not settle before typing")
+        input.typeText(text)
+        XCTAssertTrue(wait(timeout: patience) { input.value as? String == text }, "the composer did not hold the complete request")
+        XCTAssertTrue(button.waitForExistence(timeout: patience), "no Send button for the draft")
+
+        XCTAssertTrue(settledFrames {
+            guard keyboardIsUp(in: app), button.exists, button.isEnabled, button.isHittable,
+                  input.value as? String == text else { return nil }
+            let target = button.frame
+            let keys = keyboard.frame
+            guard !target.isEmpty, target.maxY <= keys.minY else { return nil }
+            return [field.frame, target, keys]
+        }, "Send did not settle above the keyboard with the complete draft")
+
+        let stored = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier BEGINSWITH 'message.in.' AND NOT (identifier IN %@) AND label == %@", known, text)
+        )
+        button.tap()
+        var count = 0
+        XCTAssertTrue(wait(timeout: patience) {
+            count = stored.count
+            return count > 0
+        }, "no newly stored message for the request")
+        XCTAssertEqual(count, 1, "the request was stored more than once")
+        XCTAssertTrue(staysTrue {
+            guard input.exists, !button.exists else { return false }
+            let value = input.value as? String ?? ""
+            return value.isEmpty || value == "消息"
+        }, "the composer did not clear after sending")
+    }
+
+    @MainActor
+    private func settledFrames(_ sample: () -> [CGRect]?) -> Bool {
+        var previous: [CGRect]?
+        return staysTrue {
+            let current = sample()
+            defer { previous = current }
+            guard let current, let last = previous, current.count == last.count else { return false }
+            return zip(current, last).allSatisfy {
+                $0.insetBy(dx: -0.5, dy: -0.5).contains($1) && $1.insetBy(dx: -0.5, dy: -0.5).contains($0)
+            }
+        }
+    }
+
+    @MainActor
+    private func staysTrue(_ condition: () -> Bool) -> Bool {
+        var steady = 0
+        return wait(timeout: patience) {
+            steady = condition() ? steady + 1 : 0
+            return steady >= 4
+        }
     }
 
     /// The identifiers of the stored messages on screen: `message.in.<id>` or `message.out.<id>`.
