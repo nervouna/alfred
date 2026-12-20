@@ -73,7 +73,7 @@ test("the first unconfirmed push step survives cancellation, early exit and a ho
     if (phase === "markers") marker("sent-1");
     if (phase === "session") host.verify = async () => { throw new Error("private"); };
     if (phase === "payload") {
-      host.execute = () => output(["/bin/sh", "-c", cause === "timeout" ? "exec sleep 5" : "exit 19"],
+      host.execute = () => output(["/bin/sh", "-c", cause === "timeout" ? "exec sleep 5" : "exit 124"],
         { cwd: "/", env: {}, timeout: cause === "timeout" ? 50 : 2000 });
     }
     if (phase === "send") host.send = async () => 65;
@@ -85,10 +85,36 @@ test("the first unconfirmed push step survives cancellation, early exit and a ho
     await assert.rejects(drive());
     assert.equal(failures.length, 1);
     assert.partialDeepStrictEqual(failures[0], { phase, cause, running });
-    if (phase === "payload") assert.partialDeepStrictEqual(failures[0], { exit: cause === "timeout" ? 124 : 19 });
+    if (phase === "payload") assert.partialDeepStrictEqual(failures[0], { exit: 124 });
     assert.doesNotMatch(JSON.stringify(failures), /private|payload\.json|sleep/);
     const expected = ["acknowledge", "completion"].includes(phase) ? [0] : [];
     assert.deepEqual(exits, phase === "send" ? [65] : expected);
+  }
+});
+
+test("a cancelled helper cannot publish a send or a successful acknowledgement", async t => {
+  const { host, drive, cancel, failures, exits, has } = setup(t);
+  host.execute = () => {
+    const pending = output(["/bin/sleep", "5"], { cwd: "/", env: {}, timeout: 2000, signal: cancel.signal });
+    cancel.abort();
+    return pending;
+  };
+  await assert.rejects(drive());
+  assert.deepEqual(exits, []);
+  assert.equal(has("sent-1"), false);
+  assert.partialDeepStrictEqual(failures[0], { phase: "payload", cause: "cancelled", exit: 143 });
+});
+
+test("an unexpected helper response never confirms validation or delivery", async t => {
+  for (const action of ["verify", "sent-1"]) {
+    const { host, drive, failures, exits, has } = setup(t);
+    const execute = host.execute;
+    host.execute = async argv => argv.at(-1) === action ? "private" : execute(argv);
+    await assert.rejects(drive());
+    assert.deepEqual(exits, action === "verify" ? [] : [0]);
+    assert.equal(has("sent-1"), false);
+    assert.partialDeepStrictEqual(failures[0], { phase: action === "verify" ? "payload" : "acknowledge", cause: "invalid" });
+    assert.doesNotMatch(JSON.stringify(failures), /private/);
   }
 });
 
