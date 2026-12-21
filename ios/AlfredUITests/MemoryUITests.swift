@@ -379,29 +379,50 @@ final class MemoryUITests: XCTestCase {
         // At rest the hero comes first and the control sits directly under it.
         let parts = element("profile.parts", in: app)
         let avatar = element("profile.avatar", in: app)
+        let reference = try XCTUnwrap(rows(in: app).first, "the list has no persistent content reference\n\(app.debugDescription)")
         assertControlUnderHero(in: app)
         let rest = parts.frame
         let avatarTop = avatar.frame.minY
 
-        // A short scroll moves the hero and the control up together: the control has not reached the bar yet.
+        // The row measures list travel independently of the segmented control.
+        let referenceTop = reference.frame.minY
         drag(upBy: 90, in: app)
         XCTAssertTrue(wait(timeout: patience) { avatar.exists && avatar.frame.minY < avatarTop - 40 }, "the hero did not scroll with the list (at \(avatar.frame))")
-        settle(avatar)
+        XCTAssertTrue(settle(avatar), "the hero geometry did not settle")
+        XCTAssertTrue(settle(reference), "the reference row geometry did not settle")
+        XCTAssertTrue(settle(parts), "the control geometry did not settle")
         let scrolledBy = avatarTop - avatar.frame.minY
+        let listTravel = referenceTop - reference.frame.minY
+        XCTAssertGreaterThan(listTravel, 40, "the reference row did not travel (from \(referenceTop) to \(reference.frame.minY))")
+        XCTAssertEqual(scrolledBy, listTravel, accuracy: 3, "the hero and list travel disagree (hero \(scrolledBy), row \(listTravel))")
         XCTAssertEqual(rest.minY - parts.frame.minY, scrolledBy, accuracy: 3, "the control did not move with the list (\(rest) to \(parts.frame), the hero by \(scrolledBy))")
         XCTAssertGreaterThan(parts.frame.minY, app.navigationBars.firstMatch.frame.maxY + pinnedGap + 16, "the control pinned before the list reached it (\(parts.frame))")
         snapshot("memory-list-scrolling")
 
         // Just short of the bar the control is still moving with the list.
         let barBottom = app.navigationBars.firstMatch.frame.maxY
-        drag(parts, to: barBottom + 24, in: app)
+        let beforeControl = parts.frame
+        let beforeReference = reference.frame
+        let target = barBottom + 24
+        drag(reference, to: beforeReference.minY - (beforeControl.minY - target), in: app)
+        XCTAssertTrue(settle(reference), "the reference row geometry did not settle")
+        XCTAssertTrue(settle(parts), "the control geometry did not settle")
+        let controlTravel = beforeControl.minY - parts.frame.minY
+        let rowTravel = beforeReference.minY - reference.frame.minY
+        XCTAssertEqual(controlTravel, rowTravel, accuracy: 3, "the control stopped following the list before pinning (control \(controlTravel), row \(rowTravel))")
         XCTAssertEqual(parts.frame.minY, barBottom + 24, accuracy: 6, "the control did not keep moving with the list up to the bar (\(parts.frame), bar \(barBottom))")
 
         // Scrolled up to it, the control stays at the bottom edge of the bar with the rows going under it.
+        let beforePinControl = parts.frame
+        let beforePinReference = reference.frame
         app.swipeUp()
         app.swipeUp()
         XCTAssertTrue(wait(timeout: patience) { !avatar.exists || avatar.frame.maxY < parts.frame.minY + 1 }, "the hero did not scroll away with the list (at \(avatar.frame))")
-        settle(parts)
+        XCTAssertTrue(settle(reference), "the reference row geometry did not settle")
+        XCTAssertTrue(settle(parts), "the control geometry did not settle")
+        let pinnedRowTravel = beforePinReference.minY - reference.frame.minY
+        XCTAssertGreaterThan(pinnedRowTravel, 0, "the rows did not continue under the control (row \(beforePinReference.minY) to \(reference.frame.minY))")
+        XCTAssertEqual(parts.frame.minY, beforePinControl.minY, accuracy: 4, "the control did not remain pinned while the rows moved (\(beforePinControl) to \(parts.frame))")
         assertControlPinned(in: app)
         snapshot("memory-list-pinned")
         // The control works where it is pinned: a tap on 规则 shows the rules, with the control under the hero again.
@@ -596,15 +617,19 @@ final class MemoryUITests: XCTestCase {
 
     /// Waits for `target` to keep its frame over three looks in a row.
     @MainActor
-    private func settle(_ target: XCUIElement) {
+    private func settle(_ target: XCUIElement) -> Bool {
         var previous: CGRect?
         var steady = 0
-        _ = wait(timeout: patience) {
+        let settled = wait(timeout: patience) {
             let frame = target.frame
             steady = frame == previous ? steady + 1 : 0
             previous = frame
             return steady >= 3
         }
+        if !settled {
+            XCTFail("\(target.identifier) geometry did not settle within \(patience)s (frame \(target.frame))")
+        }
+        return settled
     }
 
     /// Scrolls the list until `target` lies between the bars: below the page's segmented control and above the tab bar. The
