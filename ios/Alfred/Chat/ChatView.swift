@@ -1015,6 +1015,17 @@ private struct Composer: View {
                 TaskRunBanners(model: model, botId: botId)
             }
             field
+                #if DEBUG && targetEnvironment(simulator)
+                .overlay {
+                    if ProcessInfo.processInfo.arguments.contains("-AlfredTestComposerLayout") {
+                        Color.clear
+                            .allowsHitTesting(false)
+                            .accessibilityElement()
+                            .accessibilityLabel("Composer bounds")
+                            .accessibilityIdentifier("composer.bounds")
+                    }
+                }
+                #endif
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)

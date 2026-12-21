@@ -107,7 +107,10 @@ final class ChatUITests: XCTestCase {
 
         // Blank: a single line, 44 pt high, with the attach button inside it and no send button at all.
         XCTAssertEqual(field.frame.height, 44, accuracy: 1, "a single line should be 44 pt high")
-        assertInside(attach, field)
+        assertInside(attach, field.frame)
+        let blank = composerBounds(in: app)
+        XCTAssertEqual(blank.height, 44, accuracy: 1)
+        assertInside(attach, blank)
         XCTAssertFalse(send.exists, "the send button should not exist while the field is blank\n\(app.debugDescription)")
 
         // Something typed: the send button appears, inside the field and at its trailing edge.
@@ -117,50 +120,53 @@ final class ChatUITests: XCTestCase {
         input.typeText(draft)
         assertDraft(draft, in: input)
         XCTAssertTrue(send.waitForExistence(timeout: patience), "no send button after typing\n\(app.debugDescription)")
-        waitUntilStill(field, attach, send)
-        assertInside(attach, field)
-        assertInside(send, field)
+        let singleLine = waitUntilStill(field, attach, send, in: app)
+        XCTAssertEqual(singleLine.height, 44, accuracy: 1)
+        assertInside(attach, field.frame)
+        assertInside(send, field.frame)
+        assertInside(attach, singleLine)
+        assertInside(send, singleLine)
         XCTAssertGreaterThan(send.frame.midX, input.frame.midX, "the send button should be at the trailing edge")
 
         // Three lines: the field grows, and both buttons stay at the bottom, by the last line.
         let keyboard = app.keyboards.firstMatch
         for line in ["二", "三"] {
-            waitUntilStill(keyboard, field, input)
+            waitUntilStill(keyboard, field, input, in: app)
             XCTAssertTrue(keyboardIsUp(in: app), "the keyboard disappeared before Shift-Return")
             assertDraft(draft, in: input)
             input.typeKey("\n", modifierFlags: .shift)
             draft += "\n"
             assertDraft(draft, in: input)
             XCTAssertEqual(sent.count, 0, "Shift-Return sent the draft")
-            waitUntilStill(field, input)
+            waitUntilStill(field, input, in: app)
             if !keyboardIsUp(in: app) {
                 let frame = input.frame
                 XCTAssertTrue(!frame.isEmpty && app.windows.firstMatch.frame.contains(frame), "the input is outside the window")
                 input.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.85)).tap()
                 XCTAssertTrue(wait(timeout: patience) { keyboardIsUp(in: app) }, "the keyboard did not return")
             }
-            waitUntilStill(keyboard, field, input)
+            waitUntilStill(keyboard, field, input, in: app)
             XCTAssertTrue(keyboardIsUp(in: app), "the keyboard disappeared before typing the next line")
             assertDraft(draft, in: input)
             input.typeText(line)
             draft += line
             assertDraft(draft, in: input)
         }
-        waitUntilStill(keyboard, field, input)
+        waitUntilStill(keyboard, field, input, in: app)
         XCTAssertTrue(keyboardIsUp(in: app), "the keyboard disappeared after typing the third line")
         assertDraft(draft, in: input)
         let mic = app.buttons["mic"]
         XCTAssertTrue(mic.exists, "the microphone should stay beside a draft\n\(app.debugDescription)")
-        XCTAssertTrue(wait(timeout: patience) { field.frame.height > 44 + 20 }, "the three-line field did not grow")
-        waitUntilStill(field, attach, send, mic)
+        XCTAssertTrue(wait(timeout: patience) { composerBounds(in: app).height > 44 + 20 }, "the three-line field did not grow")
+        let expanded = waitUntilStill(field, attach, send, mic, in: app)
         XCTAssertEqual(input.value as? String, "你好\n二\n三")
         XCTAssertEqual(sent.count, 0, "editing the three-line draft sent a message")
-        XCTAssertGreaterThan(field.frame.height, 44 + 20, "the field should grow with the text")
-        assertInside(attach, field)
-        assertInside(send, field)
-        XCTAssertEqual(attach.frame.maxY, field.frame.maxY, accuracy: 2, "the attach button should stay at the bottom")
-        XCTAssertEqual(send.frame.maxY, field.frame.maxY, accuracy: 2, "the send button should stay at the bottom")
-        assertInside(mic, field)
+        XCTAssertGreaterThan(expanded.height, 44 + 20, "the field should grow with the text")
+        assertInside(attach, expanded)
+        assertInside(send, expanded)
+        XCTAssertEqual(attach.frame.maxY, expanded.maxY, accuracy: 2, "the attach button should stay at the bottom")
+        XCTAssertEqual(send.frame.maxY, expanded.maxY, accuracy: 2, "the send button should stay at the bottom")
+        assertInside(mic, expanded)
         XCTAssertLessThanOrEqual(mic.frame.maxX, send.frame.minX + 1, "the microphone should be on the send button's leading side")
 
         // Blank again: the microphone takes the send button's place, inside the field at its trailing edge.
@@ -168,8 +174,10 @@ final class ChatUITests: XCTestCase {
         assertDraft("", in: input)
         XCTAssertTrue(send.waitForNonExistence(timeout: patience), "the send button stayed after the field was cleared")
         XCTAssertTrue(mic.waitForExistence(timeout: patience), "no microphone in the blank field\n\(app.debugDescription)")
-        waitUntilStill(field, attach, mic)
-        assertInside(mic, field)
+        let cleared = waitUntilStill(field, attach, mic, in: app)
+        XCTAssertEqual(cleared.height, 44, accuracy: 1)
+        assertInside(mic, field.frame)
+        assertInside(mic, cleared)
         XCTAssertGreaterThan(mic.frame.midX, input.frame.midX, "the microphone should be at the trailing edge")
         XCTAssertEqual(mic.label, "点按或按住说话")
         XCTAssertEqual(sent.count, 0, "clearing the draft sent a message")
@@ -201,7 +209,9 @@ final class ChatUITests: XCTestCase {
         let keyboard = app.keyboards.firstMatch
         input.tap()
         XCTAssertTrue(wait(timeout: patience) { keyboardIsUp(in: app) }, "the keyboard did not appear")
-        waitUntilStill(keyboard, field, mic)
+        let blank = waitUntilStill(keyboard, field, mic, in: app)
+        XCTAssertEqual(blank.height, 44, accuracy: 1)
+        assertInside(mic, blank)
         XCTAssertTrue(keyboardIsUp(in: app))
         assertDraft("", in: input)
         XCTAssertFalse(send.exists)
@@ -214,12 +224,15 @@ final class ChatUITests: XCTestCase {
         XCTAssertTrue(send.waitForExistence(timeout: patience), "no send button after typing\n\(app.debugDescription)")
         XCTAssertTrue(mic.exists, "the microphone went once text was typed\n\(app.debugDescription)")
         XCTAssertTrue(wait(timeout: patience) { keyboardIsUp(in: app) }, "the keyboard went away while editing")
-        waitUntilStill(keyboard, field, send, mic)
+        let singleLine = waitUntilStill(keyboard, field, send, mic, in: app)
+        XCTAssertEqual(singleLine.height, 44, accuracy: 1)
         XCTAssertTrue(keyboardIsUp(in: app))
         XCTAssertEqual(keyboard.frame.minY, keyboardTop, accuracy: 1, "the keyboard changed position")
         snapshot("composer-send")
-        assertInside(mic, field)
-        assertInside(send, field)
+        assertInside(mic, field.frame)
+        assertInside(send, field.frame)
+        assertInside(mic, singleLine)
+        assertInside(send, singleLine)
         XCTAssertLessThanOrEqual(mic.frame.maxX, send.frame.minX + 1, "the microphone should be on the send button's leading side")
         XCTAssertEqual(mic.frame.midY, send.frame.midY, accuracy: 1, "the microphone and the send button should share the row")
         XCTAssertEqual(mic.label, "点按或按住说话")
@@ -248,29 +261,43 @@ final class ChatUITests: XCTestCase {
         element.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: text.count))
     }
 
+    @MainActor
+    private func composerBounds(in app: XCUIApplication) -> CGRect {
+        let frame = app.descendants(matching: .any).matching(identifier: "composer.bounds").element.frame
+        let window = app.windows.firstMatch.frame
+        XCTAssertTrue(frame.size.width > 0 && frame.size.height > 0 && window.contains(frame), "invalid composer bounds \(frame)")
+        return frame
+    }
+
     /// Returns once none of the elements has moved for 0.6 s: the keyboard and the field's growth are animations, and the
     /// elements are read one after the other.
     @MainActor
-    private func waitUntilStill(_ elements: XCUIElement...) {
-        var last = elements.map(\.frame)
+    @discardableResult
+    private func waitUntilStill(_ elements: XCUIElement..., in app: XCUIApplication) -> CGRect {
+        func frames() -> [CGRect] {
+            [composerBounds(in: app)] + elements.map(\.frame)
+        }
+        var last = frames()
         var steady = 0
         let deadline = Date().addingTimeInterval(patience)
         while steady < 3, Date() < deadline {
             usleep(200_000)
-            let now = elements.map(\.frame)
+            let now = frames()
             // Frames are floating point and differ in the last digits between reads.
             let still = zip(now, last).allSatisfy { $0.insetBy(dx: -0.5, dy: -0.5).contains($1) && $1.insetBy(dx: -0.5, dy: -0.5).contains($0) }
             steady = still ? steady + 1 : 0
             last = now
         }
         XCTAssertEqual(steady, 3, "the composer layout did not settle")
+        return last[0]
     }
 
     /// `inner`'s frame is inside `outer`'s, allowing a point for rounding.
     @MainActor
-    private func assertInside(_ inner: XCUIElement, _ outer: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {
-        let room = outer.frame.insetBy(dx: -1, dy: -1)
-        XCTAssertTrue(room.contains(inner.frame), "\(inner.label) \(inner.frame) is not inside \(outer.identifier) \(outer.frame)", file: file, line: line)
+    private func assertInside(_ inner: XCUIElement, _ outer: CGRect, file: StaticString = #filePath, line: UInt = #line) {
+        let room = outer.insetBy(dx: -1, dy: -1)
+        let frame = inner.frame
+        XCTAssertTrue(!frame.isEmpty && room.contains(frame), "\(inner.label) \(frame) is not inside \(outer)", file: file, line: line)
     }
 
     /// A message with a heading, a list, a quote, inline styles, a table and a line break shows laid out in the owner's
