@@ -140,9 +140,20 @@ interface PushHost {
   failed(failure: PushFailure): void;
 }
 
-const markerCommand = `
-import json, os, sys
+function validator(script: string) {
+  const imports = "import sys\nsys.dont_write_bytecode = True\nimport json, os\n";
+  return ["/usr/bin/python3", "-I", "-S", "-c", imports + script];
+}
 
+export function validatorStartup() {
+  return validator(`
+if json.loads(b'{"ok":true}'.decode("utf8"), parse_constant=sys.exit) != {"ok": True}:
+    sys.exit(1)
+sys.stdout.write("ready")
+`);
+}
+
+const markerCommand = `
 path, inode, snapshot, action = sys.argv[1:]
 directory = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
 root = os.fstat(directory)
@@ -192,7 +203,7 @@ function pushFiles(dir: string, active: () => boolean, signal: AbortSignal, host
     signal.throwIfAborted();
     if (!host || !active()) throw new Error("Late push");
     const args = [dir, String(root.ino), JSON.stringify(history), action];
-    return host.execute(["/usr/bin/python3", "-I", "-S", "-c", markerCommand, ...args]);
+    return host.execute([...validator(markerCommand), ...args]);
   }
 
   function markers(ready?: string) {
