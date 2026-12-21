@@ -36,7 +36,6 @@ npm install
 npm run setup:pdf  # one-time: download Chrome Headless Shell (~99 MB) for PDF rendering
 npm start          # run the assistant: the agent behind the command API, and memory scans
 npm run status     # whether it runs: its API socket and its last heartbeat
-npm run smoke -- --model haiku "prompt"   # run one prompt through the agent locally, without the app
 ```
 
 `npm start` needs the command API, the only way in, and refuses to start with `ALFRED_API_SOCKET=off`. The owner is whoever holds a paired device; Alfred has no other login. Do not start a second `npm start` against the same state dir while Alfred runs: it would take over the command socket and run tasks on the same sessions.
@@ -316,12 +315,28 @@ ios/                the native client (ios/README.md)
 ```bash
 npm run check                       # type-check
 npm test                            # unit tests
-node scripts/handler-smoke.ts api   # the real handler behind the command API; scenarios are in the script's header
-node scripts/app-dev.ts --port 8787 # a local Alfred for the app in the simulator
 ```
 
-- `npm run smoke` and the handler scenarios call the real model and cost money. Without scratch `ALFRED_WORKSPACE` and `ALFRED_STATE_DIR` they use the real workspace and agent config dir, and so does `npm run memory-scan`. Flags are in each script's header.
-- `scripts/app-dev.ts` runs the real handler behind the command API and the workbench on `127.0.0.1` without the Access check, pairs a device named `simulator` and prints the pairing. It requires scratch `ALFRED_STATE_DIR` and `ALFRED_WORKSPACE` and `ALFRED_ANTHROPIC_API_KEY`.
+For local model tests, start with `ALFRED_DEEPSEEK_API_KEY` already exported. Both smokes make paid requests. The first uses the chat profile and the second exercises the real handler through the command API. Setting both profiles overrides any inherited chat selection and runs every tier on DeepSeek Flash.
+
+```bash
+(
+  set -e
+  scratch=$(mktemp -d /tmp/alfred-dev.XXXXXXXX)
+  trap 'rm -rf "$scratch"' EXIT
+  export ALFRED_STATE_DIR="$scratch/state" ALFRED_WORKSPACE="$scratch/workspace"
+  mkdir "$ALFRED_STATE_DIR" "$ALFRED_WORKSPACE"
+  export ALFRED_PROVIDER=deepseek ALFRED_CHAT_PROVIDER=deepseek
+  npm run smoke -- --model haiku "Reply with OK"
+  npm run handler-smoke -- api
+  node scripts/app-dev.ts --port 8787
+)
+```
+
+Ordinary `app-dev` runs the real handler and workbench on loopback without the Access check. Keep the printed simulator pairing private. Messages can incur model charges. Press Ctrl-C to stop the stack. The subshell removes the scratch state and workspace on exit, including the pairing. Use scratch paths for `npm run memory-scan` too.
+
+To test other [profiles](#provider), change the exports and supply each selected provider's key once. With `ALFRED_CHAT_PROVIDER` unset, chat follows `ALFRED_PROVIDER`, which defaults to `anthropic`.
+
 - The iOS client builds with Xcode 27 and XcodeGen; `ios/README.md` covers the build, the tests and the phone install.
 
 ## Docs
