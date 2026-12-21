@@ -81,9 +81,49 @@ final class RunsUITests: XCTestCase {
     @MainActor
     private func send(_ text: String, in app: XCUIApplication) {
         let field = composer(in: app)
+        XCTAssertTrue(wait(timeout: patience) { field.exists && field.isEnabled && field.isHittable }, "the composer was not ready")
         field.tap()
+        waitForEditingKeyboard(at: field, in: app, timeout: patience)
         field.typeText(text)
-        app.buttons["发送"].tap()
+        XCTAssertTrue(wait(timeout: patience) { field.value as? String == text }, "the draft did not match the command")
+
+        let buttons = app.buttons.matching(NSPredicate(format: "identifier == 'send'"))
+        let keyboard = app.keyboards.firstMatch
+        let window = app.windows.firstMatch.frame
+        func sendFrames() -> [CGRect]? {
+            guard field.value as? String == text, buttons.count == 1,
+                  let button = try? buttons.element.snapshot(), button.label == "发送", button.isEnabled,
+                  !button.frame.isEmpty, window.contains(button.frame),
+                  let keys = (try? keyboard.snapshot())?.frame, keys.intersects(window),
+                  button.frame.maxY <= keys.minY else { return nil }
+            return [button.frame, keys]
+        }
+
+        var previous: [CGRect] = []
+        var steady = 0
+        let settled = wait(timeout: patience) {
+            guard let frames = sendFrames() else {
+                steady = 0
+                previous = []
+                return false
+            }
+            steady = frames == previous ? steady + 1 : 0
+            previous = frames
+            return steady >= 3
+        }
+        XCTAssertTrue(settled, "the send button did not settle above the keyboard")
+        let origin = app.frame.origin
+        guard let frames = sendFrames(), frames == previous, let target = frames.first else {
+            XCTFail("the draft or send target changed before the tap")
+            return
+        }
+        let offset = CGVector(dx: target.midX - origin.x, dy: target.midY - origin.y)
+        app.coordinate(withNormalizedOffset: .zero).withOffset(offset).tap()
+        XCTAssertTrue(wait(timeout: patience) {
+            guard field.exists, buttons.count == 0 else { return false }
+            let value = field.value
+            return value == nil || value as? String == "" || value as? String == "消息"
+        }, "the composer did not clear after sending")
     }
 
     /// Opens a tab. The composer keeps the keyboard after a send, and the keyboard covers the tab bar, so it goes first.
