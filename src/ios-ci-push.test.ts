@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout } from "node:timers/promises";
-import { drivePush } from "../scripts/ios-ci/driver.ts";
+import { drivePush, validatorStartup } from "../scripts/ios-ci/driver.ts";
 import { output, start } from "../scripts/ios-ci/process.ts";
 import { dispatchTest } from "../scripts/ios-ci/slot.ts";
 import type { TestResult } from "../scripts/ios-ci/results.ts";
@@ -89,6 +89,30 @@ test("the first unconfirmed push step survives cancellation, early exit and a ho
     assert.doesNotMatch(JSON.stringify(failures), /private|payload\.json|sleep/);
     const expected = ["acknowledge", "completion"].includes(phase) ? [0] : [];
     assert.deepEqual(exits, phase === "send" ? [65] : expected);
+  }
+});
+
+test("a successful startup never consumes a marker or replaces a real payload check", async t => {
+  for (const cause of ["exit", "timeout"]) {
+    const { host, drive, dir, has, exits, failures, events } = setup(t);
+    const startup = validatorStartup();
+    const opts = { cwd: "/", env: {}, timeout: 2000, raw: true };
+    assert.equal(await output(startup, opts), "ready");
+    assert.equal(has("ready-1"), true);
+    assert.equal(has("sent-1"), false);
+    assert.deepEqual(exits, []);
+    writeFileSync(join(dir, "payload.json"), "invalid");
+    host.execute = async argv => {
+      assert.deepEqual(argv.slice(0, 4), startup.slice(0, 4));
+      assert.equal(argv.at(-1), "verify");
+      if (cause === "timeout") return output(["/bin/sleep", "5"], { ...opts, timeout: 50 });
+      return output(argv, opts);
+    };
+    await assert.rejects(drive(), /Command failed/);
+    assert.deepEqual(events, ["verify"]);
+    assert.deepEqual(exits, []);
+    assert.equal(has("sent-1"), false);
+    assert.partialDeepStrictEqual(failures[0], { phase: "payload", cause, running: true });
   }
 });
 

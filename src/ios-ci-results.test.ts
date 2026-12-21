@@ -25,12 +25,13 @@ function raw(ids: string[]) {
 }
 
 function green(shard: string, mode: "full" | "cold" = "full"): Report {
-  const tests = selections(source, mode, shard).map(({ selector, ids }) => {
+  const tests = selections(source, mode, shard).map(({ selector, ids }, index) => {
     const { tree, summary } = raw(ids);
     const push = selector.includes("/PushUITests/");
     const media = selector.endsWith("/ShareUITests") ? { mediaExit: 0, mediaMs: 7 } : { mediaExit: null };
     return {
       selector, exit: 0, elapsedMs: 10, serviceExit: selector === "AlfredTests" ? null : 0,
+      ...(push && index === 0 ? { validatorMs: 5 } : {}),
       ...media,
       pushes: push ? Array(selector.includes("FollowTheForeground") ? 5 : 1).fill(0) : [],
       done: push, bundle: bundle(tree, summary, ids, deviceId), locations: [],
@@ -182,6 +183,48 @@ test("an import timeout before XCTest retains the duration, exit and service cle
   assert.equal(result.ok, false);
   assert.match(result.lines.join("\n"), /media 300025ms, exit 124/);
   assert.match(result.lines.join("\n"), /failed group AlfredUITests\/ShareUITests, exit null, service exit 0/);
+});
+
+test("only the first Push row requires a bounded validator startup inside its elapsed time", () => {
+  const report = green("notifications");
+  const tests = report.session!.tests;
+  const first = tests[0]!;
+  const accepted = () => checkShard(identity, source, "full", "notifications", report);
+  report.elapsedMs = 120_000;
+  first.elapsedMs = 40_000;
+  for (const validatorMs of [undefined, 0, 40_001, 90_000, "private", { raw: "private" }]) {
+    Object.assign(first, { validatorMs });
+    assert.equal(accepted(), false);
+    assert.doesNotMatch(aggregate(identity, source, "full", [report]).lines.join("\n"), /private/);
+  }
+  first.elapsedMs = 100_000;
+  first.validatorMs = 90_000;
+  assert.equal(accepted(), false);
+  first.validatorMs = 32_000;
+  assert.equal(accepted(), true);
+  assert.match(aggregate(identity, source, "full", [report]).lines.join("\n"), /push startup 32000ms/);
+  tests[1]!.validatorMs = 5;
+  assert.equal(accepted(), false);
+  const other = green("settings");
+  other.session!.tests[0]!.validatorMs = 5;
+  assert.equal(checkShard(identity, source, "full", "settings", other), false);
+});
+
+test("a validator timeout before dispatch survives cleanup without a send or raw output", async () => {
+  const report = green("notifications");
+  const session = report.session!;
+  const row = session.tests[0]!;
+  session.phase = "push";
+  session.tests = [row];
+  Object.assign(row, {
+    validatorMs: undefined, elapsedMs: 90_100, exit: null, serviceExit: null, bundle: null, pushes: [], done: false,
+    handoff: { phase: "startup", cause: "timeout", exit: 124, elapsedMs: 90_017, running: null },
+  });
+  Object.assign(report, { phase: "session", elapsedMs: 100_000, queueExit: 1, session: null });
+  await finishQueue(report, JSON.stringify(session), source, async () => {});
+  const result = aggregate(identity, source, "full", [report]);
+  assert.equal(result.ok, false);
+  assert.match(result.lines.join("\n"), /push startup timeout 90017ms, exit 124, test running null, sends 0/);
 });
 
 test("a push failure blocks a green row and keeps only fixed handoff evidence after cleanup", () => {

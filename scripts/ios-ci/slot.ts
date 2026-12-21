@@ -1,13 +1,13 @@
 import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { reviewIOS, type IOSReviewRunner } from "../review-ios.ts";
-import { drivePush, fixture, pushFailure, withFixture } from "./driver.ts";
+import { drivePush, fixture, pushFailure, validatorStartup, withFixture } from "./driver.ts";
 import { device, digest, environment, hosted, need, sessionLimitMs, status, verifyOwner, verifyPostBuild, type Slot } from "./host.ts";
 import { inventory, pushes, selections, type Selection } from "./inventory.ts";
 import { account, candidateCommand, cleanScratch, handOff, invocation, verifyBoundary } from "./isolation.ts";
 import { receiveInput } from "./live.ts";
 import { output, start } from "./process.ts";
-import { bundle, diagnostics, mediaLimitMs, type Session, type TestResult } from "./results.ts";
+import { bundle, diagnostics, mediaLimitMs, validatorLimitMs, type Session, type TestResult } from "./results.ts";
 import { eventIdentity, hostedRunner } from "./session.ts";
 
 export async function importMedia(row: TestResult, run: (timeout: number) => Promise<number>) {
@@ -20,6 +20,36 @@ export async function importMedia(row: TestResult, run: (timeout: number) => Pro
   } finally {
     row.mediaMs = Date.now() - before;
   }
+}
+
+export async function prepareFixture(
+  session: Session, runner: IOSReviewRunner, head: string, signal: AbortSignal,
+  execute: (argv: string[], timeout: number, raw: boolean) => Promise<string>,
+) {
+  signal.throwIfAborted();
+  need(await runner.verify(head, "hosted"));
+  signal.throwIfAborted();
+  const first = session.tests.find(row => pushes.has(row.selector));
+  if (!first || first !== session.tests.at(-1)) return;
+  need(first.validatorMs === undefined && !first.handoff);
+  session.phase = "push";
+  const before = Date.now();
+  try {
+    const response = await execute(validatorStartup(), validatorLimitMs, true);
+    signal.throwIfAborted();
+    const elapsedMs = Date.now() - before;
+    if (elapsedMs >= validatorLimitMs) {
+      first.handoff = { phase: "startup", cause: "timeout", elapsedMs, running: null };
+      throw new Error("Validator startup timed out");
+    }
+    need(response === "ready" && elapsedMs > 0);
+    first.validatorMs = elapsedMs;
+  } catch (error) {
+    first.handoff ??= pushFailure("startup", before, error, signal, null);
+    throw error;
+  }
+  need(await runner.verify(head, "hosted"));
+  signal.throwIfAborted();
 }
 
 export async function dispatchTest(row: TestResult, run: () => Promise<void>) {
@@ -127,16 +157,17 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
   await reviewIOS(builder, facts.head, { kind: "hosted", stage: "prepare" });
   await verifyPostBuild(slot, holder, session, signal);
 
+  function pushCommand(command: string[], timeout: number, raw = false) {
+    verifyOwner(holder, session);
+    const entry = invocation(developer, "/", command, {});
+    return output(entry.argv, { cwd: "/", env, signal: current, timeout, raw });
+  }
+
   async function test(group: Selection, row: TestResult, dir: string, pairing?: unknown) {
     const { selector, ids } = group;
     const path = join(dir, "result.xcresult");
     const pushDir = pushes.has(selector) ? join(dir, "push") : undefined;
     await handOff(dir, current);
-    function pushCommand(command: string[], timeout: number) {
-      verifyOwner(holder, session);
-      const entry = invocation(developer, "/", command, {});
-      return output(entry.argv, { cwd: "/", env, signal: current, timeout });
-    }
     const runner: IOSReviewRunner = hostedRunner(facts, inspect, async (argv, extra) => {
       if (argv[0] === "xcrun") {
         need(session.tests.length === 1 && Object.keys(extra).length === 0);
@@ -232,7 +263,7 @@ async function run(slot: Slot, session: Session, signal: AbortSignal) {
       if (group.selector === "AlfredTests") {
         await test(group, row, dir);
       } else {
-        need(await builder.verify(facts.head, "hosted"));
+        await prepareFixture(session, builder, facts.head, signal, pushCommand);
         session.phase = "fixture";
         if (group.live) need(key);
         const paid = group.live && key ? { key, plan: group.live } : undefined;

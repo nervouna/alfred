@@ -70,7 +70,7 @@ export class CommandFailure extends Error {
   }
 }
 
-export async function output(argv: string[], options: Options): Promise<string> {
+export async function output(argv: string[], options: Options & { raw?: boolean }): Promise<string> {
   let text = "";
   let timedOut = false;
   const child = start(argv, {
@@ -83,5 +83,5 @@ export async function output(argv: string[], options: Options): Promise<string> 
   const code = await child.finished;
   if (code !== 0) throw new CommandFailure(code, timedOut);
   if (text.length >= 8_388_608) throw new Error("Command failed");
-  return text.trim();
+  return options.raw ? text : text.trim();
 }

@@ -8,9 +8,9 @@ import { checkQueue, digest, environment, prepareWorkspace, toolchain, verifyPos
 import { account, boundaryProof, candidateCommand, invocation } from "../scripts/ios-ci/isolation.ts";
 import { eventIdentity, hostedRunner, type Facts } from "../scripts/ios-ci/session.ts";
 import { drivePush, withFixture, type Service } from "../scripts/ios-ci/driver.ts";
-import { start, type output } from "../scripts/ios-ci/process.ts";
-import { inventory, selections } from "../scripts/ios-ci/inventory.ts";
-import { dispatchTest, importMedia } from "../scripts/ios-ci/slot.ts";
+import { output, start } from "../scripts/ios-ci/process.ts";
+import { inventory, matrix, selections } from "../scripts/ios-ci/inventory.ts";
+import { dispatchTest, importMedia, prepareFixture } from "../scripts/ios-ci/slot.ts";
 import type { Session, TestResult } from "../scripts/ios-ci/results.ts";
 
 const sha = "a".repeat(40);
@@ -544,6 +544,121 @@ test("a missing, failed or interrupted import stops dispatch and still closes th
     assert.deepEqual(calls, ["xcrun", "stop"]);
     assert.equal(row.mediaExit, exit);
     assert.equal(row.exit, null);
+  }
+});
+
+function fixtureSession(): Session {
+  return { phase: "post-build", queueMs: 1, generateExit: 0, buildExit: 0, buildMs: 1, tests: [], locations: [] };
+}
+
+function fixtureRow(selector: string): TestResult {
+  return {
+    selector, exit: null, serviceExit: null, mediaExit: null, elapsedMs: 0,
+    done: false, pushes: [], bundle: null, locations: [],
+  };
+}
+
+test("only notification jobs start the isolated validator once before pairing and the first XCTest", async t => {
+  let now = 1000;
+  t.mock.method(Date, "now", () => now);
+  const source = inventory(".");
+  for (const mode of ["full", "live", "cold"] as const) {
+    for (const shard of matrix(mode)) {
+      const session = fixtureSession();
+      const calls: string[] = [];
+      const signal = AbortSignal.timeout(10_000);
+      const runner = hostedRunner(facts, async () => {
+        calls.push("verify");
+        return facts;
+      }, async argv => {
+        calls.push(argv[1]!);
+        return 0;
+      });
+      for (const { selector } of selections(source, mode, shard)) {
+        if (selector === "AlfredTests") continue;
+        const row = fixtureRow(selector);
+        session.tests.push(row);
+        await prepareFixture(session, runner, sha, signal, async (argv, timeout, raw) => {
+          calls.push("startup");
+          assert.equal(session.tests.length, 1);
+          assert.equal(timeout, 90_000);
+          assert.equal(raw, true);
+          assert.deepEqual(argv.slice(0, 4), ["/usr/bin/python3", "-I", "-S", "-c"]);
+          assert.equal(argv.length, 5);
+          assert.doesNotMatch(argv[4]!, /argv|open\(|payload|ready-|sent-|pairing/i);
+          const command = invocation("sdk", "/", argv, {});
+          assert.equal(command.input, undefined);
+          assert.deepEqual(command.argv.slice(-6), ["/", ...argv]);
+          const result = await output(argv, { env: {}, cwd: "/", signal, timeout, raw });
+          now += 32_000;
+          return result;
+        });
+        assert.deepEqual(row.pushes, []);
+        assert.equal(row.done, false);
+        if (shard !== "notifications") continue;
+        await reviewIOS(runner, sha, {
+          kind: "hosted", stage: "test", selector, bundle: "result",
+          pushDir: selector.includes("/PushUITests/") ? "push" : undefined,
+          pairing: async () => {
+            calls.push("pair");
+            return pairing;
+          },
+        });
+      }
+      if (shard === "notifications") {
+        assert.deepEqual(calls.slice(0, 8), ["verify", "startup", "verify", "verify", "pair", "verify", "verify", "test-without-building"]);
+        assert.deepEqual(session.tests.map(row => row.validatorMs), [32_000, undefined, undefined]);
+      }
+      assert.equal(calls.filter(call => call === "startup").length, shard === "notifications" ? 1 : 0);
+    }
+  }
+});
+
+test("startup failure or a lost lease blocks dispatch and publishes only the first fixed failure", async t => {
+  let now = 1000;
+  t.mock.method(Date, "now", () => now);
+  const selector = selections(inventory("."), "full", "notifications")[0]!.selector;
+  for (const failure of ["before", "after", "exit", "timeout", "cancelled", "invalid", "late"]) {
+    const session = fixtureSession();
+    const row = fixtureRow(selector);
+    session.tests.push(row);
+    const cancel = new AbortController();
+    let starts = 0;
+    const runner = hostedRunner(facts, async () => {
+      if (failure === "before") return { ...facts, isolated: false };
+      if (failure === "after" && starts) return { ...facts, udid: "changed" };
+      return facts;
+    }, async () => assert.fail("unexpected launch"), session);
+    await assert.rejects(prepareFixture(session, runner, sha, cancel.signal, async (argv, timeout, raw) => {
+      starts++;
+      now += failure === "late" ? timeout : 100;
+      const opts = { cwd: "/", env: {}, timeout: 2000, signal: cancel.signal, raw };
+      if (failure === "exit") return output(["/bin/sh", "-c", "exit 124"], opts);
+      if (failure === "timeout") return output(["/bin/sleep", "5"], { ...opts, timeout: 50 });
+      if (failure === "cancelled") {
+        const child = output(["/bin/sleep", "5"], opts);
+        cancel.abort();
+        return child;
+      }
+      if (failure === "invalid") argv[4] = argv[4]! + '\nprint(" ")';
+      return output(argv, opts);
+    }));
+    assert.equal(starts, failure === "before" ? 0 : 1);
+    assert.equal(row.exit, null);
+    assert.deepEqual(row.pushes, []);
+    assert.equal(row.done, false);
+    if (failure === "before" || failure === "after") {
+      assert.equal(session.reason, "session");
+      assert.equal(row.validatorMs, failure === "before" ? undefined : 100);
+    } else {
+      assert.equal(row.validatorMs, undefined);
+      assert.partialDeepStrictEqual(row.handoff, {
+        phase: "startup", cause: failure === "late" ? "timeout" : failure, running: null,
+      });
+      if (failure === "exit" || failure === "timeout") assert.equal(row.handoff?.exit, 124);
+      if (failure === "cancelled") assert.equal(row.handoff?.exit, 143);
+    }
+    assert.doesNotMatch(JSON.stringify(session), /sleep|python|changed|payload|ready-|sent-/);
   }
 });
 
