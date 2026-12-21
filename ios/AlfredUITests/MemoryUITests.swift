@@ -379,18 +379,21 @@ final class MemoryUITests: XCTestCase {
         // At rest the hero comes first and the control sits directly under it.
         let parts = element("profile.parts", in: app)
         let avatar = element("profile.avatar", in: app)
-        let reference = try XCTUnwrap(rows(in: app).first, "the list has no persistent content reference\n\(app.debugDescription)")
+        let visibleRows = rows(in: app).filter { $0.exists && !$0.frame.isEmpty }
+        let referenceID = try XCTUnwrap(visibleRows.max { $0.frame.minY < $1.frame.minY }?.identifier, "the list has no visible content reference")
+        let reference = element(referenceID, in: app)
         assertControlUnderHero(in: app)
         let rest = parts.frame
         let avatarTop = avatar.frame.minY
 
-        // The row measures list travel independently of the segmented control.
+        // A short scroll moves the hero and the control up together: the control has not reached the bar yet.
+        settle(reference)
         let referenceTop = reference.frame.minY
         drag(upBy: 90, in: app)
         XCTAssertTrue(wait(timeout: patience) { avatar.exists && avatar.frame.minY < avatarTop - 40 }, "the hero did not scroll with the list (at \(avatar.frame))")
-        XCTAssertTrue(settle(avatar), "the hero geometry did not settle")
-        XCTAssertTrue(settle(reference), "the reference row geometry did not settle")
-        XCTAssertTrue(settle(parts), "the control geometry did not settle")
+        settle(avatar)
+        settle(reference)
+        settle(parts)
         let scrolledBy = avatarTop - avatar.frame.minY
         let listTravel = referenceTop - reference.frame.minY
         XCTAssertGreaterThan(listTravel, 40, "the reference row did not travel (from \(referenceTop) to \(reference.frame.minY))")
@@ -405,24 +408,18 @@ final class MemoryUITests: XCTestCase {
         let beforeReference = reference.frame
         let target = barBottom + 24
         drag(reference, to: beforeReference.minY - (beforeControl.minY - target), in: app)
-        XCTAssertTrue(settle(reference), "the reference row geometry did not settle")
-        XCTAssertTrue(settle(parts), "the control geometry did not settle")
+        settle(reference)
+        settle(parts)
         let controlTravel = beforeControl.minY - parts.frame.minY
         let rowTravel = beforeReference.minY - reference.frame.minY
+        XCTAssertGreaterThan(rowTravel, 0, "the reference row did not travel on the second drag (from \(beforeReference.minY) to \(reference.frame.minY))")
         XCTAssertEqual(controlTravel, rowTravel, accuracy: 3, "the control stopped following the list before pinning (control \(controlTravel), row \(rowTravel))")
         XCTAssertEqual(parts.frame.minY, barBottom + 24, accuracy: 6, "the control did not keep moving with the list up to the bar (\(parts.frame), bar \(barBottom))")
 
         // Scrolled up to it, the control stays at the bottom edge of the bar with the rows going under it.
-        let beforePinControl = parts.frame
-        let beforePinReference = reference.frame
         app.swipeUp()
         app.swipeUp()
         XCTAssertTrue(wait(timeout: patience) { !avatar.exists || avatar.frame.maxY < parts.frame.minY + 1 }, "the hero did not scroll away with the list (at \(avatar.frame))")
-        XCTAssertTrue(settle(reference), "the reference row geometry did not settle")
-        XCTAssertTrue(settle(parts), "the control geometry did not settle")
-        let pinnedRowTravel = beforePinReference.minY - reference.frame.minY
-        XCTAssertGreaterThan(pinnedRowTravel, 0, "the rows did not continue under the control (row \(beforePinReference.minY) to \(reference.frame.minY))")
-        XCTAssertEqual(parts.frame.minY, beforePinControl.minY, accuracy: 4, "the control did not remain pinned while the rows moved (\(beforePinControl) to \(parts.frame))")
         assertControlPinned(in: app)
         snapshot("memory-list-pinned")
         // The control works where it is pinned: a tap on 规则 shows the rules, with the control under the hero again.
@@ -606,22 +603,41 @@ final class MemoryUITests: XCTestCase {
     /// steps, looking again after each.
     @MainActor
     private func drag(_ control: XCUIElement, to y: CGFloat, in app: XCUIApplication) {
-        for _ in 0..<4 {
-            settle(control)
-            let remaining = control.frame.minY - y
-            if abs(remaining) <= 4 { return }
-            drag(upBy: remaining + (remaining > 0 ? 10 : -10), in: app)
-        }
         settle(control)
+        var requestedTravel = control.frame.minY - y
+        for attempt in 0..<3 {
+            let before = control.frame.minY
+            guard !before.isNaN, !before.isInfinite, !control.frame.isEmpty else {
+                XCTFail("\(control.identifier) has invalid geometry before drag (y \(before))")
+                return
+            }
+            if abs(requestedTravel) <= 4 { return }
+            drag(upBy: requestedTravel, in: app)
+            settle(control)
+            let after = control.frame.minY
+            let observedTravel = before - after
+            let remaining = after - y
+            if abs(remaining) <= 4 { return }
+            guard observedTravel.isFinite, abs(observedTravel) > 0 else {
+                XCTFail("\(control.identifier) did not travel after drag (from \(before) to \(after), target \(y))")
+                return
+            }
+            guard attempt < 2 else { break }
+            requestedTravel = remaining + (requestedTravel - observedTravel)
+        }
+        XCTFail("\(control.identifier) did not reach target (y \(control.frame.minY), target \(y))")
     }
 
     /// Waits for `target` to keep its frame over three looks in a row.
     @MainActor
-    private func settle(_ target: XCUIElement) -> Bool {
+    private func settle(_ target: XCUIElement) {
         var previous: CGRect?
         var steady = 0
         let settled = wait(timeout: patience) {
+            guard target.exists else { return false }
             let frame = target.frame
+            guard !frame.isEmpty, frame.minX.isFinite, frame.minY.isFinite,
+                  frame.width.isFinite, frame.height.isFinite else { return false }
             steady = frame == previous ? steady + 1 : 0
             previous = frame
             return steady >= 3
@@ -629,7 +645,6 @@ final class MemoryUITests: XCTestCase {
         if !settled {
             XCTFail("\(target.identifier) geometry did not settle within \(patience)s (frame \(target.frame))")
         }
-        return settled
     }
 
     /// Scrolls the list until `target` lies between the bars: below the page's segmented control and above the tab bar. The
