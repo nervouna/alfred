@@ -123,7 +123,7 @@ final class ProfileUITests: XCTestCase {
         XCTAssertEqual(element("profile.rules.count", in: app).label, "\(baseline.utf8.count) / 8192")
 
         // Changing the text turns 保存 on and moves the count by the UTF-8 bytes typed.
-        replaceText(in: editor, with: text)
+        replaceText(in: editor, with: text, app: app)
         XCTAssertTrue(wait(timeout: patience) { editor.value as? String == text }, "the editor holds \(String(describing: editor.value))")
         XCTAssertTrue(wait(timeout: patience) { element("profile.save", in: app).isEnabled }, "保存 stayed off after a change\n\(app.debugDescription)")
         XCTAssertEqual(element("profile.rules.count", in: app).label, "\(text.utf8.count) / 8192")
@@ -171,7 +171,7 @@ final class ProfileUITests: XCTestCase {
         tapWhenSettled(element("profile.edit", in: app), in: app)
         XCTAssertTrue(editor.waitForExistence(timeout: patience), "the editor did not open\n\(app.debugDescription)")
         let changed = baseline + "- 这一行不会被保存\n"
-        replaceText(in: editor, with: changed)
+        replaceText(in: editor, with: changed, app: app)
         XCTAssertTrue(wait(timeout: patience) { editor.value as? String == changed }, "the editor holds \(String(describing: editor.value))")
         tapWhenSettled(element("profile.cancel", in: app), in: app)
         let discard = app.sheets.buttons["放弃修改"]
@@ -202,7 +202,7 @@ final class ProfileUITests: XCTestCase {
         let editor = element("profile.rules.editor", in: app)
         XCTAssertTrue(editor.waitForExistence(timeout: patience), "the editor did not open\n\(app.debugDescription)")
         let mine = baseline + "- 我写的一行\n"
-        replaceText(in: editor, with: mine)
+        replaceText(in: editor, with: mine, app: app)
         XCTAssertTrue(wait(timeout: patience) { editor.value as? String == mine }, "the editor holds \(String(describing: editor.value))")
 
         // The file changes behind the app's back, so the edit is against an old version.
@@ -249,7 +249,7 @@ final class ProfileUITests: XCTestCase {
         tapWhenSettled(element("profile.edit", in: app), in: app)
         let editor = element("profile.rules.editor", in: app)
         XCTAssertTrue(editor.waitForExistence(timeout: patience), "the editor did not open\n\(app.debugDescription)")
-        replaceText(in: editor, with: long)
+        replaceText(in: editor, with: long, app: app)
         XCTAssertTrue(wait(timeout: patience) { editor.value as? String == long }, "the editor holds \(String(describing: editor.value))")
         tapWhenSettled(element("profile.save", in: app), in: app)
         XCTAssertTrue(editor.waitForNonExistence(timeout: patience), "the editor stayed after the save")
@@ -350,19 +350,59 @@ final class ProfileUITests: XCTestCase {
             XCTAssertTrue(app.staticTexts[baselineHeading].waitForExistence(timeout: patience), "the baseline does not show\n\(app.debugDescription)")
             return
         }
-        replaceText(in: editor, with: baseline)
+        replaceText(in: editor, with: baseline, app: app)
         XCTAssertTrue(wait(timeout: patience) { editor.value as? String == baseline }, "the editor holds \(String(describing: editor.value))")
         tapWhenSettled(element("profile.save", in: app), in: app)
         XCTAssertTrue(app.staticTexts[baselineHeading].waitForExistence(timeout: patience), "the baseline was not saved\n\(app.debugDescription)")
         XCTAssertTrue(editor.waitForNonExistence(timeout: patience), "the editor stayed after the save")
     }
 
-    /// Replaces what the editor holds with `text`. The editor takes focus with the caret at the end of its text when it
-    /// opens, so deleting as many characters as it holds clears it.
     @MainActor
-    private func replaceText(in field: XCUIElement, with text: String) {
-        let held = (field.value as? String)?.count ?? 0
-        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: held) + text)
+    private func replaceText(in field: XCUIElement, with text: String, app: XCUIApplication) {
+        let count = element("profile.rules.count", in: app)
+        waitForRulesKeyboard(at: field, in: app)
+        XCTAssertTrue(wait(timeout: patience) {
+            guard let initial = field.value as? String, !initial.isEmpty, count.exists else { return false }
+            return count.label == "\(initial.utf8.count) / 8192"
+        }, "the initial rules and byte count did not agree")
+
+        field.typeKey("a", modifierFlags: .command)
+        field.typeText(XCUIKeyboardKey.delete.rawValue)
+        XCTAssertTrue(wait(timeout: patience) {
+            guard let input = try? field.snapshot(), input.isEnabled, count.label == "0 / 8192" else { return false }
+            return input.value == nil || input.value as? String == ""
+        }, "the editor and byte count did not clear")
+
+        if !keyboardIsUp(in: app) {
+            field.tap()
+        }
+        waitForRulesKeyboard(at: field, in: app)
+        field.typeText(text)
+        XCTAssertTrue(wait(timeout: patience) {
+            field.value as? String == text && count.label == "\(text.utf8.count) / 8192"
+        }, "the replacement rules or byte count did not match")
+    }
+
+    @MainActor
+    private func waitForRulesKeyboard(at field: XCUIElement, in app: XCUIApplication) {
+        let keyboard = app.keyboards.firstMatch
+        let window = app.windows.firstMatch.frame
+        var previous: [CGRect] = []
+        var steady = 0
+        let settled = wait(timeout: patience) {
+            guard let keys = (try? keyboard.snapshot())?.frame, keys.intersects(window),
+                  let input = try? field.snapshot(), input.isEnabled, !input.frame.isEmpty,
+                  window.contains(input.frame), input.frame.midY < keys.minY, field.isHittable else {
+                previous = []
+                steady = 0
+                return false
+            }
+            let frames = [input.frame, keys]
+            steady = frames == previous ? steady + 1 : 0
+            previous = frames
+            return steady >= 3
+        }
+        XCTAssertTrue(settled, "the rules editor and keyboard did not settle")
     }
 
     // MARK: The control's place
