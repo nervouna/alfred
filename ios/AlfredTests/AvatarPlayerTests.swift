@@ -431,7 +431,7 @@ final class AvatarPlayerTests: XCTestCase {
         // An unreadable file.
         do {
             try Data("this is not a video".utf8).write(to: folder.appending(path: "blink.mp4"))
-            let player = AvatarPlayer(resources: AvatarResources(folders: [folder]), standIn: .milliseconds(300))
+            let player = AvatarPlayer(resources: AvatarResources(folders: [folder]))
             let window = try showWindow(AvatarPlayerSurface(layers: player.layers).frame(width: 180, height: 180))
             defer { window.isHidden = true }
             try await Task.sleep(for: .milliseconds(100))
@@ -451,7 +451,7 @@ final class AvatarPlayerTests: XCTestCase {
         // drawn, at any refresh rate. The lane prepares under the cover, is given up, and is cleared.
         do {
             try await writeClip(to: folder.appending(path: "smile.mp4"), frames: 12)
-            let player = AvatarPlayer(resources: AvatarResources(folders: [folder]), standIn: .milliseconds(100), firstFrameTimeout: .milliseconds(10))
+            let player = AvatarPlayer(resources: AvatarResources(folders: [folder]), firstFrameTimeout: .milliseconds(10))
             let window = try showWindow(AvatarPlayerSurface(layers: player.layers).frame(width: 180, height: 180))
             defer { window.isHidden = true }
             try await Task.sleep(for: .milliseconds(100))
