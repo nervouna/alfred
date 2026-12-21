@@ -52,7 +52,7 @@ import { uiFixture } from "./ui-fixture.ts";
 import { startLiveUI } from "./ui-live.ts";
 import qrcode from "qrcode-terminal";
 
-import { envSettings, isModelKey, parseFrictionAt, parseIdeasAt } from "../src/agent/config.ts";
+import { envSettings, isModelKey, parseFrictionAt, parseIdeasAt, providersInUse } from "../src/agent/config.ts";
 import { memoryCommands } from "../src/agent/memory-edit.ts";
 import { MEMORY_DIR, formatMemory, syncMemoryIndex } from "../src/agent/memory.ts";
 import { SPLIT } from "../src/agent/reply.ts";
@@ -800,7 +800,16 @@ try {
   process.exit(2);
 }
 
-if (!options.uiLive) REQUIRED.push("ALFRED_ANTHROPIC_API_KEY");
+if (options.uiFixture) {
+  REQUIRED.push("ALFRED_ANTHROPIC_API_KEY");
+} else if (!options.uiLive) {
+  try {
+    for (const provider of providersInUse()) REQUIRED.push(provider.keyVar);
+  } catch {
+    console.error("app-dev needs valid profiles in ALFRED_PROVIDER and ALFRED_CHAT_PROVIDER.");
+    process.exit(1);
+  }
+}
 const missing = REQUIRED.filter((name) => !process.env[name]?.trim());
 if (missing.length) {
   console.error(`app-dev needs ${missing.join(", ")} set. Point ALFRED_STATE_DIR and ALFRED_WORKSPACE at new scratch directories of your own.`);
