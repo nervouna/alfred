@@ -167,13 +167,14 @@ final class IdeasUITests: XCTestCase {
         snapshot("4a-accept-once")
 
         // The tier is named by the model the instance runs it on (`Claude Haiku 5.5`, `haiku` before the settings are read).
-        tapWhenSettled(app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "haiku")).firstMatch, in: app)
+        let tier = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "haiku")).firstMatch
+        tapWhenSettled(tier, in: app)
+        XCTAssertTrue(tier.wait(for: \.isSelected, toEqual: true, timeout: patience), "the requested model tier was not selected")
         let budget = element("task.form.budget", in: app)
         let done = app.buttons["完成"].firstMatch
-        scrollClearOfKeyboard(budget, in: app)
-        tapWhenSettled(budget, in: app)
+        try focusBudget(budget, tier: tier, done: done, in: app)
         XCTAssertTrue(done.waitForExistence(timeout: patience), "the budget field did not focus the decimal pad")
-        waitForKeyboard(at: budget, in: app)
+        waitForEditingKeyboard(at: budget, in: app, timeout: patience)
         XCTAssertTrue(done.wait(for: \.isHittable, toEqual: true, timeout: patience), "the budget field lost focus")
         try replaceText(in: budget, with: "0.3")
         tapWhenSettled(done, in: app)
@@ -184,7 +185,7 @@ final class IdeasUITests: XCTestCase {
         let brief = element("task.form.brief", in: app)
         scrollClearOfKeyboard(brief, in: app)
         brief.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.9)).tap()
-        waitForKeyboard(at: brief, in: app)
+        waitForEditingKeyboard(at: brief, in: app, timeout: patience)
         XCTAssertFalse(done.exists, "the decimal pad returned instead of the brief editor")
         try replaceText(in: brief, with: note)
         XCTAssertTrue(now.isSelected, "the kind changed while the form was edited")
@@ -434,7 +435,7 @@ final class IdeasUITests: XCTestCase {
     /// screen when no keyboard is up), and waits for the scroll to stop. XCUITest counts a field under the keyboard as
     /// hittable, so the frames decide: a tap there would land on the keyboard.
     @MainActor
-    private func scrollClearOfKeyboard(_ field: XCUIElement, in app: XCUIApplication) {
+    private func scrollClearOfKeyboard(_ field: XCUIElement, in app: XCUIApplication, bottomInset: CGFloat = 0) {
         let bar = app.navigationBars["采纳想法"]
         XCTAssertTrue(bar.waitForExistence(timeout: patience), "the form has no navigation bar\n\(app.debugDescription)")
         XCTAssertTrue(find(field, in: app, timeout: patience), "the form did not show the field")
@@ -442,7 +443,7 @@ final class IdeasUITests: XCTestCase {
         var steady = 0
         let clear = wait(timeout: patience) {
             let frame = field.frame
-            let bottom = keyboardIsUp(in: app) ? app.keyboards.firstMatch.frame.minY : app.frame.maxY
+            let bottom = keyboardIsUp(in: app) ? app.keyboards.firstMatch.frame.minY : app.frame.maxY - bottomInset
             if frame.minY < bar.frame.maxY {
                 app.swipeDown()
                 steady = 0
@@ -459,21 +460,19 @@ final class IdeasUITests: XCTestCase {
     }
 
     @MainActor
-    private func waitForKeyboard(at field: XCUIElement, in app: XCUIApplication) {
-        let keyboard = app.keyboards.firstMatch
+    private func focusBudget(_ budget: XCUIElement, tier: XCUIElement, done: XCUIElement, in app: XCUIApplication) throws {
+        XCTAssertTrue(wait(timeout: patience) { !keyboardIsUp(in: app) && !done.exists }, "the form was already editing")
+        let bottomInset: CGFloat = 44
+        scrollClearOfKeyboard(budget, in: app, bottomInset: bottomInset)
+        let initial = try XCTUnwrap(budget.value as? String)
+        let bar = app.navigationBars["采纳想法"]
         let window = app.windows.firstMatch.frame
-        var previous: [CGRect] = []
-        let settled = wait(timeout: patience) {
-            guard let keys = (try? keyboard.snapshot())?.frame, keys.intersects(window),
-                  let input = (try? field.snapshot())?.frame, !input.isEmpty, input.maxY <= keys.minY else {
-                previous = []
-                return false
-            }
-            let frames = [keys, input]
-            defer { previous = frames }
-            return frames == previous
+
+        focusBudgetField(budget, showing: initial, done: done, in: app, timeout: patience, tapX: 0.5) { frame in
+            guard bar.exists, tier.exists, tier.isSelected, frame.minY >= bar.frame.maxY,
+                  frame.maxY <= window.maxY - bottomInset else { return nil }
+            return [tier.frame]
         }
-        XCTAssertTrue(settled, "the keyboard did not settle below \(field.identifier)")
     }
 
     @MainActor
