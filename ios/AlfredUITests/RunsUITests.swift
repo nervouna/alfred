@@ -81,9 +81,35 @@ final class RunsUITests: XCTestCase {
     @MainActor
     private func send(_ text: String, in app: XCUIApplication) {
         let field = composer(in: app)
+        XCTAssertTrue(wait(timeout: patience) { field.exists && field.isEnabled && field.isHittable }, "the composer was not ready")
         field.tap()
+        waitForEditingKeyboard(at: field, in: app, timeout: patience)
         field.typeText(text)
-        app.buttons["发送"].tap()
+        XCTAssertTrue(wait(timeout: patience) { field.value as? String == text }, "the draft did not match the command")
+
+        let buttons = app.buttons.matching(NSPredicate(format: "label == %@", "发送"))
+        let keyboard = app.keyboards.firstMatch
+        let window = app.windows.firstMatch.frame
+        var previous: [CGRect] = []
+        var steady = 0
+        let settled = wait(timeout: patience) {
+            guard buttons.count == 1, let button = try? buttons.element.snapshot(),
+                  button.identifier == "send", button.isEnabled, buttons.element.isHittable,
+                  !button.frame.isEmpty, window.contains(button.frame),
+                  let keys = (try? keyboard.snapshot())?.frame, keys.intersects(window),
+                  button.frame.maxY <= keys.minY else {
+                steady = 0
+                previous = []
+                return false
+            }
+            let frames = [button.frame, keys]
+            steady = frames == previous ? steady + 1 : 0
+            previous = frames
+            return steady >= 3
+        }
+        XCTAssertTrue(settled, "the send button did not settle above the keyboard")
+        XCTAssertTrue(field.value as? String == text, "the draft changed before sending")
+        buttons.element.tap()
     }
 
     /// Opens a tab. The composer keeps the keyboard after a send, and the keyboard covers the tab bar, so it goes first.

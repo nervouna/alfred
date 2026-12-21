@@ -361,49 +361,56 @@ final class ProfileUITests: XCTestCase {
     private func replaceText(in field: XCUIElement, with text: String, app: XCUIApplication) {
         let count = element("profile.rules.count", in: app)
         waitForRulesKeyboard(at: field, in: app)
-        var remaining = ""
+        var initial: String?
         let ready = wait(timeout: patience) {
-            guard let initial = field.value as? String, !initial.isEmpty, count.exists,
-                  count.label == "\(initial.utf8.count) / 8192" else { return false }
-            remaining = initial
-            return true
+            initial = field.value as? String
+            guard let initial, !initial.isEmpty else { return false }
+            return count.exists && count.label == "\(initial.utf8.count) / 8192"
+        }
+        guard var remaining = initial, !remaining.isEmpty else {
+            XCTFail("the initial rules were missing")
+            return
         }
         guard ready else {
-            XCTFail("the initial rules and byte count did not agree")
+            XCTFail("the initial rules byte count did not match")
             return
         }
 
-        func shows(_ expected: String) -> Bool {
-            guard let input = try? field.snapshot(), input.isEnabled,
-                  count.label == "\(expected.utf8.count) / 8192" else { return false }
-            if input.value == nil { return expected.isEmpty }
-            return input.value as? String == expected
+        func verify(_ expected: String, after stage: String) -> Bool {
+            var textMatches = false
+            let matched = wait(timeout: patience) {
+                let value = field.value
+                textMatches = value as? String == expected || (expected.isEmpty && value == nil)
+                return field.isEnabled && textMatches && count.exists && count.label == "\(expected.utf8.count) / 8192"
+            }
+            guard matched else {
+                if !field.isEnabled {
+                    XCTFail("the rules editor was disabled after \(stage)")
+                } else if !textMatches {
+                    XCTFail("the rules text did not match after \(stage)")
+                } else {
+                    XCTFail("the rules byte count did not match after \(stage)")
+                }
+                return false
+            }
+            return true
         }
 
         while !remaining.isEmpty {
-            guard keyboardIsUp(in: app), shows(remaining) else {
-                XCTFail("the keyboard or rules changed before deletion")
-                return
-            }
             let batch = min(32, remaining.count)
             field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: batch))
             remaining.removeLast(batch)
-            guard wait(timeout: patience, until: { shows(remaining) }) else {
-                XCTFail("the remaining rules or byte count did not match after deletion")
-                return
-            }
+            let stage = remaining.isEmpty ? "clearing the editor" : "deleting a batch"
+            guard verify(remaining, after: stage) else { return }
         }
 
         if !keyboardIsUp(in: app) {
             field.tap()
         }
         waitForRulesKeyboard(at: field, in: app)
-        guard shows("") else {
-            XCTFail("the editor and byte count did not stay empty")
-            return
-        }
+        guard verify("", after: "settling the empty editor") else { return }
         field.typeText(text)
-        XCTAssertTrue(wait(timeout: patience) { shows(text) }, "the replacement rules or byte count did not match")
+        guard verify(text, after: "typing the replacement") else { return }
     }
 
     @MainActor
