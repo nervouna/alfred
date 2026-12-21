@@ -482,12 +482,15 @@ final class ChatUITests: XCTestCase {
         waitUntilStable { messageIds(in: app).count }
 
         let field = composer(in: app)
-        field.tap()
+        focusEmptyComposer(field, in: app)
         // A marker no earlier message has: rows the keyboard uncovers must not count as sent now.
         let marker = "/status " + UUID().uuidString.prefix(6).lowercased()
-        field.typeText(marker)
-        field.typeKey("\n", modifierFlags: [])
         let sentMessages = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'message.in.' AND label == %@", marker))
+        field.typeText(marker)
+        assertDraft(marker, in: field)
+        XCTAssertEqual(sentMessages.count, 0, "the message was sent before Return")
+        XCTAssertTrue(keyboardIsUp(in: app), "the keyboard disappeared before Return")
+        field.typeKey("\n", modifierFlags: [])
         let sent = sentMessages.firstMatch
         XCTAssertTrue(sent.waitForExistence(timeout: patience), "Return did not send the message\n\(app.debugDescription)")
         let deadline = Date().addingTimeInterval(3)
@@ -499,7 +502,8 @@ final class ChatUITests: XCTestCase {
 
         // Nothing to send: Return sends nothing and adds no line break. A hardware key hides the software keyboard,
         // so the field is tapped to be the target of the next one.
-        field.tap()
+        focusEmptyComposer(field, in: app)
+        XCTAssertEqual(sentMessages.count, 1, "Return should send exactly one message")
         field.typeKey("\n", modifierFlags: [])
         sleep(2)
         XCTAssertEqual(sentMessages.count, 1, "Return with an empty composer sent something")
@@ -523,16 +527,28 @@ final class ChatUITests: XCTestCase {
         waitUntilStable { messageIds(in: app).count }
 
         let field = composer(in: app)
-        field.tap()
+        focusEmptyComposer(field, in: app)
         let marker = "/status " + UUID().uuidString.prefix(6).lowercased()
+        let sent = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'message.in.' AND label CONTAINS %@", marker))
         field.typeText(marker)
+        assertDraft(marker, in: field)
+        XCTAssertEqual(sent.count, 0, "the message was sent before Shift-Return")
+        XCTAssertTrue(keyboardIsUp(in: app), "the keyboard disappeared before Shift-Return")
         field.typeKey("\n", modifierFlags: .shift)
         sleep(1)
         let text = field.value as? String ?? ""
         XCTAssertEqual(text, marker + "\n", "Shift-Return did not break the line: \"\(text)\"")
         sleep(2)
-        let sent = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'message.in.' AND label CONTAINS %@", marker))
         XCTAssertEqual(sent.count, 0, "Shift-Return sent the message")
+    }
+
+    @MainActor
+    private func focusEmptyComposer(_ field: XCUIElement, in app: XCUIApplication) {
+        XCTAssertTrue(wait(timeout: patience) { field.exists && field.isEnabled && field.isHittable }, "the composer was not ready")
+        field.tap()
+        waitForEditingKeyboard(at: field, in: app, timeout: patience)
+        assertDraft("", in: field)
+        XCTAssertTrue(field.isEnabled && keyboardIsUp(in: app), "the composer was not ready for keyboard input")
     }
 
     /// A pairing whose device token the server does not know leaves the app on the pairing screen, with the reason.
