@@ -414,7 +414,6 @@ final class MemoryUITests: XCTestCase {
         let beforeReference = reference.frame
         let target = barBottom + 24
         drag(reference, to: beforeReference.minY - (beforeControl.minY - target), in: app)
-        settle(reference)
         settle(parts)
         let controlTravel = beforeControl.minY - parts.frame.minY
         let rowTravel = beforeReference.minY - reference.frame.minY
