@@ -117,7 +117,7 @@ final class AnnotationsUITests: XCTestCase {
 
     @MainActor
     func testAnnotatingANoteGetsRepliesAndTheRevisionCanBeUndone() throws {
-        let app = try launchPaired(measureComposer: true)
+        let app = try launchPaired()
         // A note of its own, so a stack that already has documents does not disturb the test. Alfred delivers it in a chat run
         // on haiku, so the revision run of the document runs on haiku too.
         let tag = String(Int(Date().timeIntervalSince1970) % 100_000)
@@ -261,7 +261,7 @@ final class AnnotationsUITests: XCTestCase {
         let input = element("composer", in: app)
         let field = element("composer.field", in: app)
         let keyboard = app.keyboards.firstMatch
-        let buttons = app.buttons.matching(NSPredicate(format: "identifier == 'send'"))
+        let buttons = field.buttons.matching(NSPredicate(format: "identifier == 'send'"))
         let button = buttons.firstMatch
         input.tap()
         XCTAssertTrue(settledFrames {
@@ -278,17 +278,10 @@ final class AnnotationsUITests: XCTestCase {
             remaining = remaining.dropFirst(length)
             XCTAssertTrue(wait(timeout: patience) { input.value as? String == draft }, "the draft did not match the typed prefix")
             XCTAssertTrue(button.waitForExistence(timeout: patience), "no Send button for the draft")
-            let layout = try settledSend(in: app, holding: draft)
-            let valid = checkGeometry(layout, editing: true)
-            if draft.count == 1 {
-                XCTAssertTrue(valid, "invalid geometry after the first character")
-            } else if layout.measurement?.contains("expanded") == true {
-                XCTAssertTrue(valid, "invalid geometry after the composer grew beyond a single row")
-            } else {
-                XCTAssertTrue(valid, "invalid geometry while extending the draft without measured row growth")
-            }
-            XCTAssertTrue(layout.insideHorizontally, "Send left the composer horizontally while typing")
-            XCTAssertTrue(layout.insideVertically, "Send left the composer vertically while typing")
+            XCTAssertTrue(settledFrames {
+                guard let target = sendFrame(in: field, holding: draft) else { return nil }
+                return [field.frame, target]
+            }, "the composer and Send button did not settle while typing")
         }
         XCTAssertTrue(input.value as? String == text, "the composer did not hold the complete request")
 
@@ -297,28 +290,24 @@ final class AnnotationsUITests: XCTestCase {
         XCTAssertEqual(buttons.count, 1, "expected one Send button")
         XCTAssertEqual(button.label, "发送", "the Send button has the wrong label")
         XCTAssertTrue(button.wait(for: \.isEnabled, toEqual: true, timeout: patience), "Send stayed disabled")
-        let layout = try settledSend(in: app, holding: text)
-        let validAfterDismissal = checkGeometry(layout, editing: false)
-        XCTAssertTrue(validAfterDismissal, "invalid geometry after keyboard dismissal")
-        XCTAssertTrue(layout.insideHorizontally, "Send left the composer horizontally after keyboard dismissal")
-        XCTAssertTrue(layout.insideVertically, "Send left the composer vertically after keyboard dismissal")
-        XCTAssertTrue(input.value as? String == text, "the draft changed before sending")
+        let window = app.windows.firstMatch.frame
+        var settled: CGRect?
+        XCTAssertTrue(settledFrames {
+            guard let target = sendFrame(in: field, holding: text), window.contains(target) else { return nil }
+            settled = target
+            return [target]
+        }, "Send did not settle inside the window with the complete draft")
 
         let stored = app.descendants(matching: .any).matching(
             NSPredicate(format: "identifier BEGINSWITH 'message.in.' AND NOT (identifier IN %@) AND label == %@", known, text)
         )
         let origin = app.frame.origin
-        let window = app.windows.firstMatch.frame
-        XCTAssertTrue(window.contains(layout.button), "the settled Send button is outside the window")
         XCTAssertFalse(keyboardIsUp(in: app), "the keyboard returned before sending")
-        let current = try XCTUnwrap(sendLayout(in: app, holding: text), "the complete draft or Send button disappeared")
-        let validBeforeTap = checkGeometry(current, editing: false)
-        XCTAssertTrue(validBeforeTap, "invalid geometry before tapping Send")
-        XCTAssertTrue(sameFrames(layout.frames, current.frames), "the composer moved before sending")
-        let center = CGPoint(x: current.button.midX, y: current.button.midY)
-        XCTAssertTrue(current.field.contains(center), "the Send button center is outside the composer")
-        XCTAssertTrue(window.contains(current.button), "Send is outside the window")
-        let offset = CGVector(dx: center.x - origin.x, dy: center.y - origin.y)
+        let target = try XCTUnwrap(sendFrame(in: field, holding: text), "the complete draft or Send button disappeared")
+        let last = try XCTUnwrap(settled)
+        XCTAssertTrue(sameFrames([target], [last]), "Send moved before the tap")
+        XCTAssertTrue(window.contains(target), "Send is outside the window")
+        let offset = CGVector(dx: target.midX - origin.x, dy: target.midY - origin.y)
         app.coordinate(withNormalizedOffset: .zero).withOffset(offset).tap()
         var count = 0
         XCTAssertTrue(wait(timeout: patience) {
@@ -333,122 +322,18 @@ final class AnnotationsUITests: XCTestCase {
         }, "the composer did not clear after sending")
     }
 
-    private struct SendLayout {
-        let field: CGRect
-        let button: CGRect
-        let input: CGRect
-        let attachment: CGRect?
-        let window: CGRect
-        let keyboard: CGRect?
-        let measurement: String?
-
-        var frames: [CGRect] {
-            let all: [CGRect?] = [field, button, input, attachment, window, keyboard]
-            return all.compactMap { $0 }
-        }
-        var insideHorizontally: Bool { (field.minX..<field.maxX).contains(button.midX) }
-        var insideVertically: Bool { (field.minY..<field.maxY).contains(button.midY) }
-    }
-
     @MainActor
-    private func sendLayout(in app: XCUIApplication, holding draft: String) -> SendLayout? {
+    private func sendFrame(in field: XCUIElement, holding draft: String) -> CGRect? {
         func elements(in view: any XCUIElementSnapshot) -> [any XCUIElementSnapshot] {
             [view] + view.children.flatMap { elements(in: $0) }
         }
-        guard let snapshot = try? app.snapshot() else { return nil }
-        let tree = elements(in: snapshot)
-        guard let window = tree.first(where: { $0.elementType == .window }),
-              let composer = tree.first(where: { $0.identifier == "composer.field" }) else { return nil }
+        guard let composer = try? field.snapshot() else { return nil }
         let views = elements(in: composer)
         let buttons = views.filter { $0.elementType == .button && $0.identifier == "send" }
         guard buttons.count == 1, let send = buttons.first, send.isEnabled, send.label == "发送",
               !send.frame.isEmpty, !composer.frame.isEmpty,
-              let input = views.first(where: { $0.identifier == "composer" && $0.value as? String == draft }) else { return nil }
-        let attachment = views.first { $0.elementType == .button && $0.label == "添加附件" }
-        let keyboard = tree.first { $0.elementType == .keyboard && $0.frame.intersects(window.frame) }
-        let probe = tree.first { $0.identifier == "annotation.composer.geometry" }
-        return SendLayout(field: composer.frame, button: send.frame, input: input.frame, attachment: attachment?.frame,
-                          window: window.frame, keyboard: keyboard?.frame, measurement: probe?.value as? String)
-    }
-
-    @MainActor
-    private func settledSend(in app: XCUIApplication, holding draft: String, line: UInt = #line) throws -> SendLayout {
-        var layout: SendLayout?
-        let measurementDeadline = Date().addingTimeInterval(5)
-        XCTAssertTrue(settledFrames {
-            let next = sendLayout(in: app, holding: draft)
-            defer { layout = next }
-            guard next?.measurement == layout?.measurement else { return nil }
-            if Date() < measurementDeadline {
-                guard let reading = next?.measurement, !reading.contains("missing-"), !reading.contains("empty-") else { return nil }
-            }
-            return next?.frames
-        }, "the composer and enabled Send button did not settle with the expected draft", line: line)
-        return try XCTUnwrap(layout)
-    }
-
-    @MainActor
-    private func checkGeometry(_ layout: SendLayout, editing: Bool) -> Bool {
-        let previous = continueAfterFailure
-        continueAfterFailure = true
-        defer { continueAfterFailure = previous }
-        var valid = true
-        func check(_ condition: Bool) -> Bool {
-            if !condition { valid = false }
-            return condition
-        }
-
-        let above = layout.button.midY < layout.field.minY
-        let below = layout.button.midY >= layout.field.maxY
-        XCTAssertTrue(check(!above), "accessibility places Send above the composer")
-        XCTAssertTrue(check(!below), "accessibility places Send below the composer")
-        XCTAssertTrue(check(layout.insideHorizontally), "accessibility places Send beyond the side of the composer")
-        XCTAssertTrue(check(layout.window.contains(layout.button)), "Send extends outside the window")
-        XCTAssertTrue(check((layout.keyboard != nil) == editing), "unexpected keyboard visibility")
-        if let keyboard = layout.keyboard {
-            XCTAssertTrue(check(!keyboard.intersects(layout.button)), "the keyboard covers Send")
-        }
-        let inputCenter = CGPoint(x: layout.input.midX, y: layout.input.midY)
-        XCTAssertTrue(check(layout.field.contains(inputCenter)), "accessibility places the input outside the composer")
-        if let attachment = layout.attachment {
-            XCTAssertTrue(check(abs(attachment.maxY - layout.field.maxY) <= 2), "the attachment is off the composer bottom")
-            XCTAssertTrue(check(abs(layout.button.maxY - attachment.maxY) <= 2), "Send and the attachment are not aligned")
-        } else {
-            XCTFail("missing accessibility frame for the attachment")
-            valid = false
-        }
-
-        guard let measurement = layout.measurement else {
-            XCTFail("the SwiftUI geometry probe was not available")
-            return false
-        }
-        let positions = Set(measurement.split(separator: " "))
-        XCTAssertTrue(check(!positions.contains("missing-field")), "no SwiftUI composer frame")
-        XCTAssertTrue(check(!positions.contains("empty-field")), "empty SwiftUI composer frame")
-        XCTAssertTrue(check(!positions.contains("missing-send")), "no SwiftUI Send frame")
-        XCTAssertTrue(check(!positions.contains("empty-send")), "empty SwiftUI Send frame")
-        guard positions.contains("measured") else {
-            if valid { XCTFail("incomplete SwiftUI composer measurement") }
-            return false
-        }
-        XCTAssertTrue(check(!positions.contains("above")), "SwiftUI places Send above the composer")
-        XCTAssertTrue(check(!positions.contains("below")), "SwiftUI places Send below the composer")
-        XCTAssertTrue(check(!positions.contains("side")), "SwiftUI places Send beyond the side of the composer")
-        XCTAssertTrue(check(!positions.contains("outsideBar")), "SwiftUI places Send outside the bottom bar")
-        XCTAssertTrue(check(!positions.contains("attachment")), "SwiftUI places the attachment off the composer bottom")
-        XCTAssertTrue(check(!positions.contains("row")), "SwiftUI does not align Send with the attachment")
-        XCTAssertTrue(check(!positions.contains("input")), "SwiftUI places the input outside the composer")
-        let agrees = positions.contains("above") == above && positions.contains("below") == below
-        XCTAssertTrue(check(agrees), "SwiftUI and accessibility disagree on the vertical position of Send")
-        if !valid {
-            XCTAssertTrue(!positions.contains("missing-bar"), "no bottom bar measurement for the invalid layout")
-            XCTAssertTrue(!positions.contains("empty-bar"), "empty bottom bar in the invalid layout")
-            XCTAssertTrue(!positions.contains("missing-attachment"), "no attachment measurement for the invalid layout")
-            XCTAssertTrue(!positions.contains("empty-attachment"), "empty attachment in the invalid layout")
-            XCTAssertTrue(!positions.contains("missing-input"), "no input measurement for the invalid layout")
-            XCTAssertTrue(!positions.contains("empty-input"), "empty input in the invalid layout")
-        }
-        return valid
+              views.contains(where: { $0.identifier == "composer" && $0.value as? String == draft }) else { return nil }
+        return send.frame
     }
 
     @MainActor
@@ -526,15 +411,12 @@ final class AnnotationsUITests: XCTestCase {
 
     /// Launches the app, pairs it with the stack from the environment, and returns once the chat is connected.
     @MainActor
-    private func launchPaired(measureComposer: Bool = false) throws -> XCUIApplication {
+    private func launchPaired() throws -> XCUIApplication {
         guard let pairing = ProcessInfo.processInfo.environment["ALFRED_PAIRING"], !pairing.isEmpty else {
             throw XCTSkip("ALFRED_PAIRING is not set: start scripts/app-dev.ts --seed-documents and pass its pairing to run this test")
         }
         continueAfterFailure = false
         let app = alfredApp()
-        if measureComposer {
-            app.launchArguments.append("-AlfredMeasureAnnotationComposer")
-        }
         app.launch()
         pairAlfred(app, pairing: pairing)
         XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience))

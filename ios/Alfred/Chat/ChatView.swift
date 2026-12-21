@@ -2,9 +2,6 @@ import AlfredAppCore
 import AlfredKit
 import PhotosUI
 import SwiftUI
-#if DEBUG && targetEnvironment(simulator)
-import Observation
-#endif
 
 /// One chat: Alfred's (`botId` nil) or a bot's. It sits in the 对话 tab's navigation stack, which `ChatsTab` owns.
 struct ChatView: View {
@@ -956,83 +953,7 @@ private struct TaskRunBanners: View {
     }
 }
 
-#if DEBUG && targetEnvironment(simulator)
-@MainActor
-@Observable
-private final class ComposerBounds {
-    enum Part: String, CaseIterable {
-        case bar, field, input, attachment, send
-    }
-
-    private var frames: [Part: CGRect] = [:]
-
-    func record(_ frame: CGRect, for part: Part) {
-        guard frames[part] != frame else { return }
-        frames[part] = frame
-    }
-
-    var classification: String {
-        var result = ["observed"]
-        for part in Part.allCases {
-            guard let frame = frames[part] else {
-                result.append("missing-" + part.rawValue)
-                continue
-            }
-            if frame.isEmpty { result.append("empty-" + part.rawValue) }
-        }
-        guard let field = frames[.field], !field.isEmpty, let send = frames[.send], !send.isEmpty else {
-            return result.joined(separator: " ")
-        }
-        result.append("measured")
-        if field.height > 45 { result.append("expanded") }
-        if send.midY < field.minY { result.append("above") }
-        if send.midY >= field.maxY { result.append("below") }
-        if !(field.minX..<field.maxX).contains(send.midX) { result.append("side") }
-        if let bar = frames[.bar], !bar.isEmpty, !bar.contains(send) { result.append("outsideBar") }
-        if let attachment = frames[.attachment], !attachment.isEmpty {
-            if abs(attachment.maxY - field.maxY) > 2 { result.append("attachment") }
-            if abs(send.maxY - attachment.maxY) > 2 { result.append("row") }
-        }
-        if let input = frames[.input], !input.isEmpty, !field.contains(CGPoint(x: input.midX, y: input.midY)) {
-            result.append("input")
-        }
-        return result.joined(separator: " ")
-    }
-}
-
-private struct ComposerProbe: View {
-    let bounds: ComposerBounds
-
-    var body: some View {
-        Color.clear
-            .frame(width: 4, height: 4)
-            .accessibilityElement(children: .ignore)
-            .accessibilityIdentifier("annotation.composer.geometry")
-            .accessibilityLabel("Composer layout")
-            .accessibilityValue(Text(verbatim: bounds.classification))
-            .allowsHitTesting(false)
-    }
-}
-
-private extension View {
-    @MainActor
-    func measureComposer(_ part: ComposerBounds.Part, in bounds: ComposerBounds?) -> some View {
-        let enabled = bounds != nil
-        return onGeometryChange(for: CGRect.self) { geometry in
-            enabled ? geometry.frame(in: .global) : .zero
-        } action: { frame in
-            bounds?.record(frame, for: part)
-        }
-    }
-}
-#endif
-
 private struct Composer: View {
-    #if DEBUG && targetEnvironment(simulator)
-    @State private var measurements: ComposerBounds? = ProcessInfo.processInfo.arguments.contains("-AlfredMeasureAnnotationComposer")
-        ? ComposerBounds() : nil
-    #endif
-
     /// The text being typed is the model's (`composerText`), so 讨论 can add an idea to it from another tab.
     @Bindable var model: AppModel
     let botId: String?
@@ -1094,18 +1015,9 @@ private struct Composer: View {
                 TaskRunBanners(model: model, botId: botId)
             }
             field
-                #if DEBUG && targetEnvironment(simulator)
-                .measureComposer(.field, in: measurements)
-                #endif
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        #if DEBUG && targetEnvironment(simulator)
-        .measureComposer(.bar, in: measurements)
-        .overlay(alignment: .topLeading) {
-            if let measurements { ComposerProbe(bounds: measurements) }
-        }
-        #endif
         .task { await model.refreshDictation() }
         // The microphone is on, and a reply is read aloud, only while the app is in front.
         .onChange(of: scenePhase) { _, phase in
@@ -1171,9 +1083,6 @@ private struct Composer: View {
             }
             HStack(alignment: .bottom, spacing: 0) {
                 attachButton
-                    #if DEBUG && targetEnvironment(simulator)
-                    .measureComposer(.attachment, in: measurements)
-                    #endif
                 ZStack(alignment: .leading) {
                     TextField("消息", text: $model.composerText, axis: .vertical)
                         .lineLimit(1...6)
@@ -1192,9 +1101,6 @@ private struct Composer: View {
                         // Hidden, not removed, while a dictation shows: the field keeps its focus and the keyboard stays.
                         .opacity(liveTranscript == nil ? 1 : 0)
                         .allowsHitTesting(liveTranscript == nil)
-                        #if DEBUG && targetEnvironment(simulator)
-                        .measureComposer(.input, in: measurements)
-                        #endif
                     if let liveTranscript {
                         Text(liveTranscript)
                             .lineLimit(1...6)
@@ -1301,9 +1207,6 @@ private struct Composer: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("发送")
                 .accessibilityIdentifier("send")
-                #if DEBUG && targetEnvironment(simulator)
-                .measureComposer(.send, in: measurements)
-                #endif
                 .transition(.scale.combined(with: .opacity))
             }
         }
