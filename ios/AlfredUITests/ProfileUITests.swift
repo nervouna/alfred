@@ -361,26 +361,49 @@ final class ProfileUITests: XCTestCase {
     private func replaceText(in field: XCUIElement, with text: String, app: XCUIApplication) {
         let count = element("profile.rules.count", in: app)
         waitForRulesKeyboard(at: field, in: app)
-        XCTAssertTrue(wait(timeout: patience) {
-            guard let initial = field.value as? String, !initial.isEmpty, count.exists else { return false }
-            return count.label == "\(initial.utf8.count) / 8192"
-        }, "the initial rules and byte count did not agree")
+        var remaining = ""
+        let ready = wait(timeout: patience) {
+            guard let initial = field.value as? String, !initial.isEmpty, count.exists,
+                  count.label == "\(initial.utf8.count) / 8192" else { return false }
+            remaining = initial
+            return true
+        }
+        guard ready else {
+            XCTFail("the initial rules and byte count did not agree")
+            return
+        }
 
-        field.typeKey("a", modifierFlags: .command)
-        field.typeText(XCUIKeyboardKey.delete.rawValue)
-        XCTAssertTrue(wait(timeout: patience) {
-            guard let input = try? field.snapshot(), input.isEnabled, count.label == "0 / 8192" else { return false }
-            return input.value == nil || input.value as? String == ""
-        }, "the editor and byte count did not clear")
+        func shows(_ expected: String) -> Bool {
+            guard let input = try? field.snapshot(), input.isEnabled,
+                  count.label == "\(expected.utf8.count) / 8192" else { return false }
+            if input.value == nil { return expected.isEmpty }
+            return input.value as? String == expected
+        }
+
+        while !remaining.isEmpty {
+            guard keyboardIsUp(in: app), shows(remaining) else {
+                XCTFail("the keyboard or rules changed before deletion")
+                return
+            }
+            let batch = min(32, remaining.count)
+            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: batch))
+            remaining.removeLast(batch)
+            guard wait(timeout: patience, until: { shows(remaining) }) else {
+                XCTFail("the remaining rules or byte count did not match after deletion")
+                return
+            }
+        }
 
         if !keyboardIsUp(in: app) {
             field.tap()
         }
         waitForRulesKeyboard(at: field, in: app)
+        guard shows("") else {
+            XCTFail("the editor and byte count did not stay empty")
+            return
+        }
         field.typeText(text)
-        XCTAssertTrue(wait(timeout: patience) {
-            field.value as? String == text && count.label == "\(text.utf8.count) / 8192"
-        }, "the replacement rules or byte count did not match")
+        XCTAssertTrue(wait(timeout: patience) { shows(text) }, "the replacement rules or byte count did not match")
     }
 
     @MainActor
