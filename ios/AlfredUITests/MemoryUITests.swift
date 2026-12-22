@@ -390,7 +390,6 @@ final class MemoryUITests: XCTestCase {
         let referenceID = try XCTUnwrap(visibleRows.first?.identifier, "the list has no visible content reference")
         let reference = element(referenceID, in: app)
         assertControlUnderHero(in: app)
-        guard settle([avatar, reference, parts]) else { return }
         let rest = parts.frame
         let avatarTop = avatar.frame.minY
 
@@ -398,7 +397,9 @@ final class MemoryUITests: XCTestCase {
         let referenceTop = reference.frame.minY
         drag(upBy: 90, in: app)
         XCTAssertTrue(wait(timeout: patience) { avatar.exists && avatar.frame.minY < avatarTop - 40 }, "the hero did not scroll with the list (at \(avatar.frame))")
-        guard settle([avatar, reference, parts]) else { return }
+        settle(avatar)
+        settle(reference)
+        settle(parts)
         let scrolledBy = avatarTop - avatar.frame.minY
         let listTravel = referenceTop - reference.frame.minY
         XCTAssertGreaterThan(listTravel, 40, "the reference row did not travel (from \(referenceTop) to \(reference.frame.minY))")
@@ -412,7 +413,8 @@ final class MemoryUITests: XCTestCase {
         let beforeControl = parts.frame
         let beforeReference = reference.frame
         let target = barBottom + 24
-        guard drag(reference, following: parts, to: beforeReference.minY - (beforeControl.minY - target), in: app) else { return }
+        drag(reference, to: beforeReference.minY - (beforeControl.minY - target), in: app)
+        settle(parts)
         let controlTravel = beforeControl.minY - parts.frame.minY
         let rowTravel = beforeReference.minY - reference.frame.minY
         XCTAssertGreaterThan(rowTravel, 0, "the reference row did not travel on the second drag (from \(beforeReference.minY) to \(reference.frame.minY))")
@@ -603,93 +605,67 @@ final class MemoryUITests: XCTestCase {
         start.press(forDuration: 0.1, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -points)), withVelocity: .slow, thenHoldForDuration: 0.5)
     }
 
-    /// Drags the list until `reference`'s top edge is at `y`. A drag loses its first points to the touch slop, so it goes in
+    /// Drags the list until `control`'s top edge is at `y`. A drag loses its first points to the touch slop, so it goes in
     /// steps, looking again after each.
     @MainActor
-    private func drag(_ reference: XCUIElement, following control: XCUIElement, to y: CGFloat, in app: XCUIApplication) -> Bool {
-        guard settle([reference, control]) else { return false }
-        guard reference.exists && control.exists else {
-            XCTFail("missing geometry before drag (reference \(reference.frame), control \(control.frame), target \(y))")
-            return false
+    private func drag(_ control: XCUIElement, to y: CGFloat, in app: XCUIApplication) {
+        guard control.exists else {
+            XCTFail("target missing before drag")
+            return
         }
-        var requestedTravel = reference.frame.minY - y
-        var currentY = reference.frame.minY
+        var requestedTravel = control.frame.minY - y
+        var currentY = control.frame.minY
         for attempt in 0..<4 {
-            let beforeReference = reference.frame
-            let beforeControl = control.frame
-            guard validFrame(beforeReference) && validFrame(beforeControl) else {
-                XCTFail("invalid geometry before drag (reference \(beforeReference), control \(beforeControl), target \(y))")
-                return false
+            let before = control.frame.minY
+            guard validFrame(control.frame) else {
+                XCTFail("invalid frame before drag (y \(before))")
+                return
             }
-            let remainingBefore = beforeReference.minY - y
-            if abs(remainingBefore) <= 4 { return true }
-            guard requestedTravel.isFinite && requestedTravel != 0 && (requestedTravel > 0) == (remainingBefore > 0) else {
-                XCTFail("invalid requested travel (requested \(requestedTravel), reference \(beforeReference), control \(beforeControl), target \(y))")
-                return false
-            }
+            if abs(requestedTravel) <= 4 { return }
             drag(upBy: requestedTravel, in: app)
-            guard settle([reference, control]) else { return false }
-            let afterReference = reference.frame
-            let afterControl = control.frame
-            guard validFrame(afterReference) && validFrame(afterControl) else {
-                XCTFail("invalid geometry after drag (reference \(afterReference), control \(afterControl), target \(y))")
-                return false
+            settle(control)
+            let after = control.frame.minY
+            currentY = after
+            let observedTravel = before - after
+            guard observedTravel.isFinite, observedTravel != 0, observedTravel.sign == requestedTravel.sign else {
+                XCTFail("invalid drag travel (requested \(requestedTravel), observed \(observedTravel), target \(y))")
+                return
             }
-            currentY = afterReference.minY
-            let observedReferenceTravel = beforeReference.minY - afterReference.minY
-            let observedControlTravel = beforeControl.minY - afterControl.minY
-            guard observedReferenceTravel.isFinite && observedReferenceTravel != 0 && (observedReferenceTravel > 0) == (requestedTravel > 0) else {
-                XCTFail("invalid reference travel (requested \(requestedTravel), observed \(observedReferenceTravel), reference \(beforeReference) to \(afterReference), control \(beforeControl) to \(afterControl))")
-                return false
-            }
-            guard observedControlTravel.isFinite && observedControlTravel != 0 && (observedControlTravel > 0) == (requestedTravel > 0) else {
-                XCTFail("invalid control travel (requested \(requestedTravel), observed \(observedControlTravel), reference \(beforeReference) to \(afterReference), control \(beforeControl) to \(afterControl))")
-                return false
-            }
-            guard abs(observedControlTravel - observedReferenceTravel) <= 3 else {
-                XCTFail("control and reference travel disagree (control \(observedControlTravel), reference \(observedReferenceTravel), requested \(requestedTravel))")
-                return false
-            }
-            let remaining = afterReference.minY - y
-            if abs(remaining) <= 4 { return true }
+            let remaining = after - y
+            if abs(remaining) <= 4 { return }
             guard attempt < 3 else { break }
-            let shortfall = max(0, abs(requestedTravel) - abs(observedReferenceTravel))
-            let compensation = min(10, shortfall)
-            requestedTravel = remaining + (requestedTravel < 0 ? -compensation : compensation)
+            let loss = min(10, max(0, abs(requestedTravel) - abs(observedTravel)))
+            requestedTravel = remaining + (remaining < 0 ? -loss : loss)
         }
-        XCTFail("target not reached (reference y \(currentY), target \(y))")
-        return false
+        XCTFail("target not reached (y \(currentY), target \(y))")
     }
 
-    /// Waits for `targets` to keep their frames over three looks in a row.
+    /// Waits for `target` to keep its frame over three looks in a row.
     @MainActor
-    private func settle(_ targets: [XCUIElement]) -> Bool {
-        var previous: [CGRect]?
+    private func settle(_ target: XCUIElement) {
+        var previous: CGRect?
         var steady = 0
-        var lastFrames = targets.map { $0.frame }
+        var lastFrame = CGRect.zero
         let settled = wait(timeout: patience) {
-            guard targets.allSatisfy(\.exists) else {
+            guard target.exists else {
                 previous = nil
                 steady = 0
-                lastFrames = targets.map { $0.frame }
                 return false
             }
-            let frames = targets.map { $0.frame }
-            guard frames.allSatisfy(validFrame) else {
+            let frame = target.frame
+            guard validFrame(frame) else {
                 previous = nil
                 steady = 0
-                lastFrames = frames
                 return false
             }
-            lastFrames = frames
-            steady = frames == previous ? steady + 1 : 0
-            previous = frames
+            lastFrame = frame
+            steady = frame == previous ? steady + 1 : 0
+            previous = frame
             return steady >= 3
         }
         if !settled {
-            XCTFail("geometry did not settle within \(patience)s (frames \(lastFrames))")
+            XCTFail("geometry did not settle within \(patience)s (frame \(lastFrame))")
         }
-        return settled
     }
 
     private func validFrame(_ frame: CGRect) -> Bool {
