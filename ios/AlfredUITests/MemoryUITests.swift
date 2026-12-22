@@ -379,22 +379,46 @@ final class MemoryUITests: XCTestCase {
         // At rest the hero comes first and the control sits directly under it.
         let parts = element("profile.parts", in: app)
         let avatar = element("profile.avatar", in: app)
+        let window = app.windows.firstMatch.frame
+        let top = max(app.navigationBars.firstMatch.frame.maxY, parts.frame.maxY)
+        let bottom = app.tabBars.firstMatch.exists ? app.tabBars.firstMatch.frame.minY : window.maxY
+        let visibleRows = rows(in: app).filter {
+            guard $0.exists else { return false }
+            let frame = $0.frame
+            return validFrame(frame) && frame.midY > top && frame.midY < bottom
+        }
+        let referenceID = try XCTUnwrap(visibleRows.first?.identifier, "the list has no visible content reference")
+        let reference = element(referenceID, in: app)
         assertControlUnderHero(in: app)
         let rest = parts.frame
         let avatarTop = avatar.frame.minY
 
         // A short scroll moves the hero and the control up together: the control has not reached the bar yet.
+        let referenceTop = reference.frame.minY
         drag(upBy: 90, in: app)
         XCTAssertTrue(wait(timeout: patience) { avatar.exists && avatar.frame.minY < avatarTop - 40 }, "the hero did not scroll with the list (at \(avatar.frame))")
         settle(avatar)
+        settle(reference)
+        settle(parts)
         let scrolledBy = avatarTop - avatar.frame.minY
+        let listTravel = referenceTop - reference.frame.minY
+        XCTAssertGreaterThan(listTravel, 40, "the reference row did not travel (from \(referenceTop) to \(reference.frame.minY))")
+        XCTAssertEqual(scrolledBy, listTravel, accuracy: 3, "the hero and list travel disagree (hero \(scrolledBy), row \(listTravel))")
         XCTAssertEqual(rest.minY - parts.frame.minY, scrolledBy, accuracy: 3, "the control did not move with the list (\(rest) to \(parts.frame), the hero by \(scrolledBy))")
         XCTAssertGreaterThan(parts.frame.minY, app.navigationBars.firstMatch.frame.maxY + pinnedGap + 16, "the control pinned before the list reached it (\(parts.frame))")
         snapshot("memory-list-scrolling")
 
         // Just short of the bar the control is still moving with the list.
         let barBottom = app.navigationBars.firstMatch.frame.maxY
-        drag(parts, to: barBottom + 24, in: app)
+        let beforeControl = parts.frame
+        let beforeReference = reference.frame
+        let target = barBottom + 24
+        drag(reference, to: beforeReference.minY - (beforeControl.minY - target), in: app)
+        settle(parts)
+        let controlTravel = beforeControl.minY - parts.frame.minY
+        let rowTravel = beforeReference.minY - reference.frame.minY
+        XCTAssertGreaterThan(rowTravel, 0, "the reference row did not travel on the second drag (from \(beforeReference.minY) to \(reference.frame.minY))")
+        XCTAssertEqual(controlTravel, rowTravel, accuracy: 3, "the control stopped following the list before pinning (control \(controlTravel), row \(rowTravel))")
         XCTAssertEqual(parts.frame.minY, barBottom + 24, accuracy: 6, "the control did not keep moving with the list up to the bar (\(parts.frame), bar \(barBottom))")
 
         // Scrolled up to it, the control stays at the bottom edge of the bar with the rows going under it.
@@ -585,13 +609,35 @@ final class MemoryUITests: XCTestCase {
     /// steps, looking again after each.
     @MainActor
     private func drag(_ control: XCUIElement, to y: CGFloat, in app: XCUIApplication) {
-        for _ in 0..<4 {
-            settle(control)
-            let remaining = control.frame.minY - y
-            if abs(remaining) <= 4 { return }
-            drag(upBy: remaining + (remaining > 0 ? 10 : -10), in: app)
+        guard control.exists else {
+            XCTFail("target missing before drag")
+            return
         }
-        settle(control)
+        var requestedTravel = control.frame.minY - y
+        var currentY = control.frame.minY
+        for attempt in 0..<4 {
+            let before = control.frame.minY
+            guard validFrame(control.frame) else {
+                XCTFail("invalid frame before drag (y \(before))")
+                return
+            }
+            if abs(requestedTravel) <= 4 { return }
+            drag(upBy: requestedTravel, in: app)
+            settle(control)
+            let after = control.frame.minY
+            currentY = after
+            let observedTravel = before - after
+            guard observedTravel.isFinite, observedTravel != 0, observedTravel.sign == requestedTravel.sign else {
+                XCTFail("invalid drag travel (requested \(requestedTravel), observed \(observedTravel), target \(y))")
+                return
+            }
+            let remaining = after - y
+            if abs(remaining) <= 4 { return }
+            guard attempt < 3 else { break }
+            let loss = min(10, max(0, abs(requestedTravel) - abs(observedTravel)))
+            requestedTravel = remaining + (remaining < 0 ? -loss : loss)
+        }
+        XCTFail("target not reached (y \(currentY), target \(y))")
     }
 
     /// Waits for `target` to keep its frame over three looks in a row.
@@ -599,12 +645,31 @@ final class MemoryUITests: XCTestCase {
     private func settle(_ target: XCUIElement) {
         var previous: CGRect?
         var steady = 0
-        _ = wait(timeout: patience) {
+        var lastFrame = CGRect.zero
+        let settled = wait(timeout: patience) {
+            guard target.exists else {
+                previous = nil
+                steady = 0
+                return false
+            }
             let frame = target.frame
+            guard validFrame(frame) else {
+                previous = nil
+                steady = 0
+                return false
+            }
+            lastFrame = frame
             steady = frame == previous ? steady + 1 : 0
             previous = frame
             return steady >= 3
         }
+        if !settled {
+            XCTFail("geometry did not settle within \(patience)s (frame \(lastFrame))")
+        }
+    }
+
+    private func validFrame(_ frame: CGRect) -> Bool {
+        !frame.isEmpty && frame.minX.isFinite && frame.minY.isFinite && frame.width.isFinite && frame.height.isFinite
     }
 
     /// Scrolls the list until `target` lies between the bars: below the page's segmented control and above the tab bar. The
