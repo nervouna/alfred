@@ -3,7 +3,7 @@ import type { JournalEvent } from "../journal/index.ts";
 import type { Assignment, Choice, ModelPolicy } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
 import { PrivateAnswer, type History } from "./history.ts";
-import { maxMicros, type Destination, type ModelCall, type Response } from "./runtime.ts";
+import { maxMicros, responsesDestination, type Destination, type ModelCall, type ModelResponse } from "./runtime.ts";
 
 export interface Dispatch {
   history: History;
@@ -36,10 +36,11 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
     turn.block("Omit private response " + ref + " for this turn?", "exclude." + runId + "." + ref);
     return false;
   }
+  const textOnly = choice.provider === responsesDestination.provider;
   let blocked: string | undefined;
   const state = await models.attempt(assignment, facts, {
     ...target,
-    capabilities: ["text", "tool"],
+    capabilities: textOnly ? ["text"] : ["text", "tool"],
     async invoke(request, attemptId) {
       const prepared = call(request);
       const bound = prepared.boundMicros;
@@ -62,7 +63,7 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
         return { kind: "transport" };
       }
       let micros: number | null = null;
-      let response: Response;
+      let response: ModelResponse;
       try {
         const receipt = await prepared.invoke();
         response = receipt.response;
@@ -71,6 +72,12 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
         if (budget.settle(attempt, micros) !== "settled") blocked = "unknown charge";
       }
       if (response.kind === "refusal") return { kind: "refusal", text: "refusal" };
+      if (response.kind === "timeout") return response;
+      if (response.kind === "transport") {
+        blocked ??= response.reason;
+        return { kind: "transport" };
+      }
+      if (textOnly && response.kind === "write") blocked = "write unavailable";
       if (hasTool && response.kind === "write") blocked = "second write refused";
       if (blocked) return { kind: "transport" };
       return { kind: "answer", text: JSON.stringify(response) };
