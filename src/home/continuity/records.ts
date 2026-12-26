@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { looksLikeSecret } from "../../agent/memory.ts";
+import { looksLikeSecret } from "../../agent/secret.ts";
 
 export const Id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/).refine((value) => !looksLikeSecret(value));
 const text = z.string().refine((value) =>

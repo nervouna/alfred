@@ -1,4 +1,3 @@
-import { types } from "node:util";
 import { z } from "zod";
 
 import { CARD_MAX_CHARS, checkCall, unsafeCharacter } from "../../agent/external-confirm.ts";
@@ -7,8 +6,9 @@ import type { QuestionOutcome } from "../../agent/questions.ts";
 import { checkSubagentTool, checkSubagentWrite, writeScope } from "../../agent/subagents.ts";
 import { confirmationTap } from "../../agent/task-tools.ts";
 import { DEFAULT_BOT_ID, type Question } from "../../api/schema.ts";
+import { Id, plain, writeSchemas } from "./records.ts";
 
-export const Id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_:@.-]{0,127}$/);
+export { Id, plain };
 
 const Run = z.strictObject({
   principal: Id,
@@ -42,48 +42,14 @@ export function currentRun(current: () => OperationRun | undefined) {
   }
 }
 
-export function plain(value: unknown): value is Record<string, unknown> {
-  if (!value || typeof value !== "object" || types.isProxy(value)) return false;
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return false;
-  return Reflect.ownKeys(value).every((key) => {
-    const field = Object.getOwnPropertyDescriptor(value, key);
-    return typeof key === "string" && key !== "__proto__" && field?.enumerable && "value" in field;
-  });
-}
-
 function visible(text: string) {
   return !unsafeCharacter(text) && !/[\t\p{Default_Ignorable_Code_Point}\p{Co}\p{Cn}\u2800]/u.test(text);
 }
 
 const Text = z.string().min(1).max(2 * CARD_MAX_CHARS).refine(visible);
-const Path = Text.refine((text) => {
-  if (/[\\\n:]/.test(text)) return false;
-  return text.split("/").every((part) => part && part.trim() === part && ![".", "..", "~"].includes(part));
-});
+const { Write, Path, Intent } = writeSchemas(Text);
 
-const Write = z.strictObject({
-  name: z.literal("computer_write"),
-  input: z.strictObject({
-    computer: Id,
-    path: Path.refine((text) => !text.split("/").some((part) => part.toLowerCase() === ".git")),
-    content: Text.refine((text) => text.trim().length > 0),
-  }),
-});
-
-export const Intent = z.strictObject({
-  operationId: Id,
-  principal: Id,
-  conversationId: Id,
-  runId: Id,
-  botId: Id,
-  actor: z.literal("main"),
-  profile: z.literal("operate"),
-  grantRevision: z.int().positive(),
-  expiresAt: z.int().positive(),
-  call: Write,
-});
-
+export { Intent };
 export type Intent = z.infer<typeof Intent>;
 
 export function writeCall(call: unknown) {
