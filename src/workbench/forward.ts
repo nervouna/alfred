@@ -234,12 +234,13 @@ function relayStream(socket: string | undefined, target: string, headers: http.O
  * before anything is sent; without one, the body is counted and cut with 413
  * once it passes the limit, so Alfred never gets a complete over-size upload.
  */
-export function forwardUpload(req: http.IncomingMessage, name: string | null, socket: string | undefined, gone: AbortSignal): Promise<Reply> {
+export function forwardUpload(req: http.IncomingMessage, name: string | null, socket: string | undefined, gone: AbortSignal, appId?: string): Promise<Reply> {
   const declared = req.headers["content-length"];
   if (declared !== undefined && Number(declared) > MAX_UPLOAD_BYTES) return Promise.resolve(tooLarge(`upload is over ${MAX_UPLOAD_BYTES} bytes`));
   if (!socket) return Promise.resolve(unreachable(true));
   const query = name === null ? "" : `?${new URLSearchParams({ name })}`;
   const headers: http.OutgoingHttpHeaders = { "Content-Type": req.headers["content-type"] ?? "application/octet-stream" };
+  if (appId !== undefined) headers["Alfred-Device-Id"] = appId;
   if (declared !== undefined) headers["Content-Length"] = declared;
   return new Promise((resolve) => {
     let answered = false;

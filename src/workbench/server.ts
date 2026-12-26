@@ -647,12 +647,12 @@ async function apiRoute(req: http.IncomingMessage, url: URL, ctx: ApiContext): P
     method === want ? handle() : jsonError(405, `Only ${want} is allowed here.`, { Allow: want });
   const p = url.pathname;
   if (p === "/api/ping") return only("GET", () => ({ status: 204, headers: {}, body: "" }));
+  const appId = ctx.appDeviceId !== undefined && !device.role ? device.id : undefined;
   if (p === "/api/commands") {
     const role = device.role === "trigger" ? "trigger" : undefined;
-    const appId = ctx.appDeviceId !== undefined && !device.role ? device.id : undefined;
     return only("POST", () => forwardCommand(req, ctx.alfred, ctx.gone, role, appId));
   }
-  if (p === "/api/uploads") return only("POST", () => forwardUpload(req, url.searchParams.get("name"), ctx.alfred, ctx.gone));
+  if (p === "/api/uploads") return only("POST", () => forwardUpload(req, url.searchParams.get("name"), ctx.alfred, ctx.gone, appId));
   if (p === "/api/events") return only("GET", () => forwardEvents(req, url, ctx.alfred, ctx.gone));
   if (p.startsWith(SPEECH_PATH)) return only("GET", () => forwardSpeech(decodeSegment(p.slice(SPEECH_PATH.length)), ctx.alfred, ctx.gone));
   if (p === RUNNER_STREAM) {
