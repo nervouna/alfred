@@ -343,3 +343,70 @@ test("a failed switch rolls back its decision and an unknown schema fails closed
   db.exec("UPDATE model_version SET version = 2");
   assert.throws(() => open(), /version/);
 });
+
+test("only the committed attempt returns the answer text and its own ID", async (t) => {
+  const { open } = fixture(t);
+  const { db, policy } = open();
+  const other = open().policy;
+  select(policy, turn, first);
+  const ready = { status: "ready", choice: first };
+  const text = "A public answer.\n";
+  const provider = fake(first, async () => ({
+    kind: "answer", text, signature: secret, attemptId: secret, reasoning: { text: secret },
+  }));
+  const facts = [authorize(turn, first)];
+  const result = await policy.attempt(turn, facts, provider.adapter);
+  assert.deepEqual(result, { ...ready, answer: text, attemptId: provider.attempts[0] });
+  assert.deepEqual(other.inspect(turn), ready);
+  assert.deepEqual(other.pin(turn), ready);
+  db.exec(`
+    CREATE TABLE model_test_pending (
+      choice TEXT REFERENCES model_proposals(id) DEFERRABLE INITIALLY DEFERRED
+    ) STRICT;
+    CREATE TRIGGER prevent_commit AFTER UPDATE ON model_turns WHEN json_extract(NEW.state, '$.status') = 'ready'
+    BEGIN INSERT INTO model_test_pending VALUES ('missing'); END;
+  `);
+  await assert.rejects(policy.attempt(turn, facts, provider.adapter), /FOREIGN KEY/);
+  assert.deepEqual(other.inspect(turn), { status: "running", choice: first, id: provider.attempts[1] });
+  assert.equal(provider.calls.length, 2);
+});
+
+for (const replacement of ["successful", "refused", "interrupted", "running"]) {
+  test(`an old answer cannot escape when its replacement is ${replacement}`, async (t) => {
+    const { open } = fixture(t);
+    const { policy } = open();
+    const other = open().policy;
+    select(policy, turn, first);
+    const facts = [authorize(turn, first)];
+    const oldReply = Promise.withResolvers<Outcome>();
+    const old = fake(first, () => oldReply.promise);
+    const stale = policy.attempt(turn, facts, old.adapter);
+    assert.equal(other.resume(turn, old.attempts[0]!), true);
+
+    const newReply = Promise.withResolvers<Outcome>();
+    const current = fake(first, () => newReply.promise);
+    const active = other.attempt(turn, facts, current.adapter);
+    const id = current.attempts[0]!;
+    assert.notEqual(id, old.attempts[0]);
+    const ready = { status: "ready", choice: first };
+    const success = { ...ready, answer: "READY", attemptId: id };
+    if (replacement === "successful") {
+      newReply.resolve(answer);
+      assert.deepEqual(await active, success);
+    } else if (replacement === "refused") {
+      newReply.resolve({ kind: "refusal", text: secret });
+      assert.deepEqual(await active, { status: "blocked", reason: "refusal", id, choice: first });
+    } else if (replacement === "interrupted") {
+      assert.equal(policy.resume(turn, id), true);
+    }
+    const before = other.inspect(turn);
+    oldReply.resolve({ kind: "answer", text: secret });
+    assert.deepEqual(await stale, before);
+    assert.deepEqual(other.inspect(turn), before);
+    if (replacement === "interrupted" || replacement === "running") {
+      newReply.resolve(answer);
+      assert.deepEqual(await active, replacement === "running" ? success : ready);
+    }
+    assert.equal(old.calls.length + current.calls.length, 2);
+  });
+}

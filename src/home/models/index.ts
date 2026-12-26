@@ -26,6 +26,10 @@ const Status = z.discriminatedUnion("status", [
 ]);
 export type TurnState = z.infer<typeof Status> & { choice: Choice | null };
 
+export type AttemptResult =
+  | (TurnState & { answer?: never; attemptId?: never })
+  | { status: "ready"; choice: Choice; answer: string; attemptId: string };
+
 function checked<T>(schema: z.ZodType<T>, value: unknown): T {
   const parsed = schema.safeParse(value);
   if (!parsed.success) throw new Error("Invalid model record");
@@ -48,7 +52,10 @@ function scope({ principal, bot, conversation, role }: Assignment) {
 async function invoke(adapter: Adapter, request: ModelRequest, id: string): Promise<Outcome> {
   try {
     const result = await adapter.invoke(request, id);
-    if (result.kind === "answer" && typeof result.text === "string") return { kind: "answer", text: result.text };
+    if (result.kind === "answer") {
+      const text = result.text;
+      if (typeof text === "string") return { kind: "answer", text };
+    }
     if (result.kind === "refusal") return { kind: "refusal", text: result.text };
     if (result.kind === "timeout") return { kind: "timeout" };
   } catch {
@@ -213,7 +220,7 @@ export class ModelPolicy {
     });
   }
 
-  async attempt(assignment: Assignment, facts: readonly AuthorizedFact[], adapter: Adapter): Promise<TurnState> {
+  async attempt(assignment: Assignment, facts: readonly AuthorizedFact[], adapter: Adapter): Promise<AttemptResult> {
     const target = checked(AssignmentSchema, assignment);
     const id = randomUUID();
     const start = this.#write(() => {
@@ -229,8 +236,10 @@ export class ModelPolicy {
     return this.#write(() => {
       const current = this.inspect(target)!;
       if (current.status !== "running" || current.id !== id) return current;
-      if (result.kind === "answer") return this.#save(target, { status: "ready" });
-      return this.#save(target, { status: "blocked", id, reason: result.kind });
+      if (result.kind !== "answer") return this.#save(target, { status: "blocked", id, reason: result.kind });
+      const saved = this.#save(target, { status: "ready" });
+      if (saved.status !== "ready" || !saved.choice) return saved;
+      return { status: "ready", choice: saved.choice, answer: result.text, attemptId: id };
     });
   }
 }
