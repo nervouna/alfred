@@ -105,45 +105,117 @@ function privateParent(destination: string) {
   return dir;
 }
 
+const noFollow = fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK;
+
+function lookup(name: string) {
+  return fs.lstatSync(name, { bigint: true, throwIfNoEntry: false });
+}
+
+function sameFile(left: fs.BigIntStats | undefined, right: fs.BigIntStats) {
+  return left?.dev === right.dev && left.ino === right.ino;
+}
+
+function privateFile(stat: fs.BigIntStats) {
+  return stat.isFile() && Number(stat.uid) === process.getuid?.() && (stat.mode & 0o7777n) === 0o400n;
+}
+
 function readPrivate(file: string) {
   privateParent(file);
-  if (!fs.lstatSync(file).isFile()) throw new Error("invalid file");
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  const target = lookup(file);
+  if (!target?.isFile()) throw new Error("invalid file");
+  const fd = fs.openSync(file, noFollow);
   try {
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.nlink !== 1 || (stat.mode & 0o7777) !== 0o400) {
-      throw new Error("invalid file");
-    }
+    const stat = fs.fstatSync(fd, { bigint: true });
+    if (!sameFile(target, stat) || !privateFile(stat) || stat.nlink !== 1n) throw new Error("invalid file");
     return fs.readFileSync(fd);
   } finally {
     fs.closeSync(fd);
   }
 }
 
-function publish(bytes: Buffer, destination: string) {
-  const dir = privateParent(destination);
-  if (fs.lstatSync(destination, { throwIfNoEntry: false })) {
-    if (!readPrivate(destination).equals(bytes)) throw new Error("occupied destination");
-    return;
+function stagePath(destination: string, digest: string, file: fs.BigIntStats) {
+  const key = JSON.stringify([path.basename(destination), digest, String(file.dev), String(file.ino)]);
+  const folder = ".artifact-" + sha256(Buffer.from(key));
+  return path.join(path.dirname(destination), folder, "data");
+}
+
+function ownsStage(stage: string, file: fs.BigIntStats) {
+  const folder = lookup(path.dirname(stage));
+  if (!folder?.isDirectory() || folder.uid !== file.uid || (folder.mode & 0o7777n) !== 0o700n) return false;
+  return sameFile(lookup(stage), file);
+}
+
+function discardStage(stage: string, file: fs.BigIntStats) {
+  if (!ownsStage(stage, file)) return;
+  try {
+    fs.unlinkSync(stage);
+    fs.rmdirSync(path.dirname(stage));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  const temporary = path.join(dir, randomUUID());
+}
+
+function finishPublication(destination: string, target: fs.BigIntStats, digest: string, bytes: Buffer) {
+  const stage = stagePath(destination, digest, target);
+  if (!ownsStage(stage, target)) return;
+  const fd = fs.openSync(destination, noFollow);
+  try {
+    const current = fs.fstatSync(fd, { bigint: true });
+    if (!sameFile(current, target) || !privateFile(current) || current.nlink !== 2n) return;
+    if (fs.readFileSync(fd).equals(bytes)) discardStage(stage, target);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function existingSnapshot(destination: string, digest: string, bytes: Buffer) {
+  const target = lookup(destination);
+  if (!target) return false;
+  if (privateFile(target) && target.nlink === 2n) finishPublication(destination, target, digest, bytes);
+  if (!readPrivate(destination).equals(bytes)) throw new Error("occupied destination");
+  return true;
+}
+
+function prepareStage(destination: string, digest: string, bytes: Buffer) {
+  const temporary = path.join(path.dirname(destination), randomUUID());
   const fd = fs.openSync(temporary, "wx", 0o400);
+  let file: fs.BigIntStats | undefined;
   try {
     try {
+      file = fs.fstatSync(fd, { bigint: true });
       fs.writeFileSync(fd, bytes);
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
     }
-    if (!readPrivate(temporary).equals(bytes)) throw new Error("incomplete write");
+    if (!readPrivate(temporary).equals(bytes) || !sameFile(lookup(temporary), file)) throw new Error("incomplete write");
+    const stage = stagePath(destination, digest, file);
+    const folder = path.dirname(stage);
+    fs.mkdirSync(folder, { mode: 0o700 });
     try {
-      fs.linkSync(temporary, destination);
+      fs.renameSync(temporary, stage);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !readPrivate(destination).equals(bytes)) throw error;
+      fs.rmdirSync(folder);
+      throw error;
     }
+    return { file, stage };
   } finally {
-    fs.unlinkSync(temporary);
+    if (file && sameFile(lookup(temporary), file)) fs.unlinkSync(temporary);
   }
+}
+
+function publish(bytes: Buffer, digest: string, destination: string) {
+  privateParent(destination);
+  if (existingSnapshot(destination, digest, bytes)) return;
+  const { stage, file } = prepareStage(destination, digest, bytes);
+  try {
+    fs.linkSync(stage, destination);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  } finally {
+    discardStage(stage, file);
+  }
+  if (!existingSnapshot(destination, digest, bytes)) throw new Error("incomplete publication");
 }
 
 export function restoreArtifacts(input: Uint8Array, expectedSha256: string, destination: string) {
@@ -156,7 +228,7 @@ export function restoreArtifacts(input: Uint8Array, expectedSha256: string, dest
     throw new Error("invalid artifact archive");
   }
   try {
-    publish(bytes, destination);
+    publish(bytes, expectedSha256, destination);
   } catch {
     throw new Error("artifact store unavailable");
   }

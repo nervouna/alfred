@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
@@ -336,13 +336,96 @@ test("refuse non-private destinations, links and occupied names even with matchi
   assert.deepEqual(fs.readdirSync(dir).sort(), ["alias", "folder", "linked", "occupied"]);
 });
 
-test("two workers competing for one name leave only the complete winning snapshot", async (t) => {
+function crashAfterLink(destination: string, bytes: Buffer, sha256: string) {
+  const script = fileURLToPath(new URL("./fixtures/crash.ts", import.meta.url));
+  const result = spawnSync(process.execPath, [script, destination, sha256], {
+    cwd: path.dirname(destination), env: { PATH: "" }, input: bytes,
+  });
+  assert.equal(result.status, 37, result.stderr.toString());
+  assert.equal(fs.statSync(destination).nlink, 2);
+  assert.deepEqual(fs.readFileSync(destination), bytes);
+}
+
+test("a retry completes publication after a process dies between link and cleanup", async (t) => {
+  const dir = scratch(t);
+  const destination = path.join(dir, "store");
+  const { bytes, sha256 } = await captureArtifacts(selection, reader);
+  crashAfterLink(destination, bytes, sha256);
+  const before = fs.statSync(destination);
+  assert.throws(() => openArtifacts(destination, sha256), { message: "artifact store unavailable" });
+  const other = await captureArtifacts({ ...selection, snapshotId: "other" }, reader);
+  assert.throws(() => restoreArtifacts(other.bytes, other.sha256, destination), { message: "artifact store unavailable" });
+  const unrelated = path.join(dir, "unrelated");
+  fs.linkSync(destination, unrelated);
+  assert.throws(() => restoreArtifacts(bytes, sha256, destination), { message: "artifact store unavailable" });
+  assert.equal(fs.statSync(unrelated).nlink, 3);
+  fs.unlinkSync(unrelated);
+  restoreArtifacts(bytes, sha256, destination);
+  const after = fs.statSync(destination);
+  assert.equal(after.ino, before.ino);
+  assert.equal(after.mode & 0o7777, 0o400);
+  assert.equal(after.nlink, 1);
+  assert.deepEqual(fs.readdirSync(dir), ["store"]);
+  assert.deepEqual(openArtifacts(destination, sha256).read(digest(image)), image);
+});
+
+test("recovery requires the precise staging inode and leaves all unrelated files alone", async (t) => {
+  const dir = scratch(t);
+  const destination = path.join(dir, "store");
+  const { bytes, sha256 } = await captureArtifacts(selection, reader);
+  crashAfterLink(destination, bytes, sha256);
+  const folder = fs.readdirSync(dir).find((name) => name.startsWith(".artifact-"));
+  assert.ok(folder);
+  const stage = path.join(dir, folder, "data");
+  const unrelated = path.join(dir, "other");
+  fs.renameSync(stage, unrelated);
+  fs.writeFileSync(stage, bytes, { mode: 0o400 });
+  const otherInode = fs.statSync(stage).ino;
+  assert.throws(() => restoreArtifacts(bytes, sha256, destination), { message: "artifact store unavailable" });
+  assert.equal(fs.statSync(stage).ino, otherInode);
+  assert.equal(fs.statSync(unrelated).nlink, 2);
+  assert.deepEqual(fs.readFileSync(destination), bytes);
+});
+
+test("failed staging cleans up without publishing a file", async (t) => {
+  const dir = scratch(t);
+  const destination = path.join(dir, "store");
+  const { bytes, sha256 } = await captureArtifacts(selection, reader);
+  const failure = t.mock.method(fs, "renameSync", () => { throw new Error("failed staging"); });
+  assert.throws(() => restoreArtifacts(bytes, sha256, destination), { message: "artifact store unavailable" });
+  assert.equal(failure.mock.callCount(), 1);
+  failure.mock.restore();
+  assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test("a paused publisher accepts a completed retry and leaves a reused staging name alone", async (t) => {
+  const dir = scratch(t);
+  const destination = path.join(dir, "store");
+  const { bytes, sha256 } = await captureArtifacts(selection, reader);
+  const link = fs.linkSync;
+  let stage = "";
+  const hook = t.mock.method(fs, "linkSync", (source: string, target: string) => {
+    link(source, target);
+    if (target !== destination) return;
+    stage = source;
+    restoreArtifacts(bytes, sha256, destination);
+    fs.mkdirSync(path.dirname(stage), { mode: 0o700, recursive: true });
+    fs.writeFileSync(stage, "other file", { mode: 0o400, flag: "wx" });
+  });
+  restoreArtifacts(bytes, sha256, destination);
+  hook.mock.restore();
+  assert.equal(fs.readFileSync(stage, "utf8"), "other file");
+  assert.equal(fs.statSync(destination).nlink, 1);
+  assert.deepEqual(fs.readFileSync(destination), bytes);
+});
+
+async function compete(t: TestContext, ids: string[]) {
   const dir = scratch(t);
   const destination = path.join(dir, "store");
   const start = new Int32Array(new SharedArrayBuffer(4));
   const workers = [];
   const snapshots = [];
-  for (const id of ["one", "two"]) {
+  for (const id of ids) {
     const snapshot = await captureArtifacts({ ...selection, snapshotId: id }, reader);
     snapshots.push(snapshot);
     const worker = new Worker(new URL("./fixtures/publish.ts", import.meta.url), { workerData: { start, snapshot, destination } });
@@ -356,8 +439,17 @@ test("two workers competing for one name leave only the complete winning snapsho
   Atomics.notify(start, 0);
   const outcomes = (await Promise.all(results)).flat();
   assert.deepEqual(await Promise.all(exits), [[0], [0]]);
-  assert.deepEqual([...outcomes].sort(), ["artifact store unavailable", "published"]);
+  assert.ok(outcomes.includes("published"));
   const winner = snapshots[outcomes.indexOf("published")]!;
   assert.deepEqual(fs.readFileSync(destination), winner.bytes);
   assert.deepEqual(fs.readdirSync(dir), ["store"]);
+  return outcomes.sort();
+}
+
+test("two workers competing for one name leave only the complete winning snapshot", async (t) => {
+  assert.deepEqual(await compete(t, ["one", "two"]), ["artifact store unavailable", "published"]);
+});
+
+test("concurrent retries of the same snapshot succeed together", async (t) => {
+  assert.deepEqual(await compete(t, ["same", "same"]), ["published", "published"]);
 });
