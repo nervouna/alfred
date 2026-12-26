@@ -126,7 +126,8 @@ export class HomeOperations {
     try {
       const send = this.#store.transaction(() => {
         const operation = this.#store.get(id);
-        if (!operation || operation.intentId !== claim.intentId || operation.phase !== "uncertain") return result(claim);
+        if (!operation || operation.intentId !== claim.intentId) return result(claim);
+        if (operation.phase !== "uncertain") return result(operation);
         const { intent } = operation;
         const request = Object.freeze({
           ...key(operation),
@@ -143,7 +144,7 @@ export class HomeOperations {
       if ("pending" in send) return this.#complete(claim, await send.pending, false);
       return send;
     } catch {
-      return result(claim);
+      return this.#latest(claim);
     }
   }
 
@@ -178,7 +179,16 @@ export class HomeOperations {
       const receipt = await this.#host.lookup(Object.freeze(key(operation)));
       return this.#complete(operation, receipt, true);
     } catch {
-      return result(operation);
+      return this.#latest(operation);
+    }
+  }
+
+  #latest(start: Operation): OperationResult {
+    try {
+      const current = this.#store.transaction(() => this.#store.get(start.intent.operationId));
+      return result(current?.intentId === start.intentId ? current : start);
+    } catch {
+      return result(start);
     }
   }
 

@@ -337,6 +337,32 @@ test("reconciliation is explicit and scoped to a matching receipt, applied once 
   assert.equal(calls.length, 1);
 });
 
+test("late rejected and empty lookups return the receipt committed by a second connection", async (t) => {
+  const { ops, open, calls, facts } = fixture(t);
+  const rejected = Promise.withResolvers<WriteReceipt>();
+  const empty = Promise.withResolvers<WriteReceipt | undefined>();
+  const other = open({
+    dispatch: async (request) => {
+      calls.push(request);
+      return undefined;
+    },
+    lookup: () => rejected.promise,
+  }).ops;
+  approve(ops);
+  assert.equal((await other.execute(id, call)).outcome, "uncertain");
+  const failedLookup = other.reconcile(id);
+  const emptyLookup = open({ lookup: () => empty.promise }).ops.reconcile(id);
+  facts.receipt = written(calls[0]!);
+  assert.deepEqual(await ops.reconcile(id), success);
+  rejected.reject(new Error("connection closed"));
+  empty.resolve(undefined);
+  assert.deepEqual(await failedLookup, success);
+  assert.deepEqual(await emptyLookup, success);
+  assert.deepEqual(other.inspect(id), success);
+  assert.deepEqual(await other.execute(id, call), success);
+  assert.equal(calls.length, 1);
+});
+
 test("a failure receipt is retained and cannot be overwritten or retried", async (t) => {
   const { ops, open, calls } = fixture(t);
   approve(ops);
