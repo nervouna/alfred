@@ -13,16 +13,23 @@ import type { Assignment, AuthorizedFact, ModelPolicy, ModelRequest } from "../m
 
 const ref = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,239}$/);
 const text = z.string().refine((value) => value.trim().length > 0);
+const ProjectFact = z.strictObject({ kind: z.literal("project"), ref, text });
+const Helper = z.strictObject({
+  role: z.literal("specialist"), principal: ref, bot: BotIdSchema, parentGrantId: ref,
+  provider: ref, model: ref, expiresAt: z.int().nonnegative(),
+  brief: text.max(2000), facts: z.array(ProjectFact),
+});
 const Trigger = z.strictObject({
   owner: ref, actor: z.enum(["main", "helper"]), bot: BotIdSchema,
   source: z.enum(["task", "wake"]), id: ref, grantId: ref,
   taskEventId: z.int().positive().optional(),
   scheduledAt: z.int().nonnegative(), expiresAt: z.int().nonnegative(),
   provider: ref, model: ref, maxMicros: z.int().positive(),
-  instruction: text, continueFrom: ref.optional(),
+  instruction: text, continueFrom: ref.optional(), helper: Helper.optional(),
 });
 export type Occurrence = z.infer<typeof Trigger>;
 
+const Report = z.strictObject({ kind: z.literal("report"), text: text.max(2000) });
 const Result = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("quiet"), note: text.refine((note) => [...note].length <= MAX_QUIET_NOTE_CHARS) }),
   z.strictObject({ kind: z.literal("checkpoint"), text }),
@@ -36,6 +43,13 @@ export interface Receipt {
   micros: number | null;
 }
 
+interface Endpoint {
+  provider: string;
+  model: string;
+  boundMicros: number;
+  invoke(request: ModelRequest, attemptId: string): Promise<Receipt>;
+}
+
 interface Options {
   owner: string;
   bot: string;
@@ -46,12 +60,12 @@ interface Options {
   models: ModelPolicy;
   now(): Date;
   grant(id: string): Occurrence | undefined;
-  adapter: {
-    provider: string;
-    model: string;
-    boundMicros: number;
-    invoke(request: ModelRequest, attemptId: string): Promise<Receipt>;
-  };
+  adapter: Endpoint;
+  helper?: Endpoint & { capabilities: readonly "text"[] };
+}
+
+function matches(destination: Pick<Endpoint, "provider" | "model">, endpoint: Pick<Endpoint, "provider" | "model">) {
+  return endpoint.provider === destination.provider && endpoint.model === destination.model;
 }
 
 function recordedRunOrSkip(before: Task, after: Task) {
@@ -84,7 +98,9 @@ function taskCurrent(o: Occurrence, current: Task | undefined, events: EventLog)
   return cursor === events.lastId() && isDeepStrictEqual(previous, current);
 }
 
-function completed(o: Occurrence, result: z.infer<typeof Result>, charge: BudgetCharge, startedAt: string, at: string) {
+function completed(
+  o: Occurrence, result: z.infer<typeof Result>, charge: BudgetCharge, startedAt: string, at: string, helper?: BudgetCharge,
+) {
   if (charge.actualMicros === null) throw new Error("Missing initiative receipt");
   const id = charge.runId;
   const origin = {
@@ -93,7 +109,7 @@ function completed(o: Occurrence, result: z.infer<typeof Result>, charge: Budget
   };
   const run = RunSchema.parse({
     ...origin, id, kind: "task", title: o.source, status: "done", startedAt, endedAt: at,
-    model: charge.model, costUsd: charge.actualMicros / 1_000_000, files: [],
+    model: charge.model, costUsd: (charge.actualMicros + (helper?.actualMicros ?? 0)) / 1_000_000, files: [],
     quietNote: result.kind === "quiet" ? result.note : undefined,
   });
   const outcome: z.infer<typeof Committed> = { run };
@@ -117,6 +133,9 @@ export class Initiative {
       runId TEXT PRIMARY KEY, owner TEXT NOT NULL, bot TEXT NOT NULL,
       occurrenceKey TEXT UNIQUE NOT NULL, grantId TEXT UNIQUE NOT NULL, occurrence TEXT NOT NULL,
       status TEXT NOT NULL, attemptId TEXT UNIQUE, sequence INTEGER UNIQUE, outcome TEXT
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS initiative_helpers (
+      parentRunId TEXT PRIMARY KEY REFERENCES initiative(runId), attemptId TEXT UNIQUE NOT NULL
     ) STRICT`);
     this.close = tasks.onStatusChange((task) => {
       if (task.status === "active") return;
@@ -131,6 +150,9 @@ export class Initiative {
     const { tasks, taskEvents, grant, now } = this.#options;
     const time = now().getTime();
     if (!(o.scheduledAt <= time && time < o.expiresAt) || !isDeepStrictEqual(grant(o.grantId), o)) return false;
+    const helper = o.helper;
+    if (helper && (helper.parentGrantId !== o.grantId || helper.principal !== o.owner || helper.bot !== o.bot ||
+      helper.expiresAt > o.expiresAt || time >= helper.expiresAt)) return false;
     if (o.source === "wake") return o.taskEventId === undefined;
     return taskCurrent(o, tasks.get(o.id), taskEvents);
   }
@@ -157,12 +179,15 @@ export class Initiative {
 
   inspect(id: string) {
     const { db, owner, bot } = this.#options;
-    const row = db.prepare("SELECT * FROM initiative WHERE runId = ? AND owner = ? AND bot = ?").get(id, owner, bot);
+    const row = db.prepare(`SELECT i.*, h.attemptId AS helperAttemptId FROM initiative i
+      LEFT JOIN initiative_helpers h ON h.parentRunId = i.runId
+      WHERE i.runId = ? AND i.owner = ? AND i.bot = ?`).get(id, owner, bot);
     if (!row) throw new Error("Unknown initiative");
     return {
       status: Status.parse(row.status),
       occurrence: Trigger.parse(JSON.parse(String(row.occurrence))),
       attemptId: z.string().nullable().parse(row.attemptId),
+      ...(row.helperAttemptId === null ? {} : { helperAttemptId: z.string().parse(row.helperAttemptId) }),
       outcome: row.outcome === null ? undefined : Committed.parse(JSON.parse(String(row.outcome))),
     };
   }
@@ -195,71 +220,130 @@ export class Initiative {
     return events;
   }
 
-  async run(id: string) {
-    const { db, models, adapter, budget, now } = this.#options;
-    const { occurrence: o, status } = this.inspect(id);
-    if (status !== "queued") return status;
-    const claim = db.prepare("UPDATE initiative SET status = 'uncertain' WHERE runId = ? AND status = 'queued'").run(id);
-    if (!claim.changes) return this.inspect(id).status;
-    const active = () => this.#granted(o) && this.inspect(id).status === "uncertain";
-    const finish = (state: z.infer<typeof Status>, outcome?: z.infer<typeof Committed>) => {
-      db.prepare(`UPDATE initiative SET status = ?, outcome = ?,
-        sequence = (SELECT COALESCE(MAX(sequence), 0) + 1 FROM initiative)
-        WHERE runId = ? AND status = 'uncertain'`).run(state, outcome ? JSON.stringify(outcome) : null, id);
-      return this.inspect(id).status;
-    };
-    if (!active()) return finish("stopped");
-    const startedAt = now().toISOString();
-    const assignment: Assignment = {
-      principal: o.owner, bot: o.bot, conversation: "initiative", role: "primary", turn: id,
-    };
-    const fact = (ref: string, text: string): AuthorizedFact => ({
-      provider: o.provider, model: o.model, assignment, fact: { kind: "project", ref, text },
-    });
-    const facts = [fact(o.source + "." + o.id, o.instruction)];
-    if (o.continueFrom) facts.push(fact("checkpoint." + o.continueFrom, this.#checkpoint(o)));
+  #active(id: string, o: Occurrence) {
+    return this.#granted(o) && this.inspect(id).status === "uncertain";
+  }
+
+  #available(o: Occurrence) {
+    if (!o.helper) return true;
+    const { adapter, helper } = this.#options;
+    return !!helper && matches(o, adapter) && matches(o.helper, helper) && helper.capabilities.includes("text");
+  }
+
+  #charge(owner: string, attemptId: string) {
+    try {
+      return this.#options.budget.inspect(owner, attemptId);
+    } catch {
+      return undefined;
+    }
+  }
+
+  async #attempt<T>(
+    o: Occurrence, assignment: Assignment, input: z.infer<typeof ProjectFact>[], schema: z.ZodType<T>, previous?: BudgetCharge,
+  ): Promise<{ result: T; charge: BudgetCharge } | "stopped" | "blocked" | "uncertain" | "unresolved"> {
+    const { db, models, budget, helper } = this.#options;
+    const id = assignment.turn;
+    const specialist = assignment.role === "specialist";
+    const destination = specialist ? o.helper : o;
+    const adapter = specialist ? helper : this.#options.adapter;
+    const capabilities = specialist ? helper?.capabilities : ["text"] as const;
+    if (!destination || !adapter || !capabilities) return "blocked";
+    const { provider, model } = destination;
+    const facts: AuthorizedFact[] = input.map((fact) => ({ provider, model, assignment, fact }));
+    const active = () => this.#active(id, o) && this.#available(o);
+    const record = specialist
+      ? db.prepare(`INSERT INTO initiative_helpers(attemptId, parentRunId)
+          SELECT ?, runId FROM initiative WHERE runId = ? AND status = 'uncertain'`)
+      : db.prepare(`UPDATE initiative SET attemptId = ?
+          WHERE runId = ? AND status = 'uncertain' AND attemptId IS NULL`);
     let dispatched = false;
     let settled: "unresolved" | "settled" | undefined;
     const response = await models.attempt(assignment, facts, {
-      provider: adapter.provider, model: adapter.model, capabilities: ["text"],
+      provider: adapter.provider, model: adapter.model, capabilities,
       async invoke(request, attemptId) {
         const attempt = {
-          ownerId: o.owner, runId: id, attemptId, model: request.model, purpose: o.source,
+          ownerId: o.owner, runId: id, attemptId, model: request.model, purpose: specialist ? "specialist" : o.source,
           maxMicros: adapter.boundMicros, runCapMicros: o.maxMicros,
         };
-        const record = db.prepare(`UPDATE initiative SET attemptId = ?
-          WHERE runId = ? AND status = 'uncertain' AND attemptId IS NULL`).run(attemptId, id);
-        if (!record.changes || !active() || !budget.reserve(attempt)) return { kind: "transport" };
-        if (!active() || !budget.dispatch(attempt)) {
-          budget.release(attempt);
-          return { kind: "transport" };
-        }
-        dispatched = true;
+        if (!active() || !budget.reserve(attempt)) return { kind: "transport" };
         let micros: number | null = null;
         try {
+          if (previous && previous.day !== budget.inspect(o.owner, attemptId)?.day) return { kind: "transport" };
+          if (!record.run(attemptId, id).changes || !active() || !budget.dispatch(attempt)) return { kind: "transport" };
+          dispatched = true;
           if (!active()) {
             micros = 0;
             return { kind: "transport" };
           }
           const receipt = await adapter.invoke(request, attemptId);
           micros = receipt.micros;
-          const result = Result.parse(receipt.result);
+          const result = schema.parse(receipt.result);
           return { kind: "answer", text: JSON.stringify(result) };
         } finally {
-          settled = budget.settle(attempt, micros);
+          if (dispatched) settled = budget.settle(attempt, micros);
+          else budget.release(attempt);
         }
       },
     });
-    if (!active()) return finish("stopped");
-    if (dispatched && !settled) return this.inspect(id).status;
-    if (settled === "unresolved") return finish("unresolved");
-    if (!response.answer || settled !== "settled") return finish("blocked");
-    const charge = budget.inspect(o.owner, response.attemptId);
-    if (charge?.status !== "settled" || charge.runId !== id) return finish("unresolved");
-    const result = Result.parse(JSON.parse(response.answer));
+    if (!active()) return "stopped";
+    if (dispatched && !settled) return "uncertain";
+    if (settled === "unresolved") return "unresolved";
+    if (!response.answer || settled !== "settled") return "blocked";
+    const charge = this.#charge(o.owner, response.attemptId);
+    if (!charge) return "uncertain";
+    if (charge.status !== "settled" || charge.runId !== id || charge.actualMicros === null) return "unresolved";
+    return { result: schema.parse(JSON.parse(response.answer)), charge };
+  }
+
+  async run(id: string) {
+    const { db, now } = this.#options;
+    const { occurrence: o, status } = this.inspect(id);
+    if (status !== "queued") return status;
+    const claim = db.prepare("UPDATE initiative SET status = 'uncertain' WHERE runId = ? AND status = 'queued'").run(id);
+    if (!claim.changes) return this.inspect(id).status;
+    const finish = (state: z.infer<typeof Status>, outcome?: z.infer<typeof Committed>) => {
+      if (state === "uncertain") return this.inspect(id).status;
+      db.prepare(`UPDATE initiative SET status = ?, outcome = ?,
+        sequence = (SELECT COALESCE(MAX(sequence), 0) + 1 FROM initiative)
+        WHERE runId = ? AND status = 'uncertain'`).run(state, outcome ? JSON.stringify(outcome) : null, id);
+      return this.inspect(id).status;
+    };
+    if (!this.#active(id, o)) return finish("stopped");
+    const startedAt = now().toISOString();
+    const assignment: Assignment = {
+      principal: o.owner, bot: o.bot, conversation: "initiative", role: "primary", turn: id,
+    };
+    const fact = (ref: string, text: string): z.infer<typeof ProjectFact> => ({ kind: "project", ref, text });
+    const facts = [fact(o.source + "." + o.id, o.instruction)];
+    if (o.continueFrom) facts.push(fact("checkpoint." + o.continueFrom, this.#checkpoint(o)));
+    let helper: BudgetCharge | undefined;
+    if (o.helper) {
+      const parent = this.#options.models.pin(assignment);
+      if (parent.status !== "ready" || !parent.choice || !matches(o, parent.choice) ||
+        !parent.choice.disclose.includes("project") || !this.#available(o)) return finish("blocked");
+      const specialist = { ...assignment, role: o.helper.role };
+      const input = [fact("brief." + id, o.helper.brief), ...o.helper.facts];
+      const review = await this.#attempt(o, specialist, input, Report);
+      if (typeof review === "string") return finish(review);
+      if (!this.#active(id, o) || !this.#available(o)) return finish("stopped");
+      helper = review.charge;
+      if (!isDeepStrictEqual(this.#charge(o.owner, helper.attemptId), helper)) return finish("uncertain");
+      facts.push(fact("report." + helper.attemptId, review.result.text));
+    }
+    const answer = await this.#attempt(o, assignment, facts, Result, helper);
+    if (typeof answer === "string") return finish(answer);
+    const { result, charge } = answer;
     if (result.kind === "checkpoint" && o.source !== "wake") return finish("blocked");
-    const outcome = completed(o, result, charge, startedAt, now().toISOString());
-    if (!active()) return finish("stopped");
-    return finish(result.kind, outcome);
+    const outcome = completed(o, result, charge, startedAt, now().toISOString(), helper);
+    if (!this.#active(id, o) || !this.#available(o)) return finish("stopped");
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!isDeepStrictEqual(this.#charge(o.owner, charge.attemptId), charge)) return finish("uncertain");
+      const committed = finish(result.kind, outcome);
+      db.exec("COMMIT");
+      return committed;
+    } finally {
+      if (db.isTransaction) db.exec("ROLLBACK");
+    }
   }
 }
