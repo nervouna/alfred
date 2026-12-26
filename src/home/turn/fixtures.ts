@@ -20,7 +20,7 @@ import { createHandler } from "../../workbench/server.ts";
 import { ContinuityStore, type ContinuitySource } from "../continuity/store.ts";
 import type { Choice, PublicFact } from "../models/index.ts";
 import { scope } from "./history.ts";
-import { TurnHome } from "./index.ts";
+import { type HomeOptions, TurnHome } from "./index.ts";
 import { piRuntime } from "./pi.ts";
 import { destinations, type LocalRequest, type LocalScript } from "./runtime.ts";
 
@@ -143,9 +143,9 @@ export async function fixture(t: TestContext) {
   const connected = t.mock.method(hub, "connected");
   const observed = { writes: 0, calls: 0 };
   let unlocked = true;
-  function options(runtime = piRuntime(model(computer.id, calls)), runCapMicros = 20_000) {
+  function options(runtime = piRuntime(model(computer.id, calls)), runCapMicros = 20_000, note?: HomeOptions["note"]) {
     return {
-      directory: root, token: owner.token, policy, runCapMicros, runtime,
+      directory: root, token: owner.token, policy, runCapMicros, runtime, note,
       computer: { id: computer.id, unlocked: () => unlocked, hub },
     };
   }

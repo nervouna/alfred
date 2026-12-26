@@ -3,10 +3,12 @@ import type { JournalEvent } from "../journal/index.ts";
 import type { Assignment, Choice, ModelPolicy } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
 import { PrivateAnswer, type History } from "./history.ts";
+import type { SelectedNote } from "./read.ts";
 import { maxMicros, responsesDestination, type Destination, type ModelCall, type ModelResponse } from "./runtime.ts";
 
 export interface Dispatch {
   history: History;
+  note?: SelectedNote;
   models: ModelPolicy;
   budget: Budget;
   assignment: Assignment;
@@ -25,11 +27,12 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
   const { principal: ownerId, turn: runId } = assignment;
   if (!turn.active()) return false;
   const events = turn.events();
-  const hasTool = events.some((event) => event.runId === runId && event.kind === "progress" && event.key === "tool");
+  const read = turn.note?.result();
+  const hasTool = !!read || events.some((event) => event.runId === runId && event.kind === "progress" && event.key === "tool");
   const phase = hasTool ? "result" : "initial";
   let facts;
   try {
-    facts = history.project(assignment, choice, events, turn.credentialCheck(), turn.operation);
+    facts = history.project(assignment, choice, events, turn.credentialCheck(), turn.operation, read);
   } catch (error) {
     if (!(error instanceof PrivateAnswer)) throw error;
     const ref = error.message;
@@ -42,6 +45,7 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
     ...target,
     capabilities: textOnly ? ["text"] : ["text", "tool"],
     async invoke(request, attemptId) {
+      if (!turn.active()) return { kind: "transport" };
       const prepared = call(request);
       const bound = prepared.boundMicros;
       if (!Number.isSafeInteger(bound) || bound <= 0 || bound > maxMicros) {
@@ -62,9 +66,11 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
         blocked = "budget denied";
         return { kind: "transport" };
       }
-      let micros: number | null = null;
+      let micros: number | null = 0;
       let response: ModelResponse;
       try {
+        if (turn.note && !turn.active()) return { kind: "transport" };
+        micros = null;
         const receipt = await prepared.invoke();
         response = receipt.response;
         micros = receipt.micros;
@@ -77,9 +83,11 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
         blocked ??= response.reason;
         return { kind: "transport" };
       }
-      if (textOnly && response.kind === "write") blocked = "write unavailable";
+      if ((textOnly || turn.note) && response.kind === "write") blocked = "write unavailable";
+      if (response.kind === "read" && (textOnly || hasTool || !turn.note?.matches(response.input))) blocked = "read unavailable";
       if (hasTool && response.kind === "write") blocked = "second write refused";
       if (blocked) return { kind: "transport" };
+      if (response.kind === "read") return { kind: "answer", text: JSON.stringify({ kind: "read", input: response.input }) };
       return { kind: "answer", text: JSON.stringify(response) };
     },
   });
