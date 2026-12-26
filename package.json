@@ -26,8 +26,16 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@earendil-works/chord": "1.12.0",
+    "@earendil-works/pi-ai": "1.12.0",
+    "@earendil-works/pi-durable": "1.12.0",
+    "@earendil-works/pi-schema": "1.12.0",
     "@types/node": "24.19.1",
     "@types/qrcode-terminal": "0.12.2",
+    "chord-1-7": "npm:@earendil-works/chord@1.7.0",
+    "pi-ai-1-7": "npm:@earendil-works/pi-ai@1.7.0",
+    "pi-durable-1-7": "npm:@earendil-works/pi-durable@1.7.0",
+    "pi-schema-1-7": "npm:@earendil-works/pi-schema@1.7.0",
     "typescript": "7.0.2"
   }
 }
