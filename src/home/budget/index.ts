@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 
 export interface BudgetPolicy {
   now(): Date;
@@ -20,7 +20,7 @@ export interface BudgetCharge extends BudgetAttempt {
   day: string;
   month: string;
   status: "held" | "dispatched" | "released" | "settled" | "unresolved";
-  reason: "missing" | "excess" | "held at restart" | "dispatched at restart" | null;
+  reason: "missing" | "excess" | "receipt interrupted" | "held at restart" | "dispatched at restart" | null;
   actualMicros: number | null;
 }
 
@@ -34,6 +34,10 @@ function transaction<T>(db: DatabaseSync, action: () => T): T {
     if (db.isTransaction) db.exec("ROLLBACK");
     throw error;
   }
+}
+
+function transition(db: DatabaseSync, sql: string, ...values: SQLInputValue[]) {
+  if (db.prepare(sql).run(...values).changes !== 1) throw new Error("Budget transition was not recorded");
 }
 
 function metadata(db: DatabaseSync) {
@@ -66,14 +70,17 @@ function beginSession(db: DatabaseSync) {
       CREATE INDEX budget_month ON budget_attempts(ownerId, month);
       CREATE INDEX budget_status ON budget_attempts(ownerId, status);
     `);
-    db.prepare("INSERT INTO budget_meta VALUES (1, 1, ?)").run(id);
+    transition(db, "INSERT INTO budget_meta VALUES (1, 1, ?)", id);
   } else {
     metadata(db);
-    db.prepare("UPDATE budget_meta SET session = ?").run(id);
+    transition(db, "UPDATE budget_meta SET session = ?", id);
     db.exec(`
       UPDATE budget_attempts SET reason = status || ' at restart', status = 'unresolved'
       WHERE status IN ('held', 'dispatched')
     `);
+    if (db.prepare("SELECT 1 FROM budget_attempts WHERE status IN ('held', 'dispatched')").get()) {
+      throw new Error("Incomplete budget recovery");
+    }
   }
   return id;
 }
@@ -156,13 +163,13 @@ export class Budget {
 
   report(ownerId: string, runId: string) {
     this.#current();
-    const { policy, needsRecovery } = this.#session;
+    const { policy } = this.#session;
     const { timeZone, dayMicros, monthMicros } = policy.limits(identity(ownerId));
     const day = new Intl.DateTimeFormat("sv-SE", { timeZone: identity(timeZone) }).format(policy.now().getTime());
     if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new RangeError("Invalid budget date");
     const month = day.slice(0, 7);
     const report = {
-      day, month, needsRecovery, dayCapMicros: amount(dayMicros), monthCapMicros: amount(monthMicros),
+      day, month, needsRecovery: this.#session.needsRecovery, dayCapMicros: amount(dayMicros), monthCapMicros: amount(monthMicros),
       runCapMicros: null as number | null,
       runMicros: 0n, dayMicros: 0n, monthMicros: 0n, pending: [] as BudgetCharge[],
     };
@@ -217,7 +224,7 @@ export class Budget {
     return this.#write(() => {
       const row = this.#match(attempt);
       if (row.status !== "held" || !this.#fits(row, row.day)) return false;
-      this.#db.prepare("UPDATE budget_attempts SET status = 'dispatched' WHERE attemptId = ?").run(row.attemptId);
+      transition(this.#db, "UPDATE budget_attempts SET status = 'dispatched' WHERE attemptId = ?", row.attemptId);
       return true;
     });
   }
@@ -226,7 +233,7 @@ export class Budget {
     return this.#write(() => {
       const row = this.#match(attempt);
       if (row.status !== "held") return false;
-      this.#db.prepare("UPDATE budget_attempts SET status = 'released' WHERE attemptId = ?").run(row.attemptId);
+      transition(this.#db, "UPDATE budget_attempts SET status = 'released' WHERE attemptId = ?", row.attemptId);
       return true;
     });
   }
@@ -244,16 +251,21 @@ export class Budget {
     try {
       return this.#write(() => {
         const row = this.#match(attempt);
-        if (row.actualMicros !== null && row.actualMicros !== actual) throw new AttemptConflict("Budget receipt conflict");
+        if (row.actualMicros !== null && row.actualMicros !== actual) {
+          const confirmingMore = reconciliation && row.status === "unresolved" && actual !== null && actual > row.actualMicros;
+          if (!confirmingMore) throw new AttemptConflict("Budget receipt conflict");
+        }
         if (row.status === "settled") return "settled";
         if (row.status === "held" || row.status === "released") throw new AttemptConflict(`Attempt is ${row.status}`);
         if (reconciliation && row.status !== "unresolved") throw new AttemptConflict("No unresolved charge");
+        if (reconciliation && this.#session.needsRecovery) throw new AttemptConflict("Budget recovery required");
         let reason = row.reason;
         if (actual === null) reason ??= "missing";
         else if (actual > row.maxMicros) reason = "excess";
+        if (this.#session.needsRecovery) reason ??= "receipt interrupted";
         const status = reason && !reconciliation ? "unresolved" : "settled";
-        this.#db.prepare("UPDATE budget_attempts SET status = ?, reason = ?, actualMicros = ? WHERE attemptId = ?")
-          .run(status, reason, actual, row.attemptId);
+        transition(this.#db, "UPDATE budget_attempts SET status = ?, reason = ?, actualMicros = ? WHERE attemptId = ?",
+          status, reason, actual, row.attemptId);
         return status;
       });
     } catch (error) {

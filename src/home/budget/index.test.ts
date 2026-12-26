@@ -319,3 +319,99 @@ test("a hold cannot be dispatched in a different period or under an invalid iden
   assert.equal(budget.release(parent), true);
   start(budget, { ...parent, attemptId: "retry" });
 });
+
+test("a locked missing receipt stays unresolved after a live peer's late completion and a restart", (t) => {
+  const { budget, db, connect, limits, policy } = setup(t);
+  const other = connect();
+  const peer = new Budget(other, budget);
+  limits.dayMicros = 60;
+  limits.monthMicros = 60;
+  const retry = { ...wake, maxMicros: 42 };
+  start(budget, parent);
+  other.exec("BEGIN IMMEDIATE");
+  assert.throws(() => budget.settle(parent, null), /database is locked/);
+  other.exec("ROLLBACK");
+  assert.equal(peer.report("owner", "root").needsRecovery, true);
+  assert.equal(peer.settle(parent, 18), "unresolved");
+  assert.throws(() => budget.reconcile(parent, 18), /recovery/);
+  assert.equal(budget.report("owner", "root").runMicros, 60n);
+  assert.equal(peer.reserve(retry), false);
+  db.close();
+  other.close();
+  const fresh = new Budget(connect(), policy);
+  assert.equal(fresh.inspect("owner", "a")?.status, "unresolved");
+  assert.equal(fresh.settle(parent, 18), "unresolved");
+  assert.equal(fresh.reserve(retry), false);
+  assert.equal(fresh.reconcile(parent, 18), "settled");
+  start(fresh, retry);
+});
+
+test("after a rolled-back overrun, a late smaller receipt cannot prevent full reconciliation", (t) => {
+  const { budget, db, connect, policy } = setup(t);
+  const peer = new Budget(connect(), budget);
+  start(budget, parent);
+  db.exec(`
+    CREATE TEMP TRIGGER fail_receipt AFTER UPDATE ON budget_attempts
+    BEGIN SELECT RAISE(ABORT, 'failed receipt'); END;
+  `);
+  assert.throws(() => budget.settle(parent, 110), /failed receipt/);
+  assert.equal(peer.settle(parent, 18), "unresolved");
+  const fresh = new Budget(connect(), policy);
+  assert.equal(fresh.reserve(wake), false);
+  assert.equal(fresh.reconcile(parent, 110), "settled");
+  assert.equal(fresh.report("owner", "root").runMicros, 110n);
+  assert.throws(() => fresh.reconcile(parent, 18), /conflict/);
+});
+
+test("an ignored write grants no dispatch, release or final receipt", (t) => {
+  const { budget, db, connect, policy } = setup(t);
+  const peer = new Budget(connect(), budget);
+  assert.equal(budget.reserve(parent), true);
+  db.exec(`
+    CREATE TEMP TRIGGER ignore_transition BEFORE UPDATE ON budget_attempts
+    BEGIN SELECT RAISE(IGNORE); END;
+  `);
+  assert.throws(() => budget.dispatch(parent), /transition/);
+  assert.throws(() => budget.release(parent), /transition/);
+  assert.equal(peer.inspect("owner", "a")?.status, "held");
+  assert.equal(peer.dispatch(parent), true);
+  assert.throws(() => budget.settle(parent, 12), /transition/);
+  assert.equal(peer.report("owner", "root").needsRecovery, true);
+  assert.equal(peer.settle(parent, 12), "unresolved");
+  const fresh = new Budget(connect(), policy);
+  const blocked = new Budget(db, fresh);
+  assert.throws(() => blocked.reconcile(parent, 12), /transition/);
+  assert.equal(fresh.inspect("owner", "a")?.status, "unresolved");
+  assert.equal(fresh.reserve(wake), false);
+});
+
+test("an ignored takeover or recovery cannot create a second active session", (t) => {
+  const { budget, connect, policy } = setup(t);
+  start(budget, parent);
+  const other = connect();
+  other.exec(`
+    CREATE TEMP TRIGGER ignore_takeover BEFORE UPDATE ON budget_meta
+    BEGIN SELECT RAISE(IGNORE); END;
+  `);
+  assert.throws(() => new Budget(other, policy), /transition/);
+  assert.equal(budget.inspect("owner", "a")?.status, "dispatched");
+  other.exec(`
+    DROP TRIGGER ignore_takeover;
+    CREATE TEMP TRIGGER ignore_recovery BEFORE UPDATE ON budget_attempts
+    BEGIN SELECT RAISE(IGNORE); END;
+  `);
+  assert.throws(() => new Budget(other, policy), /recovery/);
+  assert.equal(budget.inspect("owner", "a")?.status, "dispatched");
+});
+
+test("a failed peer receipt during the policy read blocks the pending admission", (t) => {
+  const { budget, policy, limits, connect } = setup(t);
+  const peer = new Budget(connect(), budget);
+  start(budget, parent);
+  policy.limits = () => {
+    assert.throws(() => peer.settle(parent, null), /database is locked/);
+    return limits;
+  };
+  assert.equal(budget.reserve(wake), false);
+  assert.equal(peer.inspect("owner", "c"), undefined);
+});
