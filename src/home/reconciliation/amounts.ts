@@ -60,29 +60,38 @@ export function spend(records: RunRecord[], complete: boolean, owner: Counters |
     if (record.costEstimated) estimated += cost;
     add(byBot, record.botId ?? DEFAULT_BOT_ID, cost);
     if (start) add(byStartDay, start, cost);
-    return { start, end, cost };
+    return { start, end, cost, costUsd: record.costUsd };
   });
 
   function compare(period: string | null, counter: unknown) {
     const reported = amount.safeParse(counter).data;
     const reportedUsd = usd(reported);
     let attributable = 0n;
+    let legacyUsd = 0;
     let certain = complete && period !== null && (period === "total" || !!clock);
-    for (const { start, end, cost } of charges) {
-      if (period === "total") {
-        attributable += cost;
-      } else if (!period || !start || !end) {
-        certain = false;
-      } else {
+    for (const { start, end, cost, costUsd } of charges) {
+      if (period !== "total") {
+        if (!period || !start || !end) {
+          certain = false;
+          break;
+        }
         const first = start.slice(0, period.length);
         const last = end.slice(0, period.length);
-        if (first === period && last === period) attributable += cost;
-        else if (first <= period && last >= period && cost > 0n) certain = false;
+        if (first > period || last < period) continue;
+        if (first !== last && cost > 0n) {
+          certain = false;
+          break;
+        }
       }
+      attributable += cost;
+      legacyUsd += costUsd;
     }
     const differenceUsd = certain && reported !== undefined ? decimal(units(reported) - attributable) : null;
     let status = "unverified";
-    if (differenceUsd !== null) status = differenceUsd === "0" ? "match" : "mismatch";
+    if (differenceUsd !== null) {
+      const matches = differenceUsd === "0" || reported === legacyUsd;
+      status = matches ? "match" : "mismatch";
+    }
     return { period, reportedUsd, attributableUsd: certain ? decimal(attributable) : null, differenceUsd, status };
   }
 

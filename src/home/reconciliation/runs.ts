@@ -38,7 +38,6 @@ interface Group {
   latest?: Run;
   observed?: number;
   helperCosts: number[];
-  record?: RunRecord;
   receipt?: RunRecord;
   terminal?: Run;
   conflict: boolean;
@@ -71,6 +70,7 @@ function consistent(run: Run) {
 
 export function inspectRuns(archive: Archive, facts: Receipts, issues: Issue[]) {
   const groups = new Map<string, Group>();
+  const charges = new Map<string, RunRecord>();
   function group(runId: string) {
     const found = groups.get(runId);
     if (found) return found;
@@ -118,7 +118,8 @@ export function inspectRuns(archive: Archive, facts: Receipts, issues: Issue[]) 
     entry.receipt = data;
     if (source !== "record") return;
     if (!data.endedAt) entry.conflict = true;
-    if (data.kind !== "subagent" && (!entry.record || data.costUsd > entry.record.costUsd)) entry.record = data;
+    const recorded = charges.get(runId);
+    if (data.kind !== "subagent" && (!recorded || data.costUsd > recorded.costUsd)) charges.set(runId, data);
   }
 
   for (const [i, row] of facts.records.entries()) observe(row, "record", i + 1);
@@ -140,14 +141,14 @@ export function inspectRuns(archive: Archive, facts: Receipts, issues: Issue[]) 
       groups.get(receipt.parentRunId)?.helperCosts.push(receipt.costUsd);
     }
   }
-  const charges: RunRecord[] = [];
   const runs = Array.from(groups.values(), entry => {
     const { runId, records, files, eventIds, receipt, terminal } = entry;
     const data = receipt ?? entry.latest;
     const botId = entry.bots.size === 1 ? entry.bots.values().next().value : undefined;
     if (!botId || !bots.has(botId) || files.length > 1) entry.conflict = true;
     if (records.length > 1) issues.push({ code: "duplicate-record", runId });
-    if (entry.record && exceeds(entry.helperCosts, entry.record.costUsd)) {
+    const record = charges.get(runId);
+    if (record && exceeds(entry.helperCosts, record.costUsd)) {
       issues.push({ code: "parent", runId });
       entry.conflict = true;
     }
@@ -156,15 +157,16 @@ export function inspectRuns(archive: Archive, facts: Receipts, issues: Issue[]) 
       entry.conflict = true;
     }
     if (data?.kind === "subagent" || data?.kind === "ask") {
-      const parent = groups.get(data.parentRunId ?? "");
+      const parentId = data.parentRunId ?? "";
+      const parent = groups.get(parentId);
+      const parentRecord = charges.get(parentId);
       const caller = data.askedBy ?? botId;
-      if (!parent?.record || parent.record.kind !== "task" || parent.record.taskId ||
+      if (!parent || parentRecord?.kind !== "task" || parentRecord.taskId ||
         !caller || !parent.bots.has(caller) || parent.bots.size !== 1 || parent === entry) {
         issues.push({ code: "parent", runId });
         entry.conflict = true;
       }
     }
-    if (entry.record) charges.push(entry.record);
     let outcome = "matched";
     if (entry.conflict) {
       issues.push({ code: "conflict", runId });
@@ -179,5 +181,5 @@ export function inspectRuns(archive: Archive, facts: Receipts, issues: Issue[]) 
       quiet: !!data?.quietNote, estimated: receipt?.costEstimated, observedUsd: usd(entry.observed),
     };
   });
-  return { runs, charges, bots };
+  return { runs, charges: Array.from(charges.values()), bots };
 }

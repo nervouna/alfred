@@ -267,3 +267,74 @@ test("periods compare exact decimals only where the local settlement window is p
   const across = inspect([{ ...chat, endedAt: "2026-10-31T16:00:00Z" }]);
   assert.equal(across.owner.month.status, "unverified");
 });
+
+function comparisons(records: RunRecord[], reported: number, events = records) {
+  const counters = {
+    totalCostUsd: reported, spendDay: "2026-10-30", spendDayUsd: reported,
+    spendMonth: "2026-10", spendMonthUsd: reported,
+  };
+  const report = reconcileLegacy(imported(events), { records, accounts: { owner: counters }, external: [] });
+  return Object.values(report.owner);
+}
+
+test("all three counters recognize legacy addition while preserving the exact decimal difference", () => {
+  const records = [run("r2abcy", 0.1), run("r3abcy", 0.2)];
+  for (const counter of comparisons(records, 0.1 + 0.2)) {
+    assert.equal(counter.status, "match");
+    assert.equal(counter.reportedUsd, "0.30000000000000004");
+    assert.equal(counter.attributableUsd, "0.3");
+    assert.equal(counter.differenceUsd, "0.00000000000000004");
+  }
+  for (const counter of comparisons([run("r2abcy", 0.3), run("r3abcy", 0.6)], 0.3 + 0.6)) {
+    assert.equal(counter.status, "match");
+    assert.equal(counter.differenceUsd, "-0.0000000000000001");
+  }
+});
+
+test("the applicable records are added in ledger order even when their first events occurred in reverse", () => {
+  const records = [run("r2abcy", 0.1), run("r3abcy", 0.2), run("r4abcy", 0.3)];
+  const starts = records.toReversed().map(r => run(r.id, 0, { status: "running", endedAt: undefined }));
+  for (const counter of comparisons(records, 0.1 + 0.2 + 0.3, [...starts, ...records])) {
+    assert.equal(counter.status, "match");
+    assert.equal(counter.differenceUsd, "0.0000000000000001");
+  }
+});
+
+test("each legacy counter accumulates only charges inside its own local period", () => {
+  const old = "2026-09-10T07:00:00Z";
+  const prior = "2026-10-29T07:00:00Z";
+  const records = [
+    run("r2abcy", 0.25, { startedAt: old, endedAt: old }),
+    run("r3abcy", 0.125, { startedAt: prior, endedAt: prior }),
+    run("r4abcy", 0.1), run("r5abcy", 0.2),
+  ];
+  const counters = {
+    spendDay: "2026-10-30", spendDayUsd: 0.1 + 0.2,
+    spendMonth: "2026-10", spendMonthUsd: 0.125 + 0.1 + 0.2,
+    totalCostUsd: 0.25 + 0.125 + 0.1 + 0.2,
+  };
+  const report = reconcileLegacy(imported(records), { records, accounts: { owner: counters }, external: [] });
+  assert.equal(report.owner.day.status, "match");
+  assert.equal(report.owner.month.status, "match");
+  assert.equal(report.owner.total.status, "match");
+  assert.equal(report.owner.day.attributableUsd, "0.3");
+  assert.equal(report.owner.month.attributableUsd, "0.425");
+  assert.equal(report.owner.total.attributableUsd, "0.675");
+});
+
+test("only reproducible rounding can explain a difference and missing receipts still prevent a match", () => {
+  const first = run("r2abcy", 0.1);
+  const pair = [first, run("r3abcy", 0.2)];
+  for (const counter of comparisons([run("r2abcy", 0.3)], 0.1 + 0.2)) {
+    assert.equal(counter.status, "mismatch");
+    assert.equal(counter.differenceUsd, "0.00000000000000004");
+  }
+  for (const counter of comparisons(pair, 0.31)) {
+    assert.equal(counter.status, "mismatch");
+    assert.equal(counter.differenceUsd, "0.01");
+  }
+  for (const counter of comparisons(pair, 0.1 + 0.2, [first])) {
+    assert.equal(counter.status, "unverified");
+    assert.equal(counter.differenceUsd, null);
+  }
+});
