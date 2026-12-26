@@ -297,20 +297,36 @@ test("conflicts, corrupt snapshots and an interrupted write leave the first publ
   assert.throws(() => restoreArchive(writer, first));
 });
 
-test("publication fails closed if SQLite skips a transaction boundary", t => {
-  const snapshot = createSnapshot(source([]));
-  for (const step of ["BEGIN", "COMMIT"]) {
-    const db = database(t);
-    db.setAuthorizer((action, operation) => {
-      if (action === constants.SQLITE_TRANSACTION && operation === step) return constants.SQLITE_IGNORE;
-      return constants.SQLITE_OK;
-    });
-    assert.throws(() => restoreArchive(db, snapshot), ArchiveError);
-    assert.equal(db.isTransaction, false);
-    assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema").get()?.n, 0);
-    assert.throws(() => readArchive(db, "sample"), ArchiveError);
-  }
-});
+function boundaryTest(hook: "connection" | "authorizer") {
+  test("publication fails closed if SQLite skips a transaction boundary via " + hook, t => {
+    const snapshot = createSnapshot(source([]));
+    for (const step of ["BEGIN", "COMMIT"]) {
+      const db = database(t);
+      let intercepted = false;
+      if (hook === "authorizer") {
+        db.setAuthorizer((action, operation) => {
+          if (action !== constants.SQLITE_TRANSACTION || operation !== step) return constants.SQLITE_OK;
+          intercepted = true;
+          return constants.SQLITE_IGNORE;
+        });
+      } else {
+        const exec = db.exec.bind(db);
+        db.exec = sql => {
+          if (sql.startsWith(step)) intercepted = true;
+          else exec(sql);
+        };
+      }
+      assert.throws(() => restoreArchive(db, snapshot), ArchiveError);
+      assert.equal(intercepted, true);
+      assert.equal(db.isTransaction, false);
+      assert.equal(db.prepare("SELECT count(*) AS n FROM sqlite_schema").get()?.n, 0);
+      assert.throws(() => readArchive(db, "sample"), ArchiveError);
+    }
+  });
+}
+
+boundaryTest("connection");
+if (typeof DatabaseSync.prototype.setAuthorizer === "function") boundaryTest("authorizer");
 
 test("an unsupported target or a caller-owned transaction cannot be changed by restore", t => {
   const db = database(t);
@@ -349,6 +365,8 @@ test("fresh process restores exported bytes from only the portable code, schema 
     for (const name of Object.keys(files)) files[name] = new Uint8Array(Buffer.from(files[name], "base64"));
     assert.throws(() => import.meta.resolve("@anthropic-ai/claude-agent-sdk"));
     assert.throws(() => import.meta.resolve("@mariozechner/pi-agent-core"));
+    assert.throws(() => import.meta.resolve("@earendil-works/pi-ai"));
+    assert.throws(() => import.meta.resolve("@earendil-works/pi-durable"));
     const target = new DatabaseSync(":memory:");
     try {
       assert.equal(restoreArchive(target, { manifest, files }), "imported");
