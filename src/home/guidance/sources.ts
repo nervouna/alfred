@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
-import { isAbsolute, join, sep } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
+
+import { looksLikeSecret } from "../../agent/secret.ts";
 
 export interface Roots {
   bakedSkills: string;
@@ -111,13 +113,13 @@ export class Sources {
       }
     }
     const rules = [];
-    let nested = 0;
     for (const dir of dirs) {
       const rule = this.#read(join(dir, "ALFRED.md"), ruleBytes);
       if (!rule) continue;
       check(rules.length + 1 < maxEntries);
-      if (dir !== workspace) nested++;
-      const ref = dir === workspace ? "rules:root" : "rules:" + nested;
+      const scope = relative(workspace, dir).split(sep).join("/");
+      const ref = scope ? "rules:dir:" + scope : "rules:root";
+      check(ref.length <= 256 && !looksLikeSecret(ref));
       rules.push({ ref, text: rule.text.trim() });
     }
     return rules;

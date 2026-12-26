@@ -140,12 +140,75 @@ test("only completed permitted touches of this assignment add ancestors once, in
   await request(first);
   access.touches.push(touch("notes/b"));
   await request(select());
-  const common = [project("rules:root", root), project("rules:1", "Notes"), project("rules:2", "Section A")];
+  const common = [project("rules:root", root), project("rules:dir:notes", "Notes"), project("rules:dir:notes/a", "Section A")];
   assert.deepEqual(calls, [
     { ...destination, facts: [...common, project(local, body)] },
-    { ...destination, facts: [...common, project("rules:3", "Section B"), project(local, body)] },
+    { ...destination, facts: [...common, project("rules:dir:notes/b", "Section B"), project(local, body)] },
   ]);
 });
+
+test("each rule names its relative directory regardless of touch order or identical text", async (t) => {
+  const { access, calls, request, select, workspace, write } = fixture(t);
+  write(skillFile, skill("Compare."));
+  write("root/ALFRED.md", root);
+  write("notes/ALFRED.md", "Use Spanish.");
+  write("notes/a/ALFRED.md", "Use French.");
+  write("notes/b/ALFRED.md", "Use German.");
+  for (const section of ["a", "b"]) {
+    write("notes/" + section + "/draft/ALFRED.md", "Draft only.");
+    write("notes/" + section + "/draft/private.txt", "Unrelated");
+  }
+  access.touches = [touch("notes/a/draft/private.txt"), touch("notes/b/draft/private.txt"), touch("root")];
+  await request(select());
+  const stale = select();
+  access.touches.reverse();
+  assert.equal(await request(stale), undefined);
+  await request(select());
+  const base = project("rules:root", root);
+  const child = project("rules:dir:root", root);
+  const notes = project("rules:dir:notes", "Use Spanish.");
+  const a = [project("rules:dir:notes/a", "Use French."), project("rules:dir:notes/a/draft", "Draft only.")];
+  const b = [project("rules:dir:notes/b", "Use German."), project("rules:dir:notes/b/draft", "Draft only.")];
+  const instruction = project(local, "Compare.");
+  assert.deepEqual(calls, [
+    { ...destination, facts: [base, notes, ...a, ...b, child, instruction] },
+    { ...destination, facts: [base, child, notes, ...b, ...a, instruction] },
+  ]);
+  assert.ok(!JSON.stringify(calls).includes(workspace));
+  assert.ok(!JSON.stringify(calls).includes("private.txt"));
+});
+
+test("a 256-character rule reference reaches the adapter unchanged", async (t) => {
+  const { access, calls, request, select, write } = fixture(t);
+  const dir = "a".repeat(123) + "/" + "b".repeat(122);
+  const ref = "rules:dir:" + dir;
+  assert.equal(ref.length, 256);
+  write(dir + "/ALFRED.md", "At the limit.");
+  access.touches = [touch(dir)];
+  await request(select());
+  assert.deepEqual(calls, [{
+    ...destination, facts: [project("rules:root", root), project(ref, "At the limit."), project(local, body)],
+  }]);
+});
+
+for (const [label, path] of [
+  ["an oversized", "a".repeat(123) + "/" + "b".repeat(123)],
+  ["a sensitive", "notes/sk-" + "x".repeat(20) + "/draft"],
+] as const) {
+  test(`${label} directory reference blocks the whole selection`, async (t) => {
+    const { access, calls, guidance, request, write } = fixture(t);
+    write("notes/ALFRED.md", "Parent");
+    write(path + "/ALFRED.md", "Child");
+    access.touches = [touch("notes"), touch(path)];
+    const selected = guidance.select(guidance.list()![0]!);
+    if (selected) {
+      access.selected = selected;
+      await request(selected);
+    }
+    assert.equal(calls.length, 0);
+    assert.equal(selected, undefined);
+  });
+}
 
 test("a listing and a selected version cannot silently follow edits, replacement or deletion", async (t) => {
   const { access, calls, guidance, request, select, workspace, write } = fixture(t);
@@ -179,7 +242,7 @@ test("a listing and a selected version cannot silently follow edits, replacement
   assert.equal(await request(missing), undefined);
   assert.equal(guidance.list(), undefined);
   assert.deepEqual(calls, [{
-    ...destination, facts: [project("rules:root", root), project("rules:1", "New"), project(local, "Third")],
+    ...destination, facts: [project("rules:root", root), project("rules:dir:notes", "New"), project(local, "Third")],
   }]);
 });
 
@@ -368,13 +431,16 @@ test("the complete selection fits 16 entries and 32 KiB including labels, withou
   write(skillFile, skill(maxBody, "d".repeat(300)));
   write("ALFRED.md", maxRule);
   access.touches = [touch("notes")];
-  const facts = [project("rules:root", maxRule), project("rules:1", ""), project(local, maxBody)];
+  const facts = [project("rules:root", maxRule), project("rules:dir:notes", ""), project(local, maxBody)];
   const bytes = Buffer.byteLength(JSON.stringify(facts.map((fact) => ({ ...destination, assignment, fact }))));
   const remaining = "b".repeat(32768 - bytes);
   write("notes/ALFRED.md", remaining);
   await request(select());
-  assert.deepEqual(calls, [{ ...destination, facts: [facts[0], project("rules:1", remaining), facts[2]] }]);
+  assert.deepEqual(calls, [{ ...destination, facts: [facts[0], project("rules:dir:notes", remaining), facts[2]] }]);
   write("notes/ALFRED.md", remaining + "b");
+  assert.equal(guidance.select(guidance.list()![0]!), undefined);
+  write("notes2/ALFRED.md", remaining);
+  access.touches = [touch("notes2")];
   assert.equal(guidance.select(guidance.list()![0]!), undefined);
   write(skillFile, skill());
   const parts: string[] = [];
