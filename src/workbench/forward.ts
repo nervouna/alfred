@@ -119,7 +119,9 @@ function exchange(socket: string, method: string, target: string, headers: http.
  * is 413; a body that is not application/json, not JSON or not a valid command is
  * 400, with the parser's line for the last. A valid command goes to Alfred.
  */
-export async function forwardCommand(req: http.IncomingMessage, socket: string | undefined, gone: AbortSignal, role?: "trigger"): Promise<Reply> {
+export async function forwardCommand(
+  req: http.IncomingMessage, socket: string | undefined, gone: AbortSignal, role?: "trigger", appId?: string,
+): Promise<Reply> {
   const body = await readBody(req, MAX_COMMAND_BYTES);
   if (body === undefined) return tooLarge(`command is over ${MAX_COMMAND_BYTES} bytes`);
   if (!isJson(req.headers["content-type"])) return jsonError(400, "content type must be application/json");
@@ -141,6 +143,7 @@ export async function forwardCommand(req: http.IncomingMessage, socket: string |
   // The headers are built here, never copied from the client: only the workbench can say a command comes from a trigger device.
   const headers: http.OutgoingHttpHeaders = { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) };
   if (role) headers["Alfred-Device-Role"] = role;
+  else if (appId !== undefined) headers["Alfred-Device-Id"] = appId;
   return exchange(socket, "POST", "/commands", headers, payload, gone);
 }
 

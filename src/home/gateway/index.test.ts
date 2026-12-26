@@ -1,0 +1,852 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, request as httpRequest } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { after, test, type TestContext } from "node:test";
+import { setImmediate } from "node:timers/promises";
+
+import { request, streamEvents, type Frame } from "../../api/client.ts";
+import { EventSchema, LiveEventSchema, MAX_COMMAND_BYTES, type Event } from "../../api/schema.ts";
+import type { ApiOptions } from "../../api/server.ts";
+import type { LocalRequest, LocalScript } from "../turn/runtime.ts";
+
+const tmp = mkdtempSync(join(tmpdir(), "gw-"));
+const workspace = join(tmp, "workspace");
+process.env.ALFRED_STATE_DIR = join(tmp, "state");
+process.env.ALFRED_WORKSPACE = workspace;
+mkdirSync(join(workspace, "inbox"), { recursive: true });
+after(() => rmSync(tmp, { recursive: true, force: true }));
+
+const { startApi } = await import("../../api/server.ts");
+const { ComputerAccess } = await import("../../computers/access.ts");
+const { FakeRunner } = await import("../../computers/fake-runner.ts");
+const { JobHub } = await import("../../computers/hub.ts");
+const { EventLog } = await import("../../events.ts");
+const { DeviceStore } = await import("../../workbench/devices.ts");
+const { createHandler } = await import("../../workbench/server.ts");
+const { Budget } = await import("../budget/index.ts");
+const { Journal } = await import("../journal/index.ts");
+const { alpha, beta, command, content, messages, model, policy } = await import("../turn/fixtures.ts");
+const { TurnHome } = await import("../turn/index.ts");
+const { piRuntime } = await import("../turn/pi.ts");
+const { homeGateway } = await import("./index.ts");
+
+const send = { type: "message.send", clientId: "original", text: "  Hello\n你好  " } as const;
+const write = { ...command, type: "message.send" } as const;
+const timeout = () => AbortSignal.timeout(12_000);
+
+function scratch(t: TestContext) {
+  const directory = mkdtempSync(join(tmp, "h-"));
+  const socket = join(directory, "api.sock");
+  const devices = new DeviceStore(join(directory, "devices"));
+  const owner = devices.createDevice("phone");
+  const trigger = devices.createDevice("webhook", "trigger");
+  const computer = devices.createDevice("scratch", "computer");
+  const grants = new EventLog(join(directory, "grants.jsonl"));
+  const access = new ComputerAccess({ events: grants });
+  assert.ok(access.record({ botId: "alfred", computerId: computer.id, computerName: "scratch", profile: "operate" }));
+  const calls: LocalRequest[] = [];
+  const script = model(computer.id, calls);
+  async function open(
+    reply?: LocalScript,
+    wrap?: (admit: NonNullable<ApiOptions["admit"]>) => NonNullable<ApiOptions["admit"]>,
+    online = true,
+  ) {
+    const hub = new JobHub();
+    const runtime = piRuntime(reply ? (input, signal) => {
+      calls.push(input);
+      return reply(input, signal);
+    } : script);
+    const home = new TurnHome({
+      directory, token: owner.token, policy, runCapMicros: 20_000, runtime,
+      computer: { id: computer.id, unlocked: () => true, hub },
+    });
+    const server = createServer(createHandler({ workspace, devices, apiSocket: socket, appDeviceId: owner.id }));
+    let closeApi: (() => Promise<void>) | undefined;
+    let runner: InstanceType<typeof FakeRunner> | undefined;
+    let closed = false;
+    async function close() {
+      if (closed) return;
+      closed = true;
+      runner?.drop();
+      hub.close();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await closeApi?.();
+      await setImmediate();
+      await home.close();
+    }
+    t.after(close);
+    const gateway = homeGateway(home, alpha);
+    closeApi = await startApi({
+      socket, ...gateway, admit: wrap?.(gateway.admit) ?? gateway.admit, computers: hub, pageSize: 1,
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening", { signal: timeout() });
+    const url = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+    runner = new FakeRunner({ url, token: computer.token });
+    if (online) {
+      assert.equal(await runner.connect(), 200);
+      assert.equal((await runner.report([])).status, 200);
+    }
+    async function post(body: unknown, token = owner.token, headers: Record<string, string> = {}) {
+      const res = await fetch(url + "/api/commands", {
+        method: "POST", signal: timeout(), body: JSON.stringify(body),
+        headers: { Authorization: "Bearer " + token, "Content-Type": "application/json", ...headers },
+      });
+      await res.body?.cancel();
+      return res.status;
+    }
+    async function stream(after = 0) {
+      const res = await fetch(url + "/api/events?after=" + after, {
+        headers: { Authorization: "Bearer " + owner.token }, signal: timeout(),
+      });
+      assert.equal(res.status, 200);
+      assert.ok(res.body);
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      t.after(async () => { await reader.cancel().catch(() => {}); });
+      let pending = "";
+      return async (until = "event: caught-up\ndata: {}\n\n") => {
+        while (!pending.includes(until)) {
+          const result = await reader.read();
+          assert.ok(!result.done);
+          pending += result.value;
+        }
+        const end = pending.indexOf(until) + until.length;
+        const text = pending.slice(0, end);
+        pending = pending.slice(end);
+        return text;
+      };
+    }
+    return { home, gateway, runner, post, stream, close, url, hub };
+  }
+  async function post(body: unknown, signal = timeout(), appId = owner.id) {
+    const req = httpRequest({
+      socketPath: socket, method: "POST", path: "/commands", signal, agent: false,
+      headers: { "Content-Type": "application/json", "Alfred-Device-Id": appId },
+    });
+    req.end(JSON.stringify(body));
+    const [res] = await once(req, "response");
+    let text = "";
+    res.setEncoding("utf8");
+    for await (const chunk of res) text += chunk;
+    return { status: res.statusCode, body: text };
+  }
+  async function frames(end: string, after = 0) {
+    const received: Frame[] = [];
+    for await (const frame of streamEvents(socket, { after: 1000, lastEventId: after, signal: timeout() })) {
+      received.push(frame);
+      const parsed = JSON.parse(frame.data);
+      if (Number.isNaN(frame.id)) {
+        assert.deepEqual(LiveEventSchema.parse(parsed), parsed);
+        continue;
+      }
+      const event = EventSchema.parse(parsed);
+      assert.deepEqual(event, parsed);
+      assert.equal(frame.id, event.id);
+      assert.equal(frame.type, event.type);
+      if (frame.type === end || (event.type === "run.updated" && event.data.status === end)) return received;
+    }
+    assert.fail("Stream ended early");
+  }
+  return { directory, socket, devices, owner, trigger, computer, calls, open, post, frames };
+}
+
+function checked(frames: Frame[], types: string[], after = 0): Event[] {
+  const stored = frames.filter((frame) => Number.isFinite(frame.id));
+  assert.deepEqual(stored.map((frame) => frame.type), types);
+  assert.deepEqual(stored.map((frame) => frame.id), types.map((_, i) => after + i + 1));
+  return stored.map((frame) => EventSchema.parse(JSON.parse(frame.data)));
+}
+
+function sse(frames: Frame[]) {
+  return frames.map(({ id, type, data }) => "id: " + id + "\nevent: " + type + "\ndata: " + data + "\n\n").join("");
+}
+
+const message = "message.created";
+const run = "run.updated";
+const ask = "question.asked";
+const answered = "question.answered";
+const caughtUp = "event: caught-up\ndata: {}\n\n";
+
+test("only explicit admission replaces the original in-memory duplicate rule", async (t) => {
+  const socket = join(tmp, "legacy.sock");
+  const submitted: string[] = [];
+  const close = await startApi({
+    socket, events: new EventLog(join(tmp, "legacy.jsonl")),
+    handler: {
+      async submit(inbound) { submitted.push(inbound.text); },
+      async answerQuestion() { return false; },
+      async stopRun() { return false; },
+    },
+  });
+  t.after(close);
+  assert.equal((await request(socket, "POST", "/commands", send)).status, 202);
+  const retry = await request(socket, "POST", "/commands", { ...send, text: "changed" });
+  assert.equal(retry.status, 200);
+  assert.deepEqual(JSON.parse(retry.body), { accepted: false, duplicate: true });
+  assert.deepEqual(submitted, [send.text]);
+});
+
+test("roles, size, command, bot and inbox checks precede admission, which rejects unsupported shapes", async (t) => {
+  const f = scratch(t);
+  let admissions = 0;
+  const g = await f.open(undefined, (admit) => (input) => {
+    admissions++;
+    return admit(input);
+  });
+  assert.equal(await g.post(send, "invalid"), 401);
+  assert.equal(await g.post(send, f.computer.token), 403);
+  assert.equal(await g.post(send, f.trigger.token), 403);
+  const oversized = httpRequest({
+    socketPath: f.socket, path: "/commands", method: "POST", signal: timeout(),
+    headers: { "Content-Type": "application/json" },
+  });
+  oversized.end(JSON.stringify({ ...send, text: "a".repeat(MAX_COMMAND_BYTES) }));
+  const [res] = await once(oversized, "response");
+  res.resume();
+  assert.equal(res.statusCode, 413);
+  assert.equal((await f.post({ ...send, token: "synthetic" })).status, 400);
+  assert.equal((await f.post({ ...send, model: "other" })).status, 400);
+  assert.equal((await f.post({ ...send, botId: "other" })).status, 503);
+  const attachment = { ...send, files: [{ path: "inbox/test" }] };
+  assert.match((await f.post(attachment)).body, /no such file/);
+  assert.equal(admissions, 0);
+  writeFileSync(join(workspace, "inbox/test"), "data");
+  for (const body of [
+    attachment, { ...send, input: "voice" }, { ...send, text: "/model" },
+    { ...send, text: "Bearer dummy" }, { ...send, text: f.owner.token }, { ...send, clientId: f.owner.token },
+    { ...send, text: "a " + f.computer.token + " here" }, { ...send, clientId: f.trigger.token },
+    { ...send, text: "first\0last" }, { ...send, clientId: "sk-" + "a".repeat(26) },
+    { ...send, clientId: "ghp_" + "0123456789".repeat(3) },
+  ]) assert.equal((await f.post(body)).status, 400);
+  assert.equal(admissions, 11);
+  assert.deepEqual(g.home.events(0), []);
+  assert.equal(f.calls.length, 0);
+  const clientId = "B58010E9-8E76-49F2-9C57-3A177C839D8C";
+  assert.equal(await g.post({ ...write, clientId }), 202);
+  const [stored] = checked(await f.frames(ask), [message, run, ask]);
+  assert.ok(stored?.type === message && stored.data.clientId === clientId);
+});
+
+test("a failed commit has no acknowledgement, a lost one survives conflicts, simultaneous retries and restart", async (t) => {
+  const f = scratch(t);
+  const committed = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<void>();
+  t.after(() => { release.resolve(); answer.resolve(); });
+  const text = "The original answer with line breaks.\nSecond line.";
+  const g = await f.open(async () => {
+    await answer.promise;
+    return { kind: "answer", text };
+  }, (admit) => async (input) => {
+    const result = await admit(input);
+    if (result === "accepted") {
+      committed.resolve();
+      await release.promise;
+    }
+    return result;
+  });
+  const lock = new DatabaseSync(join(f.directory, "commands.sqlite"));
+  try {
+    lock.exec("BEGIN IMMEDIATE");
+    assert.equal((await f.post(send)).status, 500);
+  } finally {
+    lock.close();
+  }
+  assert.deepEqual(g.home.events(0), []);
+  const read = await g.stream();
+  assert.equal(await read(), ": ping\n\n" + caughtUp);
+  const lost = new AbortController();
+  const dropped = assert.rejects(f.post(send, AbortSignal.any([lost.signal, timeout()])), /abort/i);
+  await Promise.race([committed.promise, once(timeout(), "abort").then(() => assert.fail("No admission"))]);
+  const id = g.home.events(0)[0]!.runId;
+  assert.equal(g.home.inspect(id).model?.choice?.model, alpha.model);
+  const conflict = { ...send, text: "changed" };
+  const retries = await Promise.all([f.post(send), g.post({ ...send, botId: "alfred", input: "text" }), g.post(conflict)]);
+  assert.deepEqual(retries, [{ status: 200, body: '{"accepted":false,"duplicate":true}' }, 200, 409]);
+  lost.abort();
+  await dropped;
+  release.resolve();
+  const early = await f.frames("running");
+  checked(early, [message, run]);
+  const partial = await f.frames(message);
+  assert.deepEqual(partial, early.slice(0, 1));
+  answer.resolve();
+  const result = await f.frames("done");
+  const durable = result.filter((frame) => Number.isFinite(frame.id));
+  const events = checked(result, [message, run, message, run]);
+  const [incoming, running, outgoing, done] = events;
+  assert.ok(incoming?.type === message && outgoing?.type === message && running?.type === run && done?.type === run);
+  const facts = g.home.events(0);
+  assert.match(id, /^[2-9a-hjkmnp-z]{6}$/);
+  assert.deepEqual(incoming.data, {
+    id: incoming.data.id, channel: "app", direction: "in", text: send.text, at: facts[0]!.at, clientId: send.clientId,
+    files: [], runId: id,
+  });
+  assert.notEqual(incoming.data.id, outgoing.data.id);
+  assert.equal(outgoing.data.direction, "out");
+  assert.equal(outgoing.data.text, text);
+  assert.equal(outgoing.data.runId, id);
+  assert.deepEqual(events.map((event) => event.at), [facts[0]!.at, facts[1]!.at, facts[2]!.at, facts[2]!.at]);
+  assert.equal(done.data.status, "done");
+  assert.equal(done.data.model, alpha.model);
+  assert.ok(done.data.costUsd > 0);
+  assert.equal(done.data.costUsd, Number(g.home.inspect(id).spend.runMicros) / 1_000_000);
+  assert.equal(done.data.endedAt, facts[2]!.at);
+  assert.equal(done.data.startedAt, running.data.startedAt);
+  assert.equal(running.data.id, id);
+  const live = await read(sse(durable.slice(-2)));
+  const pieces = live.split("\n\n").filter((part) => part.startsWith("event: message.delta"));
+  assert.ok(pieces.length > 1);
+  const deltas = pieces.map((part) => LiveEventSchema.parse(JSON.parse(part.split("data: ")[1]!)));
+  assert.equal(deltas.map((delta) => {
+    assert.ok(delta.type === "message.delta" && delta.data.runId === id);
+    return delta.data.text;
+  }).join(""), text);
+  assert.equal(f.calls.length, 1);
+  assert.equal(messages(f.calls[0]!).at(-1)?.content, send.text);
+  await g.close();
+  const next = await f.open();
+  assert.equal(await next.post(send), 200);
+  assert.equal((await f.post(conflict)).status, 409);
+  assert.deepEqual(await f.frames("done"), durable);
+  assert.deepEqual(await f.frames("done", 2), durable.slice(2));
+  assert.equal(await (await next.stream(3))(), ": ping\n\n" + sse(durable.slice(3)) + caughtUp);
+  assert.equal(f.calls.length, 1);
+  assert.equal(next.runner.of("exec").length, 0);
+});
+
+async function pending(f: ReturnType<typeof scratch>, online = true) {
+  const g = await f.open(undefined, undefined, online);
+  assert.equal(await g.post(write), 202);
+  const before = await f.frames(ask);
+  const events = checked(before, [message, run, ask]);
+  const asked = events[2];
+  assert.ok(asked?.type === ask);
+  const { id, runId, questions } = asked.data;
+  const card = g.home.inspect(runId).card;
+  assert.ok(card);
+  assert.deepEqual(questions, [card]);
+  assert.equal(asked.at, g.home.events(0).at(-1)?.at);
+  assert.equal(f.calls.length, 1);
+  assert.equal(g.runner.of("exec").length, 0);
+  const tap = { type: "question.answer", questionId: id, answers: { [card.question]: "确认" } };
+  const stop = { type: "run.stop", runId };
+  return { g, before, tap, stop, runId, card };
+}
+
+test("the exact recovered card accepts one owner tap, with a bounded result and stable replay", async (t) => {
+  const f = scratch(t);
+  const { g, before, tap, runId, card } = await pending(f);
+  await g.close();
+  const next = await f.open();
+  assert.equal(await (await next.stream())(), ": ping\n\n" + sse(before) + caughtUp);
+  assert.equal(await next.post({ ...send, text: "确认" }), 409);
+  assert.equal(await next.post({ ...tap, questionId: "other" }), 404);
+  for (const answers of [{ other: "确认" }, { [card.question]: "yes" }, { ...tap.answers, extra: "确认" }]) {
+    assert.equal(await next.post({ ...tap, answers }), 400);
+  }
+  assert.equal(next.runner.of("exec").length, 0);
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(next.home.inspect(runId).card, card);
+  const results = await Promise.all([next.post(tap), next.post(tap)]);
+  assert.deepEqual(results.sort(), [202, 404]);
+  const jobId = await next.runner.nextJob();
+  const answeredOnce = await f.frames(answered, before.length);
+  const [decision] = checked(answeredOnce, [answered], before.length);
+  assert.ok(decision?.type === answered);
+  assert.deepEqual(decision.data, { id: tap.questionId, runId, answers: tap.answers });
+  assert.equal(decision.at, next.home.events(0).find((event) => event.kind === "resumed")?.at);
+  assert.equal(f.calls.length, 1);
+  const reply = await next.runner.post([FakeRunner.output(jobId, "PRIVATE-output"), FakeRunner.exit(jobId)]);
+  assert.equal(reply.status, 200);
+  const all = (await f.frames("done")).filter((frame) => Number.isFinite(frame.id));
+  const events = checked(all, [message, run, ask, answered, message, run]);
+  assert.deepEqual(all.slice(0, before.length), before);
+  assert.deepEqual(all.slice(3, 4), answeredOnce);
+  assert.equal(f.calls.length, 2);
+  assert.equal(next.runner.of("exec").length, 1);
+  const result = messages(f.calls[1]!).at(-1);
+  assert.ok(result?.role === "toolResult" && Array.isArray(result.content));
+  assert.deepEqual(JSON.parse(result.content[0]!.text), {
+    operationId: "write." + runId, outcome: "written", bytes: Buffer.byteLength(content),
+  });
+  assert.doesNotMatch(JSON.stringify([events, f.calls]), /PRIVATE-output/);
+  assert.equal(await next.post(tap), 404);
+  await next.close();
+  const replay = await f.open();
+  assert.equal(await replay.post(write), 200);
+  assert.equal(await replay.post(tap), 404);
+  assert.equal(await (await replay.stream())(), ": ping\n\n" + sse(all) + caughtUp);
+  assert.equal(f.calls.length, 2);
+  assert.equal(replay.runner.of("exec").length, 0);
+});
+
+test("only the owner may stop or answer and a stopped card closes before the run even after restart", async (t) => {
+  const f = scratch(t);
+  const { g, before, tap, stop, runId } = await pending(f);
+  const revoked = f.devices.createDevice("old");
+  f.devices.revokeDevice(revoked.id);
+  for (const body of [tap, stop]) {
+    assert.equal(await g.post(body, "unknown"), 401);
+    assert.equal(await g.post(body, revoked.token), 401);
+    assert.equal(await g.post(body, f.computer.token), 403);
+    assert.equal(await g.post(body, f.trigger.token), 403);
+  }
+  assert.equal(await g.post({ ...stop, runId: "232323" === runId ? "343434" : "232323" }), 404);
+  assert.equal(await g.post(stop), 202);
+  assert.equal(await g.post(tap), 404);
+  assert.equal(await g.post(stop), 404);
+  const all = await f.frames("stopped");
+  const events = checked(all, [message, run, ask, answered, run]);
+  assert.deepEqual(all.slice(0, 3), before);
+  assert.deepEqual(events[3]?.data, { id: tap.questionId, runId, cancelled: true, answers: {} });
+  assert.equal(events[3]?.at, g.home.events(0).at(-1)?.at);
+  assert.equal(events[4]?.at, events[3]?.at);
+  assert.equal(g.runner.of("exec").length, 0);
+  await g.close();
+  const next = await f.open();
+  assert.deepEqual(await f.frames("stopped"), all);
+  assert.equal(await next.post(tap), 404);
+  assert.equal(f.calls.length, 1);
+  assert.equal(next.runner.of("exec").length, 0);
+});
+
+test("a decline restores its own label and a new turn straddles the last backlog read", async (t) => {
+  const f = scratch(t);
+  const { g, tap, card } = await pending(f);
+  const decline = { ...tap, answers: { [card.question]: "不要" } };
+  assert.equal(await g.post(decline), 202);
+  const events = checked(await f.frames("done"), [message, run, ask, answered, message, run]);
+  const decision = events[3];
+  assert.ok(decision?.type === answered);
+  assert.deepEqual(decision.data.answers, decline.answers);
+  assert.equal(g.runner.of("exec").length, 0);
+  await g.close();
+  const next = await f.open(() => ({ kind: "answer", text: "second" }));
+  const source = next.gateway.events;
+  const page = source.readSince.bind(source);
+  let added = false;
+  t.mock.method(source, "readSince", (after: number, limit: number) => {
+    const batch = page(after, limit);
+    if (!added && after === events.length && batch.length === 0) {
+      added = true;
+      next.gateway.admit(send);
+    }
+    return batch;
+  });
+  const replay = await next.stream(5);
+  const switchOver = await replay();
+  assert.ok(added);
+  const all = (await f.frames("done", 6)).filter((frame) => Number.isFinite(frame.id));
+  checked(all, [message, run, message, run], 6);
+  const last = events[5]!;
+  const tail = sse([{ id: 6, type: run, data: JSON.stringify(last) }]);
+  assert.equal(switchOver, ": ping\n\n" + tail + sse(all.slice(0, 1)) + caughtUp);
+  const live = await replay(sse(all.slice(-2)));
+  assert.ok(live.startsWith(sse(all.slice(1, 2))));
+  assert.equal(f.calls.length, 3);
+  assert.equal(next.runner.of("exec").length, 0);
+});
+
+test("reentrant cursor reads see each committed event once", async (t) => {
+  const f = scratch(t);
+  const { home, gateway } = await f.open();
+  const initial = home.submit(send);
+  assert.equal(initial.status, "accepted");
+  assert.ok(await home.stop(initial.receipt.runId));
+  const seen: number[] = [];
+  const detach = gateway.events.subscribe((event) => {
+    if (!("id" in event)) return;
+    seen.push(event.id);
+    gateway.events.lastId();
+    gateway.events.readSince(event.id);
+  });
+  assert.equal(gateway.events.lastId(), 2);
+  detach();
+  assert.deepEqual(seen, [1, 2]);
+  checked(await f.frames("stopped"), [message, run]);
+  assert.equal(f.calls.length, 0);
+});
+
+test("an admission from a live listener cannot overtake the preceding terminal", async (t) => {
+  const f = scratch(t);
+  const g = await f.open(() => ({ kind: "answer", text: "Reply" }));
+  const read = await g.stream();
+  assert.equal(await read(), ": ping\n\n" + caughtUp);
+  const { events } = g.gateway;
+  let admitted: string | undefined;
+  let committed: number[] = [];
+  const detach = events.subscribe((event) => {
+    if (event.type !== message || event.data.direction !== "out") return;
+    detach();
+    admitted = g.gateway.admit({ ...send, clientId: "second", text: "Follow up" });
+    committed = events.readSince(event.id).map((item) => item.id);
+  });
+  t.after(detach);
+  assert.equal(await g.post(send), 202);
+  const end = (await f.frames("done", 4)).at(-1)!;
+  const live = await read(sse([end]));
+  const stored = live.split("\n\n").filter((block) => block.startsWith("id: "));
+  const replay = await backlog(g, [message, run, message, run, message, run, message, run]);
+  assert.equal(admitted, "accepted");
+  assert.deepEqual(committed, [4, 5]);
+  assert.equal(f.calls.length, 2);
+  assert.deepEqual(stored.map((block) => Number(block.split("\n")[0]!.slice(4))), [1, 2, 3, 4, 5, 6, 7, 8]);
+  assert.equal(stored.join("\n\n") + "\n\n", sse(replay.frames));
+});
+
+function advance(directory: string, action: (journal: InstanceType<typeof Journal>) => void) {
+  const db = new DatabaseSync(join(directory, "commands.sqlite"));
+  try {
+    action(new Journal(db));
+  } finally {
+    db.close();
+  }
+}
+
+for (const phase of ["accepted", "claimed", "resumed", "progress"] as const) {
+  test("recovery after " + phase + " keeps the approved destination without replaying a command", async (t) => {
+    const f = scratch(t);
+    const textOnly = phase === "accepted" || phase === "claimed";
+    if (textOnly) {
+      const g = await f.open();
+      t.mock.method(g.home, "drive", async () => "accepted");
+      assert.equal(await g.post(send), 202);
+      const id = g.home.events(0)[0]!.runId;
+      assert.throws(() => homeGateway(g.home, beta), /Destination/);
+      await g.close();
+      if (phase === "claimed") {
+        advance(f.directory, (journal) => assert.equal(journal.claim("owner", id).status, "applied"));
+      }
+    } else {
+      const { g, card, tap, runId } = await pending(f);
+      t.mock.method(g.home, "drive", async () => "waiting");
+      assert.equal(await g.post({ ...tap, answers: { [card.question]: "不要" } }), 202);
+      const operation = g.home.inspect(runId).operation;
+      assert.equal(operation?.outcome, "declined");
+      await g.close();
+      advance(f.directory, (journal) => {
+        assert.equal(journal.resume("owner", runId, operation.operationId).status, "applied");
+        if (phase === "progress") {
+          assert.equal(journal.append("owner", runId, "tool", JSON.stringify(operation)).status, "applied");
+        }
+      });
+    }
+    const resume = t.mock.method(TurnHome.prototype, "drive");
+    const next = await f.open(() => ({ kind: "answer", text: "Recovered" }));
+    assert.equal(resume.mock.callCount(), 1);
+    assert.equal(await next.post(textOnly ? send : write), 200);
+    const types = textOnly ? [message, run, message, run] : [message, run, ask, answered, message, run];
+    checked(await f.frames("done"), types);
+    assert.equal(f.calls.length, textOnly ? 1 : 2);
+    assert.ok(f.calls.every((call) => call.provider === alpha.provider && call.model === alpha.model));
+    assert.equal(next.runner.of("exec").length, 0);
+    assert.equal(resume.mock.callCount(), 1);
+  });
+}
+
+test("a late provider cannot answer a stopped turn and a retry during stop is still a duplicate", { timeout: 15_000 }, async (t) => {
+  const f = scratch(t);
+  const started = Promise.withResolvers<void>();
+  const aborted = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  t.after(() => release.resolve());
+  const g = await f.open(async (_, signal) => {
+    signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+    started.resolve();
+    await release.promise;
+    return { kind: "answer", text: "TOO LATE" };
+  });
+  const read = await g.stream();
+  await read();
+  assert.equal(await g.post(send), 202);
+  await started.promise;
+  const runId = g.home.events(0)[0]!.runId;
+  const stopping = g.post({ type: "run.stop", runId });
+  await aborted.promise;
+  assert.equal(await g.post(send), 200);
+  assert.equal(await g.post(write), 409);
+  assert.equal(g.gateway.events.lastId(), 2);
+  release.resolve();
+  assert.equal(await stopping, 202);
+  const history = await f.frames("stopped");
+  checked(history, [message, run, run]);
+  assert.equal(await read(sse(history.slice(-1))), sse(history));
+  await g.close();
+  const replay = await f.open();
+  assert.deepEqual(await f.frames("stopped"), history);
+  assert.equal(f.calls.length, 1);
+  assert.equal(replay.runner.of("exec").length, 0);
+});
+
+test("an interrupted provider stays pending with an unresolved charge, never a free success", async (t) => {
+  const f = scratch(t);
+  const g = await f.open(() => { throw new Error("Interrupted provider"); });
+  assert.equal(await g.post(send), 202);
+  const waiting = await f.frames("running", 2);
+  const [pending] = checked(waiting, [run], 2);
+  assert.ok(pending?.type === run && pending.data.title.includes("Pending"));
+  const runId = pending.data.id;
+  const spend = g.home.inspect(runId).spend;
+  assert.ok(spend.pending.length === 1 && spend.runMicros > 0n);
+  assert.equal(await g.post({ type: "run.stop", runId }), 202);
+  const history = await f.frames("stopped");
+  const events = checked(history, [message, run, run, run]);
+  const terminal = events.at(-1);
+  assert.ok(terminal?.type === run);
+  assert.equal(terminal.data.costUsd, Number(spend.runMicros) / 1_000_000);
+  assert.match(terminal.data.error ?? "", /unresolved/i);
+  await g.close();
+  const db = new DatabaseSync(join(f.directory, "core.sqlite"));
+  try {
+    const budget = new Budget(db, policy);
+    assert.equal(budget.reconcile(spend.pending[0]!, 1), "settled");
+  } finally {
+    db.close();
+  }
+  const next = await f.open();
+  const settled = next.home.inspect(runId).spend;
+  assert.equal(settled.runMicros, 1n);
+  assert.deepEqual(settled.pending, []);
+  assert.deepEqual(await f.frames("stopped"), history);
+  assert.equal(f.calls.length, 1);
+});
+
+test("the verified app device is bound through the workbench and rechecked at the socket", async (t) => {
+  const f = scratch(t);
+  const other = f.devices.createDevice("other");
+  const { g, tap, stop, runId } = await pending(f);
+  const pretend = { "Alfred-Device-Id": f.owner.id, "Alfred-Device-Role": "app" };
+  for (const body of [send, tap, stop]) {
+    assert.equal((await request(f.socket, "POST", "/commands", body, { signal: timeout() })).status, 403);
+    assert.equal((await f.post(body, timeout(), other.id)).status, 403);
+    assert.equal(await g.post(body, other.token, pretend), 403);
+  }
+  const otherStream = await fetch(g.url + "/api/events", {
+    headers: { ...pretend, Authorization: "Bearer " + other.token }, signal: timeout(),
+  });
+  await otherStream.body?.cancel();
+  assert.equal(otherStream.status, 403);
+  assert.deepEqual(g.home.inspect(runId).devices, { submit: f.owner.id });
+  assert.equal(g.runner.of("exec").length, 0);
+  assert.equal(await g.post(write, f.owner.token, { "Alfred-Device-Id": other.id }), 200);
+  f.devices.revokeDevice(f.owner.id);
+  for (const body of [send, tap, stop]) {
+    assert.equal(await g.post(body), 401);
+    assert.equal((await f.post(body)).status, 403);
+  }
+  assert.equal(f.calls.length, 1);
+  assert.equal(g.runner.of("exec").length, 0);
+});
+
+for (const restart of [false, true]) {
+  test("partial admission preserves attribution and model across " + (restart ? "restart" : "retry"), async (t) => {
+    const f = scratch(t);
+    const reply = () => ({ kind: "answer", text: "Only once." } as const);
+    const first = await f.open(reply);
+    const lock = new DatabaseSync(join(f.directory, "core.sqlite"));
+    try {
+      lock.exec("BEGIN IMMEDIATE");
+      assert.equal(await first.post(send), 500);
+    } finally {
+      lock.close();
+    }
+    const [accepted] = first.home.events(0);
+    assert.equal(accepted?.kind, "accepted");
+    assert.equal(f.calls.length, 0);
+    assert.equal(await first.post({ ...send, text: "changed" }), 409);
+    assert.throws(() => homeGateway(first.home, beta), /Destination/);
+    assert.equal(first.home.inspect(accepted.runId).model, undefined);
+    let next = first;
+    if (restart) {
+      await first.close();
+      next = await f.open(reply);
+    }
+    assert.equal(await next.post(send), 200);
+    checked(await f.frames("done"), [message, run, message, run]);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.calls[0]?.model, alpha.model);
+    assert.deepEqual(next.home.inspect(accepted.runId).devices, { submit: f.owner.id });
+  });
+}
+
+test("an approved card waits for the registered runner and resumes once", async (t) => {
+  const f = scratch(t);
+  const { g, tap, runId, before } = await pending(f);
+  t.mock.method(g.home, "drive", async () => "waiting");
+  assert.equal(await g.post(tap), 202);
+  assert.equal(g.home.inspect(runId).operation?.outcome, "approved");
+  await g.close();
+  const resume = t.mock.method(TurnHome.prototype, "drive");
+  const next = await f.open(undefined, undefined, false);
+  assert.equal(resume.mock.callCount(), 0);
+  assert.equal(next.gateway.resume(), false);
+  assert.equal(await next.post(tap), 404);
+  assert.equal(await next.post(write), 200);
+  assert.equal(next.home.inspect(runId).operation?.outcome, "approved");
+  assert.deepEqual(await f.frames(ask), before);
+  const other = f.devices.createDevice("other", "computer");
+  const runner = new FakeRunner({ url: next.url, token: other.token });
+  try {
+    assert.equal(await runner.connect(), 200);
+    assert.equal((await runner.report([])).status, 200);
+    assert.equal(next.gateway.resume(), false);
+    assert.equal(runner.of("exec").length, 0);
+  } finally {
+    runner.drop();
+  }
+  assert.equal(await next.runner.connect(), 200);
+  assert.equal((await next.runner.report([])).status, 200);
+  assert.equal(next.gateway.resume(), true);
+  assert.equal(next.gateway.resume(), false);
+  const job = await next.runner.nextJob();
+  assert.equal((await next.runner.post([FakeRunner.exit(job)])).status, 200);
+  checked(await f.frames("done"), [message, run, ask, answered, run, message, run]);
+  assert.equal(next.gateway.resume(), false);
+  assert.equal(next.runner.of("exec").length, 1);
+  assert.equal(f.calls.length, 2);
+});
+
+test("an uncertain write is not retried on reconnect", async (t) => {
+  const f = scratch(t);
+  const { g, tap, runId } = await pending(f);
+  assert.equal(await g.post(tap), 202);
+  await g.runner.nextJob();
+  g.hub.close();
+  await f.frames("running", 4);
+  assert.equal(g.home.inspect(runId).operation?.outcome, "uncertain");
+  assert.equal(g.gateway.resume(), false);
+  await g.close();
+  const next = await f.open();
+  assert.equal(next.gateway.resume(), false);
+  assert.equal(await next.post(tap), 404);
+  assert.equal(next.runner.of("exec").length, 0);
+  assert.equal(f.calls.length, 1);
+});
+
+test("a busy rejection and a rolled-back command cannot claim an unused client id", async (t) => {
+  const f = scratch(t);
+  const { g, stop } = await pending(f);
+  assert.equal(await g.post(send), 409);
+  assert.equal(await g.post(stop), 202);
+  t.mock.method(Journal.prototype, "admit", () => { throw new Error("Interrupted before commit"); }, { times: 1 });
+  assert.equal(await g.post({ ...send, text: "Never admitted" }), 500);
+  assert.ok(!g.home.events(0).some((event) => event.clientId === send.clientId));
+  await g.close();
+  const next = await f.open(() => ({ kind: "answer", text: "Only the accepted one" }));
+  const accepted = { ...send, text: "Accepted" };
+  assert.equal(await next.post(accepted), 202);
+  const [incoming] = checked(await f.frames("done", 5), [message, run, message, run], 5);
+  assert.ok(incoming?.type === message);
+  assert.equal(incoming.data.text, accepted.text);
+  assert.equal(incoming.data.clientId, send.clientId);
+  assert.equal(f.calls.length, 2);
+});
+
+test("reconnecting after a grant change cannot execute the approved write", async (t) => {
+  const f = scratch(t);
+  const { g, tap, runId } = await pending(f);
+  t.mock.method(g.home, "drive", async () => "waiting");
+  assert.equal(await g.post(tap), 202);
+  await g.close();
+  const next = await f.open();
+  const events = new EventLog(join(f.directory, "grants.jsonl"));
+  const access = new ComputerAccess({ events });
+  for (const profile of ["none", "operate"] as const) {
+    assert.ok(access.record({ computerId: f.computer.id, botId: "alfred", computerName: "scratch", profile }));
+  }
+  assert.equal(next.gateway.resume(), false);
+  assert.equal(next.runner.of("exec").length, 0);
+  assert.equal(f.calls.length, 1);
+  assert.equal(await next.post({ type: "run.stop", runId }), 202);
+});
+
+async function backlog(g: Awaited<ReturnType<ReturnType<typeof scratch>["open"]>>, types: string[]) {
+  const raw = await (await g.stream())();
+  const frames = raw.split("\n\n").filter((block) => block.startsWith("id: ")).map((block) => {
+    const [id, type, data] = block.split("\n");
+    return { id: Number(id!.slice(4)), type: type!.slice(7), data: data!.slice(6) };
+  });
+  const events = checked(frames, types);
+  assert.equal(raw, ": ping\n\n" + sse(frames) + caughtUp);
+  return { raw, events, frames };
+}
+
+for (const change of ["none", "regrant", "expiry"] as const) {
+  test("an offline tap is acknowledged once across reopen and " + change, async (t) => {
+    const f = scratch(t);
+    const { g, tap, stop, runId, before } = await pending(f, false);
+    const read = await g.stream();
+    assert.equal(await read(), ": ping\n\n" + sse(before) + caughtUp);
+    assert.equal(await g.post(tap), 202);
+    const types = [message, run, ask, answered, run];
+    const sent = await backlog(g, types);
+    assert.deepEqual(sent.events[3]?.data, { id: tap.questionId, runId, answers: tap.answers });
+    const wait = sent.events[4];
+    assert.ok(wait?.type === run && wait.data.status === "running");
+    assert.equal(wait.data.title, "Waiting for computer " + f.computer.id);
+    const delivered = sse(sent.frames.slice(3));
+    assert.equal(await read(delivered), delivered);
+    assert.equal(await g.post(tap), 404);
+    await g.close();
+    const next = await f.open(undefined, undefined, false);
+    assert.equal((await backlog(next, types)).raw, sent.raw);
+    assert.equal(await next.runner.connect(), 200);
+    assert.equal((await next.runner.report([])).status, 200);
+    if (change === "none") {
+      assert.equal(next.gateway.resume(), true);
+      const job = await next.runner.nextJob();
+      assert.equal((await next.runner.post([FakeRunner.exit(job)])).status, 200);
+      await f.frames("done");
+      types.push(message, run);
+      assert.equal(next.runner.of("exec").length, 1);
+      assert.equal(f.calls.length, 2);
+    } else {
+      if (change === "regrant") {
+        const access = new ComputerAccess({ events: new EventLog(join(f.directory, "grants.jsonl")) });
+        for (const profile of ["none", "operate"] as const) {
+          assert.ok(access.record({ computerId: f.computer.id, botId: "alfred", computerName: "scratch", profile }));
+        }
+      } else {
+        const late = Date.now() + 660_000;
+        t.mock.method(Date, "now", () => late);
+      }
+      assert.equal(next.gateway.resume(), false);
+      assert.equal(next.gateway.resume(), false);
+      types.push(run);
+      const pending = (await backlog(next, types)).events.at(-1);
+      assert.ok(pending?.type === run && pending.data.status === "running");
+      assert.match(pending.data.title, /Pending: .*approval/i);
+      assert.equal(next.runner.of("exec").length, 0);
+      assert.equal(f.calls.length, 1);
+    }
+    const after = await backlog(next, types);
+    assert.deepEqual(after.frames.slice(0, sent.frames.length), sent.frames);
+    await next.close();
+    const final = await f.open();
+    assert.equal((await backlog(final, types)).raw, after.raw);
+    assert.equal(await final.post(tap), 404);
+    if (change !== "none") assert.equal(await final.post(stop), 202);
+    assert.equal(final.runner.of("exec").length, 0);
+  });
+}
+
+test("another device token is refused inside longer identifiers with a bounded registry read", async (t) => {
+  const f = scratch(t);
+  const g = await f.open();
+  const list = t.mock.method(DeviceStore.prototype, "list");
+  const embedded = "slot_" + f.computer.token + "_tail";
+  assert.equal(g.home.containsCredential(embedded), true);
+  assert.equal(await g.post({ ...send, clientId: embedded }), 400);
+  assert.equal(await g.post({ ...send, text: "_".repeat(200) + embedded }), 400);
+  assert.ok(list.mock.callCount() <= 3);
+  assert.equal((await backlog(g, [])).events.length, 0);
+  assert.deepEqual(g.home.events(0), []);
+  assert.equal(f.calls.length, 0);
+});
