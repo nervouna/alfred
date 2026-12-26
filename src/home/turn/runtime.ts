@@ -1,9 +1,12 @@
 import type { ModelRequest } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
 
+export const responsesDestination = { provider: "synthetic-responses", model: "gpt-6-luna" } as const;
+
 export const destinations = [
   { provider: "cedar", model: "cedar-1" },
   { provider: "maple", model: "maple-2" },
+  responsesDestination,
 ] as const;
 
 export const maxMicros = 4096;
@@ -24,9 +27,13 @@ export type Response =
   | { kind: "write"; input: Write }
   | { kind: "refusal" };
 
+export type ModelResponse = Response
+  | { kind: "timeout" }
+  | { kind: "transport"; reason: "cancelled" | "incomplete" | "failed" };
+
 export type ModelCall = (request: ModelRequest) => {
   boundMicros: number;
-  invoke(): Promise<{ response: Response; micros: number | null }>;
+  invoke(): Promise<{ response: ModelResponse; micros: number | null }>;
 };
 
 export interface TurnHost {
@@ -45,6 +52,7 @@ export type RuntimeResult =
   | { kind: "answer"; text: string };
 
 export interface Runtime {
+  readonly responses?: true;
   drive(host: TurnHost): Promise<RuntimeResult>;
   abort(host: TurnHost): Promise<void>;
 }

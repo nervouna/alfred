@@ -167,9 +167,14 @@ export async function fixture(t: TestContext) {
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 
-export async function parkedChild(t: TestContext, f: Fixture, at: "card" | "dispatch" | "answer" | "verification" = "card") {
+export async function parkedChild(
+  t: TestContext, f: Fixture, at: "card" | "dispatch" | "answer" | "verification" | "responses" | "configured" = "card",
+) {
   const process = fork(join(import.meta.dirname, "crash.ts"), [], {
-    env: { HOME: f.root, ALFRED_STATE_DIR: join(f.root, "state"), ALFRED_WORKSPACE: join(f.root, "workspace") },
+    env: {
+      HOME: f.root, ALFRED_STATE_DIR: join(f.root, "state"), ALFRED_WORKSPACE: join(f.root, "workspace"),
+      OPENAI_CUSTOM_HEADERS: at === "configured" ? "synthetic: PRIVATE-header" : undefined,
+    },
     stdio: ["ignore", "ignore", "inherit", "ipc"],
     timeout: 20_000, killSignal: "SIGKILL",
   });

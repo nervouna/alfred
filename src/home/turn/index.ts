@@ -16,7 +16,7 @@ import { deliveryCharge } from "./charge.ts";
 import { computerOperations, type ScratchComputer } from "./computer.ts";
 import { dispatch } from "./dispatch.ts";
 import { History } from "./history.ts";
-import { destinations, type Runtime, type TurnHost } from "./runtime.ts";
+import { destinations, responsesDestination, type Runtime, type TurnHost } from "./runtime.ts";
 
 export interface HomeOptions {
   directory: string;
@@ -163,6 +163,7 @@ export class TurnHome {
       if (!terminal || uncertain) return { status: "conflict" } as const;
     }
     if (choice && !existing) {
+      if (!this.#supports(choice)) return { status: "conflict" } as const;
       this.#commands.exec(`CREATE TABLE IF NOT EXISTS gateway_routes (
         clientId TEXT PRIMARY KEY, version INTEGER NOT NULL, route TEXT NOT NULL
       ) STRICT`);
@@ -189,6 +190,7 @@ export class TurnHome {
 
   bindDestination(runId: string, choice: Choice) {
     this.#authorize();
+    if (!this.#supports(choice)) throw new Error("Unsupported destination");
     const { intent, state } = this.#run(runId);
     const row = this.#commands.prepare("SELECT version, route FROM gateway_routes WHERE clientId = ?").get(intent.clientId);
     if (row?.version !== 1 || row.route !== this.#route(intent.text, choice)) throw new Error("Destination changed");
@@ -289,18 +291,24 @@ export class TurnHome {
     return operations.checkRead({ name: "Read", input: { file_path: filePath } });
   }
 
+  #supports(choice: Choice) {
+    const destination = destinations.find(item => item.provider === choice.provider && item.model === choice.model);
+    if (!destination) return false;
+    if (this.#options.runtime.responses) return destination === responsesDestination;
+    return destination !== responsesDestination;
+  }
+
   offer(runId: string, choice: Choice) {
     this.#authorize();
     const { state, model } = this.inspect(runId);
     if (model?.choice || (state !== "accepted" && state !== "waiting")) throw new Error("Turn already pinned");
-    if (!destinations.some((item) => item.provider === choice.provider && item.model === choice.model)) {
-      throw new Error("Unsupported destination");
-    }
+    if (!this.#supports(choice)) throw new Error("Unsupported destination");
     return this.#models.propose(this.#assignment(runId), choice, Date.now() + 600_000);
   }
 
   approve(proposal: Proposal) {
     this.#authorize();
+    if (!this.#supports(proposal.choice)) return false;
     const runId = proposal.assignment.turn;
     if (!isDeepStrictEqual(proposal.assignment, this.#assignment(runId))) return false;
     const { state, pending } = this.#run(runId);
@@ -425,6 +433,10 @@ export class TurnHome {
     if (!claimed) throw new Error("Turn not claimed");
     this.#history.request(this.#owner, claimed, intent.text);
     const model = this.#models.pin(assignment);
+    if (model.choice && !this.#supports(model.choice)) {
+      this.#block(runId, "Unsupported destination");
+      return "waiting";
+    }
     const operation = this.#operations(runId).inspect(id);
     if (pending) {
       const selected = pending.text === "missing-selection" && model.choice;
@@ -476,6 +488,11 @@ export class TurnHome {
     this.#authorize();
     if (this.#active?.runId === runId) return this.#active.work;
     if (this.#active || this.#tasks.size) throw new Error("Turn busy");
+    const { state } = this.#run(runId);
+    if (state === "accepted" || state === "running" || state === "waiting") {
+      const pinned = this.#models.inspect(this.#assignment(runId))?.choice;
+      if (pinned && !this.#supports(pinned)) throw new Error("Unsupported destination");
+    }
     const controller = new AbortController();
     const work = Promise.resolve().then(() => this.#advance(runId, controller.signal)).catch(() => {
       this.#block(runId, "Interrupted turn");
