@@ -17,6 +17,7 @@ import { InvalidAnswer } from "../channels.ts";
 import type { Intake } from "../channels.ts";
 import { type EventLog, isLiveEvent } from "../events.ts";
 import { localDate, localTime, sanitizeFileName, uniquePath } from "../files.ts";
+import type { HomeUploads } from "../home/uploads/index.ts";
 import { describeError, log } from "../log.ts";
 import type { JobHub } from "../computers/hub.ts";
 import { MAX_RESULTS_BYTES } from "../computers/protocol.ts";
@@ -160,6 +161,7 @@ export interface ApiOptions {
   /** Where commands go: the agent handler's intake. */
   handler: Intake & { authorizeApp?: (id: string) => boolean };
   admit?: (message: Extract<Command, { type: "message.send" }>) => Admission | Promise<Admission>;
+  uploads?: Pick<HomeUploads, "maxBytes" | "publish">;
   events: ApiEvents;
   /** The owner's bots: a message.send with a botId goes to that bot's chat. Without it such a message answers 503, and an unknown bot 404 with it. */
   bots?: Pick<BotStore, "get">;
@@ -206,7 +208,12 @@ function isJson(contentType: string | undefined): boolean {
 }
 
 /** The request body as text; undefined as soon as it is known to be over the limit, with the rest left unread. */
-function readBody(req: http.IncomingMessage, limit = MAX_COMMAND_BYTES): Promise<string | undefined> {
+async function readBody(req: http.IncomingMessage, limit = MAX_COMMAND_BYTES): Promise<string | undefined> {
+  const bytes = await readBytes(req, limit);
+  return bytes?.toString("utf8");
+}
+
+function readBytes(req: http.IncomingMessage, limit: number): Promise<Buffer | undefined> {
   return new Promise((resolve, reject) => {
     if (Number(req.headers["content-length"]) > limit) return resolve(undefined);
     const chunks: Buffer[] = [];
@@ -221,7 +228,7 @@ function readBody(req: http.IncomingMessage, limit = MAX_COMMAND_BYTES): Promise
       resolve(undefined);
     };
     req.on("data", onData);
-    req.once("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.once("end", () => resolve(Buffer.concat(chunks)));
     req.once("close", () => reject(new Error("the request was cut short")));
   });
 }
@@ -507,6 +514,25 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
       sendJson(res, 400, { error: `name must be 1 to ${MAX_NAME_CHARS} characters, with no /, \\ or NUL, and not . or ..` });
       req.resume();
       return;
+    }
+    if (opts.uploads) {
+      const id = req.headers[DEVICE_ID_HEADER];
+      if (req.headers[DEVICE_ROLE_HEADER] !== undefined || typeof id !== "string" || !handler.authorizeApp?.(id)) {
+        req.resume();
+        return sendJson(res, 403, { error: "an authorized app device is required" });
+      }
+      const bytes = await readBytes(req, opts.uploads.maxBytes);
+      if (!bytes) {
+        req.resume();
+        return sendJson(res, 413, { error: "upload is too large" });
+      }
+      const declared = req.headers["content-length"];
+      if (!req.complete || (declared !== undefined && Number(declared) !== bytes.length)) {
+        return sendJson(res, 400, { error: "incomplete upload" });
+      }
+      if (!handler.authorizeApp(id)) return sendJson(res, 403, { error: "an authorized app device is required" });
+      const reply = opts.uploads.publish(id, name, bytes);
+      return sendJson(res, reply.status, reply.body);
     }
     if (Number(req.headers["content-length"]) > MAX_UPLOAD_BYTES) {
       sendJson(res, 413, { error: `upload is over ${MAX_UPLOAD_BYTES} bytes` });
