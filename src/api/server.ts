@@ -24,6 +24,7 @@ import type { SpeechResult } from "../speech.ts";
 import { STATE_DIR, WORKSPACE_DIR } from "../store.ts";
 import { DEFAULT_BOT_ID, MAX_COMMAND_BYTES, MAX_COMPUTER_NAME_CHARS, MAX_UPLOAD_BYTES, parseCommand } from "./schema.ts";
 import type {
+  Command,
   DocumentResult,
   DocumentRevise,
   DocumentUndo,
@@ -151,11 +152,14 @@ export interface SettingsCommands {
   update(command: SettingsUpdate): SettingsReply | Promise<SettingsReply>;
 }
 
+type Admission = "accepted" | "duplicate" | "conflict" | "unsupported";
+
 export interface ApiOptions {
   /** Path of the Unix socket. */
   socket: string;
   /** Where commands go: the agent handler's intake. */
-  handler: Intake;
+  handler: Intake & { authorizeApp?: (id: string) => boolean };
+  admit?: (message: Extract<Command, { type: "message.send" }>) => Admission | Promise<Admission>;
   events: ApiEvents;
   /** The owner's bots: a message.send with a botId goes to that bot's chat. Without it such a message answers 503, and an unknown bot 404 with it. */
   bots?: Pick<BotStore, "get">;
@@ -362,6 +366,12 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
     if (!parsed.ok) return sendJson(res, 400, { error: parsed.error });
     const trigger = req.headers[DEVICE_ROLE_HEADER] === "trigger";
     if (trigger && parsed.command.type !== "task.run") return sendJson(res, 403, { error: TRIGGER_ONLY_RUNS });
+    if (opts.admit || handler.authorizeApp) {
+      const id = req.headers[DEVICE_ID_HEADER];
+      if (req.headers[DEVICE_ROLE_HEADER] !== undefined || typeof id !== "string" || !handler.authorizeApp?.(id)) {
+        return sendJson(res, 403, { error: "an authorized app device is required" });
+      }
+    }
 
     // "alfred" means the same as no botId, and the key is dropped, so nothing downstream sees it. A message or a task for another bot
     // goes on with the bot's id when the store has the bot; 404 when it does not, and without a bot store neither can be served: 503.
@@ -468,6 +478,13 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
     const files = command.files ?? [];
     const missing = files.findIndex((file) => !inboxFile(file.path));
     if (missing >= 0) return sendJson(res, 400, { error: `files.${missing}.path: no such file in the inbox` });
+    if (opts.admit) {
+      const status = await opts.admit(forBot ? { ...command, botId: forBot } : command);
+      if (status === "accepted") return sendJson(res, 202, { accepted: true });
+      if (status === "duplicate") return sendJson(res, 200, { accepted: false, duplicate: true });
+      if (status === "conflict") return sendJson(res, 409, { error: "message conflicts with an existing turn" });
+      return sendJson(res, 400, { error: "unsupported message" });
+    }
     if (accepted.has(command.clientId)) return sendJson(res, 200, { accepted: false, duplicate: true });
     // Remembered before the handler is awaited, so a second post of the same id meanwhile is a duplicate.
     remember(command.clientId);

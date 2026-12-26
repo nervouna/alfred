@@ -5,12 +5,14 @@ import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 
 import type { QuestionOutcome } from "../../agent/questions.ts";
-import { DEFAULT_BOT_ID as bot, QuestionSchema } from "../../api/schema.ts";
+import { DEFAULT_BOT_ID as bot, type Question, QuestionSchema } from "../../api/schema.ts";
 import { DeviceStore } from "../../workbench/devices.ts";
 import { Budget, type BudgetPolicy } from "../budget/index.ts";
-import { Journal } from "../journal/index.ts";
+import { Journal, type JournalEvent } from "../journal/index.ts";
 import { ModelPolicy, type Assignment, type Choice, type Proposal } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
+import { OperationStore } from "../operations/store.ts";
+import { deliveryCharge } from "./charge.ts";
 import { computerOperations, type ScratchComputer } from "./computer.ts";
 import { dispatch } from "./dispatch.ts";
 import { History } from "./history.ts";
@@ -50,6 +52,7 @@ export class TurnHome {
   readonly #device: string;
   readonly #connections: DatabaseSync[] = [];
   readonly #core: DatabaseSync;
+  readonly #commands: DatabaseSync;
   readonly #journal: Journal;
   readonly #models: ModelPolicy;
   readonly #history: History;
@@ -69,6 +72,7 @@ export class TurnHome {
       if (!owner || owner.role) throw new Error("Paired owner required");
       this.#device = owner.id;
       const commands = new DatabaseSync(join(directory, "commands.sqlite"));
+      this.#commands = commands;
       this.#connections.push(commands);
       this.#journal = new Journal(commands);
       this.#core = new DatabaseSync(join(directory, "core.sqlite"));
@@ -148,14 +152,25 @@ export class TurnHome {
     });
   }
 
-  submit({ clientId, text }: { clientId: string; text: string }) {
+  submit({ clientId, text }: { clientId: string; text: string }, choice?: Choice) {
     this.#authorize();
     const events = this.events(0);
     const last = events.at(-1);
-    if (last && !events.some((event) => event.clientId === clientId)) {
+    const existing = events.some((event) => event.clientId === clientId);
+    if (last && !existing) {
       const terminal = last.kind === "done" || last.kind === "failed" || last.kind === "stopped";
       const uncertain = this.#operations(last.runId).inspect(operationId(last.runId))?.outcome === "uncertain";
       if (!terminal || uncertain) return { status: "conflict" } as const;
+    }
+    if (choice && !existing) {
+      this.#commands.exec(`CREATE TABLE IF NOT EXISTS gateway_routes (
+        clientId TEXT PRIMARY KEY, version INTEGER NOT NULL, route TEXT NOT NULL
+      ) STRICT`);
+      const saved = this.#commands.prepare(`
+        INSERT INTO gateway_routes (clientId, version, route) VALUES (?, 1, ?)
+        ON CONFLICT(clientId) DO UPDATE SET route = excluded.route WHERE version = 1
+      `).run(clientId, this.#route(text, choice));
+      if (saved.changes !== 1) throw new Error("Destination not recorded");
     }
     const admission = this.#journal.admit(this.#owner, { type: "message.send", clientId, text });
     if (admission.status === "accepted") this.#history.audit(admission.receipt.runId, "submit", this.#device);
@@ -165,6 +180,89 @@ export class TurnHome {
   events(after: number) {
     this.#authorize();
     return this.#journal.readAfter(this.#owner, bot, after, Number.MAX_SAFE_INTEGER);
+  }
+
+  #route(text: string, choice: Choice) {
+    const digest = createHash("sha256").update(text).digest("hex");
+    return JSON.stringify({ principal: this.#owner, bot, device: this.#device, computer: this.#options.computer.id, choice, digest });
+  }
+
+  bindDestination(runId: string, choice: Choice) {
+    this.#authorize();
+    const { intent, state } = this.#run(runId);
+    const row = this.#commands.prepare("SELECT version, route FROM gateway_routes WHERE clientId = ?").get(intent.clientId);
+    if (row?.version !== 1 || row.route !== this.#route(intent.text, choice)) throw new Error("Destination changed");
+    const device = this.#history.devices(runId).submit;
+    if (!device && state === "accepted") this.#history.audit(runId, "submit", this.#device);
+    else if (device !== this.#device) throw new Error("Missing submitter");
+    const pinned = this.#models.inspect(this.#assignment(runId))?.choice;
+    if (pinned) {
+      if (!isDeepStrictEqual(pinned, choice)) throw new Error("Destination changed");
+      return;
+    }
+    if (state !== "accepted" || !this.approve(this.offer(runId, choice))) throw new Error("Destination unavailable");
+  }
+
+  authorizeApp(id: string) {
+    return this.#authorized() && id === this.#device;
+  }
+
+  resumeWrite(runId: string) {
+    this.#authorize();
+    const id = operationId(runId);
+    const { pending, state } = this.#run(runId);
+    if (state !== "running" && pending?.decisionId !== id) return false;
+    if (this.#operations(runId).inspect(id)?.outcome !== "approved") return false;
+    if (pending && this.#journal.resume(this.#owner, runId, id).status !== "applied") {
+      throw new Error("Approval not recorded");
+    }
+    const call = this.#history.call(runId);
+    const current = this.#operations(runId, new AbortController().signal);
+    if (!call || this.#history.devices(runId).answer !== this.#device || current.propose(id, call).outcome !== "approved") {
+      this.#block(runId, "Computer approval is no longer valid", "authorization." + runId);
+      return false;
+    }
+    const { computer } = this.#options;
+    if (computer.hub.online(computer.id)) return true;
+    const waiting = this.#journal.append(this.#owner, runId, "runner", "Waiting for computer " + computer.id);
+    if (!("event" in waiting)) throw new Error("Runner wait not recorded");
+    return false;
+  }
+
+  requestText(runId: string) {
+    this.#authorize();
+    return this.#run(runId).intent.text;
+  }
+
+  terminalCharge(fact: JournalEvent) {
+    this.#authorize();
+    const [saved] = this.#journal.readAfter(this.#owner, bot, fact.id - 1, 1);
+    if (!isDeepStrictEqual(saved, fact) || !["stopped", "done", "failed"].includes(fact.kind)) {
+      throw new Error("Invalid terminal event");
+    }
+    const { runId } = fact;
+    return deliveryCharge(this.#core, fact, () => {
+      const model = this.#models.inspect(this.#assignment(runId))?.choice?.model ?? null;
+      const spend = this.#budget.report(this.#owner, runId);
+      if (spend.runMicros > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("Charge out of range");
+      const unresolved = spend.pending.some((charge) => charge.runId === runId);
+      return { model, micros: Number(spend.runMicros), unresolved };
+    });
+  }
+
+  decision(runId: string, card: Question) {
+    this.#authorize();
+    this.#run(runId);
+    const existing = this.#core.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'operation_writes'").get();
+    if (!existing) throw new Error("Missing operation history");
+    const operation = new OperationStore(this.#core).get(operationId(runId));
+    if (!operation) throw new Error("Missing operation");
+    const { intent } = operation;
+    if (intent.runId !== runId || intent.principal !== this.#owner || intent.conversationId !== bot ||
+        intent.botId !== bot || !isDeepStrictEqual(card, operation.card)) {
+      throw new Error("Invalid operation history");
+    }
+    return this.#history.devices(runId).answer ? operation.decision : null;
   }
 
   subscribe(listener: (runId: string, delta: string) => void) {

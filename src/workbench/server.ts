@@ -224,6 +224,7 @@ function serveRaw(real: string, rel: string, stat: fs.Stats, download: boolean):
 
 export interface HandlerOptions {
   workspace: string;
+  appDeviceId?: string;
   /** Checks the Access JWT; undefined for the Unix socket and --dev. */
   access?: AccessVerifier;
   /** The paired devices /api/ authenticates against; the default store when omitted. */
@@ -346,6 +347,7 @@ function accessToken(req: http.IncomingMessage): string | undefined {
 
 interface ApiContext {
   access?: AccessVerifier;
+  appDeviceId?: string;
   devices: DeviceStore;
   workspace: string;
   /** Alfred's command socket; undefined when the API is off. */
@@ -625,6 +627,9 @@ async function apiRoute(req: http.IncomingMessage, url: URL, ctx: ApiContext): P
   if (!device) {
     return refuse(401, "token" in bearer ? "not a paired device" : bearer.reason, "A paired device's token is required.", { "WWW-Authenticate": "Bearer" });
   }
+  if (!device.role && ctx.appDeviceId !== undefined && ctx.appDeviceId !== device.id) {
+    return refuse(403, "different app device", "This app device is not authorized.");
+  }
   const method = req.method ?? "";
   // A trigger device may only POST /api/commands, and there only to run a task; the rest of the gate is in forwardCommand.
   if (device.role === "trigger" && !(method === "POST" && url.pathname === "/api/commands")) return refuse(403, `trigger device ${device.id} asked for something else`, TRIGGER_REFUSAL);
@@ -642,7 +647,11 @@ async function apiRoute(req: http.IncomingMessage, url: URL, ctx: ApiContext): P
     method === want ? handle() : jsonError(405, `Only ${want} is allowed here.`, { Allow: want });
   const p = url.pathname;
   if (p === "/api/ping") return only("GET", () => ({ status: 204, headers: {}, body: "" }));
-  if (p === "/api/commands") return only("POST", () => forwardCommand(req, ctx.alfred, ctx.gone, device.role === "trigger" ? "trigger" : undefined));
+  if (p === "/api/commands") {
+    const role = device.role === "trigger" ? "trigger" : undefined;
+    const appId = ctx.appDeviceId !== undefined && !device.role ? device.id : undefined;
+    return only("POST", () => forwardCommand(req, ctx.alfred, ctx.gone, role, appId));
+  }
   if (p === "/api/uploads") return only("POST", () => forwardUpload(req, url.searchParams.get("name"), ctx.alfred, ctx.gone));
   if (p === "/api/events") return only("GET", () => forwardEvents(req, url, ctx.alfred, ctx.gone));
   if (p.startsWith(SPEECH_PATH)) return only("GET", () => forwardSpeech(decodeSegment(p.slice(SPEECH_PATH.length)), ctx.alfred, ctx.gone));
@@ -710,7 +719,10 @@ export function createHandler(opts: HandlerOptions): (req: http.IncomingMessage,
     }
     try {
       if (url?.pathname.startsWith(API_PREFIX)) {
-        return send(await apiRoute(req, url, { access: opts.access, devices, workspace: opts.workspace, alfred, gone: gone.signal, revokeCheckMs: opts.revokeCheckMs ?? REVOKE_CHECK_MS }));
+        return send(await apiRoute(req, url, {
+          access: opts.access, devices, appDeviceId: opts.appDeviceId, workspace: opts.workspace,
+          alfred, gone: gone.signal, revokeCheckMs: opts.revokeCheckMs ?? REVOKE_CHECK_MS,
+        }));
       }
       if (req.method !== "GET") {
         res.writeHead(405, { ...BASE_HEADERS, Allow: "GET", "Content-Type": "text/plain; charset=utf-8" });
