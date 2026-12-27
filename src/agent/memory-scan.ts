@@ -33,6 +33,9 @@ import {
   writeFileAtomic,
 } from "./memory.ts";
 import type { Memory } from "./memory.ts";
+import { transcriptDirs } from "./transcript-dirs.ts";
+
+export { transcriptDirs };
 
 export const MEMORY_SCAN_STATE_FILE = path.join(STATE_DIR, "memory-scan.json");
 /** Held by a scan's write step and by the owner's edits; never for extraction. */
@@ -254,17 +257,6 @@ export function readTranscript(file: string, offset: number, limits: ReadLimits 
     fs.closeSync(fd);
   }
   return { messages: parser.messages, next };
-}
-
-/** Claude Code keys a project's transcripts by its working directory with every non-alphanumeric character replaced. */
-export function transcriptDirs(configDir: string, workspace: string): string[] {
-  const cwds = new Set([path.resolve(workspace)]);
-  try {
-    cwds.add(fs.realpathSync(workspace));
-  } catch {}
-  return [...cwds]
-    .map((cwd) => path.join(configDir, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-")))
-    .filter((dir) => fs.existsSync(dir));
 }
 
 interface ScanState {
