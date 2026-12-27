@@ -366,7 +366,7 @@ export class TurnHome {
 
   #note(runId: string, choice: Choice, signal: AbortSignal) {
     const { directory, note, runtime } = this.#options;
-    if (!note && !this.#history.readTurns().has(runId)) return;
+    if (!this.#history.readTurns().has(runId) && note?.current() === undefined) return;
     const operations = this.#operations(runId, signal);
     if (!note || runtime.responses || operations.inspect(operationId(runId))) throw new Error("Read unavailable");
     return new SelectedNote(this.#core, {

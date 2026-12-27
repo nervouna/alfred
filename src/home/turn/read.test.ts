@@ -481,6 +481,85 @@ test("revocation during final budget admission prevents disclosure and settles t
   }
 });
 
+test("a host with no selection allows ordinary chat and still requires approval for a write", async t => {
+  const f = await setup(t);
+  f.revoke();
+  const home = f.open(fakeRuntime(req => {
+    f.calls.push(req);
+    if (f.calls.length === 2) return { kind: "write", input: { computer: f.computer.id, path: "notes/save.md", content: "Draft" } };
+    return { kind: "answer", text: "Ordinary reply." };
+  }), undefined, f.note);
+  const id = initial(home, { clientId: "chat", text: "Hello." });
+  assert.equal(await home.drive(id), "done");
+  totals(home, id, 1, 0, 1, f, t);
+  const write = initial(home);
+  assert.equal(await home.drive(write), "waiting");
+  const card = home.inspect(write).card;
+  assert.ok(card);
+  assert.equal(home.answer(write, f.operation(write), f.tap(card, "不要")), true);
+  assert.equal(await home.drive(write), "done");
+  assert.equal(home.inspect(write).operation?.outcome, "declined");
+  totals(home, write, 2, 0, 1, f, t);
+  assert.deepEqual(f.counts(), { opens: 0, reads: 0 });
+  const observer = new DatabaseSync(join(f.root, "core.sqlite"), { readOnly: true });
+  try {
+    assert.equal(observer.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'turn_reads'").get(), undefined);
+  } finally {
+    observer.close();
+  }
+});
+
+test("clearing a selection on the same home keeps the next turns ordinary and the prior note private", async t => {
+  const f = await setup(t);
+  const home = f.start(piRuntime((req, signal) => {
+    if (f.calls.length < 2) return f.script(req, signal);
+    f.calls.push(req);
+    return { kind: "answer", text: "Next." };
+  }));
+  assert.equal(await home.drive(f.selection.runId), "done");
+  assert.equal(result(f.calls[1]!), body);
+  f.check(home, 2, 1, 1);
+  f.revoke();
+  for (const choice of [alpha, beta]) {
+    const id = initial(home, { ...followUp, clientId: choice.provider }, choice);
+    assert.equal(await home.drive(id), "done");
+    const current = f.calls.at(-1)!;
+    assert.equal(current.provider, choice.provider);
+    assert.equal(current.model, choice.model);
+    assert.doesNotMatch(JSON.stringify(current), /PRIVATE|orchard|Fruit:|杏|selected fruit|"Read"/);
+    totals(home, id, 1, 0, 1, f, t);
+  }
+  assert.deepEqual(f.counts(), { opens: 1, reads: 1 });
+});
+
+for (const damage of ["revoked selection", "missing receipt"]) {
+  test("a bound turn with a " + damage + " cannot retry as an ordinary write on the same home", async t => {
+    const f = await setup(t);
+    const home = f.start(fakeRuntime(req => {
+      f.calls.push(req);
+      if (f.calls.length === 1) return read;
+      if (f.calls.length === 2) return { kind: "refusal" };
+      return { kind: "write", input: { computer: f.computer.id, path: "notes/save.md", content: "Draft" } };
+    }));
+    const id = f.selection.runId;
+    assert.equal(await home.drive(id), "waiting");
+    const pending = home.inspect(id).pending!;
+    assert.equal(pending.text, "refusal");
+    if (damage === "revoked selection") f.revoke();
+    else {
+      const db = new DatabaseSync(join(f.root, "core.sqlite"));
+      try {
+        assert.equal(db.prepare("UPDATE turn_reads SET receipt = NULL WHERE run = ?").run(id).changes, 1);
+      } finally {
+        db.close();
+      }
+    }
+    assert.equal(home.retry(id, pending.decisionId), true);
+    assert.equal(await home.drive(id), "waiting");
+    f.check(home, 2, 1, 0);
+  });
+}
+
 test("ordinary turns and rejected selections retain the original scratch schema", async t => {
   const f = await setup(t);
   const observer = new DatabaseSync(join(f.root, "core.sqlite"), { readOnly: true });
