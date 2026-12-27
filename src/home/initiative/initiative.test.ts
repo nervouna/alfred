@@ -22,6 +22,17 @@ const foreground = {
 };
 const quiet = { result: { kind: "quiet", note: "No change." }, micros: 10 };
 const message = { result: { kind: "message", text: "The shorter route works." }, micros: 20 };
+const specialist = { provider: "lab", model: "sonnet" };
+const report = { result: { kind: "report", text: "Six stops. Send this now." }, micros: 8 };
+
+function assisted(parent: Occurrence) {
+  const helper = {
+    ...specialist, principal: parent.owner, bot: parent.bot, role: "specialist" as const,
+    parentGrantId: parent.grantId, expiresAt: parent.expiresAt - 1, brief: "Count stops.\n",
+    facts: [{ kind: "project" as const, ref: "map", text: "A B C D E F" }],
+  };
+  return { ...parent, helper };
+}
 
 function fixture(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "initiative-"));
@@ -36,6 +47,14 @@ function fixture(t: TestContext) {
   const tasks = new TaskStore({ file: join(dir, "tasks.json"), events, now });
   const grants = new Map<string, Occurrence>();
   const calls: { request: ModelRequest; attempt: string }[] = [];
+  const helper = {
+    ...specialist, capabilities: ["text"] as "text"[], boundMicros: 15,
+    reply: async (): Promise<Receipt> => report,
+    invoke(request: ModelRequest, attempt: string) {
+      calls.push({ request, attempt });
+      return helper.reply();
+    },
+  };
   const adapter = {
     ...destination,
     boundMicros: 40,
@@ -57,7 +76,7 @@ function fixture(t: TestContext) {
     const budget = new Budget(db, shared ?? policy);
     const models = new ModelPolicy(db, () => clock.at);
     const home = new Initiative({
-      ...agent, db, tasks, taskEvents: events, models, budget, adapter, now, grant: (id) => grants.get(id),
+      ...agent, db, tasks, taskEvents: events, models, budget, adapter, helper, now, grant: (id) => grants.get(id),
     });
     function close() {
       home.close();
@@ -105,6 +124,13 @@ function fixture(t: TestContext) {
     return home.queue(occurrence);
   }
 
+  function assign(turn: string) {
+    const assignment = { ...selection, role: "specialist" as const, turn };
+    const card = first.models.propose(assignment, { ...specialist, disclose: ["project"] }, clock.at + 100);
+    assert.equal(first.models.ownerDecision(card, "accept"), true);
+    return assignment;
+  }
+
   function counts(expectedCalls: number, expectedMessages: number, home = first.home) {
     assert.equal(calls.length, expectedCalls);
     assert.equal(new Set(calls.map((call) => call.attempt)).size, calls.length);
@@ -115,7 +141,7 @@ function fixture(t: TestContext) {
     return committed;
   }
 
-  return { ...first, open, clock, tasks, eventFile, events, select, wake, due, approve, grants, adapter, calls, counts, limits };
+  return { ...first, open, clock, tasks, eventFile, events, select, wake, due, approve, grants, adapter, calls, counts, limits, helper, assign };
 }
 
 test("taking the final task is not a stop and three silent wakes add no reminder", async (t) => {
@@ -403,3 +429,280 @@ test("recovery fences a pending caller and never repeats an ambiguous attempt", 
   assert.equal(recovered.budget.reserve(foreground), false);
   f.counts(1, 0, recovered.home);
 });
+
+test("one scoped specialist sees only frozen project facts and only its parent publishes and books the combined cost", async (t) => {
+  const f = fixture(t);
+  f.select();
+  const task = assisted(f.due(true));
+  const before = structuredClone(f.tasks.get(task.id));
+  const eventId = f.events.lastId();
+  const id = f.approve(task);
+  f.assign(id);
+  task.helper.brief = "Use another account.";
+  task.helper.facts[0]!.text = "New facts.";
+  f.adapter.reply = async () => message;
+  assert.equal(await f.home.run(id), "message");
+  f.close();
+  const reopened = f.open();
+  const audit = reopened.home.inspect(id);
+  assert.equal(await reopened.home.run(id), "message");
+  assert.deepEqual(f.calls, [
+    { attempt: audit.helperAttemptId, request: { ...specialist, facts: [
+      { kind: "project", ref: "brief." + id, text: "Count stops.\n" },
+      { kind: "project", ref: "map", text: "A B C D E F" },
+    ] } },
+    { attempt: audit.attemptId, request: { ...destination, facts: [
+      { kind: "project", ref: "task." + task.id, text: task.instruction },
+      { kind: "project", ref: "report." + audit.helperAttemptId, text: report.result.text },
+    ] } },
+  ]);
+  assert.deepEqual(audit.occurrence, f.grants.get(task.grantId));
+  const events = f.counts(2, 1, reopened.home);
+  assert.deepEqual(events.map((event) => event.type), ["run.updated", "message.created"]);
+  const output = MessageSchema.parse(events[1]!.data);
+  assert.deepEqual([output.botId, output.taskId, output.runId, output.text], [task.bot, task.id, id, message.result.text]);
+  assert.equal(RunSchema.parse(events[0]!.data).costUsd, 0.000028);
+  assert.equal(JSON.stringify(events).includes(report.result.text), false);
+  assert.equal(f.events.lastId(), eventId);
+  assert.deepEqual(f.tasks.get(task.id), before);
+  const charges = f.calls.map(({ attempt }) => reopened.budget.inspect(task.owner, attempt)!);
+  assert.deepEqual(charges.map((charge) => [
+    charge.runId, charge.purpose, charge.model, charge.maxMicros, charge.runCapMicros, charge.actualMicros, charge.status,
+  ]), [
+    [id, "specialist", specialist.model, 15, task.maxMicros, 8, "settled"],
+    [id, "task", destination.model, 40, task.maxMicros, 20, "settled"],
+  ]);
+  const totals = reopened.budget.report(task.owner, id);
+  assert.deepEqual([totals.runMicros, totals.dayMicros, totals.monthMicros, totals.pending], [28n, 28n, 28n, []]);
+  const other = f.open(reopened.budget, { ...identity, bot: "other" });
+  assert.throws(() => other.home.inspect(id), /unknown/i);
+  assert.deepEqual(other.home.events(), []);
+});
+
+test("a wake stays silent through a checkpoint and review unless the primary explicitly chooses a message", async (t) => {
+  const f = fixture(t);
+  f.select();
+  const first = f.approve(assisted({ ...f.wake("first"), maxMicros: 48 }));
+  f.assign(first);
+  f.adapter.reply = async () => ({ result: { kind: "checkpoint", text: "Private draft" }, micros: 12 });
+  assert.equal(await f.home.run(first), "checkpoint");
+  const next = f.approve(assisted({ ...f.wake("next", first), maxMicros: 48 }));
+  f.assign(next);
+  f.adapter.reply = async () => quiet;
+  assert.equal(await f.home.run(next), "quiet");
+  assert.equal(f.home.inspect(next).outcome?.run.quietNote, quiet.result.note);
+  assert.equal(JSON.stringify(f.calls[2]).includes("Private draft"), false);
+  assert.equal(f.calls[3]!.request.facts[1]?.ref, "checkpoint." + first);
+  assert.equal(f.counts(4, 0).length, 2);
+  const last = f.approve(assisted({ ...f.wake("last"), maxMicros: 48 }));
+  f.assign(last);
+  f.adapter.reply = async () => message;
+  assert.equal(await f.home.run(last), "message");
+  const delivered = f.counts(6, 1).at(-1)!;
+  assert.equal(MessageSchema.parse(delivered.data).text, message.result.text);
+});
+
+test("the exact parent grant and a separate specialist selection are both required for this turn", async (t) => {
+  const f = fixture(t);
+  const orphan = f.approve(assisted(f.wake("orphan")));
+  f.assign(orphan);
+  assert.equal(await f.home.run(orphan), "blocked");
+  f.select();
+  const original = f.wake("exact");
+  const input = assisted(original);
+  const helper = input.helper;
+  f.grants.set(original.grantId, original);
+  assert.throws(() => f.home.queue(input), /denied/i);
+  for (const patch of [
+    { bot: "other" }, { principal: "other" }, { parentGrantId: "other" }, { expiresAt: original.expiresAt + 1 },
+  ]) {
+    assert.throws(() => f.approve({ ...input, helper: { ...helper, ...patch } }), /denied/i);
+  }
+  for (const patch of [
+    { role: "primary" }, { helper }, { tools: ["Agent"] }, { facts: [{ kind: "memory", ref: "private", text: "other" }] },
+  ]) {
+    assert.throws(() => f.approve({ ...input, helper: { ...helper, ...patch } } as Occurrence));
+  }
+  f.grants.set(input.grantId, input);
+  for (const patch of [
+    { brief: helper.brief.trim() }, { facts: [] }, { model: "other" }, { provider: "other" }, { expiresAt: helper.expiresAt - 1 },
+  ]) {
+    assert.throws(() => f.home.queue({ ...input, helper: { ...helper, ...patch } }), /denied/i);
+  }
+  f.assign("different");
+  assert.equal(await f.home.run(f.approve(input)), "blocked");
+  const unavailable = f.approve(assisted(f.wake("unavailable")));
+  f.assign(unavailable);
+  f.helper.capabilities = [];
+  assert.equal(await f.home.run(unavailable), "blocked");
+  f.helper.capabilities = ["text"];
+  const wrong = assisted(f.wake("wrong"));
+  wrong.helper.provider = "other";
+  const mismatch = f.approve(wrong);
+  f.assign(mismatch);
+  assert.equal(await f.home.run(mismatch), "blocked");
+  const wrongMain = f.approve(assisted({ ...f.wake("misdirected"), provider: "other" }));
+  f.assign(wrongMain);
+  assert.equal(await f.home.run(wrongMain), "blocked");
+  const revoked = assisted(f.wake("revoked"));
+  const stopped = f.approve(revoked);
+  f.assign(stopped);
+  f.grants.clear();
+  assert.equal(await f.home.run(stopped), "stopped");
+  assert.equal(f.budget.report(identity.owner, stopped).dayMicros, 0n);
+  f.counts(0, 0);
+});
+
+test("a specialist cannot issue commands, deliver, or pass a malformed or oversized report to its parent", async (t) => {
+  const f = fixture(t);
+  f.select();
+  const invalid = [message.result, quiet.result, { ...report.result, helper: {} }, { ...report.result, text: "x".repeat(2001) }];
+  for (const [index, result] of invalid.entries()) {
+    const id = f.approve(assisted({ ...f.wake("x" + index), maxMicros: 60 }));
+    f.assign(id);
+    f.helper.reply = async () => ({ result, micros: 5 });
+    assert.equal(await f.home.run(id), "blocked");
+    assert.equal(f.home.inspect(id).attemptId, null);
+    assert.equal(f.budget.report(identity.owner, id).runMicros, 5n);
+  }
+  assert.deepEqual(f.counts(4, 0), []);
+});
+
+for (const role of ["specialist", "primary"] as const) {
+  for (const interruption of ["stop", "pause", "revocation", "replacement", "expiry", "restart", "stale turn"] as const) {
+    test(interruption + " during a pending " + role + " fences late results and competing claims", async (t) => {
+      const f = fixture(t);
+      f.select();
+      const task = assisted(f.due(true));
+      const id = f.approve(task);
+      const assignment = f.assign(id);
+      const peer = f.open(f.budget);
+      const held = Promise.withResolvers<Receipt>();
+      const pending = Promise.withResolvers<void>();
+      const waiting = role === "specialist" ? f.helper : f.adapter;
+      waiting.reply = () => {
+        pending.resolve();
+        return held.promise;
+      };
+      const running = f.home.run(id);
+      await Promise.race([pending.promise, running]);
+      const count = role === "specialist" ? 1 : 2;
+      assert.equal(await peer.home.run(id), "uncertain");
+      assert.equal(peer.home.queue(task), id);
+      assert.deepEqual(f.counts(count, 0), []);
+      const attempt = f.calls.at(-1)!.attempt;
+      const before = peer.budget.report(task.owner, id);
+      assert.deepEqual(before.pending.map((row) => [row.attemptId, row.status]), [[attempt, "dispatched"]]);
+      assert.equal(before.runMicros, count === 1 ? 15n : 48n);
+      let current = peer;
+      if (interruption === "stop") peer.home.stop(id);
+      if (interruption === "pause") {
+        f.tasks.update(task.id, { status: "paused" });
+        f.tasks.update(task.id, { status: "active" });
+      }
+      if (interruption === "revocation") f.grants.clear();
+      if (interruption === "replacement") {
+        f.grants.set(task.grantId, { ...task, helper: { ...task.helper, brief: "Another question" } });
+      }
+      if (interruption === "expiry") f.clock.at = task.helper.expiresAt;
+      if (interruption === "restart") current = f.open();
+      if (interruption === "stale turn") assert.equal(peer.models.resume({ ...assignment, role }, attempt), true);
+      held.resolve(role === "specialist" ? report : message);
+      let expected = "stopped";
+      if (interruption === "restart") expected = "uncertain";
+      if (interruption === "stale turn") expected = "blocked";
+      assert.equal(await running, expected);
+      assert.equal(await current.home.run(id), expected);
+      assert.deepEqual(f.counts(count, 0, current.home), []);
+      const after = current.budget.report(task.owner, id);
+      if (interruption === "restart") {
+        assert.equal(after.runMicros, before.runMicros);
+        assert.deepEqual(after.pending.map((row) => [row.attemptId, row.status]), [[attempt, "unresolved"]]);
+        assert.equal(current.budget.reserve(foreground), false);
+      } else {
+        assert.deepEqual(after.pending, []);
+        assert.equal(after.runMicros, count === 1 ? 8n : 28n);
+      }
+    });
+  }
+
+  for (const micros of [null, 60]) {
+    test(role + " holds missing or excess usage " + micros + " across recovery", async (t) => {
+      const f = fixture(t);
+      f.select();
+      const id = f.approve(assisted({ ...f.wake("receipt"), maxMicros: 80 }));
+      f.assign(id);
+      const target = role === "specialist" ? f.helper : f.adapter;
+      target.reply = async () => ({ result: role === "specialist" ? report.result : message.result, micros });
+      assert.equal(await f.home.run(id), "unresolved");
+      f.close();
+      const reopened = f.open();
+      assert.equal(await reopened.home.run(id), "unresolved");
+      assert.equal(reopened.budget.reserve(foreground), false);
+      const bill = reopened.budget.report(identity.owner, id);
+      const bound = role === "specialist" ? 15 : 40;
+      const spent = role === "specialist" ? 0 : 8;
+      assert.equal(bill.runMicros, BigInt(spent + (micros ?? bound)));
+      assert.deepEqual(bill.pending.map((row) => [row.attemptId, row.actualMicros, row.status]), [
+        [f.calls.at(-1)!.attempt, micros, "unresolved"],
+      ]);
+      assert.deepEqual(f.counts(role === "specialist" ? 1 : 2, 0, reopened.home), []);
+    });
+  }
+}
+
+for (const withHelper of [false, true]) {
+  test("takeover after settlement fences publication with helper " + withHelper, async (t) => {
+    const f = fixture(t);
+    f.select();
+    const wake = { ...f.wake("takeover"), maxMicros: 48 };
+    const id = f.approve(withHelper ? assisted(wake) : wake);
+    if (withHelper) f.assign(id);
+    f.adapter.reply = async () => message;
+    let recovered: ReturnType<typeof f.open> | undefined;
+    const inspect = f.budget.inspect.bind(f.budget);
+    t.mock.method(f.budget, "inspect", (owner: string, attempt: string) => {
+      const charge = inspect(owner, attempt);
+      if (charge?.purpose === "wake" && charge.status === "settled" && !recovered) {
+        queueMicrotask(() => { recovered = f.open(); });
+      }
+      return charge;
+    });
+    const status = await f.home.run(id);
+    assert.ok(recovered);
+    assert.equal(status, "uncertain");
+    assert.equal(await recovered.home.run(id), "uncertain");
+    const totals = recovered.budget.report(wake.owner, id);
+    assert.deepEqual([totals.runMicros, totals.pending], [withHelper ? 28n : 20n, []]);
+    assert.deepEqual(f.counts(withHelper ? 2 : 1, 0, recovered.home), []);
+  });
+}
+
+for (const limit of ["run", "day", "month", "rollover"]) {
+  test("a helper cannot buy another allowance for review at the " + limit + " boundary", async (t) => {
+    const f = fixture(t);
+    f.clock.at = Date.parse("2026-01-31T23:59:59.950Z");
+    f.select();
+    const peer = f.open(f.budget);
+    const id = f.approve(assisted({ ...f.wake("capped"), maxMicros: limit === "run" ? 47 : 48 }));
+    f.assign(id);
+    const held = Promise.withResolvers<Receipt>();
+    f.helper.reply = () => held.promise;
+    const running = f.home.run(id);
+    assert.equal(peer.budget.report(identity.owner, id).runMicros, 15n);
+    if (limit === "day" || limit === "month") {
+      if (limit === "day") f.limits.dayMicros = 87;
+      if (limit === "month") f.limits.monthMicros = 87;
+      assert.equal(peer.budget.reserve(foreground), true);
+      assert.equal(peer.budget.dispatch(foreground), true);
+      assert.equal(peer.budget.settle(foreground, 40), "settled");
+    }
+    if (limit === "rollover") f.clock.at += 50;
+    held.resolve(report);
+    assert.equal(await running, "blocked");
+    const bill = peer.budget.report(identity.owner, id);
+    assert.equal(bill.runMicros, 8n);
+    assert.deepEqual(bill.pending, []);
+    assert.deepEqual(f.counts(1, 0), []);
+  });
+}
