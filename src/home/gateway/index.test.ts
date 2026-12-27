@@ -39,13 +39,15 @@ const { Journal } = await import("../journal/index.ts");
 const { alpha, beta, command, content, messages, model, path, policy } = await import("../turn/fixtures.ts");
 const { TurnHome } = await import("../turn/index.ts");
 const { piRuntime } = await import("../turn/pi.ts");
-const { homeGateway } = await import("./index.ts");
+const { homeGateway, openRunnerGateway } = await import("./index.ts");
 
 const send = { type: "message.send", clientId: "original", text: "  Hello\n你好  " } as const;
 const write = { ...command, type: "message.send" } as const;
 const timeout = () => AbortSignal.timeout(12_000);
 
-function scratch(t: TestContext, targets?: ReadonlyMap<string, { runId: string; position: number }>, window?: InputWindow) {
+function scratch(
+  t: TestContext, targets?: ReadonlyMap<string, { runId: string; position: number }>, window?: InputWindow, automatic = false,
+) {
   const directory = mkdtempSync(join(tmp, "h-"));
   const socket = join(directory, "api.sock");
   const devices = new DeviceStore(join(directory, "devices"));
@@ -63,15 +65,19 @@ function scratch(t: TestContext, targets?: ReadonlyMap<string, { runId: string; 
     online = true,
     choice: Choice = alpha,
   ) {
-    const hub = new JobHub();
-    const runtime = piRuntime(reply ? (input, signal) => {
+    const hub = new JobHub(automatic ? { reconnectWindowMs: 0 } : {});
+    const runtime = piRuntime((input, signal) => {
+      if (!reply && (!automatic || messages(input).at(-1)?.content !== steer.text)) return script(input, signal);
       calls.push(input);
-      return reply(input, signal);
-    } : script, undefined, window);
-    const home = new TurnHome({
+      if (reply) return reply(input, signal);
+      return { kind: "answer", text: "茶" };
+    }, undefined, window);
+    const options = {
       directory, token: owner.token, policy, runCapMicros: 20_000, runtime,
       computer: { id: computer.id, unlocked: () => true, hub },
-    });
+    };
+    const service = automatic ? await openRunnerGateway(options, choice, targets) : undefined;
+    const home = service?.home ?? new TurnHome(options);
     const server = createServer(createHandler({ workspace, devices, apiSocket: socket, appDeviceId: owner.id }));
     let closeApi: (() => Promise<void>) | undefined;
     let runner: InstanceType<typeof FakeRunner> | undefined;
@@ -85,12 +91,13 @@ function scratch(t: TestContext, targets?: ReadonlyMap<string, { runId: string; 
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await closeApi?.();
       await setImmediate();
-      await home.close();
+      if (service) await service.close();
+      else await home.close();
     }
     t.after(close);
-    const gateway = homeGateway(home, choice, targets);
+    const gateway = service ?? homeGateway(home, choice, targets);
     closeApi = await startApi({
-      socket, ...gateway, admit: wrap?.(gateway.admit) ?? gateway.admit, computers: hub, pageSize: 1,
+      socket, ...gateway, admit: wrap?.(gateway.admit) ?? gateway.admit, computers: service?.computers ?? hub, pageSize: 1,
     });
     server.listen(0, "127.0.0.1");
     await once(server, "listening", { signal: timeout() });
@@ -129,7 +136,7 @@ function scratch(t: TestContext, targets?: ReadonlyMap<string, { runId: string; 
         return text;
       };
     }
-    return { home, gateway, runner, post, stream, close, url, hub };
+    return { home, gateway, runner, post, stream, close, url, hub, service };
   }
   async function post(body: unknown, signal = timeout(), appId = owner.id) {
     const req = httpRequest({
@@ -160,7 +167,7 @@ function scratch(t: TestContext, targets?: ReadonlyMap<string, { runId: string; 
     }
     assert.fail("Stream ended early");
   }
-  return { directory, socket, devices, owner, trigger, computer, calls, open, post, frames };
+  return { directory, socket, devices, owner, trigger, computer, calls, open, post, frames, access };
 }
 
 function checked(frames: Frame[], types: string[], after = 0): Event[] {
@@ -1133,3 +1140,360 @@ for (const change of ["missing", "competing", "changed text", "wrong mode", "win
     }
   });
 }
+
+function automatic(t: TestContext) {
+  const targets = new Map<string, { runId: string; position: number }>();
+  return { ...scratch(t, targets, undefined, true), targets };
+}
+
+function batch(runner: InstanceType<typeof FakeRunner>, seq = runner.seq) {
+  return { bootId: runner.bootId, seq, events: [{ type: "report", jobIds: [] }] };
+}
+
+async function away(t: TestContext, f: ReturnType<typeof automatic>, extra = false) {
+  const { g, runId, tap, stop, card } = await pending(f, false);
+  assert.ok(g.service);
+  const attached = t.mock.method(g.hub, "attach");
+  const drive = t.mock.method(g.home, "drive");
+  const resume = t.mock.method(g.home, "resumeWrite");
+  assert.equal(await g.runner.connect(), 200);
+  assert.deepEqual(await g.runner.report([]), { status: 200, json: { ack: 1 } });
+  assert.equal(await g.post({ ...steer, text: "确认" }), 409);
+  assert.deepEqual(g.home.inspect(runId).card, card);
+  assert.equal(drive.mock.callCount(), 0);
+  assert.equal(resume.mock.callCount(), 0);
+  const first = attached.mock.calls[0]!.arguments[1];
+  const closed = once(first, "close", { signal: timeout() });
+  g.runner.drop();
+  await closed;
+  assert.equal(g.hub.online(f.computer.id), false);
+  assert.equal(await g.post(tap), 202);
+  const wait = g.home.events(0).at(-1)!;
+  assert.ok(wait.kind === "progress" && wait.key === "runner");
+  assert.equal(g.home.inspect(runId).operation?.outcome, "approved");
+  assert.equal(resume.mock.callCount(), 1);
+  if (extra) {
+    f.targets.set(steer.clientId, { runId, position: wait.id });
+    assert.equal(await g.post(steer), 202);
+  }
+  assert.equal(drive.mock.callCount(), 0);
+  resume.mock.resetCalls();
+  return { g, runId, tap, stop, drive, resume, attached, channel: g.service.computers };
+}
+
+for (const extra of [false, true]) {
+  test("the paired runner returns after restart and completes one approved turn, steering=" + extra, async t => {
+    const f = automatic(t);
+    const { g, runId, tap } = await away(t, f, extra);
+    const prefix = extra ? steeredTypes : steeredTypes.slice(0, -1);
+    const before = await backlog(g, prefix);
+    assert.deepEqual(before.events[3]?.data, { id: tap.questionId, runId, answers: tap.answers });
+    const facts = g.home.events(0);
+    await g.close();
+    const reply: LocalScript = request => {
+      const last = messages(request).at(-1);
+      return { kind: "answer", text: last?.content === steer.text ? "茶" : "Recorded." };
+    };
+    const next = await f.open(reply, undefined, false);
+    assert.deepEqual(next.home.events(0), facts);
+    assert.equal((await backlog(next, prefix)).raw, before.raw);
+    const drive = t.mock.method(next.home, "drive");
+    const runJob = t.mock.method(next.hub, "run");
+    const { runner } = next;
+    assert.equal(await runner.connect(), 200);
+    assert.deepEqual(await runner.report([]), { status: 200, json: { ack: 1 } });
+    assert.deepEqual(await runner.postBody(batch(runner)), { status: 200, json: { ack: 1, duplicate: true } });
+    const jobId = await runner.nextJob();
+    assert.deepEqual(runner.of("exec"), [{
+      type: "exec", jobId, profile: "operate", argv: writeArgv(path, false), stdin: Buffer.from(content).toString("base64"),
+      timeoutMs: 5000, outputCapBytes: 1024 * 1024,
+    }]);
+    assert.deepEqual(f.access.list(), [{ computerId: f.computer.id, computerName: "scratch", botId: "alfred", profile: "operate" }]);
+    assert.equal(runJob.mock.calls[0]?.arguments[0], f.computer.id);
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(await runner.report([jobId]), { status: 200, json: { ack: 2 } });
+    const exit = { ...batch(runner, 3), events: [FakeRunner.output(jobId, "PRIVATE-output"), FakeRunner.exit(jobId)] };
+    assert.deepEqual(await runner.postBody(exit), { status: 200, json: { ack: 3 } });
+    assert.deepEqual(await runner.postBody(exit), { status: 200, json: { ack: 3, duplicate: true } });
+    const all = (await f.frames("done")).filter(frame => Number.isFinite(frame.id));
+    const events = checked(all, [...prefix, message, run]);
+    assert.deepEqual(all.slice(0, prefix.length), before.frames);
+    const answer = events.at(-2);
+    const terminal = events.at(-1);
+    assert.ok(answer?.type === message && terminal?.type === run);
+    assert.deepEqual([answer.data.runId, answer.data.direction, answer.data.text], [runId, "out", extra ? "茶" : "Recorded."]);
+    assert.deepEqual([terminal.data.id, terminal.data.model, terminal.data.status], [runId, alpha.model, "done"]);
+    const { operation, attempts, spend, devices } = next.home.inspect(runId);
+    assert.deepEqual(devices, { submit: f.owner.id, answer: f.owner.id });
+    assert.deepEqual(operation, { operationId: "write." + runId, outcome: "written", bytes: Buffer.byteLength(content) });
+    assert.deepEqual(attempts.map(attempt => attempt?.status), ["settled", "settled"]);
+    assert.deepEqual(spend.pending, []);
+    assert.equal(spend.runMicros, BigInt(attempts[0]!.actualMicros! + attempts[1]!.actualMicros!));
+    assert.equal(terminal.data.costUsd, Number(spend.runMicros) / 1_000_000);
+    assert.deepEqual(next.home.events(0).map(fact => fact.kind), [...facts.map(fact => fact.kind), "progress", "done"]);
+    assert.ok(next.home.events(0).every(fact => fact.runId === runId));
+    assert.deepEqual(f.calls.map(call => [call.provider, call.model]), Array(2).fill([alpha.provider, alpha.model]));
+    const result = messages(f.calls[1]!);
+    const inputs = result.filter(part => part.role === "user").map(part => part.content);
+    assert.deepEqual(inputs, extra ? [write.text, steer.text] : [write.text]);
+    assert.deepEqual(result.find(part => part.role === "toolResult")?.content, [{ type: "text", text: JSON.stringify(operation) }]);
+    assert.doesNotMatch(JSON.stringify([f.calls, events]), /PRIVATE-output/);
+    assert.equal(await runner.connect(), 200);
+    assert.deepEqual(await runner.postBody(batch(runner, 4)), { status: 200, json: { ack: 4 } });
+    assert.equal(runJob.mock.callCount(), 1);
+    assert.equal(drive.mock.callCount(), 1);
+    assert.equal(runner.of("exec").length, 1);
+    await next.close();
+    const replay = await f.open();
+    assert.deepEqual(await f.frames("done"), all);
+    assert.deepEqual(await f.frames("done", prefix.length), all.slice(prefix.length));
+    assert.equal(await (await replay.stream())(), ": ping\n\n" + sse(all) + caughtUp);
+    assert.equal(await replay.post(tap), 404);
+    assert.equal(replay.runner.of("exec").length, 0);
+    assert.equal(f.calls.length, 2);
+  });
+}
+
+test("only the designated live computer's fresh report wakes the gateway without changing hub replies", async t => {
+  const f = automatic(t);
+  const { g, drive, resume } = await away(t, f);
+  const { runner } = g;
+  assert.deepEqual(await runner.report([]), { status: 200, json: { ack: 2 } });
+  assert.equal(await runner.connect(), 200);
+  assert.deepEqual(await runner.postBody(batch(runner)), { status: 200, json: { ack: 2, duplicate: true } });
+  assert.deepEqual(await runner.postBody(batch(runner, 4)), { status: 409, json: { error: "expected batch 3", expectedSeq: 3 } });
+  assert.equal((await runner.postBody({ ...batch(runner, 3), extra: true })).status, 400);
+  assert.equal((await runner.postBody("{")).status, 400);
+  assert.deepEqual(await runner.post([FakeRunner.exit("old-job")]), { status: 200, json: { ack: 3 } });
+  const other = f.devices.createDevice("scratch", "computer");
+  const foreign = new FakeRunner({ url: g.url, token: other.token });
+  t.after(() => foreign.drop());
+  assert.equal(await foreign.connect(), 200);
+  assert.deepEqual(await foreign.report(["old-job"]), { status: 200, json: { ack: 1 } });
+  await foreign.waitFor(item => item.type === "cancel" && item.jobId === "old-job", "the original hub cancellation");
+  assert.equal(resume.mock.callCount(), 0);
+  assert.equal(drive.mock.callCount(), 0);
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(await runner.report([]), { status: 200, json: { ack: 4 } });
+  const job = await runner.nextJob();
+  assert.deepEqual(await runner.post([FakeRunner.exit(job)]), { status: 200, json: { ack: 5 } });
+  await f.frames("done");
+  assert.equal(resume.mock.callCount(), 1);
+  assert.equal(drive.mock.callCount(), 1);
+  assert.equal(foreign.of("exec").length, 0);
+});
+
+test("a queued report cannot move to a replacement stream", async t => {
+  const f = automatic(t);
+  const { g, channel, resume, drive } = await away(t, f);
+  assert.equal(await g.runner.connect(), 200);
+  const replacement = new FakeRunner({ url: g.url, token: f.computer.token });
+  t.after(() => replacement.drop());
+  const attach = channel.attach.bind(channel);
+  t.mock.method(channel, "attach", (...[id, res, name]: Parameters<typeof attach>) => {
+    assert.deepEqual(channel.receive(id, batch(g.runner, 2)), { status: 200, body: { ack: 2 } });
+    attach(id, res, name);
+  }, { times: 1 });
+  assert.equal(await replacement.connect(), 200);
+  assert.deepEqual(await g.runner.postBody(batch(g.runner, 2)), { status: 200, json: { ack: 2, duplicate: true } });
+  assert.equal(resume.mock.callCount(), 0);
+  assert.equal(drive.mock.callCount(), 0);
+  assert.deepEqual(await replacement.report([]), { status: 200, json: { ack: 1 } });
+  const job = await replacement.nextJob();
+  assert.equal((await replacement.post([FakeRunner.exit(job)])).status, 200);
+  await f.frames("done");
+  assert.equal(drive.mock.callCount(), 1);
+  assert.equal(g.runner.of("exec").length, 0);
+  assert.equal(replacement.of("exec").length, 1);
+});
+
+test("a return during the previous drive's cleanup survives once and preserves steering", { timeout: 15_000 }, async t => {
+  const f = automatic(t);
+  const { g, runId, attached, drive } = await away(t, f, true);
+  const paused = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  t.after(() => release.resolve());
+  drive.mock.mockImplementationOnce(async id => {
+    const stream = attached.mock.calls.at(-1)!.arguments[1];
+    const closed = once(stream, "close", { signal: timeout() });
+    g.runner.drop();
+    await closed;
+    const state = await TurnHome.prototype.drive.call(g.home, id);
+    paused.resolve();
+    await release.promise;
+    return state;
+  });
+  assert.equal(await g.runner.connect(), 200);
+  assert.equal((await g.runner.report([])).status, 200);
+  await paused.promise;
+  assert.equal(g.home.inspect(runId).operation?.outcome, "approved");
+  assert.equal(g.runner.of("exec").length, 0);
+  assert.equal(await g.runner.connect(), 200);
+  assert.equal((await g.runner.report([])).status, 200);
+  assert.deepEqual(await g.runner.postBody(batch(g.runner)), { status: 200, json: { ack: 3, duplicate: true } });
+  assert.equal(drive.mock.callCount(), 1);
+  release.resolve();
+  const job = await g.runner.nextJob();
+  assert.equal((await g.runner.post([FakeRunner.exit(job)])).status, 200);
+  await f.frames("done");
+  assert.equal(drive.mock.callCount(), 2);
+  assert.equal(g.runner.of("exec").length, 1);
+  assert.equal(f.calls.length, 2);
+  assert.equal(messages(f.calls[1]!).at(-1)?.content, steer.text);
+});
+
+for (const change of ["stop", "regrant", "owner", "computer", "disconnect", "shutdown"] as const) {
+  test("the queued return rechecks the current session after " + change, async t => {
+    const f = automatic(t);
+    const { g, runId, channel, attached, drive } = await away(t, f, true);
+    const runJob = t.mock.method(g.hub, "run");
+    assert.equal(await g.runner.connect(), 200);
+    const receive = channel.receive.bind(channel);
+    let pending: Promise<unknown> | undefined;
+    t.mock.method(channel, "receive", (...[id, body]: Parameters<typeof receive>) => {
+      const reply = receive(id, body);
+      if (change === "stop") pending = g.gateway.handler.stopRun(runId);
+      if (change === "regrant") {
+        for (const profile of ["none", "operate"] as const) {
+          assert.ok(f.access.record({ computerId: f.computer.id, botId: "alfred", computerName: "scratch", profile }));
+        }
+      }
+      if (change === "owner") f.devices.revokeDevice(f.owner.id);
+      if (change === "computer") f.devices.revokeDevice(f.computer.id);
+      if (change === "disconnect") attached.mock.calls.at(-1)!.arguments[1].destroy();
+      if (change === "shutdown") pending = g.service!.close();
+      return reply;
+    }, { times: 1 });
+    assert.deepEqual(await g.runner.report([]), { status: 200, json: { ack: 2 } });
+    await pending;
+    if (change === "stop") assert.equal(g.home.inspect(runId).state, "stopped");
+    if (change === "regrant") assert.match(g.home.inspect(runId).pending!.text, /approval/i);
+    if (change !== "computer") {
+      assert.deepEqual(await g.runner.postBody(batch(g.runner)), { status: 200, json: { ack: 2, duplicate: true } });
+    }
+    assert.equal(drive.mock.callCount(), 0);
+    assert.equal(runJob.mock.callCount(), 0);
+    assert.equal(g.runner.of("exec").length, 0);
+    assert.equal(f.calls.length, 1);
+  });
+}
+
+test("a failed return callback cannot lose the ack, spin, or replay the same signal", async t => {
+  const f = automatic(t);
+  const { g, runId, resume, drive } = await away(t, f);
+  resume.mock.mockImplementationOnce(() => { throw new Error("Unavailable"); });
+  assert.equal(await g.runner.connect(), 200);
+  assert.deepEqual(await g.runner.report([]), { status: 200, json: { ack: 2 } });
+  assert.deepEqual(await g.runner.postBody(batch(g.runner)), { status: 200, json: { ack: 2, duplicate: true } });
+  assert.deepEqual(await g.runner.report([]), { status: 200, json: { ack: 3 } });
+  assert.equal(g.home.inspect(runId).operation?.outcome, "approved");
+  assert.equal(resume.mock.callCount(), 1);
+  assert.equal(drive.mock.callCount(), 0);
+  assert.equal(g.runner.of("exec").length, 0);
+  assert.equal(f.calls.length, 1);
+});
+
+for (const result of ["lost", "failed", "stopped"] as const) {
+  test("a " + result + " job remains uncertain through another return and a restart", async t => {
+    const f = automatic(t);
+    const { g, runId, stop, drive } = await away(t, f);
+    const { runner } = g;
+    const runJob = t.mock.method(g.hub, "run");
+    assert.equal(await runner.connect(), 200);
+    assert.equal((await runner.report([])).status, 200);
+    const jobId = await runner.nextJob();
+    if (result === "lost") {
+      runner.drop();
+    } else if (result === "failed") {
+      assert.equal((await runner.post([FakeRunner.exit(jobId, { code: 1 })])).status, 200);
+    } else {
+      const stopping = g.post(stop);
+      await runner.waitFor(item => item.type === "cancel" && item.jobId === jobId, "cancel");
+      assert.equal((await runner.post([FakeRunner.exit(jobId, { stoppedBy: "cancel" })])).status, 200);
+      assert.equal(await stopping, 202);
+    }
+    await f.frames(result === "stopped" ? "stopped" : "running", 5);
+    assert.equal(g.home.inspect(runId).operation?.outcome, "uncertain");
+    assert.equal(await runner.connect(), 200);
+    assert.equal((await runner.report([jobId])).status, 200);
+    await runner.waitFor(item => item.type === "cancel" && item.jobId === jobId, "cancel unknown job");
+    assert.equal((await runner.post([FakeRunner.exit(jobId)])).status, 200);
+    assert.equal(drive.mock.callCount(), 1);
+    assert.equal(runJob.mock.callCount(), 1);
+    assert.equal(runner.of("exec").length, 1);
+    const saved = g.home.events(0);
+    await g.close();
+    const next = await f.open();
+    assert.deepEqual(next.home.events(0), saved);
+    assert.equal(next.home.inspect(runId).operation?.outcome, "uncertain");
+    assert.equal(next.runner.of("exec").length, 0);
+    assert.equal(f.calls.length, 1);
+  });
+}
+
+for (const extra of [false, true]) {
+  test("an absent Pi checkpoint cannot cause another initial request or execution, steering=" + extra, async t => {
+    const f = automatic(t);
+    const { g, runId } = await away(t, f, extra);
+    const cursor = g.gateway.events.lastId();
+    await g.close();
+    const file = join(f.directory, "engines", runId + ".0.sqlite");
+    renameSync(file, file + ".missing");
+    const next = await f.open();
+    const [event] = checked(await f.frames("running", cursor), [run], cursor);
+    assert.ok(event?.type === run && event.data.title.startsWith("Pending: "));
+    assert.equal(next.home.inspect(runId).state, "waiting");
+    assert.equal(next.home.inspect(runId).attempts.length, 1);
+    assert.equal(await next.runner.connect(), 200);
+    assert.equal((await next.runner.report([])).status, 200);
+    assert.equal(next.runner.of("exec").length, 0);
+    assert.equal(f.calls.length, 1);
+  });
+}
+
+test("a changed assignment fails closed and releases the writer for the original service", async t => {
+  const f = automatic(t);
+  const { g, runId } = await away(t, f);
+  const saved = g.home.events(0);
+  await g.close();
+  await assert.rejects(f.open(undefined, undefined, false, beta), /Destination/);
+  const next = await f.open(undefined, undefined, false);
+  assert.deepEqual(next.home.events(0), saved);
+  assert.equal(next.home.inspect(runId).operation?.outcome, "approved");
+  assert.equal(next.runner.of("exec").length, 0);
+  assert.equal(f.calls.length, 1);
+});
+
+test("a report received while publishing the tap cannot overtake the committed wait", async t => {
+  const f = automatic(t);
+  const { g, runId, tap } = await pending(f, false);
+  assert.ok(g.service);
+  const { computers } = g.service;
+  const attach = computers.attach.bind(computers);
+  const replies: unknown[] = [];
+  const published: Event[] = [];
+  let decision: Promise<boolean> | undefined;
+  t.mock.method(computers, "attach", (...[id, res, name]: Parameters<typeof attach>) => {
+    const unsubscribe = g.gateway.events.subscribe(event => {
+      if (!("id" in event)) return;
+      published.push(event);
+      if (event.type !== answered) return;
+      attach(id, res, name);
+      replies.push(computers.receive(id, batch(g.runner, 1)));
+      replies.push(computers.receive(id, batch(g.runner, 1)));
+    });
+    t.after(unsubscribe);
+    decision = g.gateway.handler.answerQuestion(tap.questionId, tap.answers);
+  }, { times: 1 });
+  assert.equal(await g.runner.connect(), 200);
+  assert.equal(await decision, true);
+  assert.deepEqual(replies, [{ status: 200, body: { ack: 1 } }, { status: 200, body: { ack: 1, duplicate: true } }]);
+  const job = await g.runner.nextJob();
+  assert.equal((await g.runner.postBody({ ...batch(g.runner, 2), events: [FakeRunner.exit(job)] })).status, 200);
+  await f.frames("done");
+  assert.deepEqual(published.map(event => event.type), [answered, run, message, run]);
+  assert.deepEqual(published, g.gateway.events.readSince(3));
+  assert.equal(g.home.inspect(runId).state, "done");
+  assert.equal(g.runner.of("exec").length, 1);
+  assert.equal(f.calls.length, 2);
+});
