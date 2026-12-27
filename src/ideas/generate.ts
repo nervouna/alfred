@@ -31,10 +31,10 @@ import { type RunRecord, readRunLog } from "../runs.ts";
 import { STATE_DIR } from "../store.ts";
 import type { TaskStore } from "../tasks/store.ts";
 import { refusedSchedule } from "../tasks/schedule.ts";
-import { decodeAnswer, type GeneratedIdea, ideasJsonSchema, oneLine, toDraft } from "./format.ts";
+import { decodeAnswer, type GeneratedIdea, ideasJsonSchema, oneLine, tagEscaper, toDraft } from "./format.ts";
 import type { IdeaStore } from "./store.ts";
 
-export { type GeneratedIdea, oneLine };
+export { type GeneratedIdea, oneLine, tagEscaper };
 
 const DAY_MS = 86_400_000;
 /** Messages this old or newer are read. */
@@ -240,11 +240,6 @@ export function inputsLine(runId: string, inputs: IdeaInputs): string {
 // The tags that wrap the inputs in the prompt. Text inside them cannot close or open one.
 const TAGS = ["memory-index", "conversation", "tasks", "documents", "ideas", "open", "rejected", "accepted", "archived", "reference-costs"];
 
-/** A function that defuses text that would open or close one of the tags: the `<` of a tag-like opening becomes `‹`. */
-export function tagEscaper(tags: string[]): (text: string) => string {
-  const re = new RegExp(`<(/?)(${tags.join("|")})\\b`, "gi");
-  return (text) => text.replace(re, "‹$1$2");
-}
 /** Defuses text that would open or close one of the prompt's tags. */
 const escapeTags = tagEscaper(TAGS);
 

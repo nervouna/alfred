@@ -12,21 +12,16 @@ import { BotIdSchema } from "../api/schema.ts";
 import { log } from "../log.ts";
 import { newRunId } from "../runs.ts";
 import { STATE_DIR, readJson, writeJson } from "../store.ts";
+import { MAX_FACTS, MAX_QUOTES, MAX_WANTED_CHARS, QuoteSchema, type Signal, SignalSchema, WhatSchema, sentence, where } from "./fields.ts";
+
+export {
+  MAX_FACTS, MAX_QUOTES, MAX_QUOTE_CHARS, MAX_WANTED_CHARS, MAX_WHAT_CHARS,
+  type Quote, QuoteSchema, SIGNALS, type Signal, SignalSchema, WhatSchema,
+} from "./fields.ts";
 
 export const FRICTION_FILE = path.join(STATE_DIR, "friction.json");
 /** The records the owner had deleted, kept so that one can be put back by hand. Only `FrictionStore.remove` writes it. */
 export const FRICTION_DELETED_FILE = path.join(STATE_DIR, "friction-deleted.json");
-
-export const MAX_WHAT_CHARS = 200;
-export const MAX_WANTED_CHARS = 200;
-export const MAX_QUOTES = 3;
-export const MAX_QUOTE_CHARS = 300;
-export const MAX_FACTS = 3;
-
-/** What went wrong, as a signal: the first example of each is in the prompt (src/friction/generate.ts). */
-export const SIGNALS = ["corrected", "repeated", "stopped", "failed", "declined", "cancelled", "rejected", "cannot", "checked", "broken-off", "complained", "gap", "other"] as const;
-export const SignalSchema = z.enum(SIGNALS);
-export type Signal = z.infer<typeof SignalSchema>;
 
 /** Each signal's short Chinese name, as the owner reads it on a card. */
 export const SIGNAL_NAMES: Record<Signal, string> = {
@@ -48,28 +43,8 @@ export const SIGNAL_NAMES: Record<Signal, string> = {
 /** Owner additions stored before this instant could not carry a signal of the owner's choosing. */
 const EARLY_ADDITIONS_BEFORE = "2026-12-04T12:00:00.000Z";
 
-const chars = (text: string): number => Array.from(text).length;
 export const IdSchema = z.string().regex(/^[2-9a-hjkmnp-z]{6}$/, "must be a six-character id");
 const IsoSchema = z.iso.datetime();
-/** One sentence of text: not blank, at most `max` characters. */
-const sentence = (max: number) =>
-  z
-    .string()
-    .refine((text) => text.trim() !== "", "must not be blank")
-    .refine((text) => chars(text) <= max, `must be at most ${max} characters`);
-
-/** One sentence on what went wrong. */
-export const WhatSchema = sentence(MAX_WHAT_CHARS);
-
-/** The owner's words from one of their messages. */
-export const QuoteSchema = z.object({
-  messageId: z.string().min(1).max(64),
-  text: z
-    .string()
-    .refine((text) => text.trim() !== "", "must not be blank")
-    .refine((text) => chars(text) <= MAX_QUOTE_CHARS, `must be at most ${MAX_QUOTE_CHARS} characters`),
-});
-export type Quote = z.infer<typeof QuoteSchema>;
 
 /** The owner's judgement of a record, with the time they gave it. Nothing calls the store's `mark` yet. */
 export const VerdictSchema = z.object({ value: z.enum(["right", "wrong"]), at: IsoSchema });
@@ -112,12 +87,6 @@ export interface FrictionStoreOptions {
   /** The file of deleted records. By default friction-deleted.json beside the ledger file. */
   deletedFile?: string;
   now?: () => Date;
-}
-
-/** Where a problem is, as a path and the check's code: never the value, which is the owner's text. */
-function where(error: z.ZodError): string {
-  const [issue] = error.issues;
-  return `${issue?.path.map(String).join(".") ?? ""} ${issue?.code ?? "invalid"}`.trim();
 }
 
 /** A case the owner named, before the store gives it its id, time, source and verdict. The signal is required: nothing fills in one that was not given. The bot is the chat it was named in; left out for Alfred's, as a record of the reading is. */
