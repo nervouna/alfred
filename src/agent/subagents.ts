@@ -15,13 +15,16 @@ import { readOnlyWrite } from "./guard.ts";
 import type { ReadOnlyPaths, WriteScope } from "./guard.ts";
 import { RULES_FILE } from "./rules.ts";
 import { SKILLS_DIR } from "./skills.ts";
-import { BOT_PROPOSAL_TOOL_NAMES } from "./bot-proposal-tools.ts";
-import { BOT_ASK_TOOL_NAMES } from "./bot-ask-tool.ts";
-import { FRICTION_TOOL_NAMES } from "./friction-tools.ts";
-import { TASK_TOOL_NAMES } from "./task-tools.ts";
-import { COMPUTER_ACCESS_TOOL_NAMES } from "./computer-access-tools.ts";
-import { COMPUTER_EXEC_TOOL_NAMES } from "./computer-exec-tools.ts";
-import { QUIET_TOOL_NAMES, SPEND_TOOL_NAMES } from "./tools.ts";
+import {
+  BOT_ASK_TOOL_NAMES,
+  BOT_PROPOSAL_TOOL_NAMES,
+  COMPUTER_ACCESS_TOOL_NAMES,
+  COMPUTER_EXEC_TOOL_NAMES,
+  FRICTION_TOOL_NAMES,
+  QUIET_TOOL_NAMES,
+  SPEND_TOOL_NAMES,
+  TASK_TOOL_NAMES,
+} from "./tool-names.ts";
 
 const AGENT_TOOL = "Agent";
 const DELIVER_TOOL = "mcp__alfred__deliver";

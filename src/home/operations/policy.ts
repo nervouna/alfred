@@ -1,10 +1,10 @@
 import { z } from "zod";
 
+import { confirmationTap } from "../../agent/confirmation.ts";
 import { CARD_MAX_CHARS, checkCall, unsafeCharacter } from "../../agent/external-confirm.ts";
 import { checkToolInput, resolveInside } from "../../agent/guard.ts";
 import type { QuestionOutcome } from "../../agent/questions.ts";
 import { checkSubagentTool, checkSubagentWrite, writeScope } from "../../agent/subagents.ts";
-import { confirmationTap } from "../../agent/task-tools.ts";
 import { DEFAULT_BOT_ID, type Question } from "../../api/schema.ts";
 import { Id, plain, writeSchemas } from "./records.ts";
 

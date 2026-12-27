@@ -19,7 +19,7 @@ import type { AskOwner } from "./questions.ts";
 import { askToConfirm, confirmation } from "./task-tools.ts";
 import { fail, ok } from "./tools.ts";
 
-export const COMPUTER_ACCESS_TOOL_NAMES = ["mcp__alfred__computer_access_list", "mcp__alfred__computer_access_propose"];
+export { COMPUTER_ACCESS_TOOL_NAMES } from "./tool-names.ts";
 
 /** The card's fixed extra line for `operate`. */
 export const OPERATE_LINE = "注意：operate 可以改动这台电脑";

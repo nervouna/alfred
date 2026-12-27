@@ -7,8 +7,8 @@
 // the card. What the owner saw is a copy of the input made before the question is asked, and that copy is what is allowed through.
 
 import type { Question } from "../api/schema.ts";
+import { confirmation, readConfirmation } from "./confirmation.ts";
 import type { AskOwner } from "./questions.ts";
-import { confirmation, readConfirmation } from "./task-tools.ts";
 
 /** The longest card, in characters, as it is sent: a call that would need more is refused and not cut, since the owner must read all of it. */
 export const CARD_MAX_CHARS = 8000;

@@ -28,14 +28,11 @@ import { QUESTION_HOOK_TIMEOUT_SECONDS } from "./questions.ts";
 import { anySignal, callSignal } from "./tool-signals.ts";
 
 export { anySignal, callSignal };
+export { QUIET_TOOL_NAMES, SPEND_TOOL_NAMES } from "./tool-names.ts";
 
 export const ALFRED_TOOL_NAMES = ["mcp__alfred__deliver", "mcp__alfred__move_file", "mcp__alfred__render_pdf", "mcp__alfred__generate_image"];
 /** The tool a run has only when the owner's configuration offers it a media tool (external.ts: mediaOffer). */
 export const MEDIA_TOOL_NAMES = ["mcp__alfred__save_media"];
-/** The tool only a chat run has: read-only, and denied to subagents (subagents.ts). */
-export const SPEND_TOOL_NAMES = ["mcp__alfred__spend_query"];
-/** The tool only the main agent of a task run has (subagents.ts denies it to subagents). */
-export const QUIET_TOOL_NAMES = ["mcp__alfred__end_quietly"];
 /** The tools only a revision run has, beside ALFRED_TOOL_NAMES. */
 export const REVISION_TOOL_NAMES = ["mcp__alfred__reply_annotation"];
 

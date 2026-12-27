@@ -9,11 +9,11 @@ import { z } from "zod";
 
 import type { Question } from "../api/schema.ts";
 import { MAX_ASK_BRIEF_CHARS, MAX_ASKS_PER_RUN } from "./config.ts";
+import { confirmation } from "./confirmation.ts";
 import type { AskOwner, QuestionOutcome } from "./questions.ts";
-import { confirmation } from "./task-tools.ts";
 import { anySignal, callSignal, fail, ok } from "./tools.ts";
 
-export const BOT_ASK_TOOL_NAMES = ["mcp__alfred__bot_ask"];
+export { BOT_ASK_TOOL_NAMES } from "./tool-names.ts";
 
 export { MAX_ASK_BRIEF_CHARS };
 /** The longest answer that comes back whole; a longer one is cut to this. */
