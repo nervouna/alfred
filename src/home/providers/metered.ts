@@ -1,0 +1,164 @@
+import { isDeepStrictEqual } from "node:util";
+import { stream } from "@earendil-works/pi-ai/api/openai-responses";
+import { normalizeContext, type TranscriptContext } from "@earendil-works/pi-ai/utils/transcript";
+import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+
+import type { Budget, BudgetAttempt } from "../budget/index.ts";
+import type { Assignment, AuthorizedFact, ModelPolicy, ModelRequest } from "../models/index.ts";
+import { readProviderResult, type ProviderResult } from "./index.ts";
+
+const destination = { provider: "synthetic-responses", model: "gpt-6-luna" };
+const baseUrl = "https://responses.invalid";
+const microsPerToken = 1;
+const bounds = {
+  ideas: { maxInputTokens: 8192, maxOutputTokens: 1024 },
+  friction: { maxInputTokens: 256 * 1024, maxOutputTokens: 8192 },
+};
+
+export interface Simulation {
+  runId: string;
+  policy: ModelPolicy;
+  budget: Budget;
+  now(): number;
+  signal: AbortSignal;
+  fixture: { requests: Request[]; response: Response };
+}
+
+interface StructuredInput {
+  purpose: keyof typeof bounds;
+  assignment: Assignment;
+  facts: readonly AuthorizedFact[];
+  systemPrompt: string;
+  schema: object;
+  content(request: ModelRequest): string | undefined;
+  current?(): boolean;
+}
+
+function isolated() {
+  return !Object.keys(process.env).some(key => key.startsWith("OPENAI_"));
+}
+
+function charge(usage: ProviderResult["usage"], terminals: number, limits: typeof bounds.ideas) {
+  const { maxInputTokens, maxOutputTokens } = limits;
+  if (terminals !== 1 || !usage?.consistent || usage.costUsd === null) return null;
+  const { inputTokens, outputTokens, totalTokens } = usage;
+  if (inputTokens === null || outputTokens === null || totalTokens === null) return null;
+  const actual = totalTokens * microsPerToken;
+  if (actual > (maxInputTokens + maxOutputTokens) * microsPerToken) return actual;
+  if (Math.round(usage.costUsd * 1_000_000) !== actual) return null;
+  if (inputTokens > maxInputTokens || outputTokens > maxOutputTokens) return null;
+  return actual;
+}
+
+function singleResult(event: object) {
+  if (!("response" in event)) return false;
+  const response = event.response;
+  if (!response || typeof response !== "object" || !("output" in response) || !Array.isArray(response.output)) return false;
+  const messages = response.output.filter(item => item?.type === "message");
+  return messages.length === 1 && messages[0].content?.length === 1;
+}
+
+export async function meteredResponse(simulation: Simulation, input: StructuredInput) {
+  const { runId, policy, budget, now, signal, fixture } = simulation;
+  const { purpose, assignment, facts, systemPrompt, schema, current = () => true } = input;
+  if (assignment.principal !== "synthetic" || assignment.role !== "specialist" || assignment.bot !== purpose || assignment.turn !== runId) return;
+  if (!isolated() || signal.aborted || !(fixture?.response instanceof Response) || fixture.response.bodyUsed) return;
+  if (!Array.isArray(fixture.requests) || fixture.requests.length !== 0) return;
+  if (budget.report(assignment.principal, runId).runCapMicros !== null) return;
+  const selected = openaiProvider().getModels().find(model => model.id === destination.model);
+  if (!selected || selected.api !== "openai-responses") return;
+  const cost = { input: microsPerToken, output: microsPerToken, cacheRead: microsPerToken, cacheWrite: microsPerToken };
+  const model = { ...selected, provider: destination.provider, baseUrl, cost };
+  const limits = bounds[purpose];
+  const { maxInputTokens, maxOutputTokens } = limits;
+  const maxMicros = (maxInputTokens + maxOutputTokens) * microsPerToken;
+  const format = { type: "json_schema", name: purpose, strict: true, schema };
+
+  async function send(transcript: TranscriptContext, attempt: BudgetAttempt, content: string) {
+    let dispatched = false;
+    let sent = false;
+    let encoded: string | undefined;
+    let terminals = 0;
+    let single = false;
+    let messages = 0;
+    const { outcome, usage } = await readProviderResult(signal, async options => {
+      if (!isolated()) throw new Error("Configured provider");
+      return stream(model, transcript, {
+        ...options, apiKey: "synthetic-key", maxTokens: maxOutputTokens,
+        onPayload(payload) {
+          const expected = [
+            { role: "developer", content: systemPrompt },
+            { role: "user", content: [{ type: "input_text", text: content }] },
+          ];
+          if (!payload || typeof payload !== "object" || !("input" in payload) || !isDeepStrictEqual(payload.input, expected)) {
+            throw new Error("Invalid request");
+          }
+          const body = { ...payload, text: { format } };
+          encoded = JSON.stringify(body);
+          if (Buffer.byteLength(encoded) > maxInputTokens) throw new Error("Oversized request");
+          if (dispatched || signal.aborted || !isolated() || !budget.dispatch(attempt)) throw new Error("Dispatch denied");
+          dispatched = true;
+          if (signal.aborted || !isolated()) throw new Error("Dispatch interrupted");
+          return body;
+        },
+        async onProviderStreamEvent(event, target) {
+          if (event && typeof event === "object" && "type" in event) {
+            const { type } = event;
+            if (type === "response.output_item.done" && "item" in event) {
+              const { item } = event;
+              if (item && typeof item === "object" && "type" in item && item.type === "message") messages++;
+            }
+            if (type === "response.completed" || type === "response.incomplete" || type === "response.failed") terminals++;
+            if (type === "response.completed") single = singleResult(event);
+          }
+          await options.onProviderStreamEvent?.(event, target);
+        },
+        async fetch(input, init) {
+          const request = new Request(input, {
+            ...init, signal: options.signal, redirect: "error", headers: { "content-type": "application/json" },
+          });
+          if (init?.body !== encoded || !current() || fixture.requests.length || fixture.response.bodyUsed) {
+            throw new Error("Stale request");
+          }
+          const active = policy.inspect(assignment);
+          const receipt = budget.inspect(attempt.ownerId, attempt.attemptId);
+          if (!dispatched || sent || active?.status !== "running" || active.id !== attempt.attemptId || receipt?.status !== "dispatched") {
+            throw new Error("Inactive attempt");
+          }
+          if (!isolated() || request.method !== "POST" || request.url !== baseUrl + "/responses") {
+            throw new Error("Unexpected request");
+          }
+          options.signal.throwIfAborted();
+          sent = true;
+          fixture.requests.push(request);
+          return fixture.response;
+        },
+      }).result();
+    });
+    if (!dispatched) {
+      budget.release(attempt);
+      return { kind: "transport" } as const;
+    }
+    const status = budget.settle(attempt, sent ? charge(usage, terminals, limits) : 0);
+    if (purpose === "friction" && messages !== 1) return { kind: "transport" } as const;
+    if (!sent || status !== "settled" || !single || outcome.kind !== "answer") return { kind: "transport" } as const;
+    return outcome;
+  }
+
+  const result = await policy.attempt(assignment, facts, {
+    ...destination, capabilities: ["text"],
+    async invoke(request, attemptId) {
+      const content = input.content(request);
+      if (content === undefined) return { kind: "transport" };
+      const transcript = normalizeContext({ systemPrompt, messages: [{ role: "user", content, timestamp: now() }] });
+      if (Buffer.byteLength(JSON.stringify([transcript, format])) > maxInputTokens) return { kind: "transport" };
+      const attempt = {
+        ownerId: assignment.principal, runId: assignment.turn, attemptId, model: request.model, purpose,
+        maxMicros, runCapMicros: maxMicros,
+      };
+      if (signal.aborted || !isolated() || !budget.reserve(attempt)) return { kind: "transport" };
+      return send(transcript, attempt, content);
+    },
+  });
+  if (!signal.aborted) return result.answer;
+}
