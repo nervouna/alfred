@@ -1,9 +1,15 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 
+export interface OwnerSpend {
+  settledTodayMicros: bigint;
+  settledMonthMicros: bigint;
+}
+
 export interface BudgetPolicy {
   now(): Date;
   limits(ownerId: string): { timeZone: string; dayMicros: number; monthMicros: number };
+  bindOwnerSpend?(read: () => OwnerSpend): void;
 }
 
 export interface BudgetAttempt {
@@ -130,6 +136,7 @@ export class Budget {
     } else {
       const id = transaction(db, () => beginSession(db));
       this.#session = { id, policy: source, needsRecovery: false };
+      source.bindOwnerSpend?.(() => this.#ownerSpend());
     }
   }
 
@@ -162,6 +169,28 @@ export class Budget {
   }
 
   report(ownerId: string, runId: string) {
+    return this.#report(ownerId, identity(runId));
+  }
+
+  #ownerSpend(): OwnerSpend {
+    if (this.#db.isTransaction) throw new Error("Budget busy");
+    const report = this.#report("owner", null);
+    this.#current();
+    if (this.#db.isTransaction || this.#session.needsRecovery) throw new Error("Budget unavailable");
+    let { dayMicros, monthMicros } = report;
+    for (const charge of report.pending) {
+      if (charge.day !== report.day && charge.month !== report.month) continue;
+      if (charge.status === "unresolved" || charge.reason !== null || charge.actualMicros !== null) {
+        throw new Error("Unresolved spend");
+      }
+      const held = cost(charge);
+      if (charge.day === report.day) dayMicros -= held;
+      if (charge.month === report.month) monthMicros -= held;
+    }
+    return { settledTodayMicros: dayMicros, settledMonthMicros: monthMicros };
+  }
+
+  #report(ownerId: string, runId: string | null) {
     this.#current();
     const { policy } = this.#session;
     const { timeZone, dayMicros, monthMicros } = policy.limits(identity(ownerId));
@@ -178,7 +207,7 @@ export class Budget {
       WHERE (ownerId = ? AND runId = ?) OR (ownerId = ? AND month = ?)
         OR (ownerId = ? AND status IN ('held', 'dispatched', 'unresolved'))
       ORDER BY attemptId
-    `).iterate(ownerId, identity(runId), ownerId, month, ownerId);
+    `).iterate(ownerId, runId, ownerId, month, ownerId);
     for (const row of rows) {
       const charge = row as unknown as BudgetCharge;
       const used = cost(charge);
