@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -192,6 +193,97 @@ test("the store allowlist preserves public data and ignores timestamps for order
   assert.equal(lstatSync(f.database).mode & 0o777, 0o600);
   assert.ok(!readFileSync(f.database).includes("Chinese (Mandarin)"));
   assert.deepEqual(f.open("resume").readSince(139), [publicEvents[139], { ...f.history[0], id: 141 }]);
+});
+
+test("each observation scans the real store a constant number of times across many source pages", (t) => {
+  const f = fixture(t);
+  const example = event("document-removed", 1);
+  const history = Array.from({ length: 1024 }, (_, i) => ({ ...example, id: i + 1 }));
+  f.write(history);
+  const snapshot = f.store.contiguousSnapshot.bind(f.store);
+  const limits: number[] = [];
+  t.mock.method(f.store, "contiguousSnapshot", () => {
+    const view = snapshot();
+    return {
+      lastId: view.lastId,
+      readSince(after: number, limit: number) {
+        limits.push(limit);
+        return view.readSince(after, limit);
+      },
+    };
+  });
+  const read = t.mock.method(fs, "readFileSync");
+  const counts: Record<string, number> = {};
+  function measure<T>(label: string, observe: () => T) {
+    read.mock.resetCalls();
+    const result = observe();
+    counts[label] = read.mock.calls.filter(call => call.arguments[0] === f.file).length;
+    return result;
+  }
+  const feed = measure("create", () => f.open());
+  const live: unknown[] = [];
+  feed.subscribe(item => live.push(item));
+  const update = measure("append", () => f.change());
+  f.commit("question-asked");
+  measure("home", () => f.notify(f.history[0]!));
+  const question = { ...f.history[0], id: 1026 };
+  assert.deepEqual(live, [update, question]);
+  const all = [...history, update, question];
+  assert.deepEqual(measure("replay", () => feed.readSince(0, all.length)), all);
+  assert.deepEqual(measure("tail", () => feed.readSince(1024, 2)), [update, question]);
+  feed.close();
+  const resumed = measure("resume", () => f.open("resume"));
+  assert.deepEqual(resumed.readSince(1024, 2), [update, question]);
+  assert.deepEqual(f.errors, []);
+  assert.ok(limits.length > 16 && limits.every(limit => limit > 0 && limit <= 65));
+  t.diagnostic(JSON.stringify(counts));
+  for (const [label, count] of Object.entries(counts)) {
+    assert.ok(count >= 1 && count <= 4, label + " scanned the store " + count + " times");
+  }
+});
+
+test("a reentrant append during a missed store tail follows every page of that tail", (t) => {
+  const f = fixture(t);
+  const feed = f.open();
+  const example = event("document-removed", 1);
+  const history = Array.from({ length: 1024 }, (_, i) => ({ ...example, id: i + 1 }));
+  f.write(history);
+  const seen: Event[] = [];
+  let appended: Event | undefined;
+  feed.subscribe(item => {
+    if (!("id" in item)) return;
+    seen.push(item);
+    if (item.id === 1) appended = f.change();
+  });
+  const read = t.mock.method(fs, "readFileSync");
+  assert.equal(feed.lastId(), 1025);
+  assert.ok(appended);
+  assert.deepEqual(seen, [...history, appended]);
+  assert.deepEqual(f.errors, []);
+  const scans = read.mock.calls.filter(call => call.arguments[0] === f.file).length;
+  assert.ok(scans <= 7, "two observations scanned the store " + scans + " times");
+  assert.deepEqual(feed.readSince(0, 1025), seen);
+});
+
+test("a same-length edit in an earlier store page cannot be reused on the next observation", (t) => {
+  const f = fixture(t);
+  const example = event("document-removed", 1);
+  const history = Array.from({ length: 160 }, (_, i) => ({ ...example, id: i + 1 }));
+  f.write(history);
+  const feed = f.open();
+  assert.deepEqual(feed.readSince(0, history.length), history);
+  const size = lstatSync(f.file).size;
+  history[77] = { ...example, id: 78, at: "2000-01-01T00:00:00.000Z" };
+  f.write(history);
+  assert.equal(lstatSync(f.file).size, size);
+  const seen: unknown[] = [];
+  feed.subscribe(item => seen.push(item));
+  f.commit("question-asked");
+  f.notify(f.history[0]!);
+  assert.deepEqual(seen, []);
+  assert.equal(f.errors.length, 1);
+  assert.throws(() => feed.lastId());
+  assert.throws(() => f.open("resume"));
 });
 
 test("a duplicate or changed notification cannot introduce uncommitted text", (t) => {

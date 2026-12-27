@@ -6,11 +6,16 @@ import { isDeepStrictEqual } from "node:util";
 
 import { EventSchema, type Event } from "../../api/schema.ts";
 import type { ApiEvents } from "../../api/server.ts";
+import type { EventLog } from "../../events.ts";
 
 export type Source = "home" | "store";
 export type Binding = { owner: string; home: string; store: string };
 type Positions = Record<Source, number>;
-type Readers = Record<Source, Pick<ApiEvents, "lastId" | "readSince">>;
+type Readers = {
+  home: Pick<ApiEvents, "lastId" | "readSince">;
+  store: Pick<EventLog, "lastId" | "readSince" | "contiguousSnapshot">;
+};
+type StoreView = { last: number; reader: ReturnType<EventLog["contiguousSnapshot"]> };
 const pageSize = 64;
 const allowed: Record<Source, ReadonlySet<Event["type"]>> = {
   home: new Set(["message.created", "run.updated", "question.asked", "question.answered"]),
@@ -133,7 +138,7 @@ export class FeedIndex {
       this.#verifyPositions(state.length, target);
       this.#verifyPrefix(target);
       const source = tail(this.#positions, target);
-      if (source) this.#append(source, target[source]);
+      if (source) this.#append(source, target);
       db.exec("COMMIT");
     } catch (error) {
       db.close();
@@ -168,23 +173,35 @@ export class FeedIndex {
   }
 
   #verifyPrefix(target: Positions) {
-    for (let after = 0; after < this.length; after += pageSize) {
-      for (const event of this.#page(after, pageSize, target)) this.#record(event);
+    for (const page of this.pages(0, this.length, target)) {
+      for (const event of page) this.#record(event);
     }
   }
 
-  #batch(source: Source, after: number, count: number, last: number) {
-    const page = this.#readers[source].readSince(after, count + 1);
+  #storeView(last: number, count: number): StoreView {
+    const { store } = this.#readers;
+    if (!last || count <= pageSize) return { last, reader: store };
+    const reader = store.contiguousSnapshot();
+    check(reader.lastId() === last);
+    return { last, reader };
+  }
+
+  #batch(source: Source, after: number, count: number, home: number, store: StoreView) {
+    const last = source === "home" ? home : store.last;
+    const reader = source === "home" ? this.#readers.home : store.reader;
+    const page = reader.readSince(after, count + 1);
     check(page.length === Math.min(last - after, count + 1));
     if (page.length > count) check(page[count]!.id === after + count + 1);
     return page.slice(0, count).map((value, i) => fact(value, source, after + i + 1));
   }
 
-  #append(source: Source, last: number) {
+  #append(source: Source, target: Positions) {
+    const last = target[source];
+    const store = this.#storeView(target.store, target.store - this.#positions.store);
     const insert = this.#db.prepare("INSERT INTO feed_events VALUES (?, ?, ?, ?)");
     while (this.#positions[source] < last) {
       const after = this.#positions[source];
-      const events = this.#batch(source, after, Math.min(pageSize, last - after), last);
+      const events = this.#batch(source, after, Math.min(pageSize, last - after), target.home, store);
       for (const event of events) {
         const id = this.length + 1;
         insert.run(id, source, event.id, hash(id, source, event));
@@ -202,7 +219,7 @@ export class FeedIndex {
     if (!source) return;
     this.#verifyPrefix(target);
     this.#db.exec("BEGIN EXCLUSIVE");
-    this.#append(source, target[source]);
+    this.#append(source, target);
     this.#db.exec("COMMIT");
   }
 
@@ -212,7 +229,7 @@ export class FeedIndex {
     check(row && row.fingerprint === hash(row.id, source, event));
   }
 
-  #page(after: number, count: number, target: Positions) {
+  #page(after: number, count: number, home: number, store: StoreView) {
     const rows = this.#db.prepare("SELECT * FROM feed_events WHERE id > ? ORDER BY id LIMIT ?").all(after, count);
     check(rows.length === Math.min(count, this.length - after));
     const result: Event[] = [];
@@ -220,7 +237,7 @@ export class FeedIndex {
       const selected = rows.filter(row => row.source === source);
       if (!selected.length) continue;
       const start = Number(selected[0]!.position) - 1;
-      const events = this.#batch(source, start, selected.length, target[source]);
+      const events = this.#batch(source, start, selected.length, home, store);
       for (const [index, row] of selected.entries()) {
         const event = events[index]!;
         const id = Number(row.id);
@@ -231,14 +248,14 @@ export class FeedIndex {
     return result;
   }
 
-  readSince(after: number, limit: number) {
-    const result: Event[] = [];
-    while (after < this.length && result.length < limit) {
-      const page = this.#page(after, Math.min(pageSize, limit - result.length), this.#positions);
-      result.push(...page);
-      after += page.length;
+  *pages(after: number, limit: number, target = this.#positions) {
+    const end = Math.min(this.length, after + limit);
+    const store = this.#storeView(target.store, end - after);
+    while (after < end) {
+      const count = Math.min(pageSize, end - after);
+      yield this.#page(after, count, target.home, store);
+      after += count;
     }
-    return result;
   }
 
   close() {

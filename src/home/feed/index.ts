@@ -99,12 +99,11 @@ export class AppFeed implements ApiEvents {
           this.#notify(item);
           continue;
         }
-        while (!this.#closed && this.#sent < item) {
-          const page = this.#index.readSince(this.#sent, Math.min(64, item - this.#sent));
+        for (const page of this.#index.pages(this.#sent, item - this.#sent)) {
           for (const event of page) {
-            if (this.#closed) return;
             this.#sent = event.id;
             this.#notify(event);
+            if (this.#closed) return;
           }
         }
       }
@@ -134,7 +133,7 @@ export class AppFeed implements ApiEvents {
     if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 0) {
       throw new RangeError("Invalid app feed page");
     }
-    return this.#read(() => this.#index.readSince(after, limit));
+    return this.#read(() => Array.from(this.#index.pages(after, limit)).flat());
   }
 
   subscribe(listener: EventListener) {
