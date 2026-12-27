@@ -29,8 +29,10 @@ export function fakeRuntime(script: LocalScript): Runtime {
         }
         if (response.kind === "read") {
           if (!host.read(response.input, "main", "read." + requestId)) break;
-        } else {
+        } else if (response.kind === "write") {
           pending.set(requestId, response);
+        } else {
+          break;
         }
       }
       return { kind: "interrupted" };

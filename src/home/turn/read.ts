@@ -83,15 +83,28 @@ function digest(...fields: string[]) {
   return createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 }
 
-function recordSelection(db: DatabaseSync, note: Selection, binding: string, identity: string) {
+interface Source {
+  kind: "read" | "page";
+  runId: string;
+  deviceId: string;
+  binding: string;
+  reference: string;
+  input: { file_path: string } | { url: string; prompt: string };
+  identity: string | (() => string);
+  authorized(): boolean;
+  credential(value: string): boolean;
+  review(text: string): boolean;
+}
+
+function recordSelection(db: DatabaseSync, source: Source, identity: string) {
   db.exec("BEGIN IMMEDIATE");
   try {
     db.exec(`CREATE TABLE IF NOT EXISTS turn_reads (
       run TEXT PRIMARY KEY, binding TEXT NOT NULL, identity TEXT NOT NULL,
       attempt TEXT UNIQUE, content TEXT, receipt TEXT
     ) STRICT`);
-    const audit = db.prepare("INSERT INTO turn_devices VALUES (?, 'read', ?)").run(note.runId, note.deviceId);
-    const saved = db.prepare("INSERT INTO turn_reads (run, binding, identity) VALUES (?, ?, ?)").run(note.runId, binding, identity);
+    const audit = db.prepare("INSERT INTO turn_devices VALUES (?, 'read', ?)").run(source.runId, source.deviceId);
+    const saved = db.prepare("INSERT INTO turn_reads (run, binding, identity) VALUES (?, ?, ?)").run(source.runId, source.binding, identity);
     requireRead(audit.changes === 1 && saved.changes === 1);
     db.exec("COMMIT");
   } finally {
@@ -99,22 +112,121 @@ function recordSelection(db: DatabaseSync, note: Selection, binding: string, ide
   }
 }
 
-export class SelectedNote {
-  readonly selector?: string;
+interface ReadRequest {
+  id: string;
+  ref: string;
+  response: string;
+}
+
+export class SelectedRead {
   readonly #db: DatabaseSync;
-  readonly #context: ReadContext;
-  readonly #note: Selection;
-  readonly #binding: string;
-  readonly #identity: string;
+  readonly #source: Source;
+  protected readonly identity: string;
+
+  constructor(db: DatabaseSync, source: Source) {
+    this.#db = db;
+    this.#source = source;
+    const { runId, deviceId, identity, binding } = source;
+    requireRead(source.authorized() && this.#safe(source.reference));
+    const audit = db.prepare("SELECT device FROM turn_devices WHERE run = ? AND action = 'read'").get(runId);
+    const attempted = db.prepare("SELECT 1 FROM turn_calls WHERE run = ?").get(runId);
+    if (audit) {
+      requireRead(audit.device === deviceId);
+      const saved = db.prepare("SELECT binding, identity, attempt FROM turn_reads WHERE run = ?").get(runId);
+      requireRead(saved?.binding === binding && typeof saved.identity === "string");
+      this.identity = saved.identity;
+      if (typeof identity === "string") requireRead(this.identity === identity);
+      if (source.kind === "page" && attempted) requireRead(saved.attempt && this.result());
+    } else {
+      requireRead(!attempted);
+      this.identity = typeof identity === "string" ? identity : identity();
+      recordSelection(db, source, this.identity);
+    }
+    requireRead(this.authorized());
+  }
+
+  authorized() {
+    const { runId, deviceId } = this.#source;
+    const audit = this.#db.prepare("SELECT device FROM turn_devices WHERE run = ? AND action = 'read'").get(runId);
+    return audit?.device === deviceId && this.#source.authorized();
+  }
+
+  matches(input: unknown) {
+    return plain(input) && isDeepStrictEqual(input, this.#source.input);
+  }
+
+  #request(): ReadRequest {
+    const { runId, kind, input } = this.#source;
+    const rows = this.#db.prepare(`
+      SELECT id, request, response FROM turn_calls WHERE run = ? AND phase = 'initial' AND response IS NOT NULL
+    `).all(runId);
+    const [row] = rows;
+    const response = JSON.stringify({ kind, input });
+    requireRead(rows.length === 1 && row?.response === response && typeof row.id === "string" && typeof row.request === "string");
+    return { id: row.id, ref: "read." + row.request, response };
+  }
+
+  #safe(text: string) {
+    return !unsafeCharacter(text) && !looksLikeSecret(text) && !/\bBearer\s+\S+/i.test(text) && !this.#source.credential(text);
+  }
+
+  protected claim(input: unknown, ref: string) {
+    requireRead(this.matches(input) && this.authorized());
+    const request = this.#request();
+    requireRead(request.ref === ref);
+    if (this.result()) return;
+    const { runId, binding } = this.#source;
+    const claim = this.#db.prepare(`
+      UPDATE turn_reads SET attempt = ? WHERE run = ? AND attempt IS NULL AND binding = ? AND identity = ?
+    `).run(request.id, runId, binding, this.identity);
+    requireRead(claim.changes === 1 && this.authorized());
+    return request;
+  }
+
+  protected commit({ id, ref, response }: ReadRequest, text: string | undefined) {
+    requireRead(text && this.#safe(text) && this.authorized());
+    const { runId, binding } = this.#source;
+    const receipt = digest(binding, this.identity, id, ref, response, text);
+    const saved = this.#db.prepare(`
+      UPDATE turn_reads SET content = ?, receipt = ?
+      WHERE run = ? AND attempt = ? AND binding = ? AND identity = ? AND content IS NULL AND receipt IS NULL
+    `).run(text, receipt, runId, id, binding, this.identity);
+    return saved.changes === 1;
+  }
+
+  result(): PublicFact | undefined {
+    const { runId, binding, kind, input } = this.#source;
+    const row = this.#db.prepare("SELECT * FROM turn_reads WHERE run = ?").get(runId);
+    requireRead(row && row.binding === binding && row.identity === this.identity);
+    if (row.attempt === null && row.content === null && row.receipt === null) {
+      requireRead(!this.#db.prepare("SELECT 1 FROM turn_calls WHERE run = ? AND phase = 'result'").get(runId));
+      return;
+    }
+    const { id, ref, response } = this.#request();
+    const text = row.content;
+    requireRead(row.attempt === id && typeof text === "string" && this.authorized() && this.#safe(text));
+    requireRead(row.receipt === digest(binding, this.identity, id, ref, response, text));
+    return {
+      kind: "tool", ref, name: kind === "page" ? "WebFetch" : "Read", input: { text: JSON.stringify(input) },
+      outcome: { state: "success", text },
+    };
+  }
+
+  reviewed(text: string) {
+    return !!this.result() && this.#safe(text) && this.#source.review(text) === true && this.authorized();
+  }
+}
+
+export class SelectedNote extends SelectedRead {
+  readonly selector?: string;
+  readonly #load: () => string | undefined;
 
   constructor(db: DatabaseSync, context: ReadContext) {
-    this.#db = db;
-    this.#context = context;
     const { runId, workspace, deviceId, choice, source, attachment } = context;
+    const selector = attachment && "attachments/" + runId + ".txt";
     let note: Selection | undefined;
     if (attachment) {
       requireRead(!source && attachment.authorized());
-      this.selector = "attachments/" + runId + ".txt";
       note = {
         runId, workspace, deviceId, actor: "main", provider: choice.provider, model: choice.model,
         file_path: attachment.evidence.file.path,
@@ -124,96 +236,28 @@ export class SelectedNote {
     }
     requireRead(note && note.runId === runId && note.workspace === workspace && note.deviceId === deviceId);
     requireRead(note.provider === choice.provider && note.model === choice.model && choice.disclose.includes("tool"));
-    this.#note = note;
-    this.#binding = JSON.stringify({ ...note, selector: this.selector });
-    requireRead(context.allowed(note.file_path) && this.#safe(note.file_path));
-    const audit = db.prepare("SELECT device FROM turn_devices WHERE run = ? AND action = 'read'").get(runId);
-    if (audit) {
-      requireRead(audit.device === deviceId);
-      const saved = db.prepare("SELECT binding, identity FROM turn_reads WHERE run = ?").get(runId);
-      requireRead(saved?.binding === this.#binding && typeof saved.identity === "string");
-      this.#identity = saved.identity;
-      if (attachment) requireRead(this.#identity === JSON.stringify(attachment.evidence));
-    } else {
-      requireRead(!db.prepare("SELECT 1 FROM turn_calls WHERE run = ?").get(runId));
-      this.#identity = JSON.stringify(attachment?.evidence ?? identity(note));
-      recordSelection(db, note, this.#binding, this.#identity);
-    }
-    requireRead(this.authorized());
-  }
-
-  authorized() {
-    const { source, attachment, allowed } = this.#context;
-    const audit = this.#db.prepare("SELECT device FROM turn_devices WHERE run = ? AND action = 'read'").get(this.#note.runId);
-    const current = attachment ? attachment.authorized() : isDeepStrictEqual(source?.current(), this.#note);
-    return audit?.device === this.#note.deviceId && current && allowed(this.#note.file_path);
-  }
-
-  #input() {
-    return { file_path: this.selector ?? this.#note.file_path };
-  }
-
-  matches(input: unknown) {
-    return plain(input) && isDeepStrictEqual(input, this.#input());
-  }
-
-  #request() {
-    const row = this.#db.prepare(`
-      SELECT id, request, response FROM turn_calls WHERE run = ? AND phase = 'initial' AND response IS NOT NULL
-    `).get(this.#note.runId);
-    const input = this.#input();
-    const response = JSON.stringify({ kind: "read", input });
-    requireRead(row?.response === response && typeof row.id === "string" && typeof row.request === "string");
-    return { id: row.id, ref: "read." + row.request, input, response };
-  }
-
-  #safe(text: string) {
-    return !unsafeCharacter(text) && !looksLikeSecret(text) && !/\bBearer\s+\S+/i.test(text) && !this.#context.credential(text);
+    const selected = note;
+    super(db, {
+      kind: "read", runId, deviceId, binding: JSON.stringify({ ...selected, selector }),
+      reference: selected.file_path, input: { file_path: selector ?? selected.file_path },
+      identity: attachment ? JSON.stringify(attachment.evidence) : () => JSON.stringify(identity(selected)),
+      authorized() {
+        const current = attachment ? attachment.authorized() : isDeepStrictEqual(source?.current(), selected);
+        return current && context.allowed(selected.file_path);
+      },
+      credential: context.credential,
+      review: text => (attachment ?? source)?.review(text) === true,
+    });
+    this.selector = selector;
+    this.#load = () => attachment ? attachment.lookup()?.toString("utf8") : readFile(selected, this.identity, () => this.authorized());
   }
 
   execute(input: unknown, ref: string) {
-    if (!this.matches(input) || !this.authorized()) return false;
     try {
-      const request = this.#request();
-      if (request.ref !== ref) return false;
-      if (this.result()) return true;
-      const claim = this.#db.prepare(`
-        UPDATE turn_reads SET attempt = ? WHERE run = ? AND attempt IS NULL AND binding = ? AND identity = ?
-      `).run(request.id, this.#note.runId, this.#binding, this.#identity);
-      requireRead(claim.changes === 1);
-      const { attachment } = this.#context;
-      const text = attachment ? attachment.lookup()?.toString("utf8") : readFile(this.#note, this.#identity, () => this.authorized());
-      requireRead(text && this.#safe(text) && this.authorized());
-      const receipt = digest(this.#binding, this.#identity, request.id, request.ref, request.response, text);
-      const saved = this.#db.prepare(`
-        UPDATE turn_reads SET content = ?, receipt = ?
-        WHERE run = ? AND attempt = ? AND content IS NULL AND receipt IS NULL
-      `).run(text, receipt, this.#note.runId, request.id);
-      return saved.changes === 1;
+      const request = this.claim(input, ref);
+      return !request || this.commit(request, this.#load());
     } catch {
       return false;
     }
-  }
-
-  result(): PublicFact | undefined {
-    const row = this.#db.prepare("SELECT * FROM turn_reads WHERE run = ?").get(this.#note.runId);
-    requireRead(row && row.binding === this.#binding && row.identity === this.#identity);
-    if (row.attempt === null && row.content === null && row.receipt === null) {
-      requireRead(!this.#db.prepare("SELECT 1 FROM turn_calls WHERE run = ? AND phase = 'result'").get(this.#note.runId));
-      return;
-    }
-    const { id, ref, input, response } = this.#request();
-    const text = row.content;
-    requireRead(row.attempt === id && typeof text === "string" && this.authorized() && this.#safe(text));
-    requireRead(row.receipt === digest(this.#binding, this.#identity, id, ref, response, text));
-    return {
-      kind: "tool", ref, name: "Read", input: { text: JSON.stringify(input) },
-      outcome: { state: "success", text },
-    };
-  }
-
-  reviewed(text: string) {
-    const reviewer = this.#context.attachment ?? this.#context.source;
-    return !!this.result() && this.#safe(text) && reviewer?.review(text) === true && this.authorized();
   }
 }
