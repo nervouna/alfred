@@ -10,10 +10,8 @@ import { checkMemoryScanSettings, frictionAt } from "./agent/config.ts";
 import { loadExternalServers } from "./agent/external.ts";
 import { describeLogins, runLogin, startOAuthRefresh } from "./agent/mcp-oauth.ts";
 import { resolveInside } from "./agent/guard.ts";
-import { createAgentHandler } from "./agent/handler.ts";
 import { BotStore } from "./bots/store.ts";
 import { memoryCommands } from "./agent/memory-edit.ts";
-import { MEMORY_LOCK_FILE, MEMORY_SCAN_LOCK_FILE, describeScan, scanTranscripts } from "./agent/memory-scan.ts";
 import { MemoryLock } from "./agent/memory.ts";
 import { rulesCommands } from "./agent/rules.ts";
 import { describeEvent, request, streamEvents } from "./api/client.ts";
@@ -37,7 +35,6 @@ import { IdeaStore } from "./ideas/store.ts";
 import { describeError, log, logToFile } from "./log.ts";
 import { BROWSERS_PATH, renderPdf } from "./pdf.ts";
 import { replyLines, sinceOf } from "./replies.ts";
-import { decisionLines, readDecisions } from "./agent/auto-mode.ts";
 import { LOG_FILE, readRunLog, startHeartbeat } from "./runs.ts";
 import { createSpeech } from "./speech.ts";
 import { settingsCommands } from "./settings/commands.ts";
@@ -107,6 +104,7 @@ function untilSignal(): Promise<void> {
 
 /** The assistant: the agent handler with the app as its channel, running the owner's tasks, behind the command API, and its memory scans and daily ideas. */
 async function cmdRun(args: string[]): Promise<void> {
+  const { createAgentHandler } = await import("./agent/handler.ts");
   if (args.length) throw new Error("usage: run");
   const socket = apiSocketPath();
   if (!socket) throw new Error("Alfred is reached through its command API, so ALFRED_API_SOCKET=off leaves it nothing to serve");
@@ -307,6 +305,7 @@ function cmdFrictionLinks(sub: string, args: string[]): void {
 }
 
 async function cmdMemoryScan(): Promise<void> {
+  const { MEMORY_LOCK_FILE, MEMORY_SCAN_LOCK_FILE, describeScan, scanTranscripts } = await import("./agent/memory-scan.ts");
   checkMemoryScanSettings();
   // One scan at a time; it holds memory.lock only to write (see scanTranscripts).
   const lock = new MemoryLock(MEMORY_SCAN_LOCK_FILE);
@@ -545,10 +544,12 @@ try {
     case "replies":
       cmdReplies(args);
       break;
-    case "auto":
+    case "auto": {
+      const { decisionLines, readDecisions } = await import("./agent/auto-mode.ts");
       // Reads only the decisions log, so it works while Alfred runs.
       for (const line of decisionLines(readDecisions())) console.log(line);
       break;
+    }
     case "workbench":
       await cmdWorkbench(args);
       break;
