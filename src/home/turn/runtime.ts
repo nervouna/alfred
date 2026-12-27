@@ -1,5 +1,6 @@
 import type { ModelRequest } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
+import type { SelectedSearch } from "./search.ts";
 
 export const responsesDestination = { provider: "synthetic-responses", model: "gpt-6-luna" } as const;
 
@@ -52,7 +53,7 @@ export type ModelResponse = Response
   | { kind: "timeout" }
   | { kind: "transport"; reason: "cancelled" | "incomplete" | "failed" };
 
-export type ModelCall = (request: ModelRequest) => { blocked: "context" | "window" } | {
+export type ModelCall = (request: ModelRequest, attemptId: string) => { blocked: "context" | "window" } | {
   boundMicros: number;
   invoke(): Promise<{ response: ModelResponse; micros: number | null }>;
 };
@@ -62,6 +63,7 @@ export interface TurnHost {
   requestId: string;
   destination: Destination;
   signal: AbortSignal;
+  search?: SelectedSearch;
   wake: boolean;
   steering?: Steering;
   reading: boolean;

@@ -46,11 +46,15 @@ export class History {
     return runs;
   }
 
-  audit(run: string, action: "submit" | "answer", device: string) {
+  audit(run: string, action: "submit" | "answer" | "search", device: string) {
     this.db.prepare(`
       INSERT INTO turn_devices VALUES (?, ?, ?)
       ON CONFLICT(run, action) DO UPDATE SET device = excluded.device
     `).run(run, action, device);
+  }
+
+  searchDevice(run: string) {
+    return this.db.prepare("SELECT device FROM turn_devices WHERE run = ? AND action = 'search'").get(run)?.device;
   }
 
   devices(run: string): { submit?: string; answer?: string } {

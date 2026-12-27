@@ -3,6 +3,7 @@ import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 
 import { readProviderResult, type ProviderResult } from "../providers/index.ts";
 import { responsesDestination, type ModelCall } from "./runtime.ts";
+import type { SearchAttempt } from "./search.ts";
 
 export type ResponsesFixture = (request: Request) => Promise<Response>;
 
@@ -38,6 +39,7 @@ export function responsesProvider(fixture: ResponsesFixture) {
   function prepare(
     transcript: TranscriptContext, signal: AbortSignal,
     complete: (event: Extract<AssistantMessageEvent, { type: "done" }>) => void,
+    search?: SearchAttempt,
   ): ReturnType<ModelCall> {
     requireCleanEnvironment();
     const bytes = Buffer.byteLength(JSON.stringify(transcript.messages));
@@ -46,10 +48,11 @@ export function responsesProvider(fixture: ResponsesFixture) {
       let reply: AssistantMessage | undefined;
       let sent = false;
       let terminals = 0;
-      const { outcome, usage } = await readProviderResult(signal, async options => {
+      const result = await readProviderResult(signal, async options => {
         requireCleanEnvironment();
         const stream = provider.streamSimple(model, transcript, {
           ...options, apiKey: "synthetic", maxTokens: maxOutputTokens,
+          onPayload: search ? payload => search.payload(payload) : undefined,
           async onProviderStreamEvent(value, target) {
             if (value && typeof value === "object" && "type" in value) {
               const { type } = value;
@@ -64,17 +67,24 @@ export function responsesProvider(fixture: ResponsesFixture) {
             if (sent || request.url !== baseUrl + "/responses" || request.method !== "POST") {
               throw new Error("Unexpected Responses request");
             }
+            if (search) {
+              search.check(await request.clone().json());
+              requireCleanEnvironment();
+            }
             options.signal.throwIfAborted();
             sent = true;
             const response = await fixture(request);
             options.signal.throwIfAborted();
+            search?.received(response);
             return response;
           },
         });
         reply = await stream.result();
         return reply;
-      });
-      const micros = charge(usage, terminals);
+      }, search);
+      const { outcome, usage } = result;
+      let micros = charge(usage, terminals);
+      if (search) micros = sent ? search.charge(result) : 0;
       if (outcome.kind === "answer" && reply && micros !== null) {
         const { api, provider, model, timestamp, usage } = reply;
         complete({

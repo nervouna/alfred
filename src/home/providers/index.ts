@@ -19,6 +19,11 @@ export interface ProviderResult {
   usage: (Counts & { costUsd: number | null; costFromProvider: boolean }) | null;
 }
 
+export interface ResponseSearch {
+  observe(event: Record<string, unknown>): void;
+  verified(answer: string): boolean;
+}
+
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? value as Record<string, unknown> : {};
 }
@@ -64,7 +69,7 @@ function evidence(reported: Counts | null, reply?: AssistantMessage): ProviderRe
 
 type Phase = "commentary" | "final_answer";
 
-function finalText(output: unknown, phases: ReadonlyMap<number, Phase>) {
+function finalText(output: unknown, phases: ReadonlyMap<number, Phase>, search?: ResponseSearch) {
   if (!Array.isArray(output)) return null;
   let full = "";
   let answer = "";
@@ -72,6 +77,7 @@ function finalText(output: unknown, phases: ReadonlyMap<number, Phase>) {
   for (const [index, entry] of output.entries()) {
     const item = record(entry);
     if (item.type === "reasoning") continue;
+    if (search && index === 0 && item.type === "web_search_call") continue;
     if (item.type !== "message" || item.role !== "assistant" || item.status !== "completed" || !Array.isArray(item.content)) {
       return null;
     }
@@ -92,6 +98,7 @@ function finalText(output: unknown, phases: ReadonlyMap<number, Phase>) {
 export async function readProviderResult(
   parent: AbortSignal,
   complete: (options: AttemptOptions) => Promise<AssistantMessage>,
+  search?: ResponseSearch,
 ): Promise<ProviderResult> {
   const signal = AbortSignal.any([parent]);
   let refused = false;
@@ -107,6 +114,7 @@ export async function readProviderResult(
   function inspectItem(value: unknown, index: unknown) {
     const item = record(value);
     if (item.type === "reasoning") return;
+    if (search && index === 0 && item.type === "web_search_call") return;
     if (item.type !== "message" || item.status === "failed" || item.status === "cancelled") failed = true;
     if (item.status === "incomplete") incomplete = true;
     if (item.phase != null) {
@@ -121,6 +129,7 @@ export async function readProviderResult(
   }
 
   function responses(event: Record<string, unknown>) {
+    search?.observe(event);
     if (completed) failed = true;
     refused ||= event.type === "response.refusal.delta" || event.type === "response.refusal.done"
       || record(event.part).type === "refusal";
@@ -139,7 +148,7 @@ export async function readProviderResult(
     if (event.type === "response.completed") {
       failed ||= response.status !== "completed" || response.incomplete_details != null;
       completed = true;
-      finalAnswer = finalText(response.output, phases);
+      finalAnswer = finalText(response.output, phases, search);
     }
   }
 
@@ -204,7 +213,7 @@ export async function readProviderResult(
     const full = reply.content.filter(block => block.type === "text").map(block => block.text).join("");
     if (finalAnswer === undefined || finalAnswer?.full === full) {
       const text = finalAnswer?.answer ?? full;
-      if (text.trim()) return { outcome: { kind: "answer", text }, usage };
+      if (text.trim() && (!search || search.verified(text))) return { outcome: { kind: "answer", text }, usage };
     }
   }
   return { outcome: { kind: "transport", reason: "failed" }, usage };
