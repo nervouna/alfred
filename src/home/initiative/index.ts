@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 
+import { looksLikeSecret } from "../../agent/secret.ts";
 import {
   BotIdSchema, DEFAULT_BOT_ID, EventSchema, MAX_QUIET_NOTE_CHARS, MessageSchema, RunSchema, type Event, type Task,
 } from "../../api/schema.ts";
@@ -36,6 +38,7 @@ const Result = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("message"), text }),
 ]);
 const Status = z.enum(["queued", "uncertain", "blocked", "stopped", "unresolved", "quiet", "checkpoint", "message"]);
+const Sequence = z.int().positive();
 const Committed = z.object({ run: RunSchema, message: MessageSchema.optional(), checkpoint: text.optional() });
 
 export interface Receipt {
@@ -122,8 +125,15 @@ function completed(
   return outcome;
 }
 
+function appendEvents(events: Event[], offset: number, { run, message }: z.infer<typeof Committed>) {
+  const at = run.endedAt;
+  events.push(EventSchema.parse({ id: offset + events.length + 1, type: "run.updated", at, data: run }));
+  if (message) events.push(EventSchema.parse({ id: offset + events.length + 1, type: "message.created", at, data: message }));
+}
+
 export class Initiative {
   readonly #options: Options;
+  readonly #observers = new Set<() => void>();
   readonly close: () => void;
 
   constructor(options: Options) {
@@ -136,7 +146,11 @@ export class Initiative {
     ) STRICT;
     CREATE TABLE IF NOT EXISTS initiative_helpers (
       parentRunId TEXT PRIMARY KEY REFERENCES initiative(runId), attemptId TEXT UNIQUE NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS initiative_meta (
+      id INTEGER PRIMARY KEY CHECK (id = 1), generation TEXT NOT NULL
     ) STRICT`);
+    db.prepare("INSERT OR IGNORE INTO initiative_meta VALUES (1, ?)").run(randomUUID());
     this.close = tasks.onStatusChange((task) => {
       if (task.status === "active") return;
       db.prepare(`UPDATE initiative SET status = 'stopped'
@@ -178,6 +192,10 @@ export class Initiative {
   }
 
   inspect(id: string) {
+    return this.#inspect(id);
+  }
+
+  #inspect(id: string) {
     const { db, owner, bot } = this.#options;
     const row = db.prepare(`SELECT i.*, h.attemptId AS helperAttemptId FROM initiative i
       LEFT JOIN initiative_helpers h ON h.parentRunId = i.runId
@@ -212,12 +230,95 @@ export class Initiative {
       AND outcome IS NOT NULL ORDER BY sequence`).all(owner, bot);
     const events: Event[] = [];
     for (const row of rows) {
-      const { run, message } = Committed.parse(JSON.parse(String(row.outcome)));
-      const at = run.endedAt;
-      events.push(EventSchema.parse({ id: events.length + 1, type: "run.updated", at, data: run }));
-      if (message) events.push(EventSchema.parse({ id: events.length + 1, type: "message.created", at, data: message }));
+      appendEvents(events, 0, Committed.parse(JSON.parse(String(row.outcome))));
     }
     return events;
+  }
+
+  #delivery(id: string) {
+    const { owner, bot } = this.#options;
+    const { occurrence: o, status, attemptId, helperAttemptId, outcome } = this.#inspect(id);
+    const endedAt = outcome?.run.endedAt;
+    if (!outcome || !endedAt || o.owner !== owner || o.bot !== bot || o.actor !== "main" ||
+      !attemptId || !!helperAttemptId !== !!o.helper || (status === "checkpoint" && o.source !== "wake")) {
+      throw new Error("Invalid initiative outcome");
+    }
+    const receipt = (attempt: string, purpose: string, model: string) => {
+      const charge = this.#charge(owner, attempt);
+      if (charge?.status !== "settled" || charge.runId !== id || charge.actualMicros === null ||
+        charge.purpose !== purpose || charge.model !== model || charge.runCapMicros !== o.maxMicros) {
+        throw new Error("Invalid initiative receipt");
+      }
+      return charge;
+    };
+    const charge = receipt(attemptId, o.source, o.model);
+    const helper = o.helper && helperAttemptId ? receipt(helperAttemptId, "specialist", o.helper.model) : undefined;
+    const { run, message, checkpoint } = outcome;
+    const result = Result.parse(status === "quiet"
+      ? { kind: status, note: run.quietNote }
+      : { kind: status, text: message?.text ?? checkpoint });
+    const visible = message?.text ?? run.quietNote;
+    if (visible && (looksLikeSecret(visible) || /\bBearer\s+\S+/i.test(visible))) {
+      throw new Error("Private initiative output");
+    }
+    const expected = completed(o, result, charge, run.startedAt, endedAt, helper);
+    if (JSON.stringify(expected) !== JSON.stringify(outcome)) throw new Error("Contradictory initiative delivery");
+    return outcome;
+  }
+
+  static deliveries(source: Initiative, owner: string, bot: string | undefined, store: EventLog) {
+    const options = source.#options;
+    const { db } = options;
+    if (options.owner !== ref.parse(owner) || options.bot !== BotIdSchema.parse(bot) || options.taskEvents !== store) {
+      throw new Error("Unbound initiative");
+    }
+    const version = db.prepare(`SELECT generation, total_changes() AS local, data_version AS external
+      FROM initiative_meta, pragma_data_version WHERE id = 1`);
+    const generation = z.uuid().parse(version.get()?.generation);
+    const history = db.prepare(`SELECT sequence, status, runId FROM initiative WHERE owner = ? AND bot = ?
+      AND (outcome IS NOT NULL OR status IN ('quiet', 'checkpoint', 'message')) ORDER BY sequence`);
+    function snapshot(revision: ReturnType<typeof version.get>) {
+      const positions: { id: string; sequence: number }[] = [];
+      for (const row of history.iterate(owner, options.bot)) {
+        const entry = { id: String(row.runId), sequence: Sequence.parse(row.sequence) };
+        positions.push(entry);
+        if (row.status === "message") positions.push(entry);
+      }
+      return {
+        length: positions.length,
+        sequence: (id: number) => positions[id - 1]?.sequence,
+        readSince(after: number, limit: number) {
+          if (db.isTransaction || !isDeepStrictEqual(revision, version.get())) throw new Error("Stale initiative view");
+          const events: Event[] = [];
+          let start = after;
+          if (after > 0 && positions[after] === positions[after - 1]) start--;
+          while (start + events.length < Math.min(positions.length, after + limit)) {
+            const position = positions[start + events.length]!;
+            appendEvents(events, start, source.#delivery(position.id));
+          }
+          return events.slice(after - start, after - start + limit);
+        },
+      };
+    }
+    let revision: ReturnType<typeof version.get>;
+    let view: ReturnType<typeof snapshot> | undefined;
+    return {
+      generation,
+      snapshot() {
+        if (db.isTransaction) throw new Error("Uncommitted initiative");
+        const current = version.get();
+        if (current?.generation !== generation) throw new Error("Changed initiative generation");
+        if (!view || !isDeepStrictEqual(current, revision)) {
+          view = snapshot(current);
+          revision = current;
+        }
+        return view;
+      },
+      subscribe(listener: () => void) {
+        source.#observers.add(listener);
+        return () => { source.#observers.delete(listener); };
+      },
+    };
   }
 
   #active(id: string, o: Occurrence) {
@@ -337,13 +438,24 @@ export class Initiative {
     const outcome = completed(o, result, charge, startedAt, now().toISOString(), helper);
     if (!this.#active(id, o) || !this.#available(o)) return finish("stopped");
     db.exec("BEGIN IMMEDIATE");
+    let committed;
     try {
       if (!isDeepStrictEqual(this.#charge(o.owner, charge.attemptId), charge)) return finish("uncertain");
-      const committed = finish(result.kind, outcome);
+      committed = finish(result.kind, outcome);
       db.exec("COMMIT");
-      return committed;
     } finally {
       if (db.isTransaction) db.exec("ROLLBACK");
     }
+    if (committed === result.kind) {
+      for (const observer of [...this.#observers]) {
+        if (!this.#observers.has(observer)) continue;
+        try {
+          observer();
+        } catch {
+          this.#observers.delete(observer);
+        }
+      }
+    }
+    return committed;
   }
 }

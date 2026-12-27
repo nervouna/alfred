@@ -2,7 +2,8 @@ import { LiveEventSchema, type Event, type LiveEvent } from "../../api/schema.ts
 import type { ApiEvents } from "../../api/server.ts";
 import { EventLog, type EventListener } from "../../events.ts";
 import { Deliveries } from "../gateway/events.ts";
-import { FeedIndex, type Binding, type Source } from "./storage.ts";
+import { Initiative } from "../initiative/index.ts";
+import { FeedIndex, type Binding } from "./storage.ts";
 
 export interface FeedOptions {
   database: string;
@@ -10,6 +11,7 @@ export interface FeedOptions {
   binding: Binding;
   home: Deliveries;
   store: EventLog;
+  initiative?: Initiative;
   onError(error: Error): void;
 }
 
@@ -24,15 +26,17 @@ export class AppFeed implements ApiEvents {
   #publishing = false;
   #closed = false;
 
-  constructor({ database, mode, binding, home, store, onError }: FeedOptions) {
+  constructor({ database, mode, binding, home, store, initiative, onError }: FeedOptions) {
     if (!(home instanceof Deliveries) || !(store instanceof EventLog) || typeof onError !== "function") {
       throw new Error("An app feed requires home deliveries, a dedicated store log and an error handler");
     }
     this.#report = onError;
-    this.#index = new FeedIndex(database, mode, binding, { home, store });
+    const results = initiative === undefined ? undefined : Initiative.deliveries(initiative, binding.owner, binding.bot, store);
+    this.#index = new FeedIndex(database, mode, binding, { home, store, initiative: results });
     this.#sent = this.#index.length;
     this.#queued = this.#sent;
     try {
+      if (results) this.#detach.push(results.subscribe(() => this.#receive()));
       this.#detach.push(home.subscribe(event => this.#receive("home", event)));
       this.#detach.push(store.subscribe(event => this.#receive("store", event)));
     } catch (error) {
@@ -53,28 +57,32 @@ export class AppFeed implements ApiEvents {
     }
   }
 
-  #receive(source: Source, event: Event | LiveEvent) {
+  #receive(...notice: [] | ["home" | "store", Event | LiveEvent]) {
     if (this.#closed) return;
     try {
       this.#capture();
-      if ("id" in event) {
-        this.#index.verifyNotice(source, event);
-      } else {
-        const parsed = LiveEventSchema.safeParse(event);
-        if (source !== "home" || !parsed.success || parsed.data.type !== "message.delta") {
-          throw new Error("Invalid live event");
-        }
-        const { botId, runId, streamId } = parsed.data.data;
-        if (botId || runId !== this.#index.run || streamId !== "reply-" + runId) {
-          throw new Error("Unbound provisional text");
-        }
-        this.#pending.push(parsed.data);
-      }
+      if (notice.length) this.#verify(...notice);
       this.#publish();
     } catch (error) {
       this.close();
       this.#report(new Error("App feed stopped", { cause: error }));
     }
+  }
+
+  #verify(source: "home" | "store", event: Event | LiveEvent) {
+    if ("id" in event) {
+      this.#index.verifyNotice(source, event);
+      return;
+    }
+    const parsed = LiveEventSchema.safeParse(event);
+    if (source !== "home" || !parsed.success || parsed.data.type !== "message.delta") {
+      throw new Error("Invalid live event");
+    }
+    const { botId, runId, streamId } = parsed.data.data;
+    if (botId || runId !== this.#index.run || streamId !== "reply-" + runId) {
+      throw new Error("Unbound provisional text");
+    }
+    this.#pending.push(parsed.data);
   }
 
   #notify(event: Event | LiveEvent) {
