@@ -11,6 +11,7 @@ import { test, type TestContext } from "node:test";
 
 import { FakeRunner } from "../../computers/fake-runner.ts";
 import { ContinuityStore, type ContinuityRecord } from "../continuity/store.ts";
+import { Journal } from "../journal/index.ts";
 import { alpha, command, content, fixture, initial, model, path } from "../turn/fixtures.ts";
 import { piRuntime } from "../turn/pi.ts";
 import { inspectHome } from "./index.ts";
@@ -187,6 +188,29 @@ function independentReader(root: string, expected: ReturnType<typeof manifest>, 
   `], { cwd: root, input: JSON.stringify({ manifest: expected, output }), encoding: "utf8", env: { HOME: root }, timeout: 30_000 });
   assert.equal(child.status, 0, child.stderr);
 }
+
+test("the independent H1 reader refuses an additional inbound message even after settlement", async t => {
+  const f = await fixture(t);
+  const home = f.open(piRuntime(() => {
+    const db = new DatabaseSync(join(f.root, "commands.sqlite"));
+    try {
+      const journal = new Journal(db);
+      const input = { type: "message.send", clientId: "follow", text: "More detail" } as const;
+      assert.equal(journal.steer("owner", runId, 2, input).status, "accepted");
+    } finally {
+      db.close();
+    }
+    return { kind: "answer", text: "Done" };
+  }));
+  const runId = initial(home);
+  assert.equal(await home.drive(runId), "done");
+  assert.deepEqual(home.events(0).map(event => event.kind), ["accepted", "claimed", "steered", "done"]);
+  await home.close();
+  const { root, directory } = snapshot(t, f.root);
+  const expected = manifest(directory);
+  assert.throws(() => inspectHome(directory, expected), invalid);
+  independentReader(root, expected);
+});
 
 test("the independent reader rejects the same private continuity entry as the writer", async t => {
   const { f } = await assignment(t, "pending");

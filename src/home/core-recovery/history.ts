@@ -21,9 +21,10 @@ export function readCommand(db: DatabaseSync) {
       check(row.runId === command.runId && row.id === events.length + 1);
       const record = { ...command, ...row };
       const event = decodeEvent(record);
+      check(event.kind !== "steered");
       check(run ? allowed(run, event) : event.kind === "accepted");
       events.push(event);
-      run = decodeRun(record);
+      run = decodeRun(record, event);
     }
     check(run && run.intent.input === "text" && !run.intent.files);
     const assignment = {
