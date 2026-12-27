@@ -158,14 +158,7 @@ const harness = `
 
 async function service(t: TestContext) {
   const env = scratch(t);
-  const probe = net.createServer();
-  probe.listen(0, "127.0.0.1");
-  await once(probe, "listening");
-  const address = probe.address();
-  assert.ok(address && typeof address === "object");
-  probe.close();
-  await once(probe, "close");
-  const args = ["--import", "data:text/javascript," + encodeURIComponent(harness), "scripts/app-dev.ts", "--ui-live", "--seed-bot", "--port", String(address.port)];
+  const args = ["--import", "data:text/javascript," + encodeURIComponent(harness), "scripts/app-dev.ts", "--ui-live", "--seed-bot", "--port", "0"];
   const child = spawn(process.execPath, args, { env, timeout: 30_000, killSignal: "SIGKILL" });
   const closed = once(child, "close");
   t.after(async () => {
@@ -184,13 +177,16 @@ async function service(t: TestContext) {
   const line = await next();
   assert.ok(line.startsWith("[pairing] "));
   const pairing: Pairing = JSON.parse(line.slice("[pairing] ".length));
+  const port = Number(new URL(pairing.server).port);
+  assert.ok(port > 0 && port <= 65535 && pairing.server === `http://127.0.0.1:${port}`);
   const headers = { Authorization: "Bearer " + pairing.device.token, "Content-Type": "application/json" };
   const settings = await fetch(pairing.server + "/api/settings", { headers });
+  assert.equal(settings.status, 200);
   const detail = await settings.json() as SettingsDetail;
   assert.equal(detail.models?.tasks.haiku, model);
   assert.equal(detail.settings.memoryScanMinutes, 0);
-  async function command(body: object, status = 202) {
-    const response = await fetch(pairing.server + "/api/commands", {
+  async function command(body: object, status = 202, server = pairing.server) {
+    const response = await fetch(server + "/api/commands", {
       method: "POST", headers, body: JSON.stringify(body),
     });
     assert.equal(response.status, status);
@@ -203,13 +199,29 @@ async function service(t: TestContext) {
   async function stop(code: number) {
     child.kill("SIGTERM");
     assert.equal((await closed)[0], code);
+    const socket = net.connect(port, "127.0.0.1");
+    await assert.rejects(once(socket, "connect"), { code: "ECONNREFUSED" }).finally(() => socket.destroy());
     assert.ok(!diagnostics.includes(marker) && !diagnostics.includes("private-answer"));
     for (const file of fs.readdirSync(env.ALFRED_STATE_DIR, { recursive: true, withFileTypes: true, encoding: "utf8" })) {
       if (file.isFile()) assert.ok(!fs.readFileSync(path.join(file.parentPath, file.name)).includes(marker));
     }
   }
-  return { send, stop, next, command, settings: detail.settings };
+  return { server: pairing.server, send, stop, next, command, settings: detail.settings };
 }
+
+test("simultaneous translated services reject each other's devices and shut down independently", async (t) => {
+  const [a, b] = await Promise.all([service(t), service(t)]);
+  assert.notEqual(a.server, b.server);
+  const message = { type: "message.send", text: "whole", clientId: randomUUID() };
+  await a.command(message, 401, b.server);
+  await b.command(message, 401, a.server);
+  const results = await Promise.all([a.send("whole"), b.send("wrong")]);
+  assert.deepEqual(results, ["[ui-live] done", "[ui-live] failed"]);
+  await b.stop(1);
+  assert.equal(await a.send("stream"), "[ui-live] done");
+  await a.stop(0);
+  assert.deepEqual(JSON.parse((await a.next()).slice("[ui-live] ".length)), { model, requests: 2, answers: 2, stopped: 0 });
+});
 
 test("live app-dev uses only Luna through the real translator and emits bounded evidence after clean shutdown", async (t) => {
   const s = await service(t);

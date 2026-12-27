@@ -45,6 +45,9 @@ test("synthetic app-dev is opt-in, rejects reused state and never needs a provid
     const ordinary = spawnSync(process.execPath, ["scripts/app-dev.ts"], options);
     assert.equal(ordinary.status, 1);
     assert.ok(ordinary.stderr.includes("ALFRED_ANTHROPIC_API_KEY"));
+    const zero = spawnSync(process.execPath, ["scripts/app-dev.ts", "--port", "0"], options);
+    assert.equal(zero.status, 2);
+    assert.ok(!zero.stdout && zero.stderr.includes("--port must be 1 to 65535"));
     for (const key of ["HOME", "ALFRED_WORKSPACE", "ALFRED_STATE_DIR"]) {
       const env: NodeJS.ProcessEnv = { ...dirs.env };
       delete env[key];
@@ -61,23 +64,11 @@ test("synthetic app-dev is opt-in, rejects reused state and never needs a provid
   }
 });
 
-async function unusedPort() {
-  const server = net.createServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  server.close();
-  await once(server, "close");
-  assert.ok(address && typeof address === "object");
-  return address.port;
-}
-
 type EventData = { [Frame in Event | LiveEvent as Frame["type"]]: Frame["data"] };
 
 async function service(t: TestContext, ...seeds: string[]) {
-  const port = await unusedPort();
   const dirs = scratch();
-  const args = ["--import", "data:text/javascript," + encodeURIComponent(harness), "scripts/app-dev.ts", "--port", String(port), "--ui-fixture", ...seeds];
+  const args = ["--import", "data:text/javascript," + encodeURIComponent(harness), "scripts/app-dev.ts", "--port", "0", "--ui-fixture", ...seeds];
   const child = spawn(process.execPath, args, { env: dirs.env, detached: true, timeout: 60_000 });
   const closed = once(child, "close");
   let diagnostics = "";
@@ -99,6 +90,8 @@ async function service(t: TestContext, ...seeds: string[]) {
       assert.equal(lineCount, 1);
       assert.ok(diagnostics.includes("[ui-fixture] synthetic"));
       assert.ok(!diagnostics.includes("[pairing]") && !diagnostics.includes("分享测试"));
+      const socket = net.connect(port, "127.0.0.1");
+      await assert.rejects(once(socket, "connect"), { code: "ECONNREFUSED" }).finally(() => socket.destroy());
     } finally {
       dirs.cleanup();
     }
@@ -110,11 +103,13 @@ async function service(t: TestContext, ...seeds: string[]) {
   ]);
   assert.ok(line[0].startsWith("[pairing] "), "missing private pairing");
   const pairing: Pairing = JSON.parse(line[0].slice("[pairing] ".length));
+  const port = Number(new URL(pairing.server).port);
+  assert.ok(port > 0 && port <= 65535);
   const server = `http://127.0.0.1:${port}`;
   assert.ok(pairing.server === server);
   const headers = { Authorization: "Bearer " + pairing.device.token };
-  async function api(route: string, body?: string, status = 200) {
-    const response = await fetch(server + "/api/" + route, {
+  async function api(route: string, body?: string, status = 200, origin = server) {
+    const response = await fetch(origin + "/api/" + route, {
       headers: { ...headers, "Content-Type": route.startsWith("uploads") ? "application/octet-stream" : "application/json" },
       method: body === undefined ? "GET" : "POST",
       body,
@@ -137,8 +132,36 @@ async function service(t: TestContext, ...seeds: string[]) {
   const reply = () => next("message.created", (message) => message.direction === "out");
   const finished = () => next("run.updated", (run) => ["done", "failed", "stopped"].includes(run.status));
   await reply();
-  return { ...dirs, next, reply, finished, api, send, command };
+  return { ...dirs, port, server, next, reply, finished, api, send, command };
 }
+
+test("simultaneous fixtures own separate listeners and refuse each other's devices", async (t) => {
+  const [a, b] = await Promise.all([service(t), service(t)]);
+  assert.notEqual(a.port, b.port);
+  await a.api("settings", undefined, 401, b.server);
+  await b.api("settings", undefined, 401, a.server);
+  const intro = "用一句话介绍你自己";
+  await Promise.all([a.send(write), b.send(intro)]);
+  assert.equal((await a.next("message.created")).text, write);
+  assert.equal((await b.next("message.created")).text, intro);
+  assert.equal((await a.finished()).status, "done");
+  assert.equal((await b.finished()).status, "done");
+  assert.ok(fs.existsSync(path.join(a.workspace, "notes/hi.md")));
+  assert.ok(!fs.existsSync(path.join(b.workspace, "notes/hi.md")));
+});
+
+test("an occupied fixed port fails without pairing and leaves the original fixture usable", async (t) => {
+  const owner = await service(t);
+  const dirs = scratch();
+  t.after(dirs.cleanup);
+  const args = ["--import", "data:text/javascript," + encodeURIComponent(harness), "scripts/app-dev.ts", "--ui-fixture", "--port", String(owner.port)];
+  const result = spawnSync(process.execPath, args, { env: dirs.env, encoding: "utf8", timeout: 15_000, killSignal: "SIGKILL" });
+  assert.equal(result.status, 1);
+  assert.ok(!result.stdout && !result.stderr.includes("[pairing]"));
+  assert.ok(result.stderr.includes("[ui-fixture] service failed"));
+  await owner.send("用一句话介绍你自己");
+  assert.equal((await owner.finished()).status, "done");
+});
 
 test("the paired service streams chat, Markdown, a delayed bot reply, Share and a task through the handler", async (t) => {
   const s = await service(t, "--seed-bot");

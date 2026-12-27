@@ -13,6 +13,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
 
 import { resolveInside } from "../agent/guard.ts";
@@ -789,17 +790,29 @@ function listen(server: http.Server, target: { host: string; port: number } | st
   });
 }
 
+interface Workbench {
+  (): Promise<void>;
+  readonly tcpAddress: Readonly<AddressInfo> | undefined;
+}
+
 /** Start the listeners; resolves to a function that closes them. */
-export async function startWorkbench(opts: WorkbenchOptions): Promise<() => Promise<void>> {
+export async function startWorkbench(opts: WorkbenchOptions): Promise<Workbench> {
   const servers: http.Server[] = [];
+  let tcpAddress: AddressInfo | undefined;
   const devices = opts.devices ?? new DeviceStore();
   // The event streams open on either listener; closing ends them all.
   const streams = new Set<http.ServerResponse>();
   if (opts.tcp) {
     const server = http.createServer(createHandler({ workspace: opts.workspace, access: opts.tcp.access, devices, streams }));
     await listen(server, opts.tcp);
+    const address = server.address();
+    if (!address || typeof address === "string") {
+      server.close();
+      throw new Error("The workbench has no TCP address");
+    }
+    tcpAddress = address;
     servers.push(server);
-    log.info(`workbench listening on ${opts.tcp.host}:${opts.tcp.port}${opts.tcp.access ? " (Cloudflare Access required)" : " WITHOUT an Access check"}`);
+    log.info(`workbench listening on ${opts.tcp.host}:${address.port}${opts.tcp.access ? " (Cloudflare Access required)" : " WITHOUT an Access check"}`);
   }
   if (opts.socket) {
     try {
@@ -819,7 +832,7 @@ export async function startWorkbench(opts: WorkbenchOptions): Promise<() => Prom
     log.info(`workbench listening on ${opts.socket}`);
   }
   if (!servers.length) throw new Error("the workbench has no listener: set ALFRED_WORKBENCH_LISTEN or ALFRED_WORKBENCH_SOCKET");
-  return async () => {
+  const close = async () => {
     const closed = Promise.all(servers.map((s) => new Promise<void>((resolve) => s.close(() => resolve()))));
     // Every event stream ends at once. Its upstream request ends with it: the handler aborts that when the response closes.
     for (const res of streams) res.destroy();
@@ -837,4 +850,5 @@ export async function startWorkbench(opts: WorkbenchOptions): Promise<() => Prom
       clearInterval(sweep);
     }
   };
+  return Object.assign(close, { tcpAddress });
 }

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
@@ -86,6 +88,7 @@ async function startBench(): Promise<{ socket: string; stop: () => Promise<void>
     await close();
   };
   running.add(stop);
+  assert.equal(close.tcpAddress, undefined);
   return { socket, stop };
 }
 
@@ -140,6 +143,24 @@ function sendBody(text: string): string {
 }
 
 // --- Tests ------------------------------------------------------------------
+
+test("the workbench reports the loopback listener it holds until close", async () => {
+  const host = "127.0.0.1";
+  const close = await startWorkbench({ workspace, tcp: { host, port: 0 }, devices });
+  running.add(close);
+  const bound = close.tcpAddress;
+  assert.ok(bound && bound.address === host && bound.port > 0 && bound.port <= 65535);
+  await assert.rejects(async () => {
+    const other = await startWorkbench({ workspace, tcp: { host, port: bound.port }, devices });
+    await other();
+  }, { code: "EADDRINUSE" });
+  const ping = await fetch(`http://${host}:${bound.port}/api/ping`, { headers: bearer, signal: AbortSignal.timeout(5000) });
+  assert.equal(ping.status, 204);
+  await within(close(), GRACE_MS + 1000, "close() of the loopback listener");
+  running.delete(close);
+  const socket = net.connect(bound.port, host);
+  await assert.rejects(once(socket, "connect"), { code: "ECONNREFUSED" }).finally(() => socket.destroy());
+});
 
 test("closing the workbench ends a followed event stream at once, and the upstream request with it", async () => {
   const { socket, stop } = await startBench();
