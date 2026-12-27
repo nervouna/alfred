@@ -70,6 +70,12 @@ function cli(env: NodeJS.ProcessEnv, args: string[], preload = blocked) {
   return result;
 }
 
+function loaderDiagnostic(pid: number): string {
+  if (!/^24\.[0-2]\./.test(process.versions.node)) return "";
+  return `(node:${pid}) ExperimentalWarning: Type Stripping is an experimental feature and might change at any time\n` +
+    "(Use `node --trace-warnings ...` to show where the warning was created)\n";
+}
+
 test("status, usage and device listing give the same answers without loading agent engines", t => {
   const env = scratch(t);
   for (const name of engines) assert.ok(import.meta.resolve(name).startsWith("file:"));
@@ -85,7 +91,7 @@ test("status, usage and device listing give the same answers without loading age
     const isolated = cli(env, args);
     for (const result of [installed, isolated]) {
       assert.equal(result.status, status);
-      assert.equal(result.stderr, "");
+      assert.equal(result.stderr, loaderDiagnostic(result.pid));
     }
     assert.ok(installed.stdout === isolated.stdout);
     return isolated.stdout;
@@ -101,6 +107,7 @@ test("status, usage and device listing give the same answers without loading age
   fs.writeFileSync(heartbeat, JSON.stringify({ pid: 42, startedAt: at, updatedAt: at, stoppedAt: at }));
   const stopped = cli({ ...env, ALFRED_API_SOCKET: "off" }, ["status"]);
   assert.equal(stopped.status, 0);
+  assert.equal(stopped.stderr, loaderDiagnostic(stopped.pid));
   assert.ok(stopped.stdout.includes("api: off (ALFRED_API_SOCKET=off)\nheartbeat: down, pid 42"));
   assert.ok(stopped.stdout.endsWith("stopped cleanly at " + at + "\n"));
   const usage = compare([]);
