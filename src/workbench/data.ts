@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { AGENT_CONFIG_DIR } from "../agent/config.ts";
-import { transcriptDirs } from "../agent/memory-scan.ts";
+import { transcriptDirs } from "../agent/transcript-dirs.ts";
 import { BotListSchema, IdeaListSchema, SettingsModelsSchema, SettingsSchema, TaskListSchema } from "../api/schema.ts";
 import type { BotList, IdeaList, Settings, SettingsModels, TaskList } from "../api/schema.ts";
 import { BOTS_FILE } from "../bots/store.ts";
