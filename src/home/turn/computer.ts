@@ -1,9 +1,9 @@
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 
-import { computerCalls, jobProfile, writeArgv } from "../../agent/computer-exec-tools.ts";
 import { DEFAULT_BOT_ID } from "../../api/schema.ts";
 import { ComputerAccess } from "../../computers/access.ts";
+import { computerCalls, jobProfile, writeArgv } from "../../computers/calls.ts";
 import type { JobHub } from "../../computers/hub.ts";
 import { EventLog } from "../../events.ts";
 import type { DeviceStore } from "../../workbench/devices.ts";
