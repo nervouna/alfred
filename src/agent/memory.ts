@@ -11,14 +11,13 @@ import { resolveInside } from "./guard.ts";
 import { compareMemories, indexLine, parseMemory, type Memory } from "./memory-format.ts";
 
 export {
-  INDEX_MAX_BYTES, INDEX_MAX_LINES, MEMORY_FILE_RE, capIndex, formatMemory, indexLine, parseMemory,
+  INDEX_MAX_BYTES, INDEX_MAX_LINES, MEMORY_FILE_RE, MEMORY_TYPES, capIndex, formatMemory, indexLine, parseMemory,
   type Memory, type PromptIndex,
 } from "./memory-format.ts";
 export { looksLikeSecret } from "./secret.ts";
 
 export const MEMORY_DIR = "memory";
 export const MEMORY_INDEX = "MEMORY.md";
-export const MEMORY_TYPES = ["user", "preference", "project", "correction"] as const;
 
 const INDEX_HEADER = `# Memory index
 

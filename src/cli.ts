@@ -305,6 +305,7 @@ function cmdFrictionLinks(sub: string, args: string[]): void {
 }
 
 async function cmdMemoryScan(): Promise<void> {
+  await import("@anthropic-ai/claude-agent-sdk");
   const { MEMORY_LOCK_FILE, MEMORY_SCAN_LOCK_FILE, describeScan, scanTranscripts } = await import("./agent/memory-scan.ts");
   checkMemoryScanSettings();
   // One scan at a time; it holds memory.lock only to write (see scanTranscripts).

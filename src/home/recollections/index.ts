@@ -10,11 +10,11 @@ const maxFileBytes = 64 * 1024;
 const maxTotalBytes = 4 * 1024 * 1024;
 const decoder = new TextDecoder("utf8", { fatal: true, ignoreBOM: true });
 
-function portable(text: string) {
+export function portable(text: string) {
   return text.isWellFormed() && !text.includes("\0") && !looksLikeSecret(text) && !/\bBearer\s+\S+/i.test(text);
 }
 
-const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/).refine(portable);
+export const id = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/).refine(portable);
 const origin = { workspaceId: id, snapshotId: id };
 const reference = {
   sourceId: id,
@@ -38,8 +38,12 @@ const Manifest = z.strictObject({
 export type RecollectionSource = z.infer<typeof Source>;
 export type RecollectionManifest = z.infer<typeof Manifest>;
 
-function check(condition: unknown): asserts condition {
+export function check(condition: unknown): asserts condition {
   if (!condition) throw new Error();
+}
+
+export function isMemoryFile(file: string) {
+  return MEMORY_FILE_RE.test(file) && file !== "memory.md" && file !== "alfred.md";
 }
 
 function checkPath({ role, botId, path }: RecollectionSource) {
@@ -50,8 +54,7 @@ function checkPath({ role, botId, path }: RecollectionSource) {
   check(botId === null);
   switch (role) {
     case "memory":
-      check(path.startsWith("memory/") && MEMORY_FILE_RE.test(path.slice("memory/".length)));
-      check(path !== "memory/memory.md" && path !== "memory/alfred.md");
+      check(path.startsWith("memory/") && isMemoryFile(path.slice("memory/".length)));
       break;
     case "root-rules":
       check(path === "ALFRED.md");

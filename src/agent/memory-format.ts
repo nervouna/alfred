@@ -6,6 +6,8 @@ const DESCRIPTION_MAX_CHARS = 200;
 /** Memory file names: kebab-case ASCII, so they are easy to type and never collide with MEMORY.md. */
 export const MEMORY_FILE_RE = /^[a-z0-9][a-z0-9-]{0,79}\.md$/;
 
+export const MEMORY_TYPES = ["user", "preference", "project", "correction"] as const;
+
 export interface Memory {
   /** File name inside memory/. */
   file: string;
