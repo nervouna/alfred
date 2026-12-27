@@ -10,9 +10,11 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 
 import { RunStopSchema } from "../../api/schema.ts";
+import { transaction } from "./database.ts";
 import { Journal } from "./index.ts";
 
 const message = { type: "message.send", clientId: "c-1", text: "hello" } as const;
+const follow = { type: "message.send", clientId: "follow", text: "  Add detail\nplease. " } as const;
 const writer = new URL("./fixtures/writer.ts", import.meta.url);
 
 function fixture(t: TestContext) {
@@ -294,4 +296,290 @@ test("corrupt bytes and malformed persisted intent cannot return a receipt or re
   assert.throws(() => journal.admit("owner", message));
   assert.throws(() => journal.get("owner", "alfred", runId));
   assert.equal(db.prepare("SELECT count(*) AS n FROM journal_commands").get()?.n, 1);
+});
+
+test("a lost steering receipt survives a question, settlement and restart without replacing the request", (t) => {
+  const { open } = fixture(t);
+  const db = open();
+  const journal = new Journal(db);
+  const runId = admit(journal);
+  const original = { runId, conversationId: "alfred", clientId: message.clientId };
+  const receipt = { ...original, clientId: follow.clientId };
+  assert.equal(journal.claim("owner", runId).status, "applied");
+  const before = journal.readAfter("owner", "alfred", 0);
+  const prior = journal.get("owner", "alfred", runId)!;
+  assert.equal(prior.position, 2);
+  assert.equal(journal.lookup("owner", follow), undefined);
+  assert.deepEqual(journal.steer("owner", runId, prior.position, follow), { status: "accepted", receipt });
+  db.close();
+
+  const remote = new Journal(open());
+  const retry = { ...follow, botId: "alfred", input: "text" as const };
+  const duplicate = { status: "duplicate", receipt };
+  const [event] = remote.readAfter("owner", "alfred", 2, 1);
+  assert.deepEqual(event, {
+    principal: "owner", ...receipt, id: 3, at: event?.at, kind: "steered", after: 2, text: follow.text,
+  });
+  assert.deepEqual(remote.get("owner", "alfred", runId), { ...prior, position: 3, steering: event });
+  assert.equal(remote.wait("owner", runId, "card", "Proceed?").status, "applied");
+  assert.deepEqual(remote.steer("owner", runId, 2, retry), duplicate);
+  assert.equal(remote.get("owner", "alfred", runId)?.pending?.decisionId, "card");
+  assert.equal(remote.resume("owner", runId, "card").status, "applied");
+  assert.equal(remote.settle("owner", runId, "done", "answer").status, "applied");
+
+  const final = open();
+  const next = new Journal(final);
+  assert.deepEqual(next.lookup("owner", retry), { ...duplicate, kind: "steered" });
+  assert.deepEqual(next.lookup("owner", retry, runId), { ...duplicate, kind: "steered" });
+  assert.deepEqual(next.lookup("owner", message), { status: "duplicate", kind: "accepted", receipt: original });
+  assert.deepEqual(next.lookup("owner", { ...message, text: "changed" }), { status: "conflict" });
+  assert.deepEqual(next.admit("owner", message), { status: "duplicate", receipt: original });
+  assert.deepEqual(next.steer("owner", runId, 2, follow), duplicate);
+  assert.deepEqual(next.get("owner", "alfred", runId), { ...prior, position: 6, state: "done", steering: event });
+  const history = next.readAfter("owner", "alfred", 0);
+  assert.deepEqual(history.slice(0, 3), [...before, event]);
+  assert.deepEqual(history.map(e => [e.id, e.kind, e.clientId]), [
+    [1, "accepted", "c-1"], [2, "claimed", "c-1"], [3, "steered", "follow"],
+    [4, "waiting", "c-1"], [5, "resumed", "c-1"], [6, "done", "c-1"],
+  ]);
+  assert.deepEqual(next.readAfter("owner", "alfred", 2), history.slice(2));
+  assert.deepEqual(next.readAfter("owner", "alfred", 6), []);
+  assert.equal(final.prepare("SELECT count(*) AS n FROM journal_commands").get()?.n, 1);
+  assert.equal(final.prepare("SELECT count(*) AS n FROM journal_events").get()?.n, 6);
+});
+
+test("steering requires the exact running position and cannot answer a card or take a second slot", (t) => {
+  const { open } = fixture(t);
+  const journal = new Journal(open());
+  const late = new Journal(open());
+  const runId = admit(journal);
+  const steer = (position: number) => late.steer("owner", runId, position, follow).status;
+  assert.equal(steer(1), "conflict");
+  journal.claim("owner", runId);
+  assert.equal(late.steer("other", runId, 2, follow).status, "conflict");
+  assert.equal(late.steer("owner", runId, 2, { ...follow, botId: "bot" }).status, "conflict");
+  journal.append("owner", runId, "step", "working");
+  assert.equal(steer(2), "conflict");
+  journal.wait("owner", runId, "card", "Proceed?");
+  assert.equal(steer(4), "conflict");
+  assert.equal(late.get("owner", "alfred", runId)?.pending?.decisionId, "card");
+  journal.resume("owner", runId, "card");
+  assert.equal(steer(3), "conflict");
+  assert.equal(late.lookup("owner", follow), undefined);
+  assert.equal(steer(5), "accepted");
+  assert.equal(journal.append("owner", runId, "result", "finished").status, "applied");
+  const another = { ...follow, clientId: "another" };
+  assert.equal(journal.steer("owner", runId, 7, another).status, "conflict");
+  assert.equal(journal.stop("owner", runId).status, "applied");
+  assert.equal(steer(5), "duplicate");
+  assert.equal(journal.lookup("owner", another), undefined);
+  assert.deepEqual(late.readAfter("owner", "alfred", 5).map(e => e.kind), ["steered", "progress", "stopped"]);
+  for (const outcome of ["stopped", "done", "failed"] as const) {
+    const next = journal.admit("owner", { ...message, clientId: outcome });
+    assert.equal(next.status, "accepted");
+    const id = next.receipt.runId;
+    journal.claim("owner", id);
+    const terminal = outcome === "stopped" ? journal.stop("owner", id) : journal.settle("owner", id, outcome, "end");
+    assert.equal(terminal.status, "applied");
+    assert.equal(late.steer("owner", id, terminal.event.id, another).status, "conflict");
+    assert.equal(journal.lookup("owner", another), undefined);
+  }
+});
+
+test("only plain text is steerable and a failed commit leaves the client id and position free", (t) => {
+  const { open } = fixture(t);
+  const db = open();
+  const journal = new Journal(db);
+  const runId = admit(journal);
+  journal.claim("owner", runId);
+  for (const change of [
+    { files: [{ path: "inbox/a" }] }, { input: "voice" }, { text: " \n/stop" }, { text: "" }, { text: "  " },
+    { text: "a\0b" }, { text: "\ud800" }, { text: "a".repeat(20_001) }, { clientId: " " }, { runId },
+  ]) {
+    const input = JSON.parse(JSON.stringify({ ...follow, ...change }));
+    assert.throws(() => journal.steer("owner", runId, 2, input));
+  }
+  assert.throws(() => journal.steer("", runId, 2, follow));
+  assert.throws(() => journal.steer("owner", runId, 1.5, follow));
+  const reader = open();
+  reader.exec("BEGIN; SELECT * FROM journal_events");
+  assert.throws(() => journal.steer("owner", runId, 2, follow), /locked/);
+  assert.equal(db.isTransaction, false);
+  reader.exec("ROLLBACK");
+  const retry = new Journal(reader);
+  assert.equal(retry.lookup("owner", follow), undefined);
+  assert.deepEqual(retry.readAfter("owner", "alfred", 2), []);
+  assert.equal(retry.steer("owner", runId, 2, follow).status, "accepted");
+  assert.equal(journal.get("owner", "alfred", runId)?.position, 3);
+});
+
+test("one client id namespace spans both kinds and all conversations but not other principals", (t) => {
+  const { open } = fixture(t);
+  const journal = new Journal(open());
+  const other = new Journal(open());
+  const runId = admit(journal);
+  journal.claim("owner", runId);
+  const bot = other.admit("owner", { ...message, botId: "bot", clientId: "bot-id" });
+  assert.equal(bot.status, "accepted");
+  other.claim("owner", bot.receipt.runId);
+  assert.equal(journal.steer("owner", runId, 2, message).status, "conflict");
+  assert.equal(journal.steer("owner", runId, 2, { ...follow, clientId: "bot-id" }).status, "conflict");
+  assert.equal(journal.steer("owner", runId, 2, follow).status, "accepted");
+  assert.equal(other.admit("owner", follow).status, "conflict");
+  assert.equal(other.admit("owner", { ...follow, botId: "bot" }).status, "conflict");
+  assert.equal(other.lookup("owner", message, runId)?.status, "conflict");
+  assert.equal(other.lookup("owner", follow, bot.receipt.runId)?.status, "conflict");
+  assert.equal(other.steer("owner", bot.receipt.runId, 4, { ...follow, botId: "bot" }).status, "conflict");
+  for (const change of [
+    { text: follow.text.trim() }, { botId: "bot" }, { files: [{ path: "inbox/a" }] }, { input: "voice" as const },
+  ]) {
+    assert.equal(other.lookup("owner", { ...follow, ...change })?.status, "conflict");
+  }
+  assert.equal(other.steer("owner", runId, 2, { ...follow, text: "changed" }).status, "conflict");
+  assert.equal(other.lookup("other", follow), undefined);
+  const second = other.admit("other", message);
+  assert.equal(second.status, "accepted");
+  const id = second.receipt.runId;
+  const claim = other.claim("other", id);
+  assert.equal(claim.status, "applied");
+  assert.equal(journal.steer("other", id, claim.event.id, follow).status, "accepted");
+  assert.deepEqual(other.readAfter("other", "alfred", 0).map(e => e.runId), [id, id, id]);
+  assert.deepEqual(other.readAfter("owner", "alfred", 0).map(e => e.id), [1, 2, 5]);
+});
+
+test("independent writers serialize steering with duplicates, rival inputs and original commands", async (t) => {
+  for (const rival of ["follow", "other", "admit-follow"]) {
+    const { file, open } = fixture(t);
+    const db = open();
+    const journal = new Journal(db);
+    const runId = admit(journal);
+    journal.claim("owner", runId);
+    const results = await race(file, ["follow", rival], runId);
+    const loser = rival === "follow" ? "duplicate" : "conflict";
+    assert.deepEqual(results.map(result => result.status).sort(), ["accepted", loser]);
+    if (rival === "follow") assert.deepEqual(results[0].receipt, results[1].receipt);
+    const winner = results.find(result => result.status === "accepted").receipt;
+    const history = journal.readAfter("owner", winner.conversationId, 2);
+    assert.deepEqual(history.map(e => [e.id, e.clientId, e.runId]), [[3, winner.clientId, winner.runId]]);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM journal_events").get()?.n, 3);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM journal_commands").get()?.n, winner.runId === runId ? 1 : 2);
+  }
+});
+
+test("a competing terminal action follows steering or prevents it entirely", async (t) => {
+  for (const action of ["stop", "settle"]) {
+    const { file, open } = fixture(t);
+    const journal = new Journal(open());
+    const runId = admit(journal);
+    journal.claim("owner", runId);
+    const [input, terminal] = await race(file, ["follow", action], runId);
+    assert.equal(terminal.status, "applied");
+    const last = action === "stop" ? "stopped" : "done";
+    const tail = journal.readAfter("owner", "alfred", 2);
+    if (input.status === "accepted") {
+      assert.deepEqual(tail.map(e => e.kind), ["steered", last]);
+    } else {
+      assert.equal(input.status, "conflict");
+      assert.deepEqual(tail, [terminal.event]);
+    }
+    const late = { ...follow, clientId: "late" };
+    assert.equal(journal.steer("owner", runId, terminal.event.id, late).status, "conflict");
+    assert.equal(journal.lookup("owner", late), undefined);
+  }
+});
+
+test("malformed or partial steering history cannot yield a receipt, a cursor page or a transition", (t) => {
+  const { open } = fixture(t);
+  const db = open();
+  const journal = new Journal(db);
+  const runId = admit(journal);
+  journal.claim("owner", runId);
+  assert.equal(journal.steer("owner", runId, 2, follow).status, "accepted");
+  assert.equal(journal.append("owner", runId, "next", "working").status, "applied");
+  const original = db.prepare("SELECT * FROM journal_events WHERE id=3").get()!;
+  for (const sql of [
+    "UPDATE journal_events SET body='{}' WHERE id=3",
+    "UPDATE journal_events SET eventKey='progress:follow' WHERE id=3",
+    "UPDATE journal_events SET body=json_set(body,'$.after',1) WHERE id=3",
+    "UPDATE journal_events SET body=json_set(body,'$.text','/stop') WHERE id=3",
+    "UPDATE journal_events SET body=json_set(body,'$.clientId','c-1') WHERE id=3",
+    "UPDATE journal_events SET body=json_set(body,'$.files',json('[]')) WHERE id=3",
+    "DELETE FROM journal_events WHERE id=3",
+  ]) {
+    db.exec(sql);
+    assert.throws(() => journal.get("owner", "alfred", runId), sql);
+    assert.throws(() => journal.lookup("owner", follow), sql);
+    assert.throws(() => journal.readAfter("owner", "alfred", 3), sql);
+    assert.throws(() => journal.steer("owner", runId, 2, follow), sql);
+    assert.throws(() => journal.stop("owner", runId), sql);
+    db.prepare("INSERT OR REPLACE INTO journal_events VALUES (?, ?, ?, ?, ?)")
+      .run(3, runId, original.eventKey!, original.at!, original.body!);
+  }
+  assert.equal(journal.stop("owner", runId).status, "applied");
+});
+
+test("a legacy journal is readable without writes and a partial steering index layout is rejected", (t) => {
+  const { file, open } = fixture(t);
+  const db = open();
+  const journal = new Journal(db);
+  const runId = admit(journal);
+  journal.claim("owner", runId);
+  const events = journal.readAfter("owner", "alfred", 0);
+  const indexes = db.prepare("SELECT name FROM sqlite_schema WHERE name GLOB 'journal_steering_*' ORDER BY name");
+  assert.equal(indexes.all().length, 2);
+  db.exec("DROP INDEX journal_steering_key");
+  assert.throws(() => new Journal(open()), /schema/);
+  assert.throws(() => journal.lookup("owner", message), /schema/);
+  db.exec("DROP INDEX journal_steering_body");
+  const reader = new DatabaseSync(file, { readOnly: true });
+  try {
+    const count = transaction(reader, "read", () => reader.prepare("SELECT count(*) AS n FROM journal_events").get());
+    assert.equal(count?.n, 2);
+    assert.equal(indexes.all().length, 0);
+  } finally {
+    reader.close();
+  }
+  const next = new Journal(open());
+  assert.deepEqual(next.readAfter("owner", "alfred", 0), events);
+  assert.equal(next.steer("owner", runId, 2, follow).status, "accepted");
+  assert.equal(indexes.all().length, 2);
+  assert.deepEqual(journal.readAfter("owner", "alfred", 0, 2), events);
+  assert.equal(journal.lookup("owner", follow)?.status, "duplicate");
+});
+
+test("moving either end of the journal cannot hide a gap behind an unchanged event count", (t) => {
+  for (const [before, after] of [[1, 0], [3, 4]] as const) {
+    const { open } = fixture(t);
+    const db = open();
+    const journal = new Journal(db);
+    const runId = admit(journal);
+    journal.claim("owner", runId);
+    assert.equal(journal.steer("owner", runId, 2, follow).status, "accepted");
+    const reader = new Journal(open());
+    assert.equal(db.prepare("UPDATE journal_events SET id = ? WHERE id = ?").run(after, before).changes, 1);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM journal_events").get()?.n, 3);
+    assert.equal(db.prepare("SELECT seq FROM sqlite_sequence WHERE name='journal_events'").get()?.seq, 3);
+    assert.throws(() => reader.lookup("owner", { ...message, clientId: "fresh" }));
+    assert.throws(() => reader.get("owner", "alfred", runId));
+    assert.throws(() => reader.readAfter("owner", "alfred", 2));
+    assert.throws(() => reader.steer("owner", runId, 2, follow));
+  }
+});
+
+test("an orphaned run cannot disappear from a page or look like an unused steering id", (t) => {
+  const { open } = fixture(t);
+  const db = open();
+  const journal = new Journal(db);
+  const runId = admit(journal);
+  journal.claim("owner", runId);
+  assert.equal(journal.steer("owner", runId, 2, follow).status, "accepted");
+  const reader = new Journal(open());
+  db.exec("PRAGMA foreign_keys=OFF");
+  assert.equal(db.prepare("DELETE FROM journal_commands WHERE runId = ?").run(runId).changes, 1);
+  db.exec("PRAGMA foreign_keys=ON");
+  assert.throws(() => reader.get("owner", "alfred", runId));
+  assert.throws(() => reader.readAfter("owner", "alfred", 2, 1));
+  assert.throws(() => reader.lookup("owner", follow));
+  assert.throws(() => reader.admit("owner", follow));
+  assert.throws(() => reader.stop("owner", runId));
 });

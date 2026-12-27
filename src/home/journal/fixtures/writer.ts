@@ -13,6 +13,11 @@ if (port) {
     switch (action) {
       case "admit":
         return journal.admit("owner", { type: "message.send", clientId: "c-1", text: "hello" });
+      case "admit-follow":
+        return journal.admit("owner", { type: "message.send", clientId: "follow", text: "more", botId: "bot" });
+      case "follow":
+      case "other":
+        return journal.steer("owner", runId, 2, { type: "message.send", clientId: action, text: "more" });
       case "claim":
         return journal.claim("owner", runId);
       case "stop":
