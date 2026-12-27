@@ -225,6 +225,7 @@ function serveRaw(real: string, rel: string, stat: fs.Stats, download: boolean):
 export interface HandlerOptions {
   workspace: string;
   appDeviceId?: string;
+  readHomeSpend?: (deviceId: string) => { settledTodayMicros: bigint; settledMonthMicros: bigint };
   /** Checks the Access JWT; undefined for the Unix socket and --dev. */
   access?: AccessVerifier;
   /** The paired devices /api/ authenticates against; the default store when omitted. */
@@ -348,6 +349,7 @@ function accessToken(req: http.IncomingMessage): string | undefined {
 interface ApiContext {
   access?: AccessVerifier;
   appDeviceId?: string;
+  readHomeSpend?: HandlerOptions["readHomeSpend"];
   devices: DeviceStore;
   workspace: string;
   /** Alfred's command socket; undefined when the API is off. */
@@ -430,14 +432,14 @@ function ideaListReply(): Response {
   return jsonReply(200, readIdeaList());
 }
 
-/**
- * GET /api/settings: the effective settings Alfred mirrors for the workbench, and what the owner has spent today and this
- * month, as the caps count it (the spend mirror, src/spend.ts). The settings mirror is missing until Alfred first starts;
- * one that cannot be read or does not fit is answered the same way, 503, and logged, as is a spend mirror that does not fit.
- * `models` is Alfred's copy of the tiers' models (models.json); without a usable one the body has none, and the app labels by key.
- * `speechVoices` is the list of voices `speechVoice` may be set to (src/speech.ts), the same list Alfred checks a change against.
- */
-function settingsReply(): Response {
+function spendUsd(micros: bigint) {
+  if (typeof micros !== "bigint" || micros < 0n || micros > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("Invalid spend");
+  const usd = Number(micros) / 1_000_000;
+  if (BigInt(Math.round(usd * 1_000_000)) !== micros) throw new Error("Inexact spend");
+  return usd;
+}
+
+function settingsReply({ appDeviceId, readHomeSpend }: ApiContext): Response {
   let settings: SettingsDetail["settings"];
   try {
     settings = readSettings();
@@ -447,9 +449,18 @@ function settingsReply(): Response {
   }
   let spent: ReturnType<typeof readSpend>;
   try {
-    spent = readSpend(localDay(new Date().toISOString()));
+    if (readHomeSpend === undefined) {
+      spent = readSpend(localDay(new Date().toISOString()));
+    } else {
+      if (!appDeviceId) throw new Error("Missing app binding");
+      const { settledTodayMicros, settledMonthMicros } = readHomeSpend(appDeviceId);
+      const spentTodayUsd = spendUsd(settledTodayMicros);
+      const spentMonthUsd = spendUsd(settledMonthMicros);
+      if (settledTodayMicros > settledMonthMicros) throw new Error("Inconsistent spend");
+      spent = { spentTodayUsd, spentMonthUsd };
+    }
   } catch (err) {
-    log.error(`GET /api/settings: ${describeError(err)}`);
+    if (readHomeSpend === undefined) log.error(`GET /api/settings: ${describeError(err)}`);
     return jsonError(503, "The spend is not available.");
   }
   const models = readSettingsModels();
@@ -672,7 +683,7 @@ async function apiRoute(req: http.IncomingMessage, url: URL, ctx: ApiContext): P
   if (p === "/api/bots") return only("GET", () => botListReply());
   if (p === "/api/rules") return only("GET", () => rulesReply(ctx.workspace));
   if (p === "/api/memories") return only("GET", () => memoryListReply(ctx.workspace));
-  if (p === "/api/settings") return only("GET", () => settingsReply());
+  if (p === "/api/settings") return only("GET", () => settingsReply(ctx));
   if (p === "/api/push") return only("POST", () => pushRegistrationReply(req, device.id, ctx.devices));
   const run = RUN_PATH.exec(p)?.[1];
   if (run) return only("GET", () => runDetailReply(run));
@@ -720,7 +731,7 @@ export function createHandler(opts: HandlerOptions): (req: http.IncomingMessage,
     try {
       if (url?.pathname.startsWith(API_PREFIX)) {
         return send(await apiRoute(req, url, {
-          access: opts.access, devices, appDeviceId: opts.appDeviceId, workspace: opts.workspace,
+          access: opts.access, devices, appDeviceId: opts.appDeviceId, readHomeSpend: opts.readHomeSpend, workspace: opts.workspace,
           alfred, gone: gone.signal, revokeCheckMs: opts.revokeCheckMs ?? REVOKE_CHECK_MS,
         }));
       }
