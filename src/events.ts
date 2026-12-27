@@ -109,6 +109,23 @@ export class EventLog {
     return events;
   }
 
+  contiguousSnapshot() {
+    const text = readFile(this.file);
+    const events = parseLog(text, this.file);
+    if (events.length !== largestLoggedId(text) || events.some((event, i) => event.id !== i + 1)) {
+      throw new Error("Expected contiguous event history");
+    }
+    return {
+      lastId: () => events.length,
+      readSince(after: number, limit: number) {
+        if (!Number.isSafeInteger(after) || after < 0 || !Number.isSafeInteger(limit) || limit < 0) {
+          throw new RangeError("Invalid snapshot page");
+        }
+        return structuredClone(events.slice(after, after + limit));
+      },
+    };
+  }
+
   /** Calls `listener` after each append and for each published live event. The returned function stops it. */
   subscribe(listener: EventListener): () => void {
     this.listeners.add(listener);

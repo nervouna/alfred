@@ -92,6 +92,38 @@ test("readSince returns at most 1000 events unless told otherwise", () => {
   assert.deepEqual(log.readSince(1000).map((e) => e.id), [1001]);
 });
 
+test("a contiguous snapshot isolates pages from consumers and later appends", () => {
+  const log = new EventLog(logFile("snapshot"));
+  const first = log.append("run.updated", run);
+  const second = log.append("run.updated", run);
+  const snapshot = log.contiguousSnapshot();
+  const page = snapshot.readSince(0, 1);
+  assert.deepEqual(page, [first]);
+  const entry = page[0];
+  assert.ok(entry?.type === "run.updated");
+  entry.data.title = "Changed";
+  const third = log.append("run.updated", run);
+  assert.equal(snapshot.lastId(), 2);
+  assert.deepEqual(snapshot.readSince(0, 3), [first, second]);
+  assert.deepEqual(snapshot.readSince(1, 1), [second]);
+  assert.deepEqual(log.contiguousSnapshot().readSince(2, 1), [third]);
+  assert.throws(() => snapshot.readSince(-1, 1), RangeError);
+  assert.throws(() => snapshot.readSince(0, Infinity), RangeError);
+});
+
+test("a contiguous snapshot refuses duplicate ids and retired ids while the original reader remains permissive", () => {
+  const file = logFile("discontinuous");
+  const log = new EventLog(file);
+  const first = log.append("run.updated", run);
+  const text = fs.readFileSync(file, "utf8");
+  fs.appendFileSync(file, text);
+  assert.throws(() => log.contiguousSnapshot(), /contiguous/);
+  assert.deepEqual(log.readSince(0), [first, first]);
+  fs.writeFileSync(file, text + JSON.stringify({ id: 2, type: "retired" }) + "\n");
+  assert.throws(() => log.contiguousSnapshot(), /contiguous/);
+  assert.deepEqual(log.readSince(0), [first]);
+});
+
 test("listeners hear each appended event until they unsubscribe", () => {
   const log = new EventLog(logFile("subscribe"));
   const heard: number[] = [];
