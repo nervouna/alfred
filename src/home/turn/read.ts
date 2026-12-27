@@ -10,8 +10,10 @@ import { looksLikeSecret } from "../../agent/memory.ts";
 import type { Choice, PublicFact } from "../models/index.ts";
 import { plain } from "../operations/policy.ts";
 import type { SelectedAttachment } from "./attachment.ts";
+import type { FindCall } from "./find.ts";
 
 const limit = 4096;
+export const notePath = z.string().regex(/^notes\/[a-z0-9][a-z0-9-]{0,63}\.md$/).refine(path => path !== "notes/alfred.md");
 const selection = z.strictObject({
   workspace: z.string(),
   runId: z.string(),
@@ -19,7 +21,7 @@ const selection = z.strictObject({
   actor: z.literal("main"),
   provider: z.string(),
   model: z.string(),
-  file_path: z.string().regex(/^notes\/[a-z0-9][a-z0-9-]{0,63}\.md$/).refine(path => path !== "notes/alfred.md"),
+  file_path: notePath,
 });
 
 type Selection = z.infer<typeof selection>;
@@ -48,7 +50,9 @@ function stamp(stat: BigIntStats) {
   return [stat.dev, stat.ino, stat.mode, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
 }
 
-function identity({ workspace, file_path }: Selection) {
+type File = Pick<Selection, "workspace" | "file_path">;
+
+export function identity({ workspace, file_path }: File) {
   const notes = join(workspace, "notes");
   const file = join(workspace, file_path);
   requireRead(fs.realpathSync.native(file) === file);
@@ -60,7 +64,7 @@ function identity({ workspace, file_path }: Selection) {
   return { root: stamp(root), folder: stamp(folder), leaf: stamp(leaf) };
 }
 
-function readFile(note: Selection, expected: string, authorized: () => boolean) {
+export function readFile(note: File, expected: string, authorized: () => boolean) {
   const file = join(note.workspace, note.file_path);
   const current = identity(note);
   requireRead(JSON.stringify(current) === expected && authorized());
@@ -79,17 +83,19 @@ function readFile(note: Selection, expected: string, authorized: () => boolean) 
   }
 }
 
-function digest(...fields: string[]) {
+export function digest(...fields: string[]) {
   return createHash("sha256").update(JSON.stringify(fields)).digest("hex");
 }
 
+const names = { read: "Read", page: "WebFetch", glob: "Glob", grep: "Grep" };
+
 interface Source {
-  kind: "read" | "page";
+  kind: keyof typeof names;
   runId: string;
   deviceId: string;
   binding: string;
   reference: string;
-  input: { file_path: string } | { url: string; prompt: string };
+  input: { file_path: string } | { url: string; prompt: string } | FindCall["input"];
   identity: string | (() => string);
   authorized(): boolean;
   credential(value: string): boolean;
@@ -136,7 +142,7 @@ export class SelectedRead {
       requireRead(saved?.binding === binding && typeof saved.identity === "string");
       this.identity = saved.identity;
       if (typeof identity === "string") requireRead(this.identity === identity);
-      if (source.kind === "page" && attempted) requireRead(saved.attempt && this.result());
+      if (source.kind !== "read" && attempted) requireRead(saved.attempt && this.result());
     } else {
       requireRead(!attempted);
       this.identity = typeof identity === "string" ? identity : identity();
@@ -194,6 +200,15 @@ export class SelectedRead {
     return saved.changes === 1;
   }
 
+  protected read(input: unknown, ref: string, load: () => string | undefined) {
+    try {
+      const request = this.claim(input, ref);
+      return !request || this.commit(request, load());
+    } catch {
+      return false;
+    }
+  }
+
   result(): PublicFact | undefined {
     const { runId, binding, kind, input } = this.#source;
     const row = this.#db.prepare("SELECT * FROM turn_reads WHERE run = ?").get(runId);
@@ -207,7 +222,7 @@ export class SelectedRead {
     requireRead(row.attempt === id && typeof text === "string" && this.authorized() && this.#safe(text));
     requireRead(row.receipt === digest(binding, this.identity, id, ref, response, text));
     return {
-      kind: "tool", ref, name: kind === "page" ? "WebFetch" : "Read", input: { text: JSON.stringify(input) },
+      kind: "tool", ref, name: names[kind], input: { text: JSON.stringify(input) },
       outcome: { state: "success", text },
     };
   }
@@ -253,11 +268,6 @@ export class SelectedNote extends SelectedRead {
   }
 
   execute(input: unknown, ref: string) {
-    try {
-      const request = this.claim(input, ref);
-      return !request || this.commit(request, this.#load());
-    } catch {
-      return false;
-    }
+    return this.read(input, ref, this.#load);
   }
 }

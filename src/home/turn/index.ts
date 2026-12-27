@@ -17,6 +17,7 @@ import { type AttachmentHost, type AttachmentMessage, Evidence, selectAttachment
 import { deliveryCharge } from "./charge.ts";
 import { computerOperations, type ScratchComputer } from "./computer.ts";
 import { dispatch } from "./dispatch.ts";
+import { admitFind, type FindHost, SelectedFind } from "./find.ts";
 import { History } from "./history.ts";
 import { capturePage, pageChoice, SelectedPage, type PageHost } from "./page.ts";
 import { type NoteHost, SelectedNote } from "./read.ts";
@@ -39,6 +40,7 @@ export interface HomeOptions {
   attachment?: AttachmentHost;
   search?: SearchHost;
   page?: PageHost;
+  find?: FindHost;
 }
 
 type State = NonNullable<ReturnType<Journal["get"]>>["state"];
@@ -78,9 +80,10 @@ export class TurnHome {
   #active?: { runId: string; controller: AbortController; work: Promise<State> };
 
   constructor(options: HomeOptions) {
-    const { directory, search, page } = options;
+    const { directory, search, page, find } = options;
     this.#options = {
       ...options, computer: { ...options.computer }, search: search && captureSearch(search), page: page && capturePage(page),
+      find: find && { approved: structuredClone(find.approved), current: () => find.current(), review: answer => find.review(answer) },
     };
     this.#connections.push(writer(directory));
     try {
@@ -183,13 +186,20 @@ export class TurnHome {
     if (page?.approved.clientId === clientId) return page;
   }
 
+  #findFor(clientId: string) {
+    const { find } = this.#options;
+    if (find?.approved.clientId === clientId) return find;
+  }
+
   submit(message: AttachmentMessage, choice?: Choice, targets?: ReadonlyMap<string, SteeringTarget>) {
     this.#authorize();
     const { clientId, text, files } = message;
     const search = this.#searchFor(clientId);
     const page = this.#pageFor(clientId);
-    if ((this.#options.search || page) && !this.#plain(message)) return { status: "unsupported" } as const;
-    if ((search || page) && (!textMessage(message) || targets?.has(clientId) || (search && page))) {
+    const find = this.#findFor(clientId);
+    const selected = [search, page, find].filter(Boolean).length;
+    if ((this.#options.search || page || find) && !this.#plain(message)) return { status: "unsupported" } as const;
+    if (selected && (!textMessage(message) || targets?.has(clientId) || selected !== 1)) {
       return { status: "unsupported" } as const;
     }
     if (files && (!choice || !this.attachmentsEnabled)) return { status: "unsupported" } as const;
@@ -215,7 +225,18 @@ export class TurnHome {
       const uncertain = this.#operations(last.runId).inspect(operationId(last.runId))?.outcome === "uncertain";
       if (!terminal || uncertain) return { status: "conflict" } as const;
     }
-    if (choice) {
+    if (find) {
+      const { directory, runtime } = this.#options;
+      const { provider, model, disclose } = find.approved;
+      const destination = { provider, model, disclose };
+      if (!runtime.syntheticPi || runtime.responses || !this.#supports(destination) ||
+          (choice && !isDeepStrictEqual(choice, destination)) || this.containsCredential(JSON.stringify(find.approved))) {
+        return { status: "unsupported" } as const;
+      }
+      const identity = admitFind(find, join(directory, "workspace"), message, this.#options.policy.now().getTime());
+      if (!identity) return { status: "unsupported" } as const;
+      this.#saveRoute(clientId, this.#route(message, destination, undefined, undefined, identity));
+    } else if (choice) {
       if (!this.#supports(choice)) return { status: "conflict" } as const;
       let evidence: Evidence | undefined;
       if (files) {
@@ -237,6 +258,7 @@ export class TurnHome {
       this.#history.audit(admission.receipt.runId, "submit", this.#device);
       if (search) this.#history.audit(admission.receipt.runId, "search", this.#device);
       if (page) this.#history.audit(admission.receipt.runId, "page", this.#device);
+      if (find) this.#history.audit(admission.receipt.runId, "find", this.#device);
     }
     return admission;
   }
@@ -302,12 +324,26 @@ export class TurnHome {
     if (saved.changes !== 1) throw new Error("Destination not recorded");
   }
 
-  #route({ clientId, text }: AttachmentMessage, choice: Choice, upload?: Evidence, target?: SteeringTarget) {
+  #route({ clientId, text }: AttachmentMessage, choice: Choice, upload?: Evidence, target?: SteeringTarget, identity?: string) {
     const search = this.#searchFor(clientId)?.approved;
     const page = this.#pageFor(clientId)?.approved;
-    const input = upload || search || page ? JSON.stringify({ clientId, text, upload, search, page }) : text;
+    const find = this.#findFor(clientId)?.approved;
+    const input = upload || search || page || find ? JSON.stringify({ clientId, text, upload, search, page, find, identity }) : text;
     const digest = createHash("sha256").update(input).digest("hex");
-    return JSON.stringify({ principal: this.#owner, bot, device: this.#device, computer: this.#options.computer.id, choice, digest, upload, target });
+    return JSON.stringify({
+      principal: this.#owner, bot, device: this.#device, computer: this.#options.computer.id, choice, digest, upload, target, identity,
+    });
+  }
+
+  #findIdentity(clientId: string) {
+    if (!this.#commands.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'gateway_routes'").get()) return;
+    const row = this.#commands.prepare("SELECT route FROM gateway_routes WHERE clientId = ?").get(clientId);
+    if (!row) return;
+    const { identity } = JSON.parse(String(row.route));
+    if (identity !== undefined && (typeof identity !== "string" || !/^[a-f0-9]{64}$/.test(identity))) {
+      throw new Error("Invalid selection");
+    }
+    return identity as string | undefined;
   }
 
   #destination(intent: AttachmentMessage, choice?: Choice, target?: SteeringTarget) {
@@ -316,7 +352,7 @@ export class TurnHome {
     const route = JSON.parse(row.route);
     const upload = intent.files ? Evidence.safeParse(route.upload).data : undefined;
     if (intent.files && (!upload || !isDeepStrictEqual(intent.files, [upload.file]))) throw new Error("Attachment unavailable");
-    if (row.route !== this.#route(intent, choice ?? route.choice, upload, target)) throw new Error("Destination changed");
+    if (row.route !== this.#route(intent, choice ?? route.choice, upload, target, route.identity)) throw new Error("Destination changed");
     return upload;
   }
 
@@ -472,7 +508,8 @@ export class TurnHome {
 
   retry(runId: string, id: string) {
     const { pending, model, operation } = this.inspect(runId);
-    if (this.#history.selectedDevice(runId, "search") || this.#history.selectedDevice(runId, "page")) return false;
+    if (this.#history.selectedDevice(runId, "search") || this.#history.selectedDevice(runId, "page") ||
+        this.#history.selectedDevice(runId, "find")) return false;
     if (operation && ["waiting", "approved", "uncertain"].includes(operation.outcome)) return false;
     if (pending?.text !== "refusal" || pending.decisionId !== id) return false;
     if (model?.status !== "blocked" || model.id !== id || model.reason !== "refusal") return false;
@@ -501,23 +538,37 @@ export class TurnHome {
     const { intent, steering } = this.#run(runId);
     const page = this.#pageFor(intent.clientId);
     const pageDevice = this.#history.selectedDevice(runId, "page");
-    if (page || pageDevice !== undefined) {
+    const find = this.#findFor(intent.clientId);
+    const findDevice = this.#history.selectedDevice(runId, "find");
+    const identity = this.#findIdentity(intent.clientId);
+    if (page || pageDevice !== undefined || find || findDevice !== undefined || identity) {
       const assignment = this.#assignment(runId);
-      if (!page || pageDevice !== this.#device || !runtime.syntheticPi || runtime.responses || steering ||
+      const action = find ? "find" : "page";
+      if (!runtime.syntheticPi || runtime.responses || steering ||
           this.#searchFor(intent.clientId) || note?.current() || this.#operations(runId).inspect(operationId(runId))) {
-        throw new Error("Page unavailable");
+        throw new Error("Selection unavailable");
       }
-      return new SelectedPage(this.#core, {
-        host: page, assignment, intent, choice, deviceId: this.#device, signal,
+      const context = {
+        assignment, intent, choice, deviceId: this.#device, signal,
         now: () => this.#options.policy.now().getTime(),
-        credential: value => value.includes(this.#device) || value.includes(runId) || this.containsCredential(value),
+        credential: (value: string) => value.includes(this.#device) || value.includes(runId) || this.containsCredential(value),
         active: () => {
           this.#destination(intent, choice);
           return this.#active?.controller.signal === signal && this.#authorized() && this.#run(runId).state === "running" &&
-            this.#history.devices(runId).submit === this.#device && this.#history.selectedDevice(runId, "page") === this.#device &&
+            this.#history.devices(runId).submit === this.#device && this.#history.selectedDevice(runId, action) === this.#device &&
             isDeepStrictEqual(this.#models.inspect(assignment)?.choice, choice);
         },
-      });
+      };
+      if (find || findDevice !== undefined || identity) {
+        if (!find || !identity || findDevice !== this.#device || page || pageDevice !== undefined) throw new Error("Find unavailable");
+        const operations = this.#operations(runId, signal);
+        return new SelectedFind(this.#core, {
+          ...context, host: find, workspace: join(directory, "workspace"), identity,
+          allowed: file_path => operations.checkRead({ name: "Read", input: { file_path } }),
+        });
+      }
+      if (!page || pageDevice !== this.#device) throw new Error("Page unavailable");
+      return new SelectedPage(this.#core, { ...context, host: page });
     }
     if (!intent.files && !this.#history.readTurns().has(runId) && note?.current() === undefined) return;
     const operations = this.#operations(runId, signal);
@@ -539,9 +590,9 @@ export class TurnHome {
     });
   }
 
-  #host(runId: string, choice: Choice, signal: AbortSignal, read?: SelectedNote | SelectedPage): TurnHost {
+  #host(runId: string, choice: Choice, signal: AbortSignal, read?: SelectedNote | SelectedPage | SelectedFind): TurnHost {
     const note = read instanceof SelectedNote ? read : undefined;
-    const page = read instanceof SelectedPage ? read : undefined;
+    const selected = read instanceof SelectedNote ? undefined : read;
     const { directory, runCapMicros } = this.#options;
     const assignment = this.#assignment(runId);
     const operations = this.#operations(runId, signal);
@@ -562,10 +613,10 @@ export class TurnHome {
     const current = () => this.#active?.controller.signal === signal && !signal.aborted &&
       this.#authorized() && this.#run(runId).state === "running" && (!read || read.authorized());
     const source = this.#searchFor(intent.clientId);
-    const selected = this.#history.selectedDevice(runId, "search");
+    const searchDevice = this.#history.selectedDevice(runId, "search");
     let search: SelectedSearch | undefined;
-    if (!signal.aborted && (source || selected !== undefined)) {
-      if (!source || selected !== this.#device || !this.#options.runtime.responses || read || steering ||
+    if (!signal.aborted && (source || searchDevice !== undefined)) {
+      if (!source || searchDevice !== this.#device || !this.#options.runtime.responses || read || steering ||
           this.#options.note || this.#options.attachment || retries.length || facts.inspect(id)) {
         throw new Error("Search unavailable");
       }
@@ -579,11 +630,13 @@ export class TurnHome {
     const active = () => current() && (!search || search.authorized());
     const block = (reason: string, decision?: string) => this.#block(runId, reason, decision);
     const turn = {
-      history: this.#history, models: this.#models, budget: this.#budget, note, search, page,
+      history: this.#history, models: this.#models, budget: this.#budget, note, search, selected,
       assignment, choice, requestId, runCapMicros, active, block, steering, events: () => this.events(0),
       credentialCheck: () => this.#credentialCheck(),
       operation: (run: string) => this.#operations(run).inspect(operationId(run)),
     };
+    const execute: TurnHost["page"] = async (input, actor, ref) => !!selected && actor === "main" &&
+      ref === "read." + requestId && active() && selected.execute(input, ref);
     return {
       requestId, directory: join(directory, "engines"), destination: { provider: choice.provider, model: choice.model },
       signal, steering, search, wake: facts.inspect(id)?.outcome !== "waiting" && !!this.#history.devices(runId).answer,
@@ -591,9 +644,13 @@ export class TurnHome {
       selector: note?.selector,
       read: (input, actor, ref) => actor === "main" && !!note && ref === "read." + requestId &&
         active() && note.execute(input, ref),
-      page: page && (async (input, actor, ref) => actor === "main" && ref === "read." + requestId &&
-        active() && page.execute(input, ref)),
-      pageCurrent: page && active,
+      page: selected?.kind === "page" ? execute : undefined,
+      find: selected && selected.kind !== "page" ? { kind: selected.kind, execute } : undefined,
+      selectedCurrent: selected && (() => {
+        if (!active()) return false;
+        if (selected.kind !== "page" && this.#history.attempts(runId).length === 2) return !!selected.result();
+        return true;
+      }),
       dispatch: (target, call) => dispatch(turn, target, call),
       stream: (piece) => {
         if (read || search || !active()) return;
@@ -641,7 +698,8 @@ export class TurnHome {
     const events = this.events(0);
     const claimed = events.find((event) => event.runId === runId && event.kind === "claimed");
     if (!claimed) throw new Error("Turn not claimed");
-    if (!this.#history.selectedDevice(runId, "page")) this.#history.request(this.#owner, claimed, intent.text);
+    const find = this.#history.selectedDevice(runId, "find") || this.#findIdentity(intent.clientId);
+    if (!find && !this.#history.selectedDevice(runId, "page")) this.#history.request(this.#owner, claimed, intent.text);
     const model = this.#models.pin(assignment);
     if (model.choice && !this.#supports(model.choice)) {
       this.#block(runId, "Unsupported destination");

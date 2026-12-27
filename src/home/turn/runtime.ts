@@ -1,5 +1,6 @@
 import type { ModelRequest } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
+import type { FindCall } from "./find.ts";
 import type { SelectedSearch } from "./search.ts";
 
 export const responsesDestination = { provider: "synthetic-responses", model: "gpt-6-luna" } as const;
@@ -44,6 +45,7 @@ export interface Steering {
 }
 
 export type Response =
+  | FindCall
   | { kind: "answer"; text: string }
   | { kind: "read"; input: { file_path: string } }
   | { kind: "page"; input: { url: string; prompt: string } }
@@ -71,7 +73,8 @@ export interface TurnHost {
   selector?: string;
   read(input: unknown, actor: "main" | "child" | "nested", callId: string): boolean;
   page?(input: unknown, actor: "main" | "child" | "nested", callId: string): Promise<boolean>;
-  pageCurrent?(): boolean;
+  find?: { kind: FindCall["kind"]; execute: NonNullable<TurnHost["page"]> };
+  selectedCurrent?(): boolean;
   dispatch(destination: Destination, call: ModelCall): Promise<boolean>;
   stream(piece: string): void;
   write(input: unknown, actor: "main" | "child" | "nested"): Promise<OperationResult>;
