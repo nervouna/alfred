@@ -15,6 +15,12 @@ export function oneLine(text: string, max: number): string {
   return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : chars.join("");
 }
 
+/** A function that defuses text that would open or close one of the tags: the `<` of a tag-like opening becomes `‹`. */
+export function tagEscaper(tags: string[]): (text: string) => string {
+  const re = new RegExp(`<(/?)(${tags.join("|")})\\b`, "gi");
+  return (text) => text.replace(re, "‹$1$2");
+}
+
 /** The JSON schema of the answer. A recurring idea gives a schedule of one of three kinds; a once idea gives null. */
 const IDEAS_JSON_SCHEMA = {
   type: "object",

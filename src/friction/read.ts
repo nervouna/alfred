@@ -2,14 +2,14 @@
 // call, a tool result, a fetched page or a file, and never a message of Alfred's code that is no run's (a notice or a
 // slash command's reply is not conversation). The events after `readTo` are new; the
 // 24 hours before them are context, already read, so the model can tell what a new message reacts to. Only the owner's words
-// in the new part and the facts in the new part can start a record (see keepRecords in generate.ts). Everything here is
+// in the new part and the facts in the new part can start a record (see keepRecords in format.ts). Everything here is
 // text of the owner's private conversations: it goes to the prompt and nowhere else, and the counts alone go to the log.
 
-import { DECLINE } from "../agent/task-tools.ts";
+import { DECLINE } from "../agent/confirmation.ts";
 import type { Event } from "../api/schema.ts";
 import type { EventLog } from "../events.ts";
-import { localDate, localStamp } from "../files.ts";
-import { oneLine, tagEscaper } from "../ideas/generate.ts";
+import { oneLine, tagEscaper } from "../ideas/format.ts";
+import { localDate, localStamp } from "../local-time.ts";
 
 const DAY_MS = 86_400_000;
 /** Without a `readTo`, the events of this long are new; the same long before the new part is context. */
