@@ -18,6 +18,7 @@ import type { ModelRequest } from "../models/index.ts";
 import { writeCall } from "../operations/policy.ts";
 import { responsesProvider, type ResponsesFixture } from "./responses.ts";
 import type { InputWindow, LocalScript, Response, Runtime, RuntimeResult, TurnHost } from "./runtime.ts";
+import { steer, verifySteering } from "./steering.ts";
 
 const maxTokens = 1024;
 const fauxCharactersPerToken = 4;
@@ -214,7 +215,7 @@ function localProvider(host: TurnHost, script: LocalScript) {
   return { ...local.provider, prepare };
 }
 
-function modelsFor(host: TurnHost, source: Source, pending: Set<Promise<void>>) {
+function modelsFor(host: TurnHost, source: Source, pending: Set<Promise<void>>, session: () => Harness) {
   const models = createModels();
   const provider = "responses" in source
     ? { ...source.responses, textOnly: true as const }
@@ -226,6 +227,7 @@ function modelsFor(host: TurnHost, source: Source, pending: Set<Promise<void>>) 
       terminal = event;
     }
     async function run() {
+      if (host.steering) await verifySteering(session(), host, host.steering);
       const allowed = await host.dispatch({ provider: target.provider, model: target.id }, (request) => {
         if (provider.textOnly) return provider.prepare(project(request, true, host), host.signal, complete);
         const transcript = localContext(request, host, provider.window);
@@ -253,13 +255,16 @@ async function drive(
   host: TurnHost, harness: Harness, root: Conversation, parked?: () => Promise<void>,
 ): Promise<RuntimeResult> {
   const { requestId } = host;
-  const submission = await root.submit({ type: "input", requestId, content: requestId }, context);
+  const submission = host.steering
+    ? await steer(harness, root, host, host.steering, decision.key("waiting"))
+    : await root.submit({ type: "input", requestId, content: requestId }, context);
   const deadline = performance.now() + 15_000;
   let wake = host.wake;
   while (!host.signal.aborted && performance.now() < deadline) {
     const result = await submission.status(context);
     if (result.type !== "input" || result.requestId !== requestId || result.status === "unanswered") break;
     if (result.status === "done") {
+      if (host.steering) await verifySteering(harness, host, host.steering, result.answer);
       const entry = await root.commit((tx) => tx.entry(AssistantEntry, result.answer), context);
       const answer = entry?.model?.[0];
       if (answer?.role !== "assistant" || answer.stopReason !== "stop") break;
@@ -292,11 +297,11 @@ function runtime(source: Source): Runtime {
   const textOnly = "responses" in source;
   async function open(host: TurnHost, cancel: boolean): Promise<RuntimeResult> {
     const file = join(host.directory, host.requestId + ".sqlite");
-    if (cancel && !existsSync(file)) return { kind: "interrupted" };
+    if ((cancel || host.steering) && !existsSync(file)) return { kind: "interrupted" };
     const pending = new Set<Promise<void>>();
     const storage = await openNodeSqliteStorage(file);
-    const harness = await Harness.open(storage, {
-      models: modelsFor(host, source, pending),
+    const harness: Harness = await Harness.open(storage, {
+      models: modelsFor(host, source, pending, () => harness),
       registry: textOnly ? createRegistry() : registryFor(host),
       settings: { retry: { maxRetries: 0 }, compaction: { enabled: false } },
     }, context);

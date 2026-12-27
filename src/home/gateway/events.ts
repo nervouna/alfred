@@ -105,6 +105,11 @@ export class Deliveries implements ApiEvents {
     const run = this.#run;
     if (!run || run.id !== runId) throw new Error("Missing request");
     switch (fact.kind) {
+      case "steered":
+        add("message.created", {
+          ...message, files: [], id: "steer-" + runId, direction: "in", text: fact.text, clientId: fact.clientId,
+        });
+        break;
       case "claimed":
         add("run.updated", run);
         break;
