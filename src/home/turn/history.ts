@@ -36,8 +36,8 @@ export class History {
   readTurns() {
     const runs = new Set<string>();
     const markers = this.db.prepare(`
-      SELECT run FROM turn_devices WHERE action = 'read'
-      UNION SELECT run FROM turn_calls WHERE phase = 'initial' AND json_extract(response, '$.kind') = 'read'
+      SELECT run FROM turn_devices WHERE action IN ('read', 'page')
+      UNION SELECT run FROM turn_calls WHERE phase = 'initial' AND json_extract(response, '$.kind') IN ('read', 'page')
     `);
     for (const row of markers.iterate()) runs.add(String(row.run));
     if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'turn_reads'").get()) {
@@ -46,15 +46,15 @@ export class History {
     return runs;
   }
 
-  audit(run: string, action: "submit" | "answer" | "search", device: string) {
+  audit(run: string, action: "submit" | "answer" | "search" | "page", device: string) {
     this.db.prepare(`
       INSERT INTO turn_devices VALUES (?, ?, ?)
       ON CONFLICT(run, action) DO UPDATE SET device = excluded.device
     `).run(run, action, device);
   }
 
-  searchDevice(run: string) {
-    return this.db.prepare("SELECT device FROM turn_devices WHERE run = ? AND action = 'search'").get(run)?.device;
+  selectedDevice(run: string, action: "search" | "page") {
+    return this.db.prepare("SELECT device FROM turn_devices WHERE run = ? AND action = ?").get(run, action)?.device;
   }
 
   devices(run: string): { submit?: string; answer?: string } {
@@ -133,10 +133,7 @@ export class History {
     return { stopped, results };
   }
 
-  project(
-    assignment: Assignment, choice: Choice, events: JournalEvent[], containsCredential: (value: string) => boolean,
-    inspect: (runId: string) => OperationResult | undefined, read?: PublicFact,
-  ): AuthorizedFact[] {
+  #portable(assignment: Assignment, events: JournalEvent[], inspect: (runId: string) => OperationResult | undefined) {
     const project = scope(assignment.principal);
     const reads = this.readTurns();
     const { stopped, results } = this.#recover(assignment.principal, events, inspect);
@@ -183,6 +180,15 @@ export class History {
         }
       }
     }
+    return facts;
+  }
+
+  project(
+    assignment: Assignment, choice: Choice, events: JournalEvent[], containsCredential: (value: string) => boolean,
+    inspect: (runId: string) => OperationResult | undefined, read?: PublicFact, pageText?: string,
+  ): AuthorizedFact[] {
+    const facts: PublicFact[] = pageText === undefined ? this.#portable(assignment, events, inspect) :
+      [{ kind: "text", ref: "request." + assignment.turn, speaker: "owner", text: pageText }];
     if (read) facts.push(read);
     const disclosures: AuthorizedFact[] = [];
     for (const fact of facts) {

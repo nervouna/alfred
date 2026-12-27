@@ -13,14 +13,27 @@ const outputLimit = 1024;
 const inputLimit = maxMicros - fee - outputLimit;
 export const searchChoice = { ...responsesDestination, disclose: ["text"] } as const;
 
-function safe(text: string) {
+export function safe(text: string) {
   return !unsafeCharacter(text) && !looksLikeSecret(text) && !/\bBearer\s/i.test(text);
 }
 
-const question = z.string().min(1).max(256).regex(/^[A-Za-z0-9\p{Script=Han}][A-Za-z0-9\p{Script=Han} ,，'-]*[?？]?$/u).refine(safe);
-const domain = z.string().regex(/^(?!xn--)[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\.example$/);
-const title = z.string().max(96).regex(/^[A-Za-z0-9\p{Script=Han}]+(?:[ -][A-Za-z0-9\p{Script=Han}]+)*$/u).refine(safe);
+export const question = z.string().min(1).max(256).regex(/^[A-Za-z0-9\p{Script=Han}][A-Za-z0-9\p{Script=Han} ,，'-]*[?？]?$/u).refine(safe);
+export const domain = z.string().regex(/^(?!xn--)[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?\.example$/);
+export const title = z.string().max(96).regex(/^[A-Za-z0-9\p{Script=Han}]+(?:[ -][A-Za-z0-9\p{Script=Han}]+)*$/u).refine(safe);
 const url = z.string().max(200).refine(safe);
+
+export function pageReference(value: string) {
+  const parts = /^https:\/\/([^/]+)\/([a-z0-9]+(?:[-/][a-z0-9]+)*)$/.exec(value);
+  return url.safeParse(value).success && !!parts && domain.safeParse(parts[1]).success;
+}
+
+export function citedAnswer(text: string, title: string, url: string) {
+  const suffix = "\n" + title + " " + url;
+  const body = text.slice(0, -suffix.length);
+  return text.length <= 512 && text.endsWith(suffix) &&
+    /^[A-Za-z0-9\p{Script=Han}][A-Za-z0-9\p{Script=Han} ,，'-]*[.!?。！？]$/u.test(body) && safe(text);
+}
+
 const approved = z.strictObject({
   clientId: z.string().min(1).refine(safe),
   text: question,
@@ -30,7 +43,7 @@ const approved = z.strictObject({
 }).refine(({ text, query, domains, sources }) => {
   const prefix = "https://" + domains[0] + "/";
   const page = sources[0].url;
-  return text === query && page.startsWith(prefix) && /^[a-z0-9]+(?:[-/][a-z0-9]+)*$/.test(page.slice(prefix.length));
+  return text === query && page.startsWith(prefix) && pageReference(page);
 });
 
 const message = z.strictObject({
@@ -41,7 +54,7 @@ const message = z.strictObject({
   files: z.undefined().optional(),
 });
 
-export function searchMessage(input: AttachmentMessage) {
+export function textMessage(input: AttachmentMessage) {
   return message.safeParse(input).success;
 }
 
@@ -101,10 +114,8 @@ const answer = z.strictObject({
   type: z.literal("output_text"), text: z.string().max(512), annotations: z.tuple([citation]),
 }).refine(({ text, annotations: [reference] }) => {
   const { title, url } = reference;
-  const suffix = "\n" + title + " " + url;
-  const body = text.slice(0, -suffix.length);
-  return text.endsWith(suffix) && reference.end_index === text.length && reference.start_index === text.length - url.length &&
-    /^[A-Za-z0-9\p{Script=Han}][A-Za-z0-9\p{Script=Han} ,，'-]*[.!?。！？]$/u.test(body) && safe(text);
+  return reference.end_index === text.length && reference.start_index === text.length - url.length &&
+    citedAnswer(text, title, url);
 });
 const refusal = z.strictObject({ type: z.literal("refusal"), refusal: z.string().min(1).max(512) });
 const final = z.strictObject({

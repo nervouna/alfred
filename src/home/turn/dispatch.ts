@@ -3,6 +3,7 @@ import type { JournalEvent } from "../journal/index.ts";
 import type { Assignment, Choice, ModelPolicy } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
 import { PrivateAnswer, type History } from "./history.ts";
+import type { SelectedPage } from "./page.ts";
 import type { SelectedNote } from "./read.ts";
 import type { SelectedSearch } from "./search.ts";
 import { maxMicros, responsesDestination, type Destination, type ModelCall, type ModelResponse, type Steering } from "./runtime.ts";
@@ -10,6 +11,7 @@ import { maxMicros, responsesDestination, type Destination, type ModelCall, type
 export interface Dispatch {
   history: History;
   note?: SelectedNote;
+  page?: SelectedPage;
   search?: SelectedSearch;
   steering?: Steering;
   models: ModelPolicy;
@@ -30,7 +32,8 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
   const { principal: ownerId, turn: runId } = assignment;
   if (!turn.active()) return false;
   const events = turn.events();
-  const read = turn.note?.result();
+  const source = turn.page ?? turn.note;
+  const read = source?.result();
   const hasTool = !!read || events.some((event) => event.runId === runId && event.kind === "progress" && event.key === "tool");
   const extra = events.find(event => event.runId === runId && event.kind === "steered");
   if (extra && (!turn.steering || !hasTool || read || extra.kind !== "steered" || extra.text !== turn.steering.text)) {
@@ -40,7 +43,7 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
   const phase = hasTool ? "result" : "initial";
   let facts;
   try {
-    facts = history.project(assignment, choice, events, turn.credentialCheck(), turn.operation, read);
+    facts = history.project(assignment, choice, events, turn.credentialCheck(), turn.operation, read, turn.page?.text);
   } catch (error) {
     if (!(error instanceof PrivateAnswer)) throw error;
     const ref = error.message;
@@ -67,6 +70,9 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
         }
       }
       if (turn.search && (hasTool || !turn.search.matches(request) || history.attempts(runId).length)) {
+        return { kind: "transport" };
+      }
+      if (turn.page && (hasTool !== !!read || history.attempts(runId).length !== Number(!!read))) {
         return { kind: "transport" };
       }
       const prepared = call(request, attemptId);
@@ -96,7 +102,7 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
       let micros: number | null = 0;
       let response: ModelResponse;
       try {
-        if ((turn.note || turn.search) && !turn.active()) return { kind: "transport" };
+        if ((source || turn.search) && !turn.active()) return { kind: "transport" };
         micros = null;
         const receipt = await prepared.invoke();
         response = receipt.response;
@@ -112,6 +118,8 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
       }
       if (turn.search && (response.kind !== "answer" || blocked || turn.credentialCheck()(response.text) ||
           !turn.search.reviewed(response.text))) return { kind: "transport" };
+      if (turn.page && response.kind !== (read ? "answer" : "page")) blocked = "Unexpected page response";
+      if (response.kind === "page" && (!turn.page?.matches(response.input) || hasTool)) blocked = "Page unavailable";
       if ((textOnly || turn.note) && response.kind === "write") blocked = "write unavailable";
       if (response.kind === "read" && (textOnly || hasTool || !turn.note?.matches(response.input))) blocked = "read unavailable";
       if (hasTool && response.kind === "write") blocked = "second write refused";
