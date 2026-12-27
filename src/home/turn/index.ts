@@ -12,6 +12,7 @@ import { Journal, type JournalEvent } from "../journal/index.ts";
 import { ModelPolicy, type Assignment, type Choice, type Proposal } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
 import { OperationStore } from "../operations/store.ts";
+import { type AttachmentHost, type AttachmentMessage, Evidence, selectAttachment } from "./attachment.ts";
 import { deliveryCharge } from "./charge.ts";
 import { computerOperations, type ScratchComputer } from "./computer.ts";
 import { dispatch } from "./dispatch.ts";
@@ -27,6 +28,7 @@ export interface HomeOptions {
   computer: ScratchComputer;
   runtime: Runtime;
   note?: NoteHost;
+  attachment?: AttachmentHost;
 }
 
 type State = NonNullable<ReturnType<Journal["get"]>>["state"];
@@ -62,6 +64,7 @@ export class TurnHome {
   readonly #listeners = new Set<(runId: string, delta: string) => void>();
   readonly #tasks = new Set<Promise<unknown>>();
   #closing?: Promise<void>;
+  #credited?: string;
   #active?: { runId: string; controller: AbortController; work: Promise<State> };
 
   constructor(options: HomeOptions) {
@@ -154,11 +157,18 @@ export class TurnHome {
     });
   }
 
-  submit({ clientId, text }: { clientId: string; text: string }, choice?: Choice) {
+  get attachmentsEnabled() {
+    return !!this.#options.attachment && !!this.#options.runtime.syntheticPi && !this.#options.note;
+  }
+
+  submit(message: AttachmentMessage, choice?: Choice) {
     this.#authorize();
+    const { clientId, text, files } = message;
+    if (files && (!choice || !this.attachmentsEnabled)) return { status: "unsupported" } as const;
     const events = this.events(0);
     const last = events.at(-1);
-    const existing = events.some((event) => event.clientId === clientId);
+    const existing = events.find((event) => event.clientId === clientId);
+    if (files && existing) this.request(existing.runId);
     if (last && !existing) {
       const terminal = last.kind === "done" || last.kind === "failed" || last.kind === "stopped";
       const uncertain = this.#operations(last.runId).inspect(operationId(last.runId))?.outcome === "uncertain";
@@ -166,17 +176,28 @@ export class TurnHome {
     }
     if (choice && !existing) {
       if (!this.#supports(choice)) return { status: "conflict" } as const;
+      let evidence: Evidence | undefined;
+      if (files) {
+        const source = this.#options.attachment;
+        const selected = source && selectAttachment(source, message, this.#device, choice);
+        if (!selected?.lookup()) return { status: "unsupported" } as const;
+        evidence = selected.evidence;
+        this.#authorize();
+      }
       this.#commands.exec(`CREATE TABLE IF NOT EXISTS gateway_routes (
         clientId TEXT PRIMARY KEY, version INTEGER NOT NULL, route TEXT NOT NULL
       ) STRICT`);
       const saved = this.#commands.prepare(`
         INSERT INTO gateway_routes (clientId, version, route) VALUES (?, 1, ?)
         ON CONFLICT(clientId) DO UPDATE SET route = excluded.route WHERE version = 1
-      `).run(clientId, this.#route(text, choice));
+      `).run(clientId, this.#route(message, choice, evidence));
       if (saved.changes !== 1) throw new Error("Destination not recorded");
     }
-    const admission = this.#journal.admit(this.#owner, { type: "message.send", clientId, text });
-    if (admission.status === "accepted") this.#history.audit(admission.receipt.runId, "submit", this.#device);
+    const admission = this.#journal.admit(this.#owner, { type: "message.send", clientId, text, files });
+    if (admission.status === "accepted") {
+      if (files) this.#credited = admission.receipt.runId;
+      this.#history.audit(admission.receipt.runId, "submit", this.#device);
+    }
     return admission;
   }
 
@@ -185,17 +206,27 @@ export class TurnHome {
     return this.#journal.readAfter(this.#owner, bot, after, Number.MAX_SAFE_INTEGER);
   }
 
-  #route(text: string, choice: Choice) {
-    const digest = createHash("sha256").update(text).digest("hex");
-    return JSON.stringify({ principal: this.#owner, bot, device: this.#device, computer: this.#options.computer.id, choice, digest });
+  #route({ clientId, text }: AttachmentMessage, choice: Choice, upload?: Evidence) {
+    const input = upload ? JSON.stringify({ clientId, text, upload }) : text;
+    const digest = createHash("sha256").update(input).digest("hex");
+    return JSON.stringify({ principal: this.#owner, bot, device: this.#device, computer: this.#options.computer.id, choice, digest, upload });
+  }
+
+  #destination(intent: AttachmentMessage, choice?: Choice) {
+    const row = this.#commands.prepare("SELECT version, route FROM gateway_routes WHERE clientId = ?").get(intent.clientId);
+    if (row?.version !== 1 || typeof row.route !== "string") throw new Error("Destination unavailable");
+    const route = JSON.parse(row.route);
+    const upload = intent.files ? Evidence.safeParse(route.upload).data : undefined;
+    if (intent.files && (!upload || !isDeepStrictEqual(intent.files, [upload.file]))) throw new Error("Attachment unavailable");
+    if (row.route !== this.#route(intent, choice ?? route.choice, upload)) throw new Error("Destination changed");
+    return upload;
   }
 
   bindDestination(runId: string, choice: Choice) {
     this.#authorize();
     if (!this.#supports(choice)) throw new Error("Unsupported destination");
     const { intent, state } = this.#run(runId);
-    const row = this.#commands.prepare("SELECT version, route FROM gateway_routes WHERE clientId = ?").get(intent.clientId);
-    if (row?.version !== 1 || row.route !== this.#route(intent.text, choice)) throw new Error("Destination changed");
+    this.#destination(intent, choice);
     const device = this.#history.devices(runId).submit;
     if (!device && state === "accepted") this.#history.audit(runId, "submit", this.#device);
     else if (device !== this.#device) throw new Error("Missing submitter");
@@ -233,9 +264,11 @@ export class TurnHome {
     return false;
   }
 
-  requestText(runId: string) {
+  request(runId: string) {
     this.#authorize();
-    return this.#run(runId).intent.text;
+    const { intent } = this.#run(runId);
+    if (intent.files) this.#destination(intent);
+    return intent;
   }
 
   terminalCharge(fact: JournalEvent) {
@@ -365,12 +398,21 @@ export class TurnHome {
   }
 
   #note(runId: string, choice: Choice, signal: AbortSignal) {
-    const { directory, note, runtime } = this.#options;
-    if (!this.#history.readTurns().has(runId) && note?.current() === undefined) return;
+    const { directory, note, runtime, attachment } = this.#options;
+    const { intent } = this.#run(runId);
+    if (!intent.files && !this.#history.readTurns().has(runId) && note?.current() === undefined) return;
     const operations = this.#operations(runId, signal);
-    if (!note || runtime.responses || operations.inspect(operationId(runId))) throw new Error("Read unavailable");
+    if (runtime.responses || operations.inspect(operationId(runId))) throw new Error("Read unavailable");
+    let selected;
+    if (intent.files && attachment && this.attachmentsEnabled) {
+      selected = selectAttachment(attachment, intent, this.#device, choice, this.#destination(intent, choice));
+      if (!selected) throw new Error("Attachment unavailable");
+      if (this.#credited !== runId && !selected.lookup()) throw new Error("Upload unavailable");
+      this.#credited = undefined;
+    }
+    if (intent.files ? !selected : !note) throw new Error("Read unavailable");
     return new SelectedNote(this.#core, {
-      source: note, runId, choice, workspace: join(directory, "workspace"), deviceId: this.#device,
+      source: note, attachment: selected, runId, choice, workspace: join(directory, "workspace"), deviceId: this.#device,
       credential: value => this.containsCredential(value),
       allowed: file => this.#active?.controller.signal === signal && this.#history.devices(runId).submit === this.#device &&
         operations.checkRead({ name: "Read", input: { file_path: file } }) &&
@@ -401,6 +443,7 @@ export class TurnHome {
       requestId, directory: join(directory, "engines"), destination: { provider: choice.provider, model: choice.model },
       signal, wake: facts.inspect(id)?.outcome !== "waiting" && !!this.#history.devices(runId).answer,
       reading: !!note || (signal.aborted && this.#history.readTurns().has(runId)),
+      selector: note?.selector,
       read: (input, actor, ref) => actor === "main" && !!note && ref === "read." + requestId &&
         active() && note.execute(input, ref),
       dispatch: (target, call) => dispatch(turn, target, call),

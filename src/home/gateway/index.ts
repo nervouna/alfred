@@ -41,14 +41,18 @@ export function homeGateway(home: TurnHome, approved: Choice) {
     return ready;
   }
 
+  function received(clientId: string) {
+    return home.events(0).some(fact => fact.clientId === clientId);
+  }
+
   function admit(command: Extract<Command, { type: "message.send" }>) {
-    const { clientId, text } = command;
-    if (command.files || command.botId || command.input === "voice" || text.trimStart().startsWith("/") ||
+    const { clientId, text, files } = command;
+    if ((files && !home.attachmentsEnabled) || command.botId || command.input === "voice" || text.trimStart().startsWith("/") ||
         !text.isWellFormed() || text.includes("\0") || looksLikeSecret(text) || looksLikeSecret(clientId) || /\bBearer\s+\S+/i.test(text) ||
         home.containsCredential(clientId + "\n" + text)) return "unsupported";
-    if (stopping && !home.events(0).some((fact) => fact.clientId === clientId)) return "conflict";
-    const result = home.submit({ clientId, text }, choice);
-    if (result.status === "conflict") return result.status;
+    if (stopping && !received(clientId)) return "conflict";
+    const result = home.submit({ clientId, text, files }, choice);
+    if (result.status === "conflict" || result.status === "unsupported") return result.status;
     const last = home.events(0).at(-1);
     if (!work && !stopping && last?.kind === "accepted" && last.runId === result.receipt.runId) {
       home.bindDestination(last.runId, choice);
@@ -94,5 +98,5 @@ export function homeGateway(home: TurnHome, approved: Choice) {
     if (operation?.outcome === "approved") resume();
     else if (active.kind !== "waiting" || decided) drive(active.runId);
   }
-  return { handler, events, admit, resume };
+  return { handler, events, admit, resume, received: home.attachmentsEnabled ? received : undefined };
 }

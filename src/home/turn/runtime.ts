@@ -58,6 +58,7 @@ export interface TurnHost {
   signal: AbortSignal;
   wake: boolean;
   reading: boolean;
+  selector?: string;
   read(input: unknown, actor: "main" | "child" | "nested", callId: string): boolean;
   dispatch(destination: Destination, call: ModelCall): Promise<boolean>;
   stream(piece: string): void;
@@ -70,6 +71,7 @@ export type RuntimeResult =
 
 export interface Runtime {
   readonly responses?: true;
+  readonly syntheticPi?: true;
   drive(host: TurnHost): Promise<RuntimeResult>;
   abort(host: TurnHost): Promise<void>;
 }

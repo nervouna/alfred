@@ -9,6 +9,7 @@ import { unsafeCharacter } from "../../agent/external-confirm.ts";
 import { looksLikeSecret } from "../../agent/memory.ts";
 import type { Choice, PublicFact } from "../models/index.ts";
 import { plain } from "../operations/policy.ts";
+import type { SelectedAttachment } from "./attachment.ts";
 
 const limit = 4096;
 const selection = z.strictObject({
@@ -29,7 +30,8 @@ export interface NoteHost {
 }
 
 interface ReadContext {
-  source: NoteHost;
+  source?: NoteHost;
+  attachment?: SelectedAttachment;
   workspace: string;
   runId: string;
   deviceId: string;
@@ -98,6 +100,7 @@ function recordSelection(db: DatabaseSync, note: Selection, binding: string, ide
 }
 
 export class SelectedNote {
+  readonly selector?: string;
   readonly #db: DatabaseSync;
   readonly #context: ReadContext;
   readonly #note: Selection;
@@ -107,12 +110,22 @@ export class SelectedNote {
   constructor(db: DatabaseSync, context: ReadContext) {
     this.#db = db;
     this.#context = context;
-    const { runId, workspace, deviceId, choice, source } = context;
-    const note = selection.safeParse(source.current()).data;
+    const { runId, workspace, deviceId, choice, source, attachment } = context;
+    let note: Selection | undefined;
+    if (attachment) {
+      requireRead(!source && attachment.authorized());
+      this.selector = "attachments/" + runId + ".txt";
+      note = {
+        runId, workspace, deviceId, actor: "main", provider: choice.provider, model: choice.model,
+        file_path: attachment.evidence.file.path,
+      };
+    } else {
+      note = selection.safeParse(source?.current()).data;
+    }
     requireRead(note && note.runId === runId && note.workspace === workspace && note.deviceId === deviceId);
     requireRead(note.provider === choice.provider && note.model === choice.model && choice.disclose.includes("tool"));
     this.#note = note;
-    this.#binding = JSON.stringify(note);
+    this.#binding = JSON.stringify({ ...note, selector: this.selector });
     requireRead(context.allowed(note.file_path) && this.#safe(note.file_path));
     const audit = db.prepare("SELECT device FROM turn_devices WHERE run = ? AND action = 'read'").get(runId);
     if (audit) {
@@ -120,29 +133,35 @@ export class SelectedNote {
       const saved = db.prepare("SELECT binding, identity FROM turn_reads WHERE run = ?").get(runId);
       requireRead(saved?.binding === this.#binding && typeof saved.identity === "string");
       this.#identity = saved.identity;
+      if (attachment) requireRead(this.#identity === JSON.stringify(attachment.evidence));
     } else {
       requireRead(!db.prepare("SELECT 1 FROM turn_calls WHERE run = ?").get(runId));
-      this.#identity = JSON.stringify(identity(note));
+      this.#identity = JSON.stringify(attachment?.evidence ?? identity(note));
       recordSelection(db, note, this.#binding, this.#identity);
     }
     requireRead(this.authorized());
   }
 
   authorized() {
-    const { source, allowed } = this.#context;
+    const { source, attachment, allowed } = this.#context;
     const audit = this.#db.prepare("SELECT device FROM turn_devices WHERE run = ? AND action = 'read'").get(this.#note.runId);
-    return audit?.device === this.#note.deviceId && isDeepStrictEqual(source.current(), this.#note) && allowed(this.#note.file_path);
+    const current = attachment ? attachment.authorized() : isDeepStrictEqual(source?.current(), this.#note);
+    return audit?.device === this.#note.deviceId && current && allowed(this.#note.file_path);
+  }
+
+  #input() {
+    return { file_path: this.selector ?? this.#note.file_path };
   }
 
   matches(input: unknown) {
-    return plain(input) && isDeepStrictEqual(input, { file_path: this.#note.file_path });
+    return plain(input) && isDeepStrictEqual(input, this.#input());
   }
 
   #request() {
     const row = this.#db.prepare(`
       SELECT id, request, response FROM turn_calls WHERE run = ? AND phase = 'initial' AND response IS NOT NULL
     `).get(this.#note.runId);
-    const input = { file_path: this.#note.file_path };
+    const input = this.#input();
     const response = JSON.stringify({ kind: "read", input });
     requireRead(row?.response === response && typeof row.id === "string" && typeof row.request === "string");
     return { id: row.id, ref: "read." + row.request, input, response };
@@ -162,8 +181,9 @@ export class SelectedNote {
         UPDATE turn_reads SET attempt = ? WHERE run = ? AND attempt IS NULL AND binding = ? AND identity = ?
       `).run(request.id, this.#note.runId, this.#binding, this.#identity);
       requireRead(claim.changes === 1);
-      const text = readFile(this.#note, this.#identity, () => this.authorized());
-      requireRead(this.#safe(text) && this.authorized());
+      const { attachment } = this.#context;
+      const text = attachment ? attachment.lookup()?.toString("utf8") : readFile(this.#note, this.#identity, () => this.authorized());
+      requireRead(text && this.#safe(text) && this.authorized());
       const receipt = digest(this.#binding, this.#identity, request.id, request.ref, request.response, text);
       const saved = this.#db.prepare(`
         UPDATE turn_reads SET content = ?, receipt = ?
@@ -193,6 +213,7 @@ export class SelectedNote {
   }
 
   reviewed(text: string) {
-    return !!this.result() && this.#safe(text) && this.#context.source.review(text) === true && this.authorized();
+    const reviewer = this.#context.attachment ?? this.#context.source;
+    return !!this.result() && this.#safe(text) && reviewer?.review(text) === true && this.authorized();
   }
 }
