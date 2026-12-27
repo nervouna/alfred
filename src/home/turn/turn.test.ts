@@ -3,7 +3,7 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { writeArgv } from "../../agent/computer-exec-tools.ts";
+import { writeArgv } from "../../computers/calls.ts";
 import { FakeRunner } from "../../computers/fake-runner.ts";
 import { TurnHome } from "./index.ts";
 import type { TurnHost } from "./runtime.ts";

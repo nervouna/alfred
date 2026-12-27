@@ -25,6 +25,9 @@ import { externalServersForRun } from "./external.ts";
 import { saveMedia } from "./media.ts";
 import { defaultOutputDir } from "./outputs.ts";
 import { QUESTION_HOOK_TIMEOUT_SECONDS } from "./questions.ts";
+import { anySignal, callSignal } from "./tool-signals.ts";
+
+export { anySignal, callSignal };
 
 export const ALFRED_TOOL_NAMES = ["mcp__alfred__deliver", "mcp__alfred__move_file", "mcp__alfred__render_pdf", "mcp__alfred__generate_image"];
 /** The tool a run has only when the owner's configuration offers it a media tool (external.ts: mediaOffer). */
@@ -50,18 +53,6 @@ export function fail(text: string) {
 /** Workspace-relative form of a path resolveInside returned. */
 function relPath(real: string): string {
   return path.relative(fs.realpathSync(WORKSPACE_DIR), real);
-}
-
-/** The signal the SDK gives a tool call, in the `extra` argument of its handler: aborted when the turn is interrupted. */
-export function callSignal(extra: unknown): AbortSignal | undefined {
-  const own = (extra as { signal?: unknown } | undefined)?.signal;
-  return own instanceof AbortSignal ? own : undefined;
-}
-
-/** The run's signal and a call's own, together: a tool stops when either aborts. */
-export function anySignal(run: AbortSignal | undefined, call: AbortSignal | undefined): AbortSignal | undefined {
-  if (!run) return call;
-  return call ? AbortSignal.any([run, call]) : run;
 }
 
 /** How a run's media tools differ from the default: the URL prefixes save_media accepts (without them there is no save_media), whether Alfred's own mmx image tool is there, and the size limit. */
