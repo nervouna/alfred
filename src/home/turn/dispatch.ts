@@ -47,6 +47,10 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
     async invoke(request, attemptId) {
       if (!turn.active()) return { kind: "transport" };
       const prepared = call(request);
+      if ("blocked" in prepared) {
+        blocked = prepared.blocked === "context" ? "Essential context exceeds the input byte limit" : "Invalid input window";
+        return { kind: "transport" };
+      }
       const bound = prepared.boundMicros;
       if (!Number.isSafeInteger(bound) || bound <= 0 || bound > maxMicros) {
         blocked = "Request exceeds the supported bound";

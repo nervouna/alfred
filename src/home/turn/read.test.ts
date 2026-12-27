@@ -10,7 +10,7 @@ import { fakeRuntime } from "./fake.ts";
 import { alpha, beta, fixture, followUp, initial, messages, totals } from "./fixtures.ts";
 import { type HomeOptions, TurnHome } from "./index.ts";
 import { piResponsesRuntime, piRuntime } from "./pi.ts";
-import { responsesDestination, type LocalRequest, type LocalScript, type Runtime, type TurnHost } from "./runtime.ts";
+import { responsesDestination, type LocalRequest, type LocalScript, type Runtime, type TurnHost, type WindowReport } from "./runtime.ts";
 
 const request = { clientId: "read", text: "What is the selected fruit?" };
 const input = { file_path: "notes/orchard.md" };
@@ -177,6 +177,32 @@ for (const make of [piRuntime, fakeRuntime]) {
     f.check(next, 3, 1, 1);
   });
 }
+
+test("an earlier selected read is outside both the next Pi window and its omission report", async t => {
+  const f = await setup(t);
+  const first = f.start(piRuntime(f.script));
+  const readId = f.selection.runId;
+  assert.equal(await first.drive(readId), "done");
+  f.check(first, 2, 1, 1);
+  await first.close();
+  const reports: WindowReport[] = [];
+  const next = f.open(piRuntime(request => {
+    f.calls.push(request);
+    return { kind: "answer", text: "Next." };
+  }, undefined, {
+    ...beta, maxInputBytes: 2048, settledTurns: [readId], observe: report => reports.push(report),
+  }));
+  const id = initial(next, followUp, beta);
+  assert.equal(await next.drive(id), "done");
+  const actual = f.calls.at(-1)!;
+  assert.deepEqual(reports, [{
+    status: "ready", inputBytes: Buffer.byteLength(JSON.stringify(actual.messages)), maxInputBytes: 2048,
+    retained: ["terms", "open", "request." + id], omitted: [],
+  }]);
+  assert.doesNotMatch(JSON.stringify([actual, reports]), /PRIVATE|orchard|Fruit:|杏|selected fruit/);
+  assert.deepEqual(f.counts(), { opens: 1, reads: 1 });
+  totals(next, id, 1, 0, 1, f, t);
+});
 
 test("no default read, wrong destination, wrong device or missing disclosure can reach a file", async t => {
   const f = await setup(t);
