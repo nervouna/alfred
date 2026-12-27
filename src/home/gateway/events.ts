@@ -97,8 +97,8 @@ export class Deliveries implements ApiEvents {
     };
     const message = { at, runId, channel: "app" } as const;
     if (fact.kind === "accepted") {
-      const text = this.#home.requestText(runId);
-      add("message.created", { ...message, files: [], id: "in-" + runId, direction: "in", text, clientId: fact.clientId });
+      const { text, files = [] } = this.#home.request(runId);
+      add("message.created", { ...message, files, id: "in-" + runId, direction: "in", text, clientId: fact.clientId });
       this.#run = { id: runId, kind: "task", title: text, status: "running", startedAt: at, costUsd: 0, files: [] };
       return batch;
     }

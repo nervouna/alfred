@@ -161,6 +161,7 @@ export interface ApiOptions {
   /** Where commands go: the agent handler's intake. */
   handler: Intake & { authorizeApp?: (id: string) => boolean };
   admit?: (message: Extract<Command, { type: "message.send" }>) => Admission | Promise<Admission>;
+  received?: (clientId: string) => boolean;
   uploads?: Pick<HomeUploads, "maxBytes" | "publish">;
   events: ApiEvents;
   /** The owner's bots: a message.send with a botId goes to that bot's chat. Without it such a message answers 503, and an unknown bot 404 with it. */
@@ -483,8 +484,10 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
     }
     // A message's files are checked before anything is submitted: one that is not in the inbox refuses the message.
     const files = command.files ?? [];
-    const missing = files.findIndex((file) => !inboxFile(file.path));
-    if (missing >= 0) return sendJson(res, 400, { error: `files.${missing}.path: no such file in the inbox` });
+    if (!(files.length && opts.admit && opts.received?.(command.clientId))) {
+      const missing = files.findIndex((file) => !inboxFile(file.path));
+      if (missing >= 0) return sendJson(res, 400, { error: `files.${missing}.path: no such file in the inbox` });
+    }
     if (opts.admit) {
       const status = await opts.admit(forBot ? { ...command, botId: forBot } : command);
       if (status === "accepted") return sendJson(res, 202, { accepted: true });
