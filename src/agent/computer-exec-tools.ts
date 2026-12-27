@@ -28,16 +28,7 @@ import { fail, ok } from "./tools.ts";
 export { APPEND_SCRIPT, OUTPUT_CAP_BYTES, WRITE_SCRIPT, computerCalls, jobProfile, recordedCommand, writeArgv } from "../computers/calls.ts";
 export type { ComputerCalls, ComputerExecToolOptions } from "../computers/calls.ts";
 
-export const COMPUTER_EXEC_TOOL_NAMES = [
-  "mcp__alfred__computer_list",
-  "mcp__alfred__computer_exec",
-  "mcp__alfred__computer_read",
-  "mcp__alfred__computer_write",
-  "mcp__alfred__computer_start",
-  "mcp__alfred__computer_status",
-  "mcp__alfred__computer_cancel",
-  "mcp__alfred__computer_browse",
-];
+export { COMPUTER_EXEC_TOOL_NAMES } from "./tool-names.ts";
 
 /** The wall time of a call that names none, and the longest one may name. */
 export const DEFAULT_TIMEOUT_SEC = 120;

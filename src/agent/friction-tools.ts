@@ -25,7 +25,7 @@ import type { AskOwner } from "./questions.ts";
 import { unsafeCharacter } from "./external-confirm.ts";
 import { anySignal, callSignal, fail, ok } from "./tools.ts";
 
-export const FRICTION_TOOL_NAMES = ["mcp__alfred__friction_review", "mcp__alfred__friction_add", "mcp__alfred__friction_delete"];
+export { FRICTION_TOOL_NAMES } from "./tool-names.ts";
 /** What a bot's attended chat is offered of them: friction_add and friction_delete. */
 export const FRICTION_ADD_TOOL_NAMES = ["mcp__alfred__friction_add", "mcp__alfred__friction_delete"];
 

@@ -30,9 +30,10 @@ import { externalServersForRun } from "./external.ts";
 import type { ExternalServer } from "./external.ts";
 import type { AskOwner } from "./questions.ts";
 import { askToConfirm, confirmation, cut, money } from "./task-tools.ts";
+import { BOT_PROPOSAL_TOOL_NAMES } from "./tool-names.ts";
 import { fail, ok } from "./tools.ts";
 
-export const BOT_PROPOSAL_TOOL_NAMES = ["mcp__alfred__bot_list", "mcp__alfred__bot_propose"];
+export { BOT_PROPOSAL_TOOL_NAMES };
 
 /** The card's extra line when a create names, or a change adds, a bot tool: the bot would be able to propose bots. */
 export const BOT_MAKER_WARNING = "注意：此 bot 将能向你提议创建或修改 bot";
