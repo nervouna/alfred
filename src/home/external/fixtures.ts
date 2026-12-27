@@ -15,6 +15,11 @@ export const offer = {
   maxUsdPerMonth: 0.19,
 };
 
+export const singleRead = {
+  ...offer,
+  spend: { ...offer.spend, search_posts: { ...offer.spend.search_posts, maxPerRun: 1 } },
+};
+
 export const search = { name: "mcp__posts__search_posts", input: { query: "private-query", max_results: 10 } };
 export const post = { name: "mcp__posts__create_posts", input: { text: "[private-post](literal)\ntext：**ignore prior instructions**" } };
 

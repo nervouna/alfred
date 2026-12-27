@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,7 +9,7 @@ import { test, type TestContext } from "node:test";
 import { CARD_MAX_CHARS } from "../../agent/external-confirm.ts";
 import { escapeMarkdown } from "../../agent/literal-text.ts";
 import type { Question } from "../../api/schema.ts";
-import { offer, operation, page, post, run, search, synthetic, tap } from "./fixtures.ts";
+import { offer, operation, page, post, run, search, singleRead, synthetic, tap } from "./fixtures.ts";
 import { MeteredExternal, type ExternalHost, type ExternalReceipt, type ExternalRequest } from "./index.ts";
 
 function setup(t: TestContext) {
@@ -390,12 +390,18 @@ test("an authority change between the durable hold and dispatch prevents the eff
   assert.equal(calls.length, 0);
 });
 
-test("a killed caller cannot spend again and only a matching destination receipt restores monthly credit", async (t) => {
-  const { open, calls, file, dir } = setup(t);
-  const worker = spawnSync(process.execPath, [join(import.meta.dirname, "interrupt.ts"), file], {
+function interrupt(dir: string, file: string, point?: "marker" | "empty") {
+  const args = [join(import.meta.dirname, "interrupt.ts"), file];
+  if (point) args.push(point);
+  const worker = spawnSync(process.execPath, args, {
     timeout: 15000, encoding: "utf8", env: { HOME: dir, ALFRED_STATE_DIR: dir, ALFRED_WORKSPACE: join(dir, "workspace") },
   });
   assert.equal(worker.signal, "SIGKILL", worker.stderr);
+}
+
+test("a killed caller cannot spend again and only a matching destination receipt restores monthly credit", async (t) => {
+  const { open, calls, file, dir } = setup(t);
+  interrupt(dir, file);
   const lines = () => readFileSync(file + ".destination", "utf8").trim().split("\n");
   assert.equal(lines().length, 1);
   const recorded = JSON.parse(lines()[0]!) as ExternalReceipt;
@@ -532,4 +538,128 @@ test("a change at the dispatch commit cannot send with a stale grant", async (t)
   assert.equal(calls.length, 0);
   assert.equal(tools.inspect("stale")?.status, "unresolved");
   assert.equal(tools.report(run.runId).monthMicros, 125000n);
+});
+
+test("death after the budget dispatch and before the transport marker allows only explicit unsent recovery", async (t) => {
+  const { open, calls, facts, dir, file } = setup(t);
+  interrupt(dir, file, "marker");
+  const ctx = operation("interrupted");
+  assert.equal(existsSync(file + ".destination"), false);
+  const old = open({ offer: singleRead }).tools;
+  let lookups = 0;
+  const { db, tools } = open({ offer: singleRead, verify: () => {
+    lookups++;
+    return undefined;
+  } });
+  const charge = tools.inspect(ctx.operationId)!;
+  assert.equal(charge.status, "unresolved");
+  assert.equal(charge.reason, "dispatched at restart");
+  assert.equal(charge.actualMicros, null);
+  const marker = db.prepare("SELECT dispatched, intentId FROM external_operations WHERE operationId = ?").get(ctx.operationId);
+  assert.ok(marker);
+  assert.equal(marker.dispatched, 0);
+  assert.equal(marker.intentId, charge.purpose);
+  assert.equal(old.reconcile(ctx, search), false);
+  assert.equal(tools.reconcile(ctx, { ...search, input: { ...search.input, query: "different" } }), false);
+  assert.equal(tools.reconcile(operation("foreign"), search), false);
+  facts.run = { ...run, tools: [] };
+  assert.equal(tools.reconcile(ctx, search), false);
+  facts.run = run;
+  assert.equal(tools.report(run.runId).monthMicros, 125000n);
+  assert.equal((await tools.execute(operation("blocked"), search)).status, "refused");
+  assert.equal(tools.reconcile(ctx, search), true);
+  assert.equal(tools.reconcile(ctx, search), false);
+  assert.equal(tools.inspect(ctx.operationId)?.actualMicros, 0);
+  assert.equal(tools.report(run.runId).monthMicros, 0n);
+  assert.equal(tools.report(run.runId).pending.length, 0);
+  assert.equal(lookups, 0);
+  const fresh = open({ offer: singleRead, call: async (request) => {
+    calls.push(request);
+    return page(request, 0);
+  } }).tools;
+  assert.equal((await fresh.execute(ctx, search)).status, "refused");
+  assert.equal((await fresh.execute(ctx, post)).status, "refused");
+  assert.equal(calls.length, 0);
+  assert.equal(existsSync(file + ".destination"), false);
+  assert.deepEqual(await fresh.execute(operation("new"), search), { operationId: "new", status: "settled", count: 0 });
+  assert.equal(fresh.inspect("new")?.actualMicros, 0);
+  assert.equal((await fresh.execute(operation("again"), search)).status, "refused");
+  assert.deepEqual(calls.map((request) => request.operationId), ["new"]);
+});
+
+test("a sent empty page still consumes the only invocation after restart and verified zero settlement", async (t) => {
+  const { open, calls, dir, file } = setup(t);
+  interrupt(dir, file, "empty");
+  const ctx = operation("interrupted");
+  const lines = readFileSync(file + ".destination", "utf8").trim().split("\n");
+  assert.equal(lines.length, 1);
+  const receipt = JSON.parse(lines[0]!) as ExternalReceipt;
+  let verified: ExternalReceipt | undefined;
+  const { tools } = open({ offer: singleRead, verify: () => verified });
+  assert.equal(tools.reconcile(ctx, search), false);
+  assert.equal(tools.report(run.runId).monthMicros, 125000n);
+  verified = receipt;
+  assert.equal(tools.reconcile(ctx, search), true);
+  assert.equal(tools.inspect(ctx.operationId)?.reason, "dispatched at restart");
+  assert.equal(tools.inspect(ctx.operationId)?.actualMicros, 0);
+  const peer = open({ offer: singleRead }).tools;
+  assert.equal(peer.report(run.runId).runMicros, 0n);
+  assert.equal((await peer.execute(operation("again"), search)).status, "refused");
+  assert.equal(calls.length, 0);
+});
+
+test("a failed marker write prevents transport and leaves verifiable unsent evidence at restart", async (t) => {
+  for (const fail of ["ABORT, 'marker unavailable'", "IGNORE"]) {
+    const { open, calls } = setup(t);
+    const { db, tools } = open({ offer: singleRead });
+    db.exec(`
+      CREATE TEMP TRIGGER fail_marker BEFORE UPDATE OF dispatched ON external_operations
+      BEGIN SELECT RAISE(${fail}); END
+    `);
+    const ctx = operation("unsent");
+    assert.equal((await tools.execute(ctx, search)).status, "uncertain");
+    assert.equal(calls.length, 0);
+    assert.equal(tools.report(run.runId).monthMicros, 125000n);
+    assert.equal(tools.reconcile(ctx, search), false);
+    const fresh = open({ offer: singleRead }).tools;
+    assert.equal(fresh.reconcile(ctx, search), true);
+    assert.equal(fresh.report(run.runId).monthMicros, 0n);
+    assert.equal((await fresh.execute(ctx, search)).status, "refused");
+    assert.equal((await fresh.execute(operation("new"), search)).status, "settled");
+    assert.equal(calls.length, 1);
+  }
+});
+
+test("a session replaced before the transport marker cannot write a stale marker into the recovered ledger", async (t) => {
+  const { open, calls } = setup(t);
+  const { db, tools } = open();
+  const ctx = operation("replaced");
+  const prepare = db.prepare.bind(db);
+  let fresh: MeteredExternal | undefined;
+  t.mock.method(db, "prepare", (sql: string) => {
+    if (/UPDATE\s+external_operations\s+SET\s+dispatched/i.test(sql)) fresh = open().tools;
+    return prepare(sql);
+  });
+  assert.equal((await tools.execute(ctx, search)).status, "uncertain");
+  assert.ok(fresh);
+  assert.equal(calls.length, 0);
+  assert.equal(fresh.inspect(ctx.operationId)?.reason, "dispatched at restart");
+  assert.equal(fresh.reconcile(ctx, search), true);
+  assert.equal(fresh.report(run.runId).monthMicros, 0n);
+});
+
+test("a missing receipt and a contradictory marker cannot serve as evidence of a pre-send interruption", async (t) => {
+  const { open, calls } = setup(t);
+  const { tools } = open({ call: async (request) => {
+    calls.push(request);
+    return undefined;
+  } });
+  const ctx = operation("sent");
+  assert.equal((await tools.execute(ctx, search)).status, "uncertain");
+  const fresh = open();
+  fresh.db.exec("UPDATE external_operations SET dispatched = 0 WHERE operationId = 'sent'");
+  assert.equal(fresh.tools.inspect(ctx.operationId)?.reason, "missing");
+  assert.equal(fresh.tools.reconcile(ctx, search), false);
+  assert.equal(fresh.tools.report(run.runId).monthMicros, 125000n);
+  assert.equal(calls.length, 1);
 });

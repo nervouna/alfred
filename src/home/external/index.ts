@@ -107,9 +107,14 @@ export class MeteredExternal {
   #withinLimit({ attempt, price }: Prepared) {
     if (price.maxPerRun === undefined) return true;
     const row = this.#db.prepare(`
-      SELECT count(*) AS calls FROM budget_attempts
+      SELECT count(*) AS calls FROM budget_attempts AS charge
       WHERE ownerId = ? AND runId = ? AND model = ? AND status != 'released'
-        AND (status != 'settled' OR reason IS NOT 'held at restart')
+        AND NOT EXISTS (
+          SELECT 1 FROM external_operations AS op
+          WHERE op.operationId = charge.attemptId AND op.intentId = charge.purpose AND op.account = charge.ownerId
+            AND op.dispatched = 0 AND charge.status = 'settled' AND charge.actualMicros = 0
+            AND charge.reason IN ('held at restart', 'dispatched at restart')
+        )
     `).get(this.#account, attempt.runId, attempt.model);
     return typeof row?.calls === "number" && row.calls <= price.maxPerRun;
   }
@@ -119,6 +124,12 @@ export class MeteredExternal {
     const marked = this.#db.prepare(`
       UPDATE external_operations SET dispatched = 1
       WHERE operationId = ? AND intentId = ? AND account = ? AND dispatched = 0
+        AND EXISTS (
+          SELECT 1 FROM budget_attempts AS charge
+          WHERE charge.attemptId = external_operations.operationId AND charge.purpose = external_operations.intentId
+            AND charge.ownerId = external_operations.account AND charge.status = 'dispatched'
+            AND charge.reason IS NULL AND charge.actualMicros IS NULL
+        )
     `).run(operationId, intentId, this.#account);
     return marked.changes === 1;
   }
@@ -168,10 +179,14 @@ export class MeteredExternal {
     const { request, attempt } = prepared;
     const { operationId } = request;
     const uncertain = { operationId, status: "uncertain", count: 0 } as const;
+    try {
+      if (!this.#markDispatch(request)) return uncertain;
+    } catch {
+      return uncertain;
+    }
     let usage;
     try {
-      if (this.#markDispatch(request) && this.#current(prepared, signal, expiresAt) &&
-        this.inspect(operationId)?.status === "dispatched") {
+      if (this.#current(prepared, signal, expiresAt) && this.inspect(operationId)?.status === "dispatched") {
         const receipt = await interruptible(signal, () => this.#host.call(request, signal));
         if (this.#current(prepared, signal, expiresAt)) usage = measure(prepared, receipt);
       }
@@ -200,11 +215,12 @@ export class MeteredExternal {
       const evidence = this.#db.prepare(`
         SELECT dispatched FROM external_operations WHERE operationId = ? AND intentId = ? AND account = ?
       `).get(operationId, intentId, this.#account);
-      if (charge.reason === "held at restart") {
-        if (evidence?.dispatched !== 0 || charge.actualMicros !== null) return false;
+      if (evidence?.dispatched === 0) {
+        if (charge.actualMicros !== null) return false;
+        if (charge.reason !== "held at restart" && charge.reason !== "dispatched at restart") return false;
         return this.#budget.reconcile(prepared.attempt, 0) === "settled";
       }
-      if (evidence?.dispatched !== 1 || !verify) return false;
+      if (evidence?.dispatched !== 1 || charge.reason === "held at restart" || !verify) return false;
       const usage = measure(prepared, verify(operationId, intentId));
       if (!usage || usage.micros > charge.maxMicros) return false;
       return this.#budget.reconcile(prepared.attempt, usage.micros) === "settled";
