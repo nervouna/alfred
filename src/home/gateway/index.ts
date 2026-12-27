@@ -4,11 +4,11 @@ import type { ApiOptions } from "../../api/server.ts";
 import { InvalidAnswer } from "../../channels.ts";
 import { log } from "../../log.ts";
 import { ChoiceSchema, type Choice } from "../models/history.ts";
-import type { TurnHome } from "../turn/index.ts";
+import type { SteeringTarget, TurnHome } from "../turn/index.ts";
 import { destinations } from "../turn/runtime.ts";
 import { Deliveries } from "./events.ts";
 
-export function homeGateway(home: TurnHome, approved: Choice) {
+export function homeGateway(home: TurnHome, approved: Choice, targets?: ReadonlyMap<string, SteeringTarget>) {
   const choice = ChoiceSchema.parse(approved);
   if (!destinations.some((item) => item.provider === choice.provider && item.model === choice.model)) {
     throw new Error("Unsupported destination");
@@ -51,7 +51,7 @@ export function homeGateway(home: TurnHome, approved: Choice) {
         !text.isWellFormed() || text.includes("\0") || looksLikeSecret(text) || looksLikeSecret(clientId) || /\bBearer\s+\S+/i.test(text) ||
         home.containsCredential(clientId + "\n" + text)) return "unsupported";
     if (stopping && !received(clientId)) return "conflict";
-    const result = home.submit({ clientId, text, files }, choice);
+    const result = home.submit({ clientId, text, files }, choice, targets);
     if (result.status === "conflict" || result.status === "unsupported") return result.status;
     const last = home.events(0).at(-1);
     if (!work && !stopping && last?.kind === "accepted" && last.runId === result.receipt.runId) {

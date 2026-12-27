@@ -36,6 +36,12 @@ export interface Write {
   content: string;
 }
 
+export interface Steering {
+  requestId: string;
+  text: string;
+  input: Write;
+}
+
 export type Response =
   | { kind: "answer"; text: string }
   | { kind: "read"; input: { file_path: string } }
@@ -57,6 +63,7 @@ export interface TurnHost {
   destination: Destination;
   signal: AbortSignal;
   wake: boolean;
+  steering?: Steering;
   reading: boolean;
   selector?: string;
   read(input: unknown, actor: "main" | "child" | "nested", callId: string): boolean;

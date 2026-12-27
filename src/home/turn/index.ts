@@ -4,8 +4,9 @@ import { isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 
+import { looksLikeSecret } from "../../agent/memory.ts";
 import type { QuestionOutcome } from "../../agent/questions.ts";
-import { DEFAULT_BOT_ID as bot, type Question, QuestionSchema } from "../../api/schema.ts";
+import { DEFAULT_BOT_ID as bot, type Question, QuestionSchema, RunStopSchema } from "../../api/schema.ts";
 import { DeviceStore } from "../../workbench/devices.ts";
 import { Budget, type BudgetPolicy } from "../budget/index.ts";
 import { Journal, type JournalEvent } from "../journal/index.ts";
@@ -18,7 +19,12 @@ import { computerOperations, type ScratchComputer } from "./computer.ts";
 import { dispatch } from "./dispatch.ts";
 import { History } from "./history.ts";
 import { type NoteHost, SelectedNote } from "./read.ts";
-import { destinations, responsesDestination, type Runtime, type TurnHost } from "./runtime.ts";
+import { destinations, responsesDestination, type Runtime, type Steering, type TurnHost } from "./runtime.ts";
+
+export interface SteeringTarget {
+  runId: string;
+  position: number;
+}
 
 export interface HomeOptions {
   directory: string;
@@ -161,20 +167,33 @@ export class TurnHome {
     return !!this.#options.attachment && !!this.#options.runtime.syntheticPi && !this.#options.note;
   }
 
-  submit(message: AttachmentMessage, choice?: Choice) {
+  submit(message: AttachmentMessage, choice?: Choice, targets?: ReadonlyMap<string, SteeringTarget>) {
     this.#authorize();
     const { clientId, text, files } = message;
     if (files && (!choice || !this.attachmentsEnabled)) return { status: "unsupported" } as const;
-    const events = this.events(0);
-    const last = events.at(-1);
-    const existing = events.find((event) => event.clientId === clientId);
-    if (files && existing) this.request(existing.runId);
-    if (last && !existing) {
+    const command = { type: "message.send", clientId, text, files } as const;
+    const prior = this.#journal.lookup(this.#owner, command);
+    if (prior?.status === "conflict") return prior;
+    const target = targets?.get(clientId);
+    if (targets?.has(clientId) && !target) return { status: "conflict" } as const;
+    if (prior) {
+      const { receipt } = prior;
+      if (target && (prior.kind !== "steered" || receipt.runId !== target.runId ||
+          this.#run(receipt.runId).steering?.after !== target.position)) return { status: "conflict" } as const;
+      if (files) this.request(receipt.runId);
+      if (prior.kind === "steered" && this.#history.devices(receipt.runId).submit !== this.#device) {
+        return { status: "conflict" } as const;
+      }
+      return { status: "duplicate", receipt } as const;
+    }
+    if (target) return this.#steer(message, choice, target);
+    const last = this.events(0).at(-1);
+    if (last) {
       const terminal = last.kind === "done" || last.kind === "failed" || last.kind === "stopped";
       const uncertain = this.#operations(last.runId).inspect(operationId(last.runId))?.outcome === "uncertain";
       if (!terminal || uncertain) return { status: "conflict" } as const;
     }
-    if (choice && !existing) {
+    if (choice) {
       if (!this.#supports(choice)) return { status: "conflict" } as const;
       let evidence: Evidence | undefined;
       if (files) {
@@ -184,16 +203,9 @@ export class TurnHome {
         evidence = selected.evidence;
         this.#authorize();
       }
-      this.#commands.exec(`CREATE TABLE IF NOT EXISTS gateway_routes (
-        clientId TEXT PRIMARY KEY, version INTEGER NOT NULL, route TEXT NOT NULL
-      ) STRICT`);
-      const saved = this.#commands.prepare(`
-        INSERT INTO gateway_routes (clientId, version, route) VALUES (?, 1, ?)
-        ON CONFLICT(clientId) DO UPDATE SET route = excluded.route WHERE version = 1
-      `).run(clientId, this.#route(message, choice, evidence));
-      if (saved.changes !== 1) throw new Error("Destination not recorded");
+      this.#saveRoute(clientId, this.#route(message, choice, evidence));
     }
-    const admission = this.#journal.admit(this.#owner, { type: "message.send", clientId, text, files });
+    const admission = this.#journal.admit(this.#owner, command);
     if (admission.status === "accepted") {
       if (files) this.#credited = admission.receipt.runId;
       this.#history.audit(admission.receipt.runId, "submit", this.#device);
@@ -201,24 +213,80 @@ export class TurnHome {
     return admission;
   }
 
+  #steer(message: AttachmentMessage, choice: Choice | undefined, { runId, position }: SteeringTarget) {
+    const conflict = { status: "conflict" } as const;
+    const { clientId, text, files } = message;
+    if (files || !this.#plain(message)) return { status: "unsupported" } as const;
+    if (!choice || this.#active || this.#tasks.size || !RunStopSchema.shape.runId.safeParse(runId).success) return conflict;
+    const last = this.events(0).at(-1);
+    if (last?.runId !== runId || last.id !== position || last.kind !== "progress" || last.key !== "runner") return conflict;
+    const { computer } = this.#options;
+    const id = operationId(runId);
+    const current = this.#operations(runId, new AbortController().signal);
+    if (computer.hub.online(computer.id) || current.inspect(id)?.outcome !== "approved") return conflict;
+    const call = this.#steeringCall(runId, position, choice);
+    if (!call || current.propose(id, call).outcome !== "approved") return conflict;
+    if (!this.#authorized() || this.#active || computer.hub.online(computer.id)) return conflict;
+    this.#saveRoute(clientId, this.#route(message, choice, undefined, { runId, position }));
+    return this.#journal.steer(this.#owner, runId, position, { type: "message.send", clientId, text });
+  }
+
+  #plain({ clientId, text }: AttachmentMessage) {
+    return !text.trimStart().startsWith("/") && !looksLikeSecret(text) && !looksLikeSecret(clientId) &&
+      !/\bBearer\s+\S+/i.test(text) && !this.containsCredential(clientId + "\n" + text);
+  }
+
+  #steeringCall(runId: string, position: number, choice: Choice) {
+    const { runtime, computer } = this.#options;
+    if (!runtime.syntheticPi || runtime.responses || !this.#supports(choice) ||
+        !choice.disclose.includes("text") || !choice.disclose.includes("tool") || !choice.disclose.includes("project")) return;
+    const { intent } = this.#run(runId);
+    const { submit, answer } = this.#history.devices(runId);
+    if (intent.files || submit !== this.#device || answer !== this.#device) return;
+    const model = this.#models.inspect(this.#assignment(runId));
+    if (model?.status !== "ready" || !isDeepStrictEqual(model.choice, choice)) return;
+    this.#destination(intent, choice);
+    const before = this.events(0).filter(event => event.runId === runId && event.id <= position);
+    const [accepted, claimed, asked, resumed, wait] = before;
+    const id = operationId(runId);
+    if (before.length !== 5 || accepted?.kind !== "accepted" || claimed?.kind !== "claimed" ||
+        asked?.kind !== "waiting" || asked.decisionId !== id || resumed?.kind !== "resumed" || resumed.decisionId !== id ||
+        wait?.kind !== "progress" || wait.id !== position || wait.key !== "runner" ||
+        wait.text !== "Waiting for computer " + computer.id) return;
+    const card = QuestionSchema.parse(JSON.parse(asked.text));
+    if (this.decision(runId, card) !== "confirm") return;
+    return this.#history.call(runId);
+  }
+
   events(after: number) {
     this.#authorize();
     return this.#journal.readAfter(this.#owner, bot, after, Number.MAX_SAFE_INTEGER);
   }
 
-  #route({ clientId, text }: AttachmentMessage, choice: Choice, upload?: Evidence) {
-    const input = upload ? JSON.stringify({ clientId, text, upload }) : text;
-    const digest = createHash("sha256").update(input).digest("hex");
-    return JSON.stringify({ principal: this.#owner, bot, device: this.#device, computer: this.#options.computer.id, choice, digest, upload });
+  #saveRoute(clientId: string, route: string) {
+    this.#commands.exec(`CREATE TABLE IF NOT EXISTS gateway_routes (
+      clientId TEXT PRIMARY KEY, version INTEGER NOT NULL, route TEXT NOT NULL
+    ) STRICT`);
+    const saved = this.#commands.prepare(`
+      INSERT INTO gateway_routes (clientId, version, route) VALUES (?, 1, ?)
+      ON CONFLICT(clientId) DO UPDATE SET route = excluded.route WHERE version = 1
+    `).run(clientId, route);
+    if (saved.changes !== 1) throw new Error("Destination not recorded");
   }
 
-  #destination(intent: AttachmentMessage, choice?: Choice) {
+  #route({ clientId, text }: AttachmentMessage, choice: Choice, upload?: Evidence, target?: SteeringTarget) {
+    const input = upload ? JSON.stringify({ clientId, text, upload }) : text;
+    const digest = createHash("sha256").update(input).digest("hex");
+    return JSON.stringify({ principal: this.#owner, bot, device: this.#device, computer: this.#options.computer.id, choice, digest, upload, target });
+  }
+
+  #destination(intent: AttachmentMessage, choice?: Choice, target?: SteeringTarget) {
     const row = this.#commands.prepare("SELECT version, route FROM gateway_routes WHERE clientId = ?").get(intent.clientId);
     if (row?.version !== 1 || typeof row.route !== "string") throw new Error("Destination unavailable");
     const route = JSON.parse(row.route);
     const upload = intent.files ? Evidence.safeParse(route.upload).data : undefined;
     if (intent.files && (!upload || !isDeepStrictEqual(intent.files, [upload.file]))) throw new Error("Attachment unavailable");
-    if (row.route !== this.#route(intent, choice ?? route.choice, upload)) throw new Error("Destination changed");
+    if (row.route !== this.#route(intent, choice ?? route.choice, upload, target)) throw new Error("Destination changed");
     return upload;
   }
 
@@ -430,18 +498,26 @@ export class TurnHome {
     const retries = progress.filter((event) =>
       event.runId === runId && event.kind === "resumed" && event.decisionId !== id && event.decisionId !== "receipt." + runId);
     const requestId = runId + "." + retries.length;
+    let steering: Steering | undefined;
+    const extra = this.#run(runId).steering;
+    if (extra && !signal.aborted) {
+      const call = this.#steeringCall(runId, extra.after, choice);
+      if (note || retries.length || !call || !this.#plain(extra)) throw new Error("Steering evidence unavailable");
+      this.#destination(extra, choice, { runId, position: extra.after });
+      steering = { requestId: "steer." + runId + "." + extra.id, text: extra.text, input: call.input };
+    }
     const active = () => this.#active?.controller.signal === signal && !signal.aborted &&
       this.#authorized() && this.#run(runId).state === "running" && (!note || note.authorized());
     const block = (reason: string, decision?: string) => this.#block(runId, reason, decision);
     const turn = {
       history: this.#history, models: this.#models, budget: this.#budget, note,
-      assignment, choice, requestId, runCapMicros, active, block, events: () => this.events(0),
+      assignment, choice, requestId, runCapMicros, active, block, steering, events: () => this.events(0),
       credentialCheck: () => this.#credentialCheck(),
       operation: (run: string) => this.#operations(run).inspect(operationId(run)),
     };
     return {
       requestId, directory: join(directory, "engines"), destination: { provider: choice.provider, model: choice.model },
-      signal, wake: facts.inspect(id)?.outcome !== "waiting" && !!this.#history.devices(runId).answer,
+      signal, steering, wake: facts.inspect(id)?.outcome !== "waiting" && !!this.#history.devices(runId).answer,
       reading: !!note || (signal.aborted && this.#history.readTurns().has(runId)),
       selector: note?.selector,
       read: (input, actor, ref) => actor === "main" && !!note && ref === "read." + requestId &&
@@ -487,7 +563,7 @@ export class TurnHome {
   async #advance(runId: string, signal: AbortSignal): Promise<State> {
     const assignment = this.#assignment(runId);
     const id = operationId(runId);
-    const { state, pending, intent } = this.#run(runId);
+    const { state, pending, intent, steering } = this.#run(runId);
     if (state === "done" || state === "failed" || state === "stopped") return state;
     if (state === "accepted") this.#journal.claim(this.#owner, runId);
     const events = this.events(0);
@@ -511,6 +587,7 @@ export class TurnHome {
       this.#block(runId, "Approval evidence missing");
       return "waiting";
     }
+    if (steering && operation?.outcome === "approved" && !this.resumeWrite(runId)) return this.#run(runId).state;
     const spend = this.#budget.report(this.#owner, runId);
     const missing = this.#history.attempts(runId).some((attemptId) => {
       const charge = this.#budget.inspect(this.#owner, attemptId);

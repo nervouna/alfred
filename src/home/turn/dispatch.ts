@@ -4,11 +4,12 @@ import type { Assignment, Choice, ModelPolicy } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
 import { PrivateAnswer, type History } from "./history.ts";
 import type { SelectedNote } from "./read.ts";
-import { maxMicros, responsesDestination, type Destination, type ModelCall, type ModelResponse } from "./runtime.ts";
+import { maxMicros, responsesDestination, type Destination, type ModelCall, type ModelResponse, type Steering } from "./runtime.ts";
 
 export interface Dispatch {
   history: History;
   note?: SelectedNote;
+  steering?: Steering;
   models: ModelPolicy;
   budget: Budget;
   assignment: Assignment;
@@ -29,6 +30,11 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
   const events = turn.events();
   const read = turn.note?.result();
   const hasTool = !!read || events.some((event) => event.runId === runId && event.kind === "progress" && event.key === "tool");
+  const extra = events.find(event => event.runId === runId && event.kind === "steered");
+  if (extra && (!turn.steering || !hasTool || read || extra.kind !== "steered" || extra.text !== turn.steering.text)) {
+    turn.block("Steering evidence unavailable");
+    return false;
+  }
   const phase = hasTool ? "result" : "initial";
   let facts;
   try {
@@ -46,6 +52,18 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
     capabilities: textOnly ? ["text"] : ["text", "tool"],
     async invoke(request, attemptId) {
       if (!turn.active()) return { kind: "transport" };
+      if (turn.steering) {
+        const owner = request.facts.at(-1);
+        const result = request.facts.at(-2);
+        const original = request.facts.at(-3);
+        if (!extra || owner?.kind !== "text" || owner.speaker !== "owner" || owner.ref !== "steer." + runId ||
+            owner.text !== turn.steering.text || result?.kind !== "tool" || result.ref !== "write." + runId ||
+            result.input.text !== JSON.stringify(turn.steering.input) ||
+            original?.kind !== "text" || original.speaker !== "owner" || original.ref !== "request." + runId) {
+          blocked = "Steering evidence unavailable";
+          return { kind: "transport" };
+        }
+      }
       const prepared = call(request);
       if ("blocked" in prepared) {
         blocked = prepared.blocked === "context" ? "Essential context exceeds the input byte limit" : "Invalid input window";

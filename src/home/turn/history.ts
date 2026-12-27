@@ -138,6 +138,10 @@ export class History {
     const { stopped, results } = this.#recover(assignment.principal, events, inspect);
     const context = this.store.context(project);
     const facts: PublicFact[] = [];
+    const steered = new Map<string, string>();
+    for (const event of events) {
+      if (event.kind === "steered") steered.set(event.runId, event.text);
+    }
     for (const agreement of context.agreements) {
       const { source, owner, assistant, text } = agreement;
       facts.push({ kind: "agreement", text, ref: source.id, citations: [source.id, owner.id, assistant.id] });
@@ -158,7 +162,9 @@ export class History {
         if (entry?.kind !== "request") throw new Error("Missing request");
         facts.push({ kind: "text", ref, speaker: "owner", text: entry.text });
       }
-      if (event.kind === "done") facts.push({ kind: "text", ref: "answer." + runId, speaker: "assistant", text: event.text });
+      if (event.kind === "done" && !steered.has(runId)) {
+        facts.push({ kind: "text", ref: "answer." + runId, speaker: "assistant", text: event.text });
+      }
       const result = results.get(event.id);
       if (result) {
         const call = this.call(runId);
@@ -167,6 +173,10 @@ export class History {
           kind: "tool", ref: result.operationId, name: call.name, input: { text: JSON.stringify(call.input) },
           outcome: { state: result.outcome === "written" ? "success" : "error", text: JSON.stringify(result) },
         });
+        const extra = steered.get(runId);
+        if (extra && runId === assignment.turn && assignment.role === "primary") {
+          facts.push({ kind: "text", ref: "steer." + runId, speaker: "owner", text: extra });
+        }
       }
     }
     if (read) facts.push(read);
