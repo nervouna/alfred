@@ -16,6 +16,20 @@ export interface Destination {
   model: string;
 }
 
+export interface WindowReport {
+  status: "ready" | "blocked";
+  maxInputBytes: number;
+  inputBytes: number;
+  retained: string[];
+  omitted: string[];
+}
+
+export interface InputWindow extends Destination {
+  maxInputBytes: number;
+  settledTurns: readonly string[];
+  observe(report: WindowReport): void;
+}
+
 export interface Write {
   computer: string;
   path: string;
@@ -32,7 +46,7 @@ export type ModelResponse = Response
   | { kind: "timeout" }
   | { kind: "transport"; reason: "cancelled" | "incomplete" | "failed" };
 
-export type ModelCall = (request: ModelRequest) => {
+export type ModelCall = (request: ModelRequest) => { blocked: "context" | "window" } | {
   boundMicros: number;
   invoke(): Promise<{ response: ModelResponse; micros: number | null }>;
 };

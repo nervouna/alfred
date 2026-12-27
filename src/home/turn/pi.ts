@@ -17,7 +17,7 @@ import { bool, obj, str } from "@earendil-works/pi-schema";
 import type { ModelRequest } from "../models/index.ts";
 import { writeCall } from "../operations/policy.ts";
 import { responsesProvider, type ResponsesFixture } from "./responses.ts";
-import type { LocalScript, Response, Runtime, RuntimeResult, TurnHost } from "./runtime.ts";
+import type { InputWindow, LocalScript, Response, Runtime, RuntimeResult, TurnHost } from "./runtime.ts";
 
 const maxTokens = 1024;
 const fauxCharactersPerToken = 4;
@@ -127,7 +127,57 @@ function project(request: ModelRequest, textOnly: boolean, reading: boolean) {
   });
 }
 
-type Source = { script: LocalScript; parked?: () => Promise<void> } | { responses: ReturnType<typeof responsesProvider> };
+function optionalExchanges(request: ModelRequest, settledTurns: readonly string[]) {
+  const settled = new Map<string, string>();
+  for (const id of settledTurns) settled.set("request." + id, "answer." + id);
+  const pairs: string[][] = [];
+  for (const [index, owner] of request.facts.entries()) {
+    if (owner.kind !== "text" || owner.speaker !== "owner") continue;
+    const answer = request.facts[index + 1];
+    if (answer?.kind !== "text" || answer.speaker !== "assistant") continue;
+    if (settled.get(owner.ref) === answer.ref) pairs.push([owner.ref, answer.ref]);
+  }
+  return pairs;
+}
+
+function localContext(request: ModelRequest, reading: boolean, window?: InputWindow) {
+  if (!window) return project(request, false, reading);
+  const { provider, model, maxInputBytes, settledTurns } = window;
+  if (provider !== request.provider || model !== request.model || !Number.isSafeInteger(maxInputBytes) || maxInputBytes < 1) {
+    return { blocked: "window" } as const;
+  }
+  const pairs = optionalExchanges(request, settledTurns);
+  function measure(count: number) {
+    const omitted = new Set(pairs.slice(0, count).flat());
+    const facts = request.facts.filter(fact => !omitted.has(fact.ref));
+    const transcript = project({ ...request, facts }, false, reading);
+    const inputBytes = Buffer.byteLength(JSON.stringify(transcript.messages));
+    return { transcript, inputBytes, omitted, facts };
+  }
+  let candidate = measure(0);
+  if (candidate.inputBytes > maxInputBytes && pairs.length) {
+    let low = 1;
+    let high = pairs.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (measure(middle).inputBytes > maxInputBytes) low = middle + 1;
+      else high = middle;
+    }
+    candidate = measure(low);
+  }
+  const { transcript, inputBytes, omitted, facts } = candidate;
+  const fits = inputBytes <= maxInputBytes;
+  window.observe({
+    status: fits ? "ready" : "blocked", inputBytes, maxInputBytes,
+    retained: facts.map(fact => fact.ref), omitted: [...omitted],
+  });
+  if (!fits) return { blocked: "context" } as const;
+  return transcript;
+}
+
+type Source =
+  | { script: LocalScript; parked?: () => Promise<void>; window?: InputWindow }
+  | { responses: ReturnType<typeof responsesProvider> };
 
 function localProvider(host: TurnHost, script: LocalScript) {
   const { provider, model } = host.destination;
@@ -166,7 +216,7 @@ function modelsFor(host: TurnHost, source: Source, pending: Set<Promise<void>>) 
   const models = createModels();
   const provider = "responses" in source
     ? { ...source.responses, textOnly: true as const }
-    : { ...localProvider(host, source.script), textOnly: false as const };
+    : { ...localProvider(host, source.script), textOnly: false as const, window: source.window };
   function streamSimple(target: Model<string>) {
     const stream = createAssistantMessageEventStream();
     let terminal: Extract<AssistantMessageEvent, { type: "done" }> | undefined;
@@ -175,8 +225,9 @@ function modelsFor(host: TurnHost, source: Source, pending: Set<Promise<void>>) 
     }
     async function run() {
       const allowed = await host.dispatch({ provider: target.provider, model: target.id }, (request) => {
-        const transcript = project(request, provider.textOnly, host.reading);
-        if (provider.textOnly) return provider.prepare(transcript, host.signal, complete);
+        if (provider.textOnly) return provider.prepare(project(request, true, host.reading), host.signal, complete);
+        const transcript = localContext(request, host.reading, provider.window);
+        if ("blocked" in transcript) return transcript;
         return provider.prepare(target, transcript, stream, complete);
       });
       if (allowed && terminal) stream.push(terminal);
@@ -271,8 +322,8 @@ function runtime(source: Source): Runtime {
   };
 }
 
-export function piRuntime(script: LocalScript, parked?: () => Promise<void>): Runtime {
-  return runtime({ script, parked });
+export function piRuntime(script: LocalScript, parked?: () => Promise<void>, window?: InputWindow): Runtime {
+  return runtime({ script, parked, window });
 }
 
 export function piResponsesRuntime(fixture: ResponsesFixture): Runtime {
