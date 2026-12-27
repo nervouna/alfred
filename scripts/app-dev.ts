@@ -184,7 +184,8 @@ function parseArgs(args: string[]): Options {
       throw new Error(USAGE);
     }
   }
-  if (!(options.port >= 1 && options.port <= 65535)) throw new Error(`--port must be 1 to 65535, got ${options.port}`);
+  const minimumPort = options.uiFixture || options.uiLive ? 0 : 1;
+  if (!(options.port >= minimumPort && options.port <= 65535)) throw new Error(`--port must be ${minimumPort} to 65535, got ${options.port}`);
   if (!isModelKey(options.model)) throw new Error(`--model must be sonnet, opus or haiku, got "${options.model}"`);
   if (options.uiLive && (options.uiFixture || options.model !== "haiku" || options.ideasAt || options.frictionAt || options.repair)) {
     throw new Error(USAGE);
@@ -699,7 +700,6 @@ async function main(options: Options): Promise<void> {
     if (roots.size !== dirs.length) throw new Error("UI tests require distinct scratch directories");
     if (options.uiFixture) console.error("[ui-fixture] synthetic");
   }
-  const server = `http://127.0.0.1:${options.port}`;
   // Set here whatever the shell says, so the workbench forwards to this stack's command API and to no other.
   const socket = path.join(STATE_DIR, "api", "alfred.sock");
   process.env.ALFRED_API_SOCKET = socket;
@@ -778,7 +778,12 @@ async function main(options: Options): Promise<void> {
     // Once the API is up, so the parts go out on its stream; stopped before it closes.
     if (options.seedDraft) cleanups.push(startDraftParts());
     const devices = new DeviceStore(path.join(STATE_DIR, "app"));
-    cleanups.push(await startWorkbench({ workspace: WORKSPACE_DIR, tcp: { host: "127.0.0.1", port: options.port }, devices }));
+    const tcp = { host: "127.0.0.1", port: options.port };
+    const workbench = await startWorkbench({ workspace: WORKSPACE_DIR, tcp, devices });
+    cleanups.push(workbench);
+    const bound = workbench.tcpAddress;
+    if (!bound || bound.address !== tcp.host || !bound.port) throw new Error("Missing loopback listener");
+    const server = `http://${bound.address}:${bound.port}`;
 
     await handler.submit({ text: `/model ${options.model}`, files: [], clientId: "app-dev-model" });
     pairSimulator(devices, server, options.repair, testing);
