@@ -19,7 +19,9 @@ export interface TranscriptMessage {
 
 export function clipMessage(role: TranscriptMessage["role"], text: string): string {
   const max = role === "user" ? MAX_USER_CHARS : MAX_ASSISTANT_CHARS;
-  return text.length <= max ? text : `${text.slice(0, max)}…`;
+  if (text.length <= max) return text;
+  const end = text.codePointAt(max - 1)! > 0xffff ? max - 1 : max;
+  return `${text.slice(0, end)}…`;
 }
 
 const CreateSchema = z.strictObject({

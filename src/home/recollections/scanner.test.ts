@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -10,6 +11,13 @@ import { create, fixture, note, today, turn, update } from "./preview-fixtures.t
 async function loadScanner() {
   const root = mkdtempSync(join(tmpdir(), "alfred-extraction-"));
   const previous = process.env;
+  const imports: string[] = [];
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      imports.push(specifier);
+      return next(specifier, context);
+    },
+  });
   try {
     process.env = {
       ALFRED_STATE_DIR: join(root, "state"),
@@ -19,14 +27,20 @@ async function loadScanner() {
     const scanner = await import("../../agent/memory-scan.ts");
     const memory = await import("../../agent/memory.ts");
     const options = scanner.extractionOptions(1, new AbortController());
-    return { scanner, memory, options };
+    return { scanner, memory, options, imports };
   } finally {
+    hooks.deregister();
     process.env = previous;
     rmSync(root, { recursive: true, force: true });
   }
 }
 
-const { scanner, memory, options } = await loadScanner();
+const { scanner, memory, options, imports } = await loadScanner();
+
+test("importing the original scanner for comparison never resolves the agent SDK", () => {
+  assert.ok(imports.includes("../../agent/memory-scan.ts"));
+  assert.deepEqual(imports.filter(name => name.includes("claude-agent-sdk")), []);
+});
 
 test("the offline reading preserves the scanner's literal prompt, schema, numbering and candidate spelling", () => {
   const same = "---\nname: Atlas\nupdated: 2026-02-02\n---\n";
@@ -75,4 +89,35 @@ test("the scanner and offline reader clip the same messages and keep numbered he
   assert.equal(reading.prompt.includes("Long body"), false);
   assert.ok(reading.prompt.includes("山".repeat(4000) + "…"));
   assert.ok(reading.prompt.includes("川".repeat(1500) + "…"));
+});
+
+test("the scanner and preview agree when a character straddles a limit in a single or continued reply", () => {
+  const timestamp = "2026-02-03T09:10:11.000Z";
+  const owner = "x".repeat(3999);
+  const reply = "y".repeat(1499);
+  const cases = [
+    { parts: [reply + "😀tail"], expected: reply + "…" },
+    { parts: [reply + "😀tail", "more"], expected: reply + "…" },
+    { parts: ["y".repeat(1498), "😀tail", "more"], expected: "y".repeat(1498) + "\n…" },
+    { parts: [reply + "…", "more"], expected: reply + "……" },
+    { parts: ["y".repeat(1498) + "😀", "more"], expected: "y".repeat(1498) + "😀…" },
+  ];
+  for (const { parts, expected } of cases) {
+    const request = owner + "😀tail";
+    const entries = [
+      { type: "user", timestamp, message: { content: request } },
+      ...parts.map(text => ({
+        type: "assistant", timestamp,
+        message: { id: "response", stop_reason: "end_turn", content: [{ type: "text", text }] },
+      })),
+    ];
+    const transcript = Buffer.from(entries.map(item => JSON.stringify(item) + "\n").join(""));
+    const { messages } = scanner.parseTranscript(transcript);
+    assert.deepEqual(messages.map(item => item.text), [owner + "…", expected]);
+    assert.equal(messages[1]?.end, transcript.length);
+    const events = turn("k7m2qa", 5, request, parts.join("\n"));
+    const { input, selected } = fixture(events, [note("one", "one", "Map")]);
+    const reading = prepareMemoryReview(input, () => selected);
+    assert.equal(reading.prompt, scanner.extractionPrompt([memory.parseMemory("one.md", "Map")], messages, today));
+  }
 });

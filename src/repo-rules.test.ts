@@ -17,10 +17,14 @@ function tracked(...pathspecs: string[]): string[] {
 
 const read = (file: string) => fs.readFileSync(path.join(ROOT, file), "utf8");
 
-test("every module that calls the SDK's query passes env: agentEnv(), for the run's provider or the instance's", () => {
+function checkQueryCallers(files: string[], read: (file: string) => string) {
   const importsQuery = /import\s*\{[^}]*\bquery\b[^}]*\}\s*from\s*"@anthropic-ai\/claude-agent-sdk"/;
-  const callers = tracked("src/*.ts").filter((file) => !file.endsWith(".test.ts") && importsQuery.test(read(file)));
-  assert.ok(callers.length >= 4, `found only ${callers.join(", ")}`);
+  const deferredQuery = /\{[^{}]*\bquery\b[^{}]*\}\s*=\s*await\s+import\s*\(\s*["']@anthropic-ai\/claude-agent-sdk["']\s*\)/;
+  const callers = files.filter(file => {
+    if (file.endsWith(".test.ts")) return false;
+    const source = read(file);
+    return importsQuery.test(source) || deferredQuery.test(source);
+  });
   for (const file of callers) {
     assert.match(
       read(file),
@@ -30,6 +34,21 @@ test("every module that calls the SDK's query passes env: agentEnv(), for the ru
         "and a CLAUDE_CODE_ENTRYPOINT inherited from a Claude Code session makes the API refuse the key.",
     );
   }
+  return callers;
+}
+
+test("every module that calls the SDK's query passes env: agentEnv(), for the run's provider or the instance's", () => {
+  const callers = checkQueryCallers(tracked("src/*.ts"), read);
+  assert.ok(callers.length >= 4, `found only ${callers.join(", ")}`);
+});
+
+test("deferred query callers need the same environment while an SDK availability check imports no query", () => {
+  const check = (source: string) => checkQueryCallers(["fixture.ts"], () => source);
+  const preflight = 'await import("@anthropic-ai/claude-agent-sdk");';
+  const caller = "const { query } = " + preflight;
+  assert.deepEqual(check(preflight), []);
+  assert.deepEqual(check(caller + "\nquery({ options: { env: agentEnv() } });"), ["fixture.ts"]);
+  assert.throws(() => check(caller + "\nquery({ options: {} });"), /fixture\.ts calls query without env: agentEnv/);
 });
 
 test("no module names a Claude model ID: a tier becomes an ID only through the active provider's profile in config.ts", () => {

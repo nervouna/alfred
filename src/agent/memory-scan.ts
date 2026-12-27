@@ -9,7 +9,6 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { Options, SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
 
 import { localDate, uniquePath } from "../files.ts";
@@ -122,9 +121,11 @@ class TranscriptParser {
   /** Characters across all kept messages. */
   chars = 0;
   private lastAssistantId?: string;
+  private lastClipped = false;
 
   private add(role: TranscriptMessage["role"], text: string, timestamp: string | undefined, end: number): void {
     const clipped = clipMessage(role, text);
+    this.lastClipped = clipped !== text;
     this.messages.push({ role, text: clipped, timestamp, end });
     this.chars += clipped.length;
   }
@@ -160,10 +161,12 @@ class TranscriptParser {
     const continues = prev?.role === "assistant" && msg.id !== undefined && msg.id === this.lastAssistantId;
     this.lastAssistantId = msg.id;
     if (prev && continues) {
-      this.chars -= prev.text.length;
-      prev.text = clipMessage("assistant", `${prev.text}\n${t}`);
-      prev.end = end;
-      this.chars += prev.text.length;
+      if (this.lastClipped) {
+        prev.end = end;
+      } else {
+        this.dropLast();
+        this.add("assistant", `${prev.text}\n${t}`, prev.timestamp, end);
+      }
       return false;
     }
     this.add("assistant", t, e.timestamp, end);
@@ -324,6 +327,7 @@ async function extract(prompt: string, budgetUsd: number, signal: AbortSignal): 
   else signal.addEventListener("abort", () => abortController.abort(), { once: true });
   let result: SDKResultMessage | undefined;
   await ensureProvider();
+  const { query } = await import("@anthropic-ai/claude-agent-sdk");
   for await (const m of query({ prompt, options: extractionOptions(budgetUsd, abortController) })) {
     if (m.type === "result") result = atProviderSearchPrice(m);
   }

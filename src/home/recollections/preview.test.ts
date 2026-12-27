@@ -106,6 +106,27 @@ test("only complete ordered conversations with unique owner sends and matching f
   assert.throws(() => prepare(fixture(turns.flat())), invalid);
 });
 
+test("both roles keep complete characters within the original clipping limits", () => {
+  for (const [suffix, visible] of [
+    ["x😀tail", "x…"], ["😀", "😀"], ["😀tail", "😀…"], ["x山", "x山"], ["x山tail", "x山…"],
+  ] as const) {
+    const owner = "x".repeat(3998);
+    const reply = "x".repeat(1498);
+    const { prompt } = prepare(fixture(turn("k7m2qa", 1, owner + suffix, reply + suffix)));
+    assert.ok(prompt.isWellFormed());
+    assert.ok(prompt.endsWith([
+      "<conversation>", "[2026-02-03 09:10] user: " + owner + visible, "",
+      "[2026-02-03 09:10] assistant: " + reply + visible, "</conversation>",
+    ].join("\n")));
+  }
+  for (const broken of ["\ud800", "\udc00"]) {
+    const owner = "x".repeat(4000) + broken;
+    const reply = "x".repeat(1500) + broken;
+    assert.throws(() => prepare(fixture(turn("k7m2qa", 1, owner, "OK"))), invalid);
+    assert.throws(() => prepare(fixture(turn("k7m2qa", 1, "OK", reply))), invalid);
+  }
+});
+
 test("unknown numbers, invalid names, credentials and ambiguous targets supply no draft", () => {
   const reading = prepare();
   const rejected = (memories: unknown[]) => {
