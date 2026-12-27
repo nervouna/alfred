@@ -16,6 +16,7 @@ import { deliveryCharge } from "./charge.ts";
 import { computerOperations, type ScratchComputer } from "./computer.ts";
 import { dispatch } from "./dispatch.ts";
 import { History } from "./history.ts";
+import { type NoteHost, SelectedNote } from "./read.ts";
 import { destinations, responsesDestination, type Runtime, type TurnHost } from "./runtime.ts";
 
 export interface HomeOptions {
@@ -25,6 +26,7 @@ export interface HomeOptions {
   runCapMicros: number;
   computer: ScratchComputer;
   runtime: Runtime;
+  note?: NoteHost;
 }
 
 type State = NonNullable<ReturnType<Journal["get"]>>["state"];
@@ -362,7 +364,21 @@ export class TurnHome {
     this.#history.verified(this.#owner, saved.event, result);
   }
 
-  #host(runId: string, choice: Choice, signal: AbortSignal): TurnHost {
+  #note(runId: string, choice: Choice, signal: AbortSignal) {
+    const { directory, note, runtime } = this.#options;
+    if (!this.#history.readTurns().has(runId) && note?.current() === undefined) return;
+    const operations = this.#operations(runId, signal);
+    if (!note || runtime.responses || operations.inspect(operationId(runId))) throw new Error("Read unavailable");
+    return new SelectedNote(this.#core, {
+      source: note, runId, choice, workspace: join(directory, "workspace"), deviceId: this.#device,
+      credential: value => this.containsCredential(value),
+      allowed: file => this.#active?.controller.signal === signal && this.#history.devices(runId).submit === this.#device &&
+        operations.checkRead({ name: "Read", input: { file_path: file } }) &&
+        this.#authorized() && !signal.aborted && this.#run(runId).state === "running",
+    });
+  }
+
+  #host(runId: string, choice: Choice, signal: AbortSignal, note?: SelectedNote): TurnHost {
     const { directory, runCapMicros } = this.#options;
     const assignment = this.#assignment(runId);
     const operations = this.#operations(runId, signal);
@@ -373,10 +389,10 @@ export class TurnHome {
       event.runId === runId && event.kind === "resumed" && event.decisionId !== id && event.decisionId !== "receipt." + runId);
     const requestId = runId + "." + retries.length;
     const active = () => this.#active?.controller.signal === signal && !signal.aborted &&
-      this.#authorized() && this.#run(runId).state === "running";
+      this.#authorized() && this.#run(runId).state === "running" && (!note || note.authorized());
     const block = (reason: string, decision?: string) => this.#block(runId, reason, decision);
     const turn = {
-      history: this.#history, models: this.#models, budget: this.#budget,
+      history: this.#history, models: this.#models, budget: this.#budget, note,
       assignment, choice, requestId, runCapMicros, active, block, events: () => this.events(0),
       credentialCheck: () => this.#credentialCheck(),
       operation: (run: string) => this.#operations(run).inspect(operationId(run)),
@@ -384,16 +400,19 @@ export class TurnHome {
     return {
       requestId, directory: join(directory, "engines"), destination: { provider: choice.provider, model: choice.model },
       signal, wake: facts.inspect(id)?.outcome !== "waiting" && !!this.#history.devices(runId).answer,
+      reading: !!note || (signal.aborted && this.#history.readTurns().has(runId)),
+      read: (input, actor, ref) => actor === "main" && !!note && ref === "read." + requestId &&
+        active() && note.execute(input, ref),
       dispatch: (target, call) => dispatch(turn, target, call),
       stream: (piece) => {
-        if (!active()) return;
+        if (note || !active()) return;
         for (const listener of this.#listeners) {
           try { listener(runId, piece); } catch { this.#listeners.delete(listener); }
         }
       },
       write: async (input, actor) => {
         const refused = { operationId: id, outcome: "refused", bytes: 0 } as const;
-        if (actor !== "main" || !active()) return refused;
+        if (note || actor !== "main" || !active()) return refused;
         const call = this.#history.call(runId);
         if (!call || !isDeepStrictEqual(call.input, input)) return refused;
         const retained = facts.inspect(id);
@@ -471,12 +490,14 @@ export class TurnHome {
       this.#record(runId, operation);
       if (operation.outcome === "uncertain") return "waiting";
     }
-    const host = this.#host(runId, model.choice, signal);
+    const note = this.#note(runId, model.choice, signal);
+    const host = this.#host(runId, model.choice, signal, note);
     const result = await this.#options.runtime.drive(host);
     const current = this.#run(runId).state;
     if (current !== "running") return current;
     const receipt = this.#history.result(host.requestId);
-    if (!signal.aborted && this.#authorized() && result.kind === "answer" && result.text === receipt?.text) {
+    if (!signal.aborted && this.#authorized() && result.kind === "answer" && result.text === receipt?.text &&
+        (!note || note.reviewed(result.text))) {
       this.#journal.settle(this.#owner, runId, "done", result.text);
     } else {
       this.#block(runId, "Interrupted turn");

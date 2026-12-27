@@ -33,6 +33,19 @@ export class History {
     ) STRICT`);
   }
 
+  readTurns() {
+    const runs = new Set<string>();
+    const markers = this.db.prepare(`
+      SELECT run FROM turn_devices WHERE action = 'read'
+      UNION SELECT run FROM turn_calls WHERE phase = 'initial' AND json_extract(response, '$.kind') = 'read'
+    `);
+    for (const row of markers.iterate()) runs.add(String(row.run));
+    if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'turn_reads'").get()) {
+      for (const row of this.db.prepare("SELECT run FROM turn_reads").iterate()) runs.add(String(row.run));
+    }
+    return runs;
+  }
+
   audit(run: string, action: "submit" | "answer", device: string) {
     this.db.prepare(`
       INSERT INTO turn_devices VALUES (?, ?, ?)
@@ -41,7 +54,7 @@ export class History {
   }
 
   devices(run: string): { submit?: string; answer?: string } {
-    const rows = this.db.prepare("SELECT action, device FROM turn_devices WHERE run = ?").all(run);
+    const rows = this.db.prepare("SELECT action, device FROM turn_devices WHERE run = ? AND action IN ('submit', 'answer')").all(run);
     return Object.fromEntries(rows.map((row) => [row.action, row.device]));
   }
 
@@ -118,9 +131,10 @@ export class History {
 
   project(
     assignment: Assignment, choice: Choice, events: JournalEvent[], containsCredential: (value: string) => boolean,
-    inspect: (runId: string) => OperationResult | undefined,
+    inspect: (runId: string) => OperationResult | undefined, read?: PublicFact,
   ): AuthorizedFact[] {
     const project = scope(assignment.principal);
+    const reads = this.readTurns();
     const { stopped, results } = this.#recover(assignment.principal, events, inspect);
     const context = this.store.context(project);
     const facts: PublicFact[] = [];
@@ -137,7 +151,7 @@ export class History {
     }
     for (const event of events) {
       const { runId } = event;
-      if (stopped.has(runId)) continue;
+      if (stopped.has(runId) || (runId !== assignment.turn && reads.has(runId))) continue;
       if (event.kind === "claimed") {
         const ref = "request." + runId;
         const entry = this.store.inspect(project, ref)?.entry;
@@ -155,6 +169,7 @@ export class History {
         });
       }
     }
+    if (read) facts.push(read);
     const disclosures: AuthorizedFact[] = [];
     for (const fact of facts) {
       const text = JSON.stringify(fact);

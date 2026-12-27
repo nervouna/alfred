@@ -24,6 +24,7 @@ export interface Write {
 
 export type Response =
   | { kind: "answer"; text: string }
+  | { kind: "read"; input: { file_path: string } }
   | { kind: "write"; input: Write }
   | { kind: "refusal" };
 
@@ -42,6 +43,8 @@ export interface TurnHost {
   destination: Destination;
   signal: AbortSignal;
   wake: boolean;
+  reading: boolean;
+  read(input: unknown, actor: "main" | "child" | "nested", callId: string): boolean;
   dispatch(destination: Destination, call: ModelCall): Promise<boolean>;
   stream(piece: string): void;
   write(input: unknown, actor: "main" | "child" | "nested"): Promise<OperationResult>;
