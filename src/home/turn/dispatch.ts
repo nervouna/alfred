@@ -4,11 +4,13 @@ import type { Assignment, Choice, ModelPolicy } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
 import { PrivateAnswer, type History } from "./history.ts";
 import type { SelectedNote } from "./read.ts";
+import type { SelectedSearch } from "./search.ts";
 import { maxMicros, responsesDestination, type Destination, type ModelCall, type ModelResponse, type Steering } from "./runtime.ts";
 
 export interface Dispatch {
   history: History;
   note?: SelectedNote;
+  search?: SelectedSearch;
   steering?: Steering;
   models: ModelPolicy;
   budget: Budget;
@@ -64,7 +66,10 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
           return { kind: "transport" };
         }
       }
-      const prepared = call(request);
+      if (turn.search && (hasTool || !turn.search.matches(request) || history.attempts(runId).length)) {
+        return { kind: "transport" };
+      }
+      const prepared = call(request, attemptId);
       if ("blocked" in prepared) {
         blocked = prepared.blocked === "context" ? "Essential context exceeds the input byte limit" : "Invalid input window";
         return { kind: "transport" };
@@ -91,7 +96,7 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
       let micros: number | null = 0;
       let response: ModelResponse;
       try {
-        if (turn.note && !turn.active()) return { kind: "transport" };
+        if ((turn.note || turn.search) && !turn.active()) return { kind: "transport" };
         micros = null;
         const receipt = await prepared.invoke();
         response = receipt.response;
@@ -105,6 +110,8 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
         blocked ??= response.reason;
         return { kind: "transport" };
       }
+      if (turn.search && (response.kind !== "answer" || blocked || turn.credentialCheck()(response.text) ||
+          !turn.search.reviewed(response.text))) return { kind: "transport" };
       if ((textOnly || turn.note) && response.kind === "write") blocked = "write unavailable";
       if (response.kind === "read" && (textOnly || hasTool || !turn.note?.matches(response.input))) blocked = "read unavailable";
       if (hasTool && response.kind === "write") blocked = "second write refused";

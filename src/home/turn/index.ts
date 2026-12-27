@@ -19,6 +19,7 @@ import { computerOperations, type ScratchComputer } from "./computer.ts";
 import { dispatch } from "./dispatch.ts";
 import { History } from "./history.ts";
 import { type NoteHost, SelectedNote } from "./read.ts";
+import { captureSearch, searchChoice, searchMessage, selectSearch, type SearchHost, type SelectedSearch } from "./search.ts";
 import { destinations, responsesDestination, type Runtime, type Steering, type TurnHost } from "./runtime.ts";
 
 export interface SteeringTarget {
@@ -35,6 +36,7 @@ export interface HomeOptions {
   runtime: Runtime;
   note?: NoteHost;
   attachment?: AttachmentHost;
+  search?: SearchHost;
 }
 
 type State = NonNullable<ReturnType<Journal["get"]>>["state"];
@@ -74,8 +76,8 @@ export class TurnHome {
   #active?: { runId: string; controller: AbortController; work: Promise<State> };
 
   constructor(options: HomeOptions) {
-    const { directory } = options;
-    this.#options = { ...options, computer: { ...options.computer } };
+    const { directory, search } = options;
+    this.#options = { ...options, computer: { ...options.computer }, search: search && captureSearch(search) };
     this.#connections.push(writer(directory));
     try {
       this.#devices = new DeviceStore(join(directory, "devices"));
@@ -167,9 +169,17 @@ export class TurnHome {
     return !!this.#options.attachment && !!this.#options.runtime.syntheticPi && !this.#options.note;
   }
 
+  #searchFor(clientId: string) {
+    const { search } = this.#options;
+    if (search?.approved.clientId === clientId) return search;
+  }
+
   submit(message: AttachmentMessage, choice?: Choice, targets?: ReadonlyMap<string, SteeringTarget>) {
     this.#authorize();
     const { clientId, text, files } = message;
+    const search = this.#searchFor(clientId);
+    if (this.#options.search && !this.#plain(message)) return { status: "unsupported" } as const;
+    if (search && (!searchMessage(message) || targets?.has(clientId))) return { status: "unsupported" } as const;
     if (files && (!choice || !this.attachmentsEnabled)) return { status: "unsupported" } as const;
     const command = { type: "message.send", clientId, text, files } as const;
     const prior = this.#journal.lookup(this.#owner, command);
@@ -204,11 +214,14 @@ export class TurnHome {
         this.#authorize();
       }
       this.#saveRoute(clientId, this.#route(message, choice, evidence));
+    } else if (search) {
+      this.#saveRoute(clientId, this.#route(message, searchChoice));
     }
     const admission = this.#journal.admit(this.#owner, command);
     if (admission.status === "accepted") {
       if (files) this.#credited = admission.receipt.runId;
       this.#history.audit(admission.receipt.runId, "submit", this.#device);
+      if (search) this.#history.audit(admission.receipt.runId, "search", this.#device);
     }
     return admission;
   }
@@ -275,7 +288,8 @@ export class TurnHome {
   }
 
   #route({ clientId, text }: AttachmentMessage, choice: Choice, upload?: Evidence, target?: SteeringTarget) {
-    const input = upload ? JSON.stringify({ clientId, text, upload }) : text;
+    const search = this.#searchFor(clientId)?.approved;
+    const input = upload || search ? JSON.stringify({ clientId, text, upload, search }) : text;
     const digest = createHash("sha256").update(input).digest("hex");
     return JSON.stringify({ principal: this.#owner, bot, device: this.#device, computer: this.#options.computer.id, choice, digest, upload, target });
   }
@@ -442,6 +456,7 @@ export class TurnHome {
 
   retry(runId: string, id: string) {
     const { pending, model, operation } = this.inspect(runId);
+    if (this.#history.searchDevice(runId) !== undefined) return false;
     if (operation && ["waiting", "approved", "uncertain"].includes(operation.outcome)) return false;
     if (pending?.text !== "refusal" || pending.decisionId !== id) return false;
     if (model?.status !== "blocked" || model.id !== id || model.reason !== "refusal") return false;
@@ -499,39 +514,55 @@ export class TurnHome {
       event.runId === runId && event.kind === "resumed" && event.decisionId !== id && event.decisionId !== "receipt." + runId);
     const requestId = runId + "." + retries.length;
     let steering: Steering | undefined;
-    const extra = this.#run(runId).steering;
+    const { intent, steering: extra } = this.#run(runId);
     if (extra && !signal.aborted) {
       const call = this.#steeringCall(runId, extra.after, choice);
       if (note || retries.length || !call || !this.#plain(extra)) throw new Error("Steering evidence unavailable");
       this.#destination(extra, choice, { runId, position: extra.after });
       steering = { requestId: "steer." + runId + "." + extra.id, text: extra.text, input: call.input };
     }
-    const active = () => this.#active?.controller.signal === signal && !signal.aborted &&
+    const current = () => this.#active?.controller.signal === signal && !signal.aborted &&
       this.#authorized() && this.#run(runId).state === "running" && (!note || note.authorized());
+    const source = this.#searchFor(intent.clientId);
+    const selected = this.#history.searchDevice(runId);
+    let search: SelectedSearch | undefined;
+    if (!signal.aborted && (source || selected !== undefined)) {
+      if (!source || selected !== this.#device || !this.#options.runtime.responses || note || steering ||
+          this.#options.note || this.#options.attachment || retries.length || facts.inspect(id)) {
+        throw new Error("Search unavailable");
+      }
+      search = selectSearch(source, assignment, intent, this.#device, choice, () => {
+        if (!current() || this.containsCredential(JSON.stringify(source.approved))) return false;
+        this.#destination(intent, choice);
+        return this.#history.devices(runId).submit === this.#device && this.#history.searchDevice(runId) === this.#device &&
+          isDeepStrictEqual(this.#models.inspect(assignment)?.choice, choice);
+      });
+    }
+    const active = () => current() && (!search || search.authorized());
     const block = (reason: string, decision?: string) => this.#block(runId, reason, decision);
     const turn = {
-      history: this.#history, models: this.#models, budget: this.#budget, note,
+      history: this.#history, models: this.#models, budget: this.#budget, note, search,
       assignment, choice, requestId, runCapMicros, active, block, steering, events: () => this.events(0),
       credentialCheck: () => this.#credentialCheck(),
       operation: (run: string) => this.#operations(run).inspect(operationId(run)),
     };
     return {
       requestId, directory: join(directory, "engines"), destination: { provider: choice.provider, model: choice.model },
-      signal, steering, wake: facts.inspect(id)?.outcome !== "waiting" && !!this.#history.devices(runId).answer,
+      signal, steering, search, wake: facts.inspect(id)?.outcome !== "waiting" && !!this.#history.devices(runId).answer,
       reading: !!note || (signal.aborted && this.#history.readTurns().has(runId)),
       selector: note?.selector,
       read: (input, actor, ref) => actor === "main" && !!note && ref === "read." + requestId &&
         active() && note.execute(input, ref),
       dispatch: (target, call) => dispatch(turn, target, call),
       stream: (piece) => {
-        if (note || !active()) return;
+        if (note || search || !active()) return;
         for (const listener of this.#listeners) {
           try { listener(runId, piece); } catch { this.#listeners.delete(listener); }
         }
       },
       write: async (input, actor) => {
         const refused = { operationId: id, outcome: "refused", bytes: 0 } as const;
-        if (note || actor !== "main" || !active()) return refused;
+        if (note || search || actor !== "main" || !active()) return refused;
         const call = this.#history.call(runId);
         if (!call || !isDeepStrictEqual(call.input, input)) return refused;
         const retained = facts.inspect(id);
@@ -617,7 +648,7 @@ export class TurnHome {
     if (current !== "running") return current;
     const receipt = this.#history.result(host.requestId);
     if (!signal.aborted && this.#authorized() && result.kind === "answer" && result.text === receipt?.text &&
-        (!note || note.reviewed(result.text))) {
+        (!note || note.reviewed(result.text)) && (!host.search || host.search.authorized())) {
       this.#journal.settle(this.#owner, runId, "done", result.text);
     } else {
       this.#block(runId, "Interrupted turn");
