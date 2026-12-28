@@ -19,14 +19,16 @@ registerHooks({
 });
 process.umask(0o077);
 export type BoundaryFault = "replace-settings";
-const [{ failPublish, paired, boundaryFault: requested, ...options }] = await once(process, "message");
+const [{ failPublish, paired, recording, replies, revokeOnPublish, observer, boundaryFault: requested, ...options }] =
+  await once(process, "message");
 const boundaryFault: BoundaryFault | undefined = requested;
 const { openPrivateHome } = await import("./index.ts");
 const { BotStore } = await import("../../bots/store.ts");
 const { EventLog } = await import("../../events.ts");
+const { DeviceStore } = await import("../../workbench/devices.ts");
 const rename = fs.renameSync;
 const interruptPublish = failPublish || boundaryFault === "replace-settings";
-if (interruptPublish) {
+if (interruptPublish || revokeOnPublish) {
   mock.method(fs, "renameSync", (from: string, to: string) => {
     if (interruptPublish && to === options.transport + "/live") {
       if (boundaryFault === "replace-settings") {
@@ -37,6 +39,14 @@ if (interruptPublish) {
       throw new Error("Publication interrupted");
     }
     rename(from, to);
+    if (revokeOnPublish && to.endsWith(".mp3")) {
+      const devices = new DeviceStore(join(options.directory, "devices"));
+      devices.revokeDevice(options.owner.id);
+      if (revokeOnPublish === "replace") {
+        fs.writeFileSync(to + ".other", Buffer.from([0, 99, 255]), { mode: 0o600, flag: "wx" });
+        rename(to + ".other", to);
+      }
+    }
   });
 }
 const finished = Promise.withResolvers<void>();
@@ -44,6 +54,32 @@ let release = Promise.withResolvers<void>();
 let releaseDirect = Promise.withResolvers<void>();
 let direct: DirectHost | undefined;
 const decisions = new Map<string, DirectDecision>();
+const reads: string[] = [];
+const calls: unknown[] = [];
+const pending: PromiseWithResolvers<boolean>[] = [];
+let waiting: number | undefined;
+
+function observed() {
+  if (waiting === undefined || reads.length < waiting) return;
+  waiting = undefined;
+  process.send?.({ reads, calls });
+}
+
+const witness = {
+  observe(id: string) {
+    reads.push(id);
+    observed();
+    if (observer === "throw") throw new Error("Observer failed");
+    if (observer === "reject") return Promise.reject(new Error("Observer rejected"));
+    if (observer === "stall") return Promise.withResolvers<void>().promise;
+  },
+  record(request: unknown) {
+    calls.push(request);
+    const gate = Promise.withResolvers<boolean>();
+    pending.push(gate);
+    return gate.promise;
+  },
+};
 
 function report({ provider, model, messages }: LocalRequest) {
   const turns = messages.map(entry => {
@@ -54,7 +90,19 @@ function report({ provider, model, messages }: LocalRequest) {
   process.send?.({ provider, model, turns });
 }
 
-function control(message: string) {
+type RecordingResult = { attempt: number; success: boolean };
+
+function control(message: string | { reads: number } | RecordingResult | RecordingResult[]) {
+  if (typeof message !== "string") {
+    if ("reads" in message) {
+      waiting = message.reads;
+      observed();
+    } else {
+      const results = Array.isArray(message) ? message : [message];
+      for (const { attempt, success } of results) pending[attempt - 1]!.resolve(success);
+    }
+    return;
+  }
   if (message === "close") finished.resolve();
   if (message === "release") release.resolve();
   if (message === "release-direct") releaseDirect.resolve();
@@ -86,12 +134,12 @@ try {
     };
   }
   const service = await openPrivateHome({
-    direct, ...options,
+    direct, ...options, ...(recording === true && { speech: witness }),
     async answer(request: LocalRequest) {
       release = Promise.withResolvers<void>();
       report(request);
       await release.promise;
-      return "Synthetic answer.";
+      return replies?.shift() ?? "Synthetic answer.";
     },
   }).catch((error: Error) => {
     const frames = error.stack?.match(/[a-z-]+\.ts:[0-9]+:[0-9]+/gi);

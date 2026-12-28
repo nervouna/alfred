@@ -520,9 +520,11 @@ export class TurnHome {
   unboundTextMatches(runId: string, choice: Choice) {
     this.#authorize();
     const { state, intent } = this.#run(runId);
-    if (state !== "accepted" || intent.input !== "text" || intent.files || !this.#plain(intent) ||
-        !intent.text.isWellFormed() || intent.text.includes("\0") || !this.#supports(choice) ||
-        this.#savedRoute(intent.clientId) !== this.#route(intent, choice)) return false;
+    if (state !== "accepted" || intent.files || !this.#plain(intent) ||
+        !intent.text.isWellFormed() || intent.text.includes("\0") || !this.#supports(choice)) return false;
+    if (intent.input === "voice") {
+      if (!this.#matchesDictation(intent, choice)) return false;
+    } else if (intent.input !== "text" || this.#savedRoute(intent.clientId) !== this.#route(intent, choice)) return false;
     const audits = this.#core.prepare("SELECT action, device FROM turn_devices WHERE run = ?").all(runId);
     if (audits.some(row => row.action !== "submit" || row.device !== this.#device)) return false;
     if (this.#core.prepare("SELECT 1 FROM model_turns WHERE turn = ?").get(runId)) return false;

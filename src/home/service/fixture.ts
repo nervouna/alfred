@@ -108,6 +108,18 @@ export function fixture(t: TestContext) {
       ...client(workbench, command, owner), state, transport, workbench, command, close, stop,
       kill, next, release: () => child.send("release"),
       releaseDirect: () => child.send("release-direct"),
+      pid: child.pid,
+      async witness(reads: number) {
+        const observed = next();
+        child.send({ reads });
+        return await observed;
+      },
+      finishTogether(...results: { attempt: number; success: boolean }[]) {
+        child.send(results);
+      },
+      finish(attempt: number, success = true) {
+        child.send({ attempt, success });
+      },
       async change(action: "withdraw" | "replace") {
         const changed = next();
         child.send(action);

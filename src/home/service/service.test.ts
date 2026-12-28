@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
@@ -301,14 +301,16 @@ const admissionWrites = {
   "before approval": "UPDATE OF decision ON model_proposals",
 };
 
-async function interruptAdmission(f: ReturnType<typeof fixture>, point: keyof typeof admissionWrites) {
-  const host = await f.start("create");
+async function interruptAdmission(
+  f: ReturnType<typeof fixture>, point: keyof typeof admissionWrites, command = greeting, profile = {},
+) {
+  const host = await f.start("create", profile);
   const core = new DatabaseSync(join(f.directory, "core.sqlite"));
   const commands = new DatabaseSync(join(f.directory, "commands.sqlite"), { readOnly: true });
   try {
     core.exec(`CREATE TRIGGER interrupt BEFORE ${admissionWrites[point]}
       BEGIN SELECT RAISE(ABORT, 'Interrupted admission'); END`);
-    assert.equal((await host.api("commands", greeting)).status, 500);
+    assert.equal((await host.api("commands", command)).status, 500);
     await host.kill();
     core.exec("DROP TRIGGER interrupt");
     const events = commands.prepare("SELECT runId, at, eventKey FROM journal_events ORDER BY id").all();
@@ -1013,3 +1015,639 @@ for (const change of ["withdraw", "replace", "device", "stall"] as const) {
     assert.deepEqual(f.attempts, [guide]);
   });
 }
+
+const recording = { recording: true };
+const dictated = { ...greeting, text: "  春天的 cafe\u0301 ☕\n还开着吗？  ", input: "voice" };
+const spoken = "The lantern is ready.";
+const markdown = "The **lantern** is ready. 🌱";
+const missingReply = { status: 404, body: { error: "There is no such reply." } };
+
+for (const point of ["before submitter audit", "after submitter audit", "before approval"] as const) {
+  test("dictation interrupted " + point + " stops once without approval, playback or charge", async t => {
+    const f = fixture(t);
+    const { runId, at, approvals } = await interruptAdmission(f, point, dictated, recording);
+    const host = await f.start("resume", recording);
+    const events = await host.replay();
+    assert.equal(events.length, 2);
+    const [message, terminal] = events;
+    assert.ok(message?.type === "message.created" && terminal?.type === "run.updated");
+    assert.deepEqual(message.data, {
+      id: "in-" + runId, runId, direction: "in", channel: "app", clientId: dictated.clientId,
+      input: "voice", text: dictated.text, files: [], at,
+    });
+    assert.deepEqual(terminal.data, {
+      id: runId, kind: "task", title: dictated.text, startedAt: at, endedAt: terminal.at,
+      status: "stopped", costUsd: 0, files: [],
+    });
+    async function stopped(current: Host) {
+      assert.deepEqual(await current.api("commands", dictated), duplicate);
+      assert.equal((await current.api("commands", { ...dictated, input: "text" })).status, 409);
+      assert.equal((await current.api("commands", { ...dictated, text: dictated.text.trim() })).status, 409);
+      assert.equal((await current.api("commands", dictated, f.other.token)).status, 403);
+      assert.deepEqual(await current.api("speech/in-" + runId), missingReply);
+      assert.deepEqual(await current.api("speech/out-" + runId), missingReply);
+      assert.deepEqual(await current.witness(0), { reads: [], calls: [] });
+      const detail = await current.api("settings");
+      assert.equal(detail.body.spentTodayUsd, 0);
+      assert.equal(detail.body.spentMonthUsd, 0);
+      const saved = ledger(f.directory);
+      assert.deepEqual(saved.approvals, approvals);
+      assert.deepEqual(saved.attempts, []);
+      assert.deepEqual(f.attempts, []);
+      await cursors(current, events);
+    }
+    await stopped(host);
+    await host.close();
+    const fresh = await f.start("resume", recording);
+    await stopped(fresh);
+    const next = fresh.next();
+    assert.equal((await fresh.api("commands", follow)).status, 202);
+    assert.deepEqual(await next, { ...first, turns: [first.turns[0], { role: "user", content: [follow.text] }] });
+    fresh.release();
+    const done = await fresh.until(6);
+    assert.deepEqual(done.slice(0, 2), events);
+    const typed = admitted(done.slice(2), follow);
+    const end = done[5];
+    assert.ok(end?.type === "run.updated" && end.data.id === typed.id && end.data.status === "done");
+    assert.deepEqual(await fresh.api("commands", dictated), duplicate);
+    assert.deepEqual(await fresh.witness(0), { reads: [], calls: [] });
+    assert.equal(f.attempts.length, 1);
+    assert.deepEqual(ledger(f.directory).attempts.map(row => [row.runId, row.status, row.actualMicros]), [
+      [typed.id, "settled", Math.round(end.data.costUsd * 1_000_000)],
+    ]);
+    await cursors(fresh, done);
+    await fresh.close();
+  });
+}
+
+test("unbound dictation rejects a changed input type, selection or paired app", async t => {
+  const f = fixture(t);
+  await interruptAdmission(f, "before submitter audit", dictated, recording);
+  await f.refused("resume");
+  await f.refused("resume", { ...recording, owner: f.other });
+  const commands = new DatabaseSync(join(f.directory, "commands.sqlite"));
+  try {
+    commands.exec("UPDATE journal_commands SET intent = json_set(intent, '$.input', 'text')");
+    await f.refused("resume", recording);
+    commands.exec("UPDATE journal_commands SET intent = json_set(intent, '$.input', 'voice')");
+    const saved = commands.prepare("SELECT route FROM gateway_routes").get()?.route;
+    assert.ok(typeof saved === "string");
+    const route = JSON.parse(saved);
+    for (const change of [{ device: f.other.id }, { choice: { ...route.choice, model: "maple-2" } }]) {
+      commands.prepare("UPDATE gateway_routes SET route = ?").run(JSON.stringify({ ...route, ...change }));
+      await f.refused("resume", recording);
+    }
+    assert.equal(commands.prepare("SELECT count(*) AS total FROM journal_events").get()?.total, 1);
+    assert.deepEqual(ledger(f.directory).approvals, []);
+    assert.deepEqual(ledger(f.directory).attempts, []);
+    assert.deepEqual(f.attempts, []);
+  } finally {
+    commands.close();
+  }
+});
+
+test("a voice marker and matching route cannot enable speech on an ordinary home", async t => {
+  const f = fixture(t);
+  await interruptAdmission(f, "before submitter audit");
+  const commands = new DatabaseSync(join(f.directory, "commands.sqlite"));
+  try {
+    const saved = commands.prepare("SELECT route FROM gateway_routes").get()?.route;
+    assert.ok(typeof saved === "string");
+    const route = JSON.parse(saved);
+    const identity = ["voice", greeting.clientId, route.choice, route.device, route.computer];
+    const digest = createHash("sha256").update(JSON.stringify(identity) + "\0").update(greeting.text).digest("hex");
+    commands.exec("UPDATE journal_commands SET intent = json_set(intent, '$.input', 'voice')");
+    commands.prepare("UPDATE gateway_routes SET route = ?").run(JSON.stringify({ ...route, digest }));
+    await f.refused("resume");
+    assert.equal(commands.prepare("SELECT count(*) AS total FROM journal_events").get()?.total, 1);
+    assert.deepEqual(ledger(f.directory).approvals, []);
+    assert.deepEqual(ledger(f.directory).attempts, []);
+    assert.deepEqual(f.attempts, []);
+  } finally {
+    commands.close();
+  }
+});
+
+function reopenedLedger(directory: string, previous: ReturnType<typeof ledger>) {
+  const current = ledger(directory);
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  for (const session of [previous.session, current.session]) {
+    assert.ok(typeof session === "string");
+    assert.match(session, uuid);
+  }
+  assert.notEqual(current.session, previous.session);
+  assert.deepEqual(current.attempts, previous.attempts);
+  assert.deepEqual(current.approvals, previous.approvals);
+  return current;
+}
+
+function recorded(host: Host, id: string, voice = SPEECH_VOICE, text = spoken) {
+  const directory = join(host.transport, "speech");
+  const key = createHash("sha256").update(JSON.stringify([id, voice])).digest("hex");
+  const file = join(directory, key + ".mp3");
+  return {
+    bin: directory, timeoutMs: 120_000,
+    args: [
+      "speech", "synthesize", "--text=" + text, "--voice", voice, "--out", file + "." + host.pid + ".part",
+      "--format", "mp3", "--non-interactive", "--quiet", "--output", "json",
+    ],
+  };
+}
+
+async function playback(host: Host, id: string, attempt: number) {
+  const response = await host.open("/api/speech/" + id);
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers["content-type"], "audio/mpeg");
+  assert.equal(response.headers["cache-control"], "no-store");
+  const parts: Buffer[] = [];
+  for await (const part of response) parts.push(part);
+  assert.deepEqual(Buffer.concat(parts), Buffer.from([0, attempt, 255]));
+}
+
+async function rejectDevices(f: ReturnType<typeof fixture>, host: Host, id: string) {
+  const spoof = { "Alfred-Device-Id": f.owner.id };
+  for (const device of [f.other, f.trigger, f.computer]) {
+    assert.equal((await host.api("speech/" + id, undefined, device.token, spoof)).status, 403);
+    assert.equal((await host.api("commands", dictated, device.token, spoof)).status, 403);
+  }
+  assert.equal((await host.api("speech/" + id, undefined, "unknown", spoof)).status, 401);
+  for (const headers of [{}, { "Alfred-Device-Id": f.other.id }, { ...spoof, "Alfred-Device-Role": "trigger" }]) {
+    assert.equal((await host.api("/speech/" + id, undefined, "", headers)).status, 403);
+  }
+}
+
+async function dictatedReply(f: ReturnType<typeof fixture>, host: Host) {
+  assert.deepEqual(await host.api("speech/unknown"), missingReply);
+  const call = host.next();
+  await host.discard(dictated, call);
+  assert.deepEqual(await call, {
+    ...first, turns: [first.turns[0], { role: "user", content: [dictated.text] }],
+  });
+  const pending = await host.until(2);
+  const [input, running] = pending;
+  assert.ok(input?.type === "message.created" && running?.type === "run.updated");
+  const runId = running.data.id;
+  assert.deepEqual(input.data, {
+    id: "in-" + runId, channel: "app", direction: "in", runId, at: input.at, files: [],
+    input: "voice", text: dictated.text, clientId: dictated.clientId,
+  });
+  assert.deepEqual(await host.api("commands", dictated), duplicate);
+  const id = "out-" + runId;
+  for (const target of [input.data.id, "reply-" + runId, id]) {
+    assert.deepEqual(await host.api("speech/" + target), missingReply);
+  }
+  assert.deepEqual(await host.witness(0), { reads: [], calls: [] });
+  host.release();
+  const events = await host.until(4);
+  assert.deepEqual(events.slice(0, 2), pending);
+  const [, , answer, terminal] = events;
+  assert.ok(answer?.type === "message.created" && terminal?.type === "run.updated");
+  assert.deepEqual(answer.data, { id, runId, at: answer.at, direction: "out", channel: "app", text: markdown, files: [] });
+  assert.equal(terminal.data.status, "done");
+  assert.equal(terminal.data.id, runId);
+  const settled = ledger(f.directory);
+  const cost = Math.round(terminal.data.costUsd * 1_000_000);
+  assert.ok(cost > 0);
+  assert.deepEqual(settled.attempts.map(row => [row.runId, row.status, row.actualMicros]), [[runId, "settled", cost]]);
+  return { events, runId, id, settled, cost };
+}
+
+test("private speech requires a complete synthetic profile bound to a primary home", async t => {
+  const f = fixture(t);
+  for (const speech of [true, null, {}, { record: true }, { bin: "other", run: "other" }]) {
+    await f.refused("create", { speech });
+  }
+  await f.refused("create", recording, { ALFRED_MMX_BIN: "other" });
+  assert.deepEqual(fs.readdirSync(f.directory).sort(), ["devices", "workspace"]);
+  const ordinary = await f.start("create");
+  assert.equal((await ordinary.api("speech/out")).status, 404);
+  assert.equal((await ordinary.api("/speech/out")).status, 503);
+  assert.equal((await ordinary.api("commands", dictated)).status, 400);
+  await ordinary.close();
+  await f.refused("resume", recording);
+  const direct = fixture(t);
+  const { paired } = pair(direct);
+  await direct.refused("create", { paired, ...recording });
+  const configured = await direct.start("create", { paired });
+  assert.equal((await configured.api("commands", { ...walk, input: "voice" })).status, 400);
+  assert.equal((await configured.api("speech/out")).status, 404);
+  await configured.close();
+  assert.deepEqual(f.attempts, []);
+  assert.deepEqual(direct.attempts, []);
+});
+
+test("paired dictation and playback retain the exact intake, voice, cursor and charge on a fresh transport", async t => {
+  const f = fixture(t);
+  const a = await f.start("create", { ...recording, replies: [markdown] });
+  for (const body of [
+    { ...dictated, files: [{ path: "inbox/photo.png", kind: "image" }] },
+    { ...dictated, text: "/stop" }, { ...dictated, tools: ["Read"] }, { ...dictated, audio: "sample" },
+    { ...update, speechVoice: "unknown" }, { ...update, model: "opus" },
+  ]) assert.equal((await a.api("commands", body)).status, 400);
+  assert.equal((await a.api("commands", { ...dictated, botId: "guide" })).status, 503);
+  for (const path of ["uploads?name=a", "files/a", "push", "bots", "tasks", "runner/stream"]) {
+    assert.equal((await a.api(path)).status, 404);
+  }
+  assert.deepEqual(await a.replay(), []);
+  const { events, runId, id, settled, cost } = await dictatedReply(f, a);
+  await rejectDevices(f, a, id);
+  assert.equal((await a.api("speech/" + id, { text: "client" })).status, 405);
+  assert.deepEqual(await a.api("speech/unknown?id=" + id), missingReply);
+  for (const input of [undefined, "text"]) {
+    assert.equal((await a.api("commands", { ...dictated, input })).status, 409);
+  }
+  const calls = [recorded(a, id)];
+  const both = Promise.all([playback(a, id, 1), playback(a, id + "?text=client&voice=other&id=other", 1)]);
+  assert.deepEqual(await a.witness(2), { reads: [id, id], calls });
+  a.finish(1);
+  await both;
+  await playback(a, id, 1);
+  await rejectDevices(f, a, id);
+  const settings = await a.api("commands", update);
+  assert.equal(settings.status, 200);
+  assert.deepEqual(await a.api("commands", update), settings);
+  const detail = await a.api("settings");
+  assert.deepEqual(detail.body.settings, settings.body.settings);
+  assert.deepEqual(detail.body.speechVoices, SPEECH_VOICES);
+  assert.equal(detail.body.settings.speechVoice, update.speechVoice);
+  assert.equal(detail.body.spentTodayUsd, cost / 1_000_000);
+  const changed = await a.until(5);
+  assert.deepEqual(changed.slice(0, 4), events);
+  assert.equal(changed[4]!.type, "settings.updated");
+  assert.deepEqual(changed[4]!.data, detail.body.settings);
+  const another = playback(a, id, 2);
+  calls.push(recorded(a, id, update.speechVoice));
+  assert.deepEqual(await a.witness(4), { reads: [id, id, id, id], calls });
+  a.finish(2);
+  await another;
+  await cursors(a, changed);
+  await a.close();
+  assert.deepEqual(ledger(f.directory), settled);
+  assert.deepEqual(fs.readdirSync(a.transport), []);
+  assert.deepEqual(fs.readdirSync(a.state), []);
+  await f.refused("resume");
+  await f.refused("resume", { ...recording, owner: f.other });
+  assert.deepEqual(ledger(f.directory), settled);
+  await f.refused("resume", { ...recording, failPublish: true });
+  const interrupted = reopenedLedger(f.directory, settled);
+  const b = await f.start("resume", recording);
+  assert.notEqual(a.transport, b.transport);
+  assert.notEqual(a.state, b.state);
+  await cursors(b, changed);
+  assert.deepEqual(await b.api("settings"), detail);
+  assert.deepEqual(await b.api("commands", dictated), duplicate);
+  assert.equal((await b.api("commands", greeting)).status, 409);
+  const resumed = reopenedLedger(f.directory, interrupted);
+  assert.notEqual(resumed.session, settled.session);
+  const replay = playback(b, id, 1);
+  const restored = recorded(b, id, update.speechVoice);
+  assert.deepEqual(await b.witness(1), { reads: [id], calls: [restored] });
+  b.finish(1);
+  await replay;
+  const resetVoice = await b.api("commands", reset);
+  assert.equal(resetVoice.status, 200);
+  assert.equal(resetVoice.body.settings.speechVoice, SPEECH_VOICE);
+  assert.deepEqual(resetVoice.body.settings.overridden, []);
+  assert.deepEqual(await b.api("commands", reset), resetVoice);
+  assert.deepEqual(ledger(f.directory), resumed);
+  const sent = b.next();
+  assert.deepEqual(await b.api("commands", follow), { status: 202, body: { accepted: true } });
+  assert.deepEqual(await sent, {
+    ...first, turns: [
+      first.turns[0], { role: "user", content: [dictated.text] },
+      { role: "assistant", content: [markdown] }, { role: "user", content: [follow.text] },
+    ],
+  });
+  b.release();
+  const complete = await b.until(10);
+  assert.deepEqual(complete.slice(0, 5), changed);
+  assert.deepEqual(complete[5]!.data, resetVoice.body.settings);
+  const typed = admitted(complete.slice(6), follow);
+  const end = complete.at(-1);
+  assert.ok(end?.type === "run.updated" && end.data.status === "done" && end.data.id === typed.id);
+  const nextId = "out-" + typed.id;
+  const laterReply = playback(b, nextId, 2);
+  assert.deepEqual(await b.witness(2), {
+    reads: [id, nextId], calls: [restored, recorded(b, nextId, SPEECH_VOICE, "Synthetic answer.")],
+  });
+  b.finish(2);
+  await laterReply;
+  assert.deepEqual(await b.api("commands", follow), duplicate);
+  assert.equal((await b.api("commands", { ...follow, input: "voice" })).status, 409);
+  await cursors(b, complete);
+  const total = ledger(f.directory);
+  assert.deepEqual(total.attempts.map(row => [row.runId, row.actualMicros, row.status]), [
+    [runId, cost, "settled"], [typed.id, Math.round(end.data.costUsd * 1_000_000), "settled"],
+  ]);
+  const spend = await b.api("settings");
+  assert.equal(spend.body.spentMonthUsd, (cost + Math.round(end.data.costUsd * 1_000_000)) / 1_000_000);
+  assert.equal(spend.body.spentTodayUsd, spend.body.spentMonthUsd);
+  assert.deepEqual(receipts(f.directory), [["alfred", dictated.clientId, runId], ["alfred", follow.clientId, typed.id]]);
+  assert.equal(f.attempts.length, 2);
+  assert.deepEqual(fs.readdirSync(f.workspace), []);
+  await b.close();
+  assert.deepEqual(fs.readdirSync(b.transport), []);
+});
+
+for (const order of ["forward", "reverse", "failed partner", "stalled first"] as const) {
+  test("two committed replies publish independent recordings: " + order, async t => {
+    const f = fixture(t);
+    const host = await f.start("create", { ...recording, replies: [markdown] });
+    const { id } = await dictatedReply(f, host);
+    const sent = host.next();
+    assert.equal((await host.api("commands", follow)).status, 202);
+    await sent;
+    host.release();
+    const events = await host.until(8);
+    const next = "out-" + admitted(events.slice(4), follow).id;
+    const settled = ledger(f.directory);
+    const calls = [recorded(host, id)];
+    const shared = Promise.all([playback(host, id, 1), playback(host, id, 1)]);
+    assert.deepEqual(await host.witness(2), { reads: [id, id], calls });
+    const failed = order === "failed partner";
+    const partner = failed ? host.api("speech/" + next) : playback(host, next, 2);
+    const other = recorded(host, next, SPEECH_VOICE, "Synthetic answer.");
+    calls.push(other);
+    const reads = [id, id, next];
+    assert.deepEqual(await host.witness(3), { reads, calls });
+    const one = { attempt: 1, success: true };
+    const two = { attempt: 2, success: !failed };
+    if (order === "stalled first") {
+      host.finish(2);
+      await partner;
+      await playback(host, next, 2);
+      reads.push(next);
+      host.finish(1);
+    } else if (order === "reverse") {
+      host.finishTogether(two, one);
+    } else {
+      host.finishTogether(one, two);
+    }
+    const [, result] = await Promise.all([shared, partner]);
+    const cache = join(host.transport, "speech");
+    if (failed) {
+      assert.deepEqual(result, { status: 503, body: { error: "Speech synthesis failed (exit 7)." } });
+      assert.equal(fs.readdirSync(cache).length, 1);
+      const retry = playback(host, next, 3);
+      reads.push(next);
+      calls.push(other);
+      assert.deepEqual(await host.witness(reads.length), { reads, calls });
+      host.finish(3);
+      await retry;
+    }
+    await playback(host, id, 1);
+    await playback(host, next, failed ? 3 : 2);
+    reads.push(id, next);
+    assert.deepEqual(await host.witness(reads.length), { reads, calls });
+    const files = fs.readdirSync(cache);
+    assert.equal(files.length, 2);
+    for (const name of files) assert.match(name, /^[a-f0-9]{64}\.mp3$/);
+    assert.deepEqual(await host.replay(), events);
+    await host.close();
+    assert.deepEqual(fs.readdirSync(host.transport), []);
+    assert.deepEqual(fs.readdirSync(host.state), []);
+    assert.deepEqual(ledger(f.directory), settled);
+  });
+}
+
+test("a voice switch and a recording failure publish no bytes until an explicit retry", async t => {
+  const f = fixture(t);
+  const host = await f.start("create", { ...recording, replies: [markdown] });
+  const { id, settled, events } = await dictatedReply(f, host);
+  const path = "speech/" + id;
+  const cache = join(host.transport, "speech");
+  assert.equal(fs.statSync(cache).mode & 0o777, 0o700);
+  const original = recorded(host, id);
+  const other = recorded(host, id, update.speechVoice);
+  const stale = host.api(path);
+  assert.deepEqual(await host.witness(1), { reads: [id], calls: [original] });
+  assert.equal((await host.api("commands", update)).status, 200);
+  const changed = playback(host, id, 2);
+  assert.deepEqual(await host.witness(2), { reads: [id, id], calls: [original, other] });
+  host.finish(2);
+  await changed;
+  host.finish(1);
+  assert.equal((await stale).status, 503);
+  await playback(host, id, 2);
+  assert.equal((await host.api("commands", reset)).status, 200);
+  const failed = host.api(path);
+  assert.deepEqual(await host.witness(4), { reads: [id, id, id, id], calls: [original, other, original] });
+  host.finish(3, false);
+  assert.deepEqual(await failed, { status: 503, body: { error: "Speech synthesis failed (exit 7)." } });
+  const files = fs.readdirSync(cache);
+  assert.equal(files.length, 1);
+  assert.deepEqual(fs.readFileSync(join(cache, files[0]!)), Buffer.from([0, 2, 255]));
+  const retry = playback(host, id, 4);
+  const calls = [original, other, original, original];
+  assert.deepEqual(await host.witness(5), { reads: Array(5).fill(id), calls });
+  host.finish(4);
+  await retry;
+  await playback(host, id, 4);
+  assert.deepEqual(await host.witness(6), { reads: Array(6).fill(id), calls });
+  assert.equal(fs.readdirSync(cache).length, 2);
+  const all = await host.until(6);
+  assert.deepEqual(all.slice(0, 4), events);
+  await cursors(host, all);
+  assert.deepEqual(ledger(f.directory), settled);
+  await host.close();
+  assert.deepEqual(fs.readdirSync(host.transport), []);
+});
+
+for (const change of ["revoked", "route", "reply", "stall"] as const) {
+  test("playback fences an existing cache and an overlapping recording after " + change, { timeout: 30_000 }, async t => {
+    const f = fixture(t);
+    const host = await f.start("create", { ...recording, replies: [markdown] });
+    const { id, settled, events } = await dictatedReply(f, host);
+    const path = "speech/" + id;
+    const cached = playback(host, id, 1);
+    await host.witness(1);
+    host.finish(1);
+    await cached;
+    const before = fs.readdirSync(join(host.transport, "speech"));
+    assert.equal(before.length, 1);
+    assert.equal((await host.api("commands", update)).status, 200);
+    const pending = host.api(path);
+    const calls = [recorded(host, id), recorded(host, id, update.speechVoice)];
+    assert.deepEqual(await host.witness(2), { reads: [id, id], calls });
+    if (change === "stall") {
+      const disconnected = assert.rejects(pending, { code: "ECONNRESET" });
+      await host.close();
+      await disconnected;
+      assert.deepEqual(ledger(f.directory), settled);
+      const next = await f.start("resume", recording);
+      const resumed = reopenedLedger(f.directory, settled);
+      assert.deepEqual(await next.api("commands", dictated), duplicate);
+      const replay = await next.until(5);
+      assert.deepEqual(replay.slice(0, 4), events);
+      await cursors(next, replay);
+      await next.close();
+      assert.deepEqual(ledger(f.directory), resumed);
+    } else {
+      if (change === "revoked") {
+        f.devices.revokeDevice(f.owner.id);
+      } else {
+        const db = new DatabaseSync(join(f.directory, "commands.sqlite"));
+        try {
+          if (change === "route") db.exec("DELETE FROM gateway_routes");
+          else db.exec("UPDATE journal_events SET body = json_set(body, '$.text', 'Other') WHERE eventKey = 'terminal'");
+        } finally {
+          db.close();
+        }
+      }
+      host.finish(2);
+      assert.equal((await pending).status, 503);
+      assert.deepEqual(fs.readdirSync(join(host.transport, "speech")), before);
+      if (change !== "revoked") await host.api("commands", reset);
+      assert.equal((await host.api(path)).status, 503);
+      assert.deepEqual(await host.witness(2), { reads: [id, id], calls });
+      await host.close();
+      assert.deepEqual(ledger(f.directory), settled);
+    }
+    assert.deepEqual(fs.readdirSync(host.transport), []);
+    assert.deepEqual(fs.readdirSync(host.state), []);
+    assert.equal(f.attempts.length, 1);
+  });
+}
+
+for (const change of ["device", "cache"] as const) {
+  test("a warm read cannot trust a replaced " + change, async t => {
+    const f = fixture(t);
+    const host = await f.start("create", { ...recording, replies: [markdown] });
+    const { id, settled } = await dictatedReply(f, host);
+    const play = playback(host, id, 1);
+    await host.witness(1);
+    host.finish(1);
+    await play;
+    const cache = join(host.transport, "speech");
+    const file = join(cache, fs.readdirSync(cache)[0]!);
+    if (change === "device") f.devices.revokeDevice(f.owner.id);
+    else {
+      const replace = join(f.scratch("swap-"), "other");
+      fs.writeFileSync(replace, Buffer.from([0, 99, 255]), { mode: 0o600 });
+      fs.renameSync(replace, file);
+    }
+    assert.equal((await host.api("speech/" + id)).status, 503);
+    assert.deepEqual(await host.witness(1), { reads: [id], calls: [recorded(host, id)] });
+    await host.close();
+    if (change === "cache") assert.deepEqual(fs.readFileSync(file), Buffer.from([0, 99, 255]));
+    else assert.deepEqual(fs.readdirSync(host.transport), []);
+    assert.deepEqual(ledger(f.directory), settled);
+  });
+}
+
+test("a stopped transcript cannot gain a reply when a late answer arrives", async t => {
+  const f = fixture(t);
+  const host = await f.start("create", recording);
+  assert.deepEqual(await host.api("speech/unknown"), missingReply);
+  const sent = host.next();
+  assert.deepEqual(await host.api("commands", dictated), { status: 202, body: { accepted: true } });
+  await sent;
+  const active = await host.until(2);
+  const run = active[1];
+  assert.ok(run?.type === "run.updated");
+  const runId = run.data.id;
+  assert.deepEqual(await host.api("commands", { type: "run.stop", runId }), { status: 202, body: { stopped: true } });
+  host.release();
+  const events = await host.until(3);
+  assert.deepEqual(events.slice(0, 2), active);
+  assert.ok(events[2]?.type === "run.updated" && events[2].data.status === "stopped");
+  await cursors(host, events);
+  assert.deepEqual(await host.api("speech/out-" + runId), missingReply);
+  assert.deepEqual(await host.witness(0), { reads: [], calls: [] });
+  const before = ledger(f.directory);
+  await host.close();
+  const next = await f.start("resume", recording);
+  assert.deepEqual(await next.api("commands", dictated), duplicate);
+  assert.deepEqual(await next.api("speech/out-" + runId), missingReply);
+  assert.deepEqual(await next.witness(0), { reads: [], calls: [] });
+  await cursors(next, events);
+  assert.deepEqual(ledger(f.directory).attempts, before.attempts);
+  assert.equal(f.attempts.length, 1);
+  await next.close();
+});
+
+for (const revokeOnPublish of ["owned", "replace"]) {
+  test("revocation at cache publication rolls back only the owned result: " + revokeOnPublish, async t => {
+    const f = fixture(t);
+    const host = await f.start("create", { ...recording, replies: [markdown], revokeOnPublish });
+    const { id, settled } = await dictatedReply(f, host);
+    const pending = host.api("speech/" + id);
+    const call = recorded(host, id);
+    assert.deepEqual(await host.witness(1), { reads: [id], calls: [call] });
+    host.finish(1);
+    assert.equal((await pending).status, 503);
+    assert.equal(f.devices.authenticate(f.owner.token), undefined);
+    assert.equal((await host.api("speech/" + id)).status, 503);
+    assert.deepEqual(await host.witness(1), { reads: [id], calls: [call] });
+    const cache = join(host.transport, "speech");
+    const file = call.args[6]!.slice(0, -("." + host.pid + ".part").length);
+    if (revokeOnPublish === "owned") assert.deepEqual(fs.readdirSync(cache), []);
+    else assert.deepEqual(fs.readFileSync(file), Buffer.from([0, 99, 255]));
+    await host.close();
+    if (revokeOnPublish === "owned") assert.deepEqual(fs.readdirSync(host.transport), []);
+    else assert.deepEqual(fs.readFileSync(file), Buffer.from([0, 99, 255]));
+    assert.deepEqual(ledger(f.directory), settled);
+  });
+}
+
+for (const observer of ["throw", "reject", "stall"]) {
+  test("a diagnostic observer cannot own or strand playback: " + observer, { timeout: 30_000 }, async t => {
+    const f = fixture(t);
+    const host = await f.start("create", { ...recording, replies: [markdown], observer });
+    const { id, settled } = await dictatedReply(f, host);
+    const calls = [recorded(host, id)];
+    await Promise.all([
+      playback(host, id, 1),
+      host.witness(1).then(trace => {
+        assert.deepEqual(trace, { reads: [id], calls });
+        host.finish(1);
+      }),
+    ]);
+    await playback(host, id, 1);
+    assert.deepEqual(await host.witness(2), { reads: [id, id], calls });
+    await host.close();
+    assert.deepEqual(fs.readdirSync(host.transport), []);
+    assert.deepEqual(fs.readdirSync(host.state), []);
+    assert.deepEqual(ledger(f.directory), settled);
+  });
+}
+
+test("a reset can read a warm voice while a stale recording for another voice remains pending", async t => {
+  const f = fixture(t);
+  const host = await f.start("create", { ...recording, replies: [markdown] });
+  const { id, events, settled } = await dictatedReply(f, host);
+  const warm = playback(host, id, 1);
+  const original = recorded(host, id);
+  const other = recorded(host, id, update.speechVoice);
+  assert.deepEqual(await host.witness(1), { reads: [id], calls: [original] });
+  host.finish(1);
+  await warm;
+  const cache = join(host.transport, "speech");
+  const before = fs.readdirSync(cache);
+  assert.equal(before.length, 1);
+  const switched = await host.api("commands", update);
+  assert.equal(switched.status, 200);
+  const pending = host.api("speech/" + id);
+  const calls = [original, other];
+  assert.deepEqual(await host.witness(2), { reads: [id, id], calls });
+  const back = await host.api("commands", reset);
+  assert.equal(back.body.settings.speechVoice, SPEECH_VOICE);
+  await playback(host, id, 1);
+  assert.deepEqual(await host.witness(3), { reads: [id, id, id], calls });
+  assert.deepEqual(await host.api("commands", update), switched);
+  host.finish(2);
+  assert.equal((await pending).status, 503);
+  assert.deepEqual(fs.readdirSync(cache), before);
+  assert.deepEqual(fs.readFileSync(join(cache, before[0]!)), Buffer.from([0, 1, 255]));
+  const retry = playback(host, id, 3);
+  assert.deepEqual(await host.witness(4), { reads: Array(4).fill(id), calls: [...calls, other] });
+  host.finish(3);
+  await retry;
+  const complete = await host.until(7);
+  assert.deepEqual(complete.slice(0, 4), events);
+  assert.deepEqual(complete.slice(4).map(item => item.data), [switched.body.settings, back.body.settings, switched.body.settings]);
+  await cursors(host, complete);
+  await host.close();
+  assert.deepEqual(fs.readdirSync(host.transport), []);
+  assert.deepEqual(ledger(f.directory), settled);
+});

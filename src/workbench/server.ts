@@ -226,6 +226,7 @@ function serveRaw(real: string, rel: string, stat: fs.Stats, download: boolean):
 export interface HandlerOptions {
   workspace: string;
   appDeviceId?: string;
+  pairedSpeech?: true;
   readHomeSpend?: (deviceId: string) => { settledTodayMicros: bigint; settledMonthMicros: bigint };
   /** Checks the Access JWT; undefined for the Unix socket and --dev. */
   access?: AccessVerifier;
@@ -350,6 +351,7 @@ function accessToken(req: http.IncomingMessage): string | undefined {
 interface ApiContext {
   access?: AccessVerifier;
   appDeviceId?: string;
+  pairedSpeech?: true;
   readHomeSpend?: HandlerOptions["readHomeSpend"];
   devices: DeviceStore;
   workspace: string;
@@ -666,7 +668,11 @@ async function apiRoute(req: http.IncomingMessage, url: URL, ctx: ApiContext): P
   }
   if (p === "/api/uploads") return only("POST", () => forwardUpload(req, url.searchParams.get("name"), ctx.alfred, ctx.gone, appId));
   if (p === "/api/events") return only("GET", () => forwardEvents(req, url, ctx.alfred, ctx.gone));
-  if (p.startsWith(SPEECH_PATH)) return only("GET", () => forwardSpeech(decodeSegment(p.slice(SPEECH_PATH.length)), ctx.alfred, ctx.gone));
+  if (p.startsWith(SPEECH_PATH)) {
+    if (ctx.pairedSpeech && !appId) return jsonError(403, "This app device is not authorized.");
+    const deviceId = ctx.pairedSpeech ? appId : undefined;
+    return only("GET", () => forwardSpeech(decodeSegment(p.slice(SPEECH_PATH.length)), ctx.alfred, ctx.gone, deviceId));
+  }
   if (p === RUNNER_STREAM) {
     return only("GET", async () => {
       const reply = await forwardRunnerStream(ctx.alfred, device.id, device.name, ctx.gone);
@@ -733,7 +739,7 @@ export function createHandler(opts: HandlerOptions): (req: http.IncomingMessage,
       if (url?.pathname.startsWith(API_PREFIX)) {
         return send(await apiRoute(req, url, {
           access: opts.access, devices, appDeviceId: opts.appDeviceId, readHomeSpend: opts.readHomeSpend, workspace: opts.workspace,
-          alfred, gone: gone.signal, revokeCheckMs: opts.revokeCheckMs ?? REVOKE_CHECK_MS,
+          alfred, pairedSpeech: opts.pairedSpeech, gone: gone.signal, revokeCheckMs: opts.revokeCheckMs ?? REVOKE_CHECK_MS,
         }));
       }
       if (req.method !== "GET") {

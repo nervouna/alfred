@@ -1,18 +1,20 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import fs from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import { envSettings } from "../../agent/config.ts";
-import type { SettingsCommands } from "../../api/server.ts";
+import type { ApiEvents, SettingsCommands } from "../../api/server.ts";
 import type { EventLog } from "../../events.ts";
 import { TASKS_FILE } from "../../runs.ts";
 import { settingsCommands } from "../../settings/commands.ts";
 import { SETTINGS_MIRROR_FILE, SettingsStore } from "../../settings/store.ts";
-import { SPEECH_VOICE } from "../../speech.ts";
+import { createSpeech, SPEECH_VOICE, SPEECH_VOICES, type SpeechResult } from "../../speech.ts";
 import { writeJson } from "../../store.ts";
 import { TaskStore } from "../../tasks/store.ts";
+import type { TurnHome } from "../turn/index.ts";
 import { destinations } from "../turn/runtime.ts";
-import { check, type Resources } from "./scratch.ts";
+import { check, type Resources, type Scratch } from "./scratch.ts";
 
 export const choice = { ...destinations[0], disclose: ["text"] } as const;
 export const cap = 20_000;
@@ -73,4 +75,106 @@ export function mirrors(events: EventLog, transport: string, resources: Resource
     },
   };
   return { stores: { settings, tasks, models }, voices };
+}
+
+function committedReply(home: TurnHome, events: ApiEvents, id: string) {
+  const history = events.readSince(0, Number.MAX_SAFE_INTEGER);
+  const index = history.findIndex(event => event.type === "message.created" && event.data.id === id);
+  const message = history[index];
+  if (message?.type !== "message.created" || message.data.direction !== "out") return;
+  const { runId, text, at, channel, botId, error } = message.data;
+  check(runId && id === "out-" + runId && channel === "app" && !botId && error === undefined);
+  const terminal = history[index + 1];
+  check(terminal?.type === "run.updated" && terminal.data.id === runId && terminal.data.status === "done");
+  check(!terminal.data.botId && !terminal.data.error && !terminal.data.parentRunId && !terminal.data.taskId);
+  const fact = home.events(0).findLast(event => event.runId === runId);
+  check(fact?.kind === "done" && fact.text === text && fact.at === at);
+  home.bindDestination(runId, choice);
+  return message;
+}
+
+interface Playback {
+  verify(): void;
+  output?: string;
+}
+
+export function recordedSpeech(
+  home: TurnHome, events: ApiEvents, settings: SettingsStore, changes: EventLog,
+  transport: string, resources: Resources, witness: NonNullable<Scratch["speech"]>,
+) {
+  const dir = join(transport, "speech");
+  fs.mkdirSync(dir, { mode: 0o700 });
+  resources.remember(dir);
+  const active = new AsyncLocalStorage<Playback>();
+  const pending = new Set<Promise<SpeechResult>>();
+  let attempts = 0;
+  const voice = () => settings.get().speechVoice;
+  const speak = createSpeech({
+    events, voice, dir, bin: dir,
+    async run(bin, args, { timeoutMs }) {
+      const playback = active.getStore();
+      const part = args[6];
+      const suffix = "." + process.pid + ".part";
+      check(playback && bin === dir && part && dirname(part) === dir && part.endsWith(suffix));
+      const attempt = ++attempts;
+      try {
+        const ok = await witness.record({ bin, args: args.slice(), timeoutMs });
+        playback.verify();
+        if (ok !== true) return { exitCode: 7, stdout: "", stderr: "" };
+        const file = part.slice(0, -suffix.length);
+        resources.stageRecording(part, file, Buffer.from([0, attempt, 255]));
+        playback.output = file;
+        return { exitCode: 0, stdout: "{}", stderr: "" };
+      } catch {
+        return { exitCode: 7, stdout: "", stderr: "" };
+      }
+    },
+  });
+
+  async function read(id: string): Promise<SpeechResult> {
+    let published: string | undefined;
+    try {
+      const message = committedReply(home, events, id);
+      if (!message) return { status: 404, error: "There is no such reply." };
+      const selected = voice();
+      const revision = changes.lastId();
+      check(SPEECH_VOICES.some(item => item.id === selected));
+      resources.checkCache(dir);
+      const playback: Playback = {
+        verify() {
+          check(isDeepStrictEqual(message, committedReply(home, events, id)));
+          check(voice() === selected && changes.lastId() === revision);
+          resources.checkCache(dir);
+        },
+      };
+      const result = active.run(playback, () => speak(id));
+      if (witness.observe) {
+        void Promise.resolve().then(() => witness.observe?.(id)).catch(() => undefined);
+      }
+      const reply = await result;
+      if (playback.output) {
+        resources.checkCacheFile(playback.output);
+        published = playback.output;
+        check(reply.status === 200);
+      }
+      playback.verify();
+      return reply;
+    } catch {
+      if (published) resources.discard(published);
+      return { status: 503, error: "Speech is not available." };
+    }
+  }
+
+  return {
+    async speech(id: string) {
+      const request = Promise.resolve().then(() => read(id));
+      pending.add(request);
+      try {
+        return await request;
+      } finally {
+        pending.delete(request);
+      }
+    },
+    drain: () => Promise.allSettled(pending),
+  };
 }

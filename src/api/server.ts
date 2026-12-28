@@ -182,6 +182,7 @@ export interface ApiOptions {
   computers?: Pick<JobHub, "attach" | "receive">;
   /** Speech for a stored reply (GET /speech/<message id>); without it that route answers 503. */
   speech?: (messageId: string) => Promise<SpeechResult>;
+  pairedSpeech?: true;
   /** Interval between pings on an event stream; 30 s by default. */
   heartbeatMs?: number;
   /** Events read per page of a stream's backlog. */
@@ -658,7 +659,12 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
   }
 
   /** GET /speech/<message id>: the reply as MP3. The text is the stored reply's, never the request's. */
-  async function getSpeech(res: http.ServerResponse, rawId: string): Promise<void> {
+  async function getSpeech(req: http.IncomingMessage, res: http.ServerResponse, rawId: string): Promise<void> {
+    const device = req.headers[DEVICE_ID_HEADER];
+    if (opts.pairedSpeech && (req.headers[DEVICE_ROLE_HEADER] !== undefined ||
+        typeof device !== "string" || !handler.authorizeApp?.(device))) {
+      return sendJson(res, 403, { error: "an authorized app device is required" });
+    }
     let id: string;
     try {
       id = decodeURIComponent(rawId);
@@ -669,6 +675,9 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
     if (!speech) return sendJson(res, 503, { error: "Speech is not available." });
     const reply = await speech(id);
     if (reply.status !== 200) return sendJson(res, reply.status, { error: reply.error });
+    if (opts.pairedSpeech && (typeof device !== "string" || !handler.authorizeApp?.(device))) {
+      return sendJson(res, 403, { error: "an authorized app device is required" });
+    }
     res.writeHead(200, { "Content-Type": "audio/mpeg", "Cache-Control": "no-store", "Content-Length": reply.audio.length });
     res.end(reply.audio);
   }
@@ -714,7 +723,7 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
       return method === "POST" ? postRunnerResults(req, res, id) : methodNotAllowed(res, "POST");
     }
     if (computer) return sendJson(res, 403, { error: "a computer device may only use the runner routes" });
-    if (pathname.startsWith(SPEECH_PREFIX)) return method === "GET" ? getSpeech(res, pathname.slice(SPEECH_PREFIX.length)) : methodNotAllowed(res, "GET");
+    if (pathname.startsWith(SPEECH_PREFIX)) return method === "GET" ? getSpeech(req, res, pathname.slice(SPEECH_PREFIX.length)) : methodNotAllowed(res, "GET");
     switch (pathname) {
       case "/commands":
         return method === "POST" ? postCommand(req, res) : methodNotAllowed(res, "POST");
