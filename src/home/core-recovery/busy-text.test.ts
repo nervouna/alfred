@@ -10,7 +10,7 @@ import { after, test, type TestContext } from "node:test";
 import { inspectJournal, readJournalHistory } from "../journal/inspect.ts";
 import { comparePairedHomes } from "../rollback/index.ts";
 import type { BusyTextTarget } from "../turn/index.ts";
-import type { LocalRequest, Response } from "../turn/runtime.ts";
+import type { InputWindow, LocalRequest, Response, WindowReport } from "../turn/runtime.ts";
 import { inspectDualHome } from "./dual.ts";
 import { inspectHome } from "./index.ts";
 import { inspectPairedHome } from "./paired.ts";
@@ -29,6 +29,7 @@ const { fixture } = await import("../service/fixture.ts");
 const { messages, policy } = await import("../turn/fixtures.ts");
 const { TurnHome } = await import("../turn/index.ts");
 const { piRuntime } = await import("../turn/pi.ts");
+const { fauxAssistantMessage } = await import("@earendil-works/pi-ai");
 
 const commands = "commands.sqlite";
 const core = "core.sqlite";
@@ -626,6 +627,244 @@ test("fresh hashes cannot replace a route, ordered command, decision, answer or 
   assert.throws(() => inspectBusyTextHome(directory, manifest), invalid);
   assert.ok(replaced);
   assert.deepEqual(pin(directory), files);
+});
+
+const windowProfile = "paired-busy-text-window";
+const nextQuestion = { ...later, text: "再问一次🫖\n\"a\\b\"" };
+const nextAnswer = "Another \"reply\" 🫖";
+
+async function windowHistory(t: TestContext, boundary: "minimum" | "below full" | "full" | "small") {
+  const directory = fs.mkdtempSync(join(root, "window-"));
+  const owner = new DeviceStore(join(directory, "devices")).createDevice("phone");
+  const hub = new JobHub();
+  const jobs = t.mock.method(hub, "run");
+  const calls: LocalRequest[] = [];
+  const reports: WindowReport[] = [];
+  const window: InputWindow = {
+    provider: choice.provider, model: choice.model, maxInputBytes: 32_000, settledTurns: [],
+    observe: report => reports.push(report),
+  };
+  const started = Promise.withResolvers<void>();
+  const queued = Promise.withResolvers<Response>();
+  const sending = Promise.withResolvers<void>();
+  const final = Promise.withResolvers<Response>();
+  function open() {
+    const runtime = piRuntime(input => {
+      calls.push(input);
+      if (calls.length === 1) {
+        started.resolve();
+        return queued.promise;
+      }
+      if (calls.length === 2) return answer(secondReply);
+      sending.resolve();
+      return final.promise;
+    }, undefined, window);
+    const home = new TurnHome({
+      directory, token: owner.token, runtime, policy, runCapMicros: 20_000,
+      computer: { id: "locked", hub, unlocked: () => false },
+    });
+    const gateway = homeGateway(home, choice, undefined, { busyText: "current" });
+    assert.ok(gateway.handler.authorizeApp?.(owner.id));
+    return { home, ...gateway };
+  }
+  let g = open();
+  t.after(async () => {
+    queued.resolve(answer(firstReply));
+    final.resolve(answer(nextAnswer));
+    await g.home.close();
+    hub.close();
+    assert.equal(jobs.mock.callCount(), 0);
+  });
+  assert.equal(await g.admit(first), "accepted");
+  await started.promise;
+  const initial = g.home.busyTarget();
+  assert.ok(initial);
+  const { runId } = initial;
+  assert.equal(await g.admit(follow), "accepted");
+  queued.resolve(answer(firstReply));
+  assert.equal(await g.home.drive(runId), "done");
+  const prior = g.events.readSince(0);
+  const original = g.home.inspect(runId);
+  assert.equal(prior.length, 6);
+  assert.equal(original.attempts[0]?.attemptId, initial.attemptId);
+  await g.home.close();
+  fs.renameSync(join(directory, "engines"), join(directory, "retired"));
+
+  const system = calls[0]!.messages[0];
+  const user = (content: string) => ({ role: "user", content, timestamp: 0 });
+  const exchange = [
+    user(first.text), fauxAssistantMessage(firstReply, { timestamp: 0 }),
+    user(follow.text), fauxAssistantMessage(secondReply, { timestamp: 0 }),
+  ];
+  const full = [system, ...exchange, user(nextQuestion.text)];
+  const essential = [system, user(nextQuestion.text)];
+  const bytes = (array: unknown[]) => Buffer.byteLength(JSON.stringify(array));
+  const fullInputBytes = bytes(full);
+  assert.ok(bytes(essential) > JSON.stringify(essential).length);
+  const limits = { minimum: bytes(essential), "below full": fullInputBytes - 1, full: fullInputBytes, small: 400 };
+  window.settledTurns = [runId];
+  window.maxInputBytes = limits[boundary];
+  g = open();
+  for (const command of [first, follow]) assert.equal(await g.admit(command), "duplicate");
+  assert.deepEqual(g.events.readSince(0), prior);
+  assert.equal(calls.length, 2);
+  assert.equal(await g.admit(nextQuestion), "accepted");
+  await sending.promise;
+  const target = g.home.busyTarget();
+  assert.ok(target);
+  assert.notEqual(target.runId, runId);
+  assert.equal(target.clientId, nextQuestion.clientId);
+  const { provider, model } = calls[2]!;
+  const evidence = {
+    target, provider, model, settledTurns: window.settledTurns, maxInputBytes: window.maxInputBytes, report: reports[2]!,
+  };
+  final.resolve(answer(nextAnswer));
+  assert.equal(await g.home.drive(target.runId), "done");
+  const events = g.home.events(0);
+  const deliveries = g.events.readSince(0);
+  assert.equal(deliveries.length, 10);
+  assert.deepEqual(deliveries.slice(0, 6), prior);
+  const next = g.home.inspect(target.runId);
+  assert.deepEqual(g.home.inspect(runId).attempts, original.attempts);
+  const attempts = [...original.attempts, ...next.attempts];
+  assert.equal(attempts[2]?.attemptId, target.attemptId);
+  assert.deepEqual(attempts.map(item => item?.status), ["settled", "settled", "settled"]);
+  await g.home.close();
+
+  const kept = boundary === "full";
+  const arrays = [[system, exchange[0]], [system, ...exchange.slice(0, 3)], kept ? full : essential];
+  assert.deepEqual(calls.map(call => call.messages), arrays);
+  assert.deepEqual(attempts.map(item => item?.maxMicros), arrays.map(array => 1024 + Math.ceil(JSON.stringify(array).length / 4)));
+  const refs = ["request.", "first.", "follow.", "answer."].map(prefix => prefix + runId);
+  const retained = [refs.slice(0, 1), refs.slice(0, 3), [...(kept ? refs : []), "request." + target.runId]];
+  assert.deepEqual(reports, arrays.map((array, index) => ({
+    status: "ready", maxInputBytes: index < 2 ? 32_000 : window.maxInputBytes, inputBytes: bytes(array),
+    retained: retained[index], omitted: index === 2 && !kept ? refs : [],
+  })));
+  const snapshot = capture(t, directory, owner.id);
+  const manifest = { ...snapshot.manifest, profile: windowProfile, window: evidence };
+  return { directory, snapshot, manifest, fullInputBytes, attempts, events, deliveries, original, next };
+}
+
+for (const boundary of ["minimum", "below full", "full"] as const) {
+  test("a pinned window matches the reopened gateway at " + boundary, { timeout: 30_000 }, async t => {
+    const f = await windowHistory(t, boundary);
+    const { inspectBusyTextHome } = await import("./busy-text.ts");
+    const { directory, manifest: gateway } = f.snapshot;
+    const { manifest, fullInputBytes, attempts, original, next } = f;
+    const { window, files } = manifest;
+    assert.deepEqual(pin(f.directory), files);
+    if (boundary === "full") {
+      assert.throws(() => inspectBusyTextHome(directory, manifest), invalid);
+    } else {
+      assert.throws(() => inspectBusyTextHome(directory, gateway), invalid);
+    }
+    const selected = boundary === "full" ? gateway : manifest;
+    const result = inspectBusyTextHome(directory, selected);
+    if (boundary === "full") assert.ok(!("window" in result));
+    else assert.deepEqual(result.window, { ...window, fullInputBytes });
+    assert.deepEqual(result.events, f.events);
+    assert.deepEqual(result.deliveries, f.deliveries);
+    assert.deepEqual(result.turns.flatMap(turn => turn.inputs.map(input => input.intent)), [first, follow, nextQuestion].map(
+      command => ({ ...command, input: "text", botId: "alfred" }),
+    ));
+    const calls = result.turns.flatMap(turn => turn.calls);
+    assert.deepEqual(calls.map(call => call.charge), attempts);
+    assert.deepEqual(calls.map(call => call.response), [firstReply, secondReply, nextAnswer].map(answer));
+    assert.deepEqual(result.turns.map(turn => turn.terminalCharge?.micros), [Number(original.spend.runMicros), Number(next.spend.runMicros)]);
+    assert.equal(next.spend.dayMicros, next.spend.monthMicros);
+    assert.deepEqual(result.spend, { settledMicros: Number(next.spend.dayMicros), outstandingMicros: 0, unresolved: false });
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE-|thinking|signature|credential|session|apiKey/i);
+    if (boundary === "minimum") {
+      coldRead({ directory, manifest }, result);
+      coldRead({ directory, manifest }, result);
+    }
+    assert.deepEqual(pin(f.directory), files);
+    assert.deepEqual(pin(directory), files);
+    assert.deepEqual(fs.readdirSync(directory).sort(), [commands, core]);
+    t.diagnostic([fullInputBytes, window.report.inputBytes, attempts[2]?.maxMicros, attempts[2]?.actualMicros].join(" "));
+  });
+}
+
+test("window evidence must match the original attempt, complete exchange and exact limits", { timeout: 30_000 }, async t => {
+  const f = await windowHistory(t, "small");
+  const full = await windowHistory(t, "full");
+  const { inspectBusyTextHome } = await import("./busy-text.ts");
+  const { directory } = f.snapshot;
+  const { manifest, fullInputBytes } = f;
+  const { window, files } = manifest;
+  const { report, target } = window;
+  const { omitted, inputBytes } = report;
+  assert.deepEqual(inspectBusyTextHome(directory, manifest).deliveries, f.deliveries);
+  for (const wrong of [
+    { ...manifest, version: 2 }, { ...manifest, profile: "paired-service-busy-text" }, { ...manifest, window: undefined },
+    { ...manifest, clock: "2026-01-02T12:00:00.000Z" }, { ...manifest, primary: { ...choice, disclose: [] } },
+    { ...manifest, limits: { ...manifest.limits, dayMicros: 51_000 } }, { ...manifest, device: full.manifest.device },
+    { ...manifest, files: { ...files, [commands]: full.manifest.files[commands] } },
+    { ...f.snapshot.manifest, profile: windowProfile },
+  ]) assert.throws(() => inspectBusyTextHome(directory, wrong), invalid);
+  for (const wrong of [
+    { ...window, target: { ...target, runId: window.settledTurns[0] } },
+    { ...window, target: { ...target, clientId: first.clientId } },
+    { ...window, target: { ...target, position: target.position - 1 } },
+    { ...window, target: { ...target, attemptId: f.attempts[1]!.attemptId } },
+    { ...window, target: { ...target, attemptId: undefined } },
+    { ...window, provider: "maple" }, { ...window, model: "maple-2" },
+    { ...window, settledTurns: [] }, { ...window, settledTurns: [target.runId] },
+    { ...window, settledTurns: [...window.settledTurns, target.runId] },
+    { ...window, report: undefined }, { ...window, maxInputBytes: inputBytes },
+    { ...window, maxInputBytes: fullInputBytes, report: { ...report, maxInputBytes: fullInputBytes } },
+    { ...window, maxInputBytes: inputBytes - 1, report: { ...report, maxInputBytes: inputBytes - 1 } },
+  ]) assert.throws(() => inspectBusyTextHome(directory, { ...manifest, window: wrong }), invalid);
+  for (const wrong of [
+    { ...report, status: "blocked" }, { ...report, omitted: omitted.slice(0, 3) },
+    { ...report, omitted: [...omitted].reverse() }, { ...report, omitted: [...omitted.slice(0, 3), omitted[0]] },
+    { ...report, retained: [omitted[0], ...report.retained] }, { ...report, retained: [] },
+    { ...report, retained: ["request." + window.settledTurns[0]] },
+    { ...report, inputBytes: inputBytes - 1 }, { ...report, inputBytes: fullInputBytes }, { ...report, extra: true },
+  ]) assert.throws(() => inspectBusyTextHome(directory, { ...manifest, window: { ...window, report: wrong } }), invalid);
+
+  function reject(change: (copy: string) => void) {
+    const altered = capture(t, f.directory, manifest.device, change);
+    assert.throws(() => inspectBusyTextHome(altered.directory, { ...manifest, files: altered.manifest.files }), invalid);
+  }
+  reject(copy => fs.copyFileSync(join(full.directory, core), join(copy, core)));
+  reject(copy => alter(copy, commands,
+    "UPDATE journal_commands SET clientId='changed',intent=json_set(intent,'$.clientId','changed') WHERE rowid=2;" +
+    "UPDATE gateway_routes SET clientId='changed' WHERE rowid=3"));
+  const replacement = randomUUID();
+  const fullCharge = full.attempts[2]!;
+  for (const sql of [
+    "UPDATE turn_calls SET id='" + replacement + "' WHERE rowid=3;" +
+      "UPDATE budget_attempts SET attemptId='" + replacement + "' WHERE rowid=3",
+    "UPDATE turn_calls SET response=(SELECT response FROM turn_calls WHERE rowid=1) WHERE rowid=3",
+    "UPDATE model_proposals SET card=json_set(card,'$.choice.disclose',json('[]')) WHERE sequence=1",
+    "DELETE FROM budget_attempts WHERE rowid=2",
+    "UPDATE budget_attempts SET maxMicros=maxMicros-1 WHERE rowid=2",
+    "UPDATE budget_attempts SET actualMicros=actualMicros+1 WHERE rowid=1;" +
+      "UPDATE budget_attempts SET actualMicros=actualMicros-1 WHERE rowid=2",
+    "UPDATE budget_attempts SET maxMicros=" + fullCharge.maxMicros + " WHERE rowid=3",
+    "UPDATE budget_attempts SET actualMicros=" + fullCharge.actualMicros + " WHERE rowid=3;" +
+      "UPDATE gateway_charges SET charge=json_set(charge,'$.micros'," + fullCharge.actualMicros + ") WHERE rowid=2",
+    "UPDATE budget_attempts SET month='2026-02' WHERE rowid=3",
+    "UPDATE gateway_charges SET charge=json_set(charge,'$.micros',1) WHERE rowid=1",
+  ]) reject(copy => alter(copy, core, sql));
+  const interrupted = (await writer(t, "interrupt")).snapshot();
+  assert.throws(() => inspectBusyTextHome(interrupted.directory, { ...interrupted.manifest, profile: windowProfile, window }), invalid);
+  const prepare = DatabaseSync.prototype.prepare;
+  let changed = false;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    if (!changed && sql.includes("budget_attempts")) {
+      changed = true;
+      window.maxInputBytes++;
+      report.maxInputBytes++;
+    }
+    return prepare.call(this, sql);
+  });
+  assert.throws(() => inspectBusyTextHome(directory, manifest), invalid);
+  assert.ok(changed);
+  assert.deepEqual(pin(directory), files);
+  assert.deepEqual(pin(f.directory), files);
 });
 
 const serviceProfile = { profile: "paired-service-busy-text", clock: "2026-01-02T12:00:00.000Z" };
