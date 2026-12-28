@@ -6,10 +6,11 @@ import { isDeepStrictEqual } from "node:util";
 
 import { looksLikeSecret } from "../../agent/memory.ts";
 import type { QuestionOutcome } from "../../agent/questions.ts";
-import { DEFAULT_BOT_ID as bot, type Question, QuestionSchema, RunStopSchema } from "../../api/schema.ts";
+import { DEFAULT_BOT_ID as bot, MessageSendSchema, type Question, QuestionSchema, RunStopSchema } from "../../api/schema.ts";
 import { DeviceStore } from "../../workbench/devices.ts";
 import { Budget, type BudgetPolicy } from "../budget/index.ts";
 import { Journal, type JournalEvent } from "../journal/index.ts";
+import type { MessageSend } from "../journal/records.ts";
 import { ModelPolicy, type Assignment, type Choice, type Proposal } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
 import { OperationStore } from "../operations/store.ts";
@@ -36,6 +37,7 @@ export interface HomeOptions {
   runCapMicros: number;
   computer: ScratchComputer;
   runtime: Runtime;
+  dictation?: boolean;
   note?: NoteHost;
   attachment?: AttachmentHost;
   search?: SearchHost;
@@ -44,6 +46,7 @@ export interface HomeOptions {
 }
 
 type State = NonNullable<ReturnType<Journal["get"]>>["state"];
+type RoutedMessage = Pick<MessageSend, "clientId" | "text" | "files" | "input">;
 
 function writer(directory: string) {
   if (!isAbsolute(directory) || (statSync(directory).mode & 0o077)) throw new Error("Private scratch directory required");
@@ -176,6 +179,11 @@ export class TurnHome {
     return !!this.#options.attachment && !!this.#options.runtime.syntheticPi && !this.#options.note;
   }
 
+  get dictationEnabled() {
+    const { dictation, runtime } = this.#options;
+    return dictation === true && runtime.syntheticPi === true && !runtime.responses;
+  }
+
   #searchFor(clientId: string) {
     const { search } = this.#options;
     if (search?.approved.clientId === clientId) return search;
@@ -191,9 +199,21 @@ export class TurnHome {
     if (find?.approved.clientId === clientId) return find;
   }
 
-  submit(message: AttachmentMessage, choice?: Choice, targets?: ReadonlyMap<string, SteeringTarget>) {
+  #allowsDictation({ clientId, files }: AttachmentMessage, choice: Choice) {
+    const { note, attachment } = this.#options;
+    return this.dictationEnabled && choice.disclose.includes("text") &&
+      !files && !this.#searchFor(clientId) && !this.#pageFor(clientId) && !this.#findFor(clientId) &&
+      !note?.current() && attachment?.current()?.clientId !== clientId;
+  }
+
+  submit(raw: AttachmentMessage & { input?: unknown }, choice?: Choice, targets?: ReadonlyMap<string, SteeringTarget>) {
     this.#authorize();
-    const { clientId, text, files } = message;
+    const parsed = MessageSendSchema.safeParse({ type: "message.send", ...raw });
+    if (!parsed.success || parsed.data.botId) return { status: "unsupported" } as const;
+    const message = parsed.data;
+    const { clientId, text, files, input } = message;
+    if (input === "voice" && (!choice || targets?.has(clientId) || !this.#allowsDictation(message, choice) ||
+        !text.isWellFormed() || text.includes("\0") || !this.#plain(message))) return { status: "unsupported" } as const;
     const search = this.#searchFor(clientId);
     const page = this.#pageFor(clientId);
     const find = this.#findFor(clientId);
@@ -203,8 +223,7 @@ export class TurnHome {
       return { status: "unsupported" } as const;
     }
     if (files && (!choice || !this.attachmentsEnabled)) return { status: "unsupported" } as const;
-    const command = { type: "message.send", clientId, text, files } as const;
-    const prior = this.#journal.lookup(this.#owner, command);
+    const prior = this.#journal.lookup(this.#owner, message);
     if (prior?.status === "conflict") return prior;
     const target = targets?.get(clientId);
     if (targets?.has(clientId) && !target) return { status: "conflict" } as const;
@@ -216,6 +235,7 @@ export class TurnHome {
           return { status: "conflict" } as const;
         }
       }
+      if (input === "voice" && (!choice || !this.#matchesDictation(message, choice))) return { status: "conflict" } as const;
       if (target && (prior.kind !== "steered" || receipt.runId !== target.runId ||
           this.#run(receipt.runId).steering?.after !== target.position)) return { status: "conflict" } as const;
       if (files) this.request(receipt.runId);
@@ -258,7 +278,7 @@ export class TurnHome {
     } else if (page) {
       this.#saveRoute(clientId, this.#route(message, pageChoice(page.approved)));
     }
-    const admission = this.#journal.admit(this.#owner, command);
+    const admission = this.#journal.admit(this.#owner, message);
     if (admission.status === "accepted") {
       if (files) this.#credited = admission.receipt.runId;
       this.#history.audit(admission.receipt.runId, "submit", this.#device);
@@ -298,7 +318,7 @@ export class TurnHome {
         !choice.disclose.includes("text") || !choice.disclose.includes("tool") || !choice.disclose.includes("project")) return;
     const { intent } = this.#run(runId);
     const { submit, answer } = this.#history.devices(runId);
-    if (intent.files || submit !== this.#device || answer !== this.#device) return;
+    if (intent.files || intent.input === "voice" || submit !== this.#device || answer !== this.#device) return;
     const model = this.#models.inspect(this.#assignment(runId));
     if (model?.status !== "ready" || !isDeepStrictEqual(model.choice, choice)) return;
     this.#destination(intent, choice);
@@ -330,12 +350,14 @@ export class TurnHome {
     if (saved.changes !== 1) throw new Error("Destination not recorded");
   }
 
-  #route({ clientId, text }: AttachmentMessage, choice: Choice, upload?: Evidence, target?: SteeringTarget, identity?: string) {
+  #route({ clientId, text, input: origin }: RoutedMessage, choice: Choice, upload?: Evidence, target?: SteeringTarget, identity?: string) {
     const search = this.#searchFor(clientId)?.approved;
     const page = this.#pageFor(clientId)?.approved;
     const find = this.#findFor(clientId)?.approved;
     const input = upload || search || page || find ? JSON.stringify({ clientId, text, upload, search, page, find, identity }) : text;
-    const digest = createHash("sha256").update(input).digest("hex");
+    const hash = createHash("sha256");
+    if (origin === "voice") hash.update(JSON.stringify([origin, clientId, choice, this.#device, this.#options.computer.id]) + "\0");
+    const digest = hash.update(input).digest("hex");
     return JSON.stringify({
       principal: this.#owner, bot, device: this.#device, computer: this.#options.computer.id, choice, digest, upload, target, identity,
     });
@@ -352,15 +374,34 @@ export class TurnHome {
     return identity as string | undefined;
   }
 
-  #destination(intent: AttachmentMessage, choice?: Choice, target?: SteeringTarget) {
-    const row = this.#commands.prepare("SELECT version, route FROM gateway_routes WHERE clientId = ?").get(intent.clientId);
-    if (row?.version !== 1 || typeof row.route !== "string") throw new Error("Destination unavailable");
-    const route = JSON.parse(row.route);
+  #savedRoute(clientId: string) {
+    const row = this.#commands.prepare("SELECT version, route FROM gateway_routes WHERE clientId = ?").get(clientId);
+    if (row?.version === 1 && typeof row.route === "string") return row.route;
+  }
+
+  #matchesDictation(intent: RoutedMessage, choice: Choice) {
+    return this.#allowsDictation(intent, choice) && this.#savedRoute(intent.clientId) === this.#route(intent, choice);
+  }
+
+  #currentDictation(runId: string, intent: RoutedMessage, choice: Choice) {
+    return this.#matchesDictation(intent, choice) && this.#history.devices(runId).submit === this.#device &&
+      isDeepStrictEqual(this.#models.inspect(this.#assignment(runId))?.choice, choice) &&
+      isDeepStrictEqual(this.#run(runId).intent, intent) && this.#authorized();
+  }
+
+  #destination(intent: RoutedMessage, choice?: Choice, target?: SteeringTarget) {
+    if (intent.input === "voice") {
+      if (!choice || target || !this.#matchesDictation(intent, choice)) throw new Error("Destination changed");
+      return;
+    }
+    const saved = this.#savedRoute(intent.clientId);
+    if (!saved) throw new Error("Destination unavailable");
+    const route = JSON.parse(saved);
     const upload = intent.files ? Evidence.safeParse(route.upload).data : undefined;
     if (intent.files && (!upload || !isDeepStrictEqual(intent.files, [upload.file]))) throw new Error("Attachment unavailable");
     const find = this.#findFor(intent.clientId);
     if (find && choice !== undefined && !isDeepStrictEqual(route.choice, choice)) throw new Error("Destination changed");
-    if (row.route !== this.#route(intent, find ? route.choice : choice ?? route.choice, upload, target, route.identity)) {
+    if (saved !== this.#route(intent, find ? route.choice : choice ?? route.choice, upload, target, route.identity)) {
       throw new Error("Destination changed");
     }
     return upload;
@@ -490,7 +531,8 @@ export class TurnHome {
     if (!this.#supports(proposal.choice)) return false;
     const runId = proposal.assignment.turn;
     if (!isDeepStrictEqual(proposal.assignment, this.#assignment(runId))) return false;
-    const { state, pending } = this.#run(runId);
+    const { state, pending, intent } = this.#run(runId);
+    if (intent.input === "voice" && !this.#matchesDictation(intent, proposal.choice)) return false;
     if (state !== "accepted" && pending?.text !== "missing-selection") return false;
     return this.#models.ownerDecision(proposal, "accept");
   }
@@ -546,6 +588,7 @@ export class TurnHome {
   #read(runId: string, choice: Choice, signal: AbortSignal) {
     const { directory, note, runtime, attachment } = this.#options;
     const { intent, steering } = this.#run(runId);
+    if (intent.input === "voice") return;
     const page = this.#pageFor(intent.clientId);
     const pageDevice = this.#history.selectedDevice(runId, "page");
     const find = this.#findFor(intent.clientId);
@@ -637,11 +680,13 @@ export class TurnHome {
           isDeepStrictEqual(this.#models.inspect(assignment)?.choice, choice);
       });
     }
-    const active = () => current() && (!search || search.authorized());
+    const dictated = intent.input === "voice";
+    const active = () => current() && (!search || search.authorized()) &&
+      (!dictated || this.#currentDictation(runId, intent, choice));
     const block = (reason: string, decision?: string) => this.#block(runId, reason, decision);
     const turn = {
       history: this.#history, models: this.#models, budget: this.#budget, note, search, selected,
-      assignment, choice, requestId, runCapMicros, active, block, steering, events: () => this.events(0),
+      assignment, choice, requestId, runCapMicros, active, block, steering, dictated, events: () => this.events(0),
       credentialCheck: () => this.#credentialCheck(),
       operation: (run: string) => this.#operations(run).inspect(operationId(run)),
     };
@@ -666,7 +711,7 @@ export class TurnHome {
       },
       write: async (input, actor) => {
         const refused = { operationId: id, outcome: "refused", bytes: 0 } as const;
-        if (read || search || actor !== "main" || !active()) return refused;
+        if (dictated || read || search || actor !== "main" || !active()) return refused;
         const call = this.#history.call(runId);
         if (!call || !isDeepStrictEqual(call.input, input)) return refused;
         const retained = facts.inspect(id);
@@ -700,6 +745,10 @@ export class TurnHome {
     const id = operationId(runId);
     const { state, pending, intent, steering } = this.#run(runId);
     if (state === "done" || state === "failed" || state === "stopped") return state;
+    if (intent.input === "voice") {
+      const pinned = this.#models.inspect(assignment)?.choice;
+      if (!pinned || steering || !this.#currentDictation(runId, intent, pinned)) throw new Error("Dictation unavailable");
+    }
     if (state === "accepted") this.#journal.claim(this.#owner, runId);
     const events = this.events(0);
     const claimed = events.find((event) => event.runId === runId && event.kind === "claimed");
@@ -756,7 +805,8 @@ export class TurnHome {
     if (current !== "running") return current;
     const receipt = this.#history.result(host.requestId);
     if (!signal.aborted && this.#authorized() && result.kind === "answer" && result.text === receipt?.text &&
-        (!read || read.reviewed(result.text)) && (!host.search || host.search.authorized())) {
+        (!read || read.reviewed(result.text)) && (!host.search || host.search.authorized()) &&
+        (intent.input !== "voice" || this.#currentDictation(runId, intent, model.choice))) {
       this.#journal.settle(this.#owner, runId, "done", result.text);
     } else {
       this.#block(runId, "Interrupted turn");

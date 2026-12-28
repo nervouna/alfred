@@ -106,11 +106,12 @@ function gateway(home: TurnHome, approved: Choice, targets: ReadonlyMap<string, 
 
   function admit(command: Extract<Command, { type: "message.send" }>) {
     const { clientId, text, files } = command;
-    if ((files && !home.attachmentsEnabled) || command.botId || command.input === "voice" || text.trimStart().startsWith("/") ||
+    if ((files && !home.attachmentsEnabled) || (command.input === "voice" && !home.dictationEnabled) ||
+        command.botId || text.trimStart().startsWith("/") ||
         !text.isWellFormed() || text.includes("\0") || looksLikeSecret(text) || looksLikeSecret(clientId) || /\bBearer\s+\S+/i.test(text) ||
         home.containsCredential(clientId + "\n" + text)) return "unsupported";
     if (stopping && !received(clientId)) return "conflict";
-    const result = home.submit({ clientId, text, files }, choice, targets);
+    const result = home.submit(command, choice, targets);
     if (result.status === "conflict" || result.status === "unsupported") return result.status;
     const last = home.events(0).at(-1);
     if (!work && !stopping && last?.kind === "accepted" && last.runId === result.receipt.runId) {
