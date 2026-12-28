@@ -25,8 +25,10 @@ import { externalServersForRun } from "./external.ts";
 import { saveMedia } from "./media.ts";
 import { defaultOutputDir } from "./outputs.ts";
 import { QUESTION_HOOK_TIMEOUT_SECONDS } from "./questions.ts";
+import { fail, ok } from "./tool-results.ts";
 import { anySignal, callSignal } from "./tool-signals.ts";
 
+export { fail, ok };
 export { anySignal, callSignal };
 export { QUIET_TOOL_NAMES, SPEND_TOOL_NAMES } from "./tool-names.ts";
 
@@ -38,14 +40,6 @@ export const REVISION_TOOL_NAMES = ["mcp__alfred__reply_annotation"];
 
 /** deliver refuses a file over this size. */
 const DELIVER_MAX_BYTES = 100 * 1024 * 1024;
-
-export function ok(text: string) {
-  return { content: [{ type: "text" as const, text }] };
-}
-
-export function fail(text: string) {
-  return { content: [{ type: "text" as const, text }], isError: true };
-}
 
 /** Workspace-relative form of a path resolveInside returned. */
 function relPath(real: string): string {

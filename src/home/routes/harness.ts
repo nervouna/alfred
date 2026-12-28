@@ -10,7 +10,7 @@ import { z } from "zod";
 
 import { Runner } from "../../../runner/core.ts";
 import { EXIT_REFUSED, ProcessGroupExecutor, type Executor } from "../../../runner/executor.ts";
-import type { BrowseInput } from "../../agent/computer-browse-tool.ts";
+import type { BrowseInput } from "../../computers/browse.ts";
 import type { JobHub } from "../../computers/hub.ts";
 
 interface Resources {
@@ -44,8 +44,9 @@ async function connect(resources: Resources, browser?: string) {
   const { EventLog } = await import("../../events.ts");
   const { DeviceStore } = await import("../../workbench/devices.ts");
   const { createHandler } = await import("../../workbench/server.ts");
-  const { computerExecToolDefinitions } = await import("../../agent/computer-exec-tools.ts");
-  const { BROWSE_LAUNCHER, browseRequest } = await import("../../agent/computer-browse-tool.ts");
+  const { computerCalls } = await import("../../computers/calls.ts");
+  const { execOperation } = await import("../../computers/exec.ts");
+  const { BROWSE_LAUNCHER, browseOperation, browseRequest } = await import("../../computers/browse.ts");
 
   const signal = AbortSignal.timeout(90_000);
   const expired = new Promise<never>((_, reject) => {
@@ -163,25 +164,26 @@ async function connect(resources: Resources, browser?: string) {
 
   let denied = 0;
   function tools(id: string) {
-    const definitions = computerExecToolDefinitions({ access, hub, botId: id, unattended: false, signal });
-    async function call(name: string, input: unknown, stop?: AbortSignal): Promise<string> {
-      const tool = definitions.find((item) => item.name === name);
-      assert.ok(tool);
-      const args = z.object(tool.inputSchema).parse(input);
-      const result = await tool.handler(args as never, { signal: stop });
-      if (result.isError) denied++;
+    const options = { access, hub, botId: id, unattended: false, signal };
+    const calls = computerCalls(options);
+    const command = execOperation(calls, options.unattended);
+    const page = browseOperation(calls);
+    function text(result: Awaited<ReturnType<typeof page.handler>>) {
+      if ("isError" in result && result.isError) denied++;
       assert.equal(result.content.length, 1);
       const block = result.content[0];
       assert.ok(block?.type === "text");
       return block.text;
     }
     return {
-      exec(argv: string[], options: { computer?: string; cwd?: string; signal?: AbortSignal } = {}) {
+      async exec(argv: string[], options: { computer?: string; cwd?: string; signal?: AbortSignal } = {}) {
         const { signal, ...args } = options;
-        return call("computer_exec", { computer: computerName, argv, timeoutSec: 15, ...args }, signal);
+        const input = z.object(command.inputSchema).parse({ computer: computerName, argv, timeoutSec: 15, ...args });
+        return text(await command.handler(input, { signal }));
       },
-      browse(name: keyof typeof pages) {
-        return call("computer_browse", pages[name]);
+      async browse(name: keyof typeof pages) {
+        const input = z.object(page.inputSchema).parse(pages[name]);
+        return text(await page.handler(input, {}));
       },
     };
   }

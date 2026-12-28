@@ -318,3 +318,78 @@ test("recordedCommand keeps a command within the cap whole and cuts a longer one
   assert.equal(many.cut, true);
   assert.ok(many.argv.length < 2000);
 });
+
+test("the SDK registers the same command and browser operations with the same grants, results and records", async (t) => {
+  const { createSdkMcpServer } = await import("@anthropic-ai/claude-agent-sdk");
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  const { computerCalls } = await import("../computers/calls.ts");
+  const { execOperation } = await import("../computers/exec.ts");
+  const { browseOperation, BROWSE_LAUNCHER } = await import("../computers/browse.ts");
+  const browseTool = await import("./computer-browse-tool.ts");
+  assert.equal(browseTool.BROWSE_LAUNCHER, BROWSE_LAUNCHER);
+
+  const s = await setup(t, { unattended: true });
+  const calls = computerCalls({ access: s.access, hub: s.hub, botId: "x", runId: "k4m9xq", unattended: true });
+  const exec = execOperation(calls, true);
+  const browse = browseOperation(calls);
+  const { instance } = createSdkMcpServer({ name: "alfred", tools: s.tools });
+  const client = new Client({ name: "test", version: "1" });
+  const [serverSide, clientSide] = InMemoryTransport.createLinkedPair();
+  t.after(async () => {
+    await client.close();
+    await instance.close();
+  });
+  await instance.connect(serverSide);
+  await client.connect(clientSide);
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.map((tool) => `mcp__alfred__${tool.name}`), COMPUTER_EXEC_TOOL_NAMES);
+
+  const command = { computer: "laptop1", argv: ["id"] };
+  const page = { computer: "laptop1", url: "http://127.0.0.1/", screenshot: "viewport" } as const;
+  const cases = [
+    {
+      operation: exec, input: command, invalid: { ...command, timeoutSec: 1801 },
+      run: () => exec.handler(command, {}), output: "ok",
+    },
+    {
+      operation: browse, input: page, invalid: { ...page, deadlineSec: 91 },
+      run: () => browse.handler(page, {}),
+      output: JSON.stringify({
+        url: page.url, status: 200, title: "Test", text: "ok", textCut: false, elements: [],
+        elementsCut: false, steps: [], refused: [], timedOut: false, screenshot: "/9j/",
+      }),
+    },
+  ];
+  let jobs = 0;
+  for (const { operation, input, invalid, run, output } of cases) {
+    const { name, inputSchema, description } = operation;
+    assert.equal(s.tools.find((tool) => tool.name === name)?.inputSchema, inputSchema);
+    assert.equal(tools.find((tool) => tool.name === name)?.description, description);
+    assert.equal(z.object(inputSchema).safeParse(invalid).success, false);
+    assert.equal((await client.callTool({ name, arguments: invalid })).isError, true);
+    const direct = run();
+    const registered = client.callTool({ name, arguments: input });
+    const first = await s.runner.nextJob(++jobs);
+    const second = await s.runner.nextJob(++jobs);
+    const replies = [first, second].flatMap((id) => [FakeRunner.output(id, output), FakeRunner.exit(id)]);
+    assert.equal((await s.runner.post(replies)).status, 200);
+    const result = await registered;
+    assert.equal(result.isError, undefined);
+    assert.deepEqual(result, await direct);
+    assert.equal(result.content.length, name === "computer_browse" ? 2 : 1);
+    const records = s.recorded();
+    assert.equal(records.length, jobs);
+    assert.equal(records.at(-1)?.profile, "observe");
+    assert.deepEqual(records.at(-1), records.at(-2));
+  }
+
+  assert.ok(s.access.record({ botId: "x", computerId: "laptop1", computerName: "laptop1", profile: "none" }));
+  for (const { operation, input, run } of cases) {
+    const denied = await client.callTool({ name: operation.name, arguments: input });
+    assert.equal(denied.isError, true);
+    assert.deepEqual(denied, await run());
+  }
+  assert.equal(s.runner.of("exec").length, 4);
+  assert.equal(s.recorded().length, 4);
+});

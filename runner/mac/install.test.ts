@@ -44,7 +44,7 @@ test("the image is a pinned Debian slim with the tools, the browser and an unpri
   assert.ok(!/\bsudo\b|^ADD |^EXPOSE |setuid|chmod [0-7]*[4-7][0-7]{3}/m.test(file));
   assert.ok(fs.statSync(path.join(HERE, "alfred-job")).mode & 0o111, "the launcher is executable");
   assert.ok(fs.statSync(path.join(HERE, "alfred-browse")).mode & 0o111, "the browser launcher is executable");
-  const server = fs.readFileSync(path.resolve(HERE, "../../src/agent/computer-browse-tool.ts"), "utf8");
+  const server = fs.readFileSync(path.resolve(HERE, "../../src/computers/browse.ts"), "utf8");
   assert.ok(server.includes('export const BROWSE_LAUNCHER = "/opt/alfred-runner/bin/alfred-browse";'), "the path the server calls");
 });
 
