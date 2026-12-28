@@ -34,7 +34,7 @@ export interface Scratch {
   } | undefined;
   catalogs?: () => (Catalogs & {
     principal: "owner";
-    scope: "read-synthetic-catalogs";
+    scope: "read-synthetic-catalogs" | "read-synthetic-primary-catalogs";
     binding: string;
     deviceId: string;
   }) | undefined;
@@ -128,7 +128,7 @@ function bindDirect(host: DirectHost, directory: string, owner: Scratch["owner"]
   return { scope, bot, choice, verify, verifyCommands };
 }
 
-function bindCatalogs(options: Scratch, botId: string) {
+function bindCatalogs(options: Scratch, botId: string | undefined) {
   const { catalogs, directory, binding, mode } = options;
   const deviceId = options.owner.id;
   check(typeof catalogs === "function");
@@ -136,6 +136,7 @@ function bindCatalogs(options: Scratch, botId: string) {
   check(requested && Array.isArray(requested.history));
   const taskFile = join(directory, "tasks.json");
   const ideaFile = join(directory, "ideas.json");
+  const botFile = botId === undefined ? join(directory, "bots.json") : undefined;
   const log = join(directory, "changes.jsonl");
   const events = new EventLog(log);
 
@@ -144,12 +145,18 @@ function bindCatalogs(options: Scratch, botId: string) {
   }
 
   const source = [stamp(taskFile), stamp(ideaFile), privatePath(log, false)];
-  const selected = selectCatalogs({
+  const selection: Catalogs = {
     tasks: JSON.parse(fs.readFileSync(taskFile, "utf8")),
     ideas: JSON.parse(fs.readFileSync(ideaFile, "utf8")),
     history: events.contiguousSnapshot().readSince(0, requested.history.length),
-  }, botId);
-  const approval = { ...selected, principal: "owner", scope: "read-synthetic-catalogs", binding, deviceId };
+  };
+  if (botFile) {
+    source.push(stamp(botFile));
+    selection.bots = JSON.parse(fs.readFileSync(botFile, "utf8"));
+  }
+  const selected = selectCatalogs(selection, botId);
+  const permission = botFile ? "read-synthetic-primary-catalogs" : "read-synthetic-catalogs";
+  const approval = { ...selected, principal: "owner", scope: permission, binding, deviceId };
   check(isDeepStrictEqual(requested, approval));
   const text = JSON.stringify(selected);
   check(!text.includes(deviceId) && !text.includes(binding));
@@ -159,12 +166,14 @@ function bindCatalogs(options: Scratch, botId: string) {
   }
   function verifySources() {
     check(stamp(taskFile) === source[0] && stamp(ideaFile) === source[1] && privatePath(log, false) === source[2]);
+    if (botFile) check(stamp(botFile) === source[3]);
   }
   function verify() {
     verifyApproval();
     verifySources();
     check(isDeepStrictEqual(JSON.parse(fs.readFileSync(taskFile, "utf8")), selected.tasks));
     check(isDeepStrictEqual(JSON.parse(fs.readFileSync(ideaFile, "utf8")), selected.ideas));
+    if (botFile) check(isDeepStrictEqual(JSON.parse(fs.readFileSync(botFile, "utf8")), selected.bots));
     const snapshot = events.contiguousSnapshot();
     const count = selected.history.length;
     check(isDeepStrictEqual(snapshot.readSince(0, count), selected.history));
@@ -175,11 +184,11 @@ function bindCatalogs(options: Scratch, botId: string) {
   }
   verify();
   if (mode === "create") check(events.lastId() === selected.history.length);
-  return { selected, text, scope, taskFile, verify, verifyApproval, verifySources };
+  return { selected, text, scope, permission, taskFile, verify, verifyApproval, verifySources };
 }
 
 export function provision(options: Scratch) {
-  const { directory, state, transport, mode, binding, direct, speech, listing, busyText } = options;
+  const { directory, state, transport, mode, binding, direct, speech, listing, busyText, catalogs: grant } = options;
   if (busyText !== undefined) check(busyText === true && direct === undefined && speech === undefined);
   if (listing !== undefined) check(direct !== undefined && typeof listing === "function");
   const owner = { ...options.owner };
@@ -231,10 +240,11 @@ export function provision(options: Scratch) {
     check(isDeepStrictEqual(devices.authenticate(owner.token), phone));
   }
   verifyListing();
-  if (options.catalogs !== undefined) check(listed);
-  const catalogs = listed && options.catalogs !== undefined ? bindCatalogs(options, listed.bot.id) : undefined;
+  if (grant !== undefined) check(listed || busyText);
+  const catalogs = grant === undefined ? undefined : bindCatalogs(options, listed?.bot.id);
+  const hasBotFile = !!profile || !!catalogs;
   if (mode === "create") {
-    const expected = 2 + Number(!!profile) + (catalogs ? catalogFiles.length + 1 : 0);
+    const expected = 2 + Number(hasBotFile) + (catalogs ? catalogFiles.length + 1 : 0);
     check(entries.length === expected);
     for (const name of files) {
       if (catalogs && name === "changes.jsonl") continue;
@@ -243,7 +253,7 @@ export function provision(options: Scratch) {
     fs.mkdirSync(engines, { mode: 0o700 });
   } else {
     for (const name of entries) {
-      if (allowed.includes(name) || (profile && name === "bots.json")) continue;
+      if (allowed.includes(name) || (hasBotFile && name === "bots.json")) continue;
       if (catalogs && catalogFiles.includes(name)) continue;
       check(/^(writer|commands|core|feed)\.sqlite-journal$/.test(name));
       privatePath(join(directory, name), false);
@@ -267,7 +277,8 @@ export function provision(options: Scratch) {
     if (busyText) stamp.push("synthetic-busy-text");
     if (catalogs) {
       catalogs.verifySources();
-      stamp.push("read-synthetic-catalogs", catalogs.scope);
+      stamp.push(catalogs.permission, catalogs.scope);
+      if (catalogs.selected.bots) stamp.push(JSON.stringify(phone));
     }
     return JSON.stringify([binding, directory, roots[0], tokenSha256, privatePath(engines, true), ...stamp]);
   }
@@ -289,7 +300,8 @@ export function provision(options: Scratch) {
     if (speech) check(options.speech === speech && speech.record === record && speech.observe === observe);
     if (busyText) {
       check(options.busyText === busyText && options.binding === binding && options.speech === undefined);
-      check(options.listing === undefined && options.catalogs === undefined);
+      check(options.listing === undefined && options.catalogs === grant);
+      if (catalogs) check(isDeepStrictEqual(current, phone));
     }
     if (profile || speech || busyText) {
       check(options.direct === direct && options.owner.id === owner.id && options.owner.token === owner.token);
@@ -302,6 +314,7 @@ export function provision(options: Scratch) {
     catalogs.verifyApproval();
     verifyListing();
     check(source() === sources.home);
+    if (!listed) check(isDeepStrictEqual(devices.authenticate(owner.token), phone));
   }
   verify();
   return { owner, direct, speech, busyText, devices, sources, database, workspace, verify, verifyResponse, profile, listedBot: listed?.bot, catalogs };

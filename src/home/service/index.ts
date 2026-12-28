@@ -73,7 +73,8 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
   const {
     owner, direct, speech, busyText, devices, sources, database, workspace, verify, verifyResponse, profile, listedBot, catalogs,
   } = provision(options);
-  const listing = listedBot && JSON.stringify({ bots: [listedBot] });
+  const bots = listedBot ? { bots: [listedBot] } : catalogs?.selected.bots;
+  const listing = bots && JSON.stringify(bots);
   const pairedSpeech: true | undefined = speech ? true : undefined;
   const closingSpeech = new AbortController();
   let playback: ReturnType<typeof recordedSpeech> | undefined;
@@ -126,10 +127,10 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
   const workbench = join(live, "workbench.sock");
 
   function verifyBot() {
+    if (catalogs) check(home && !home.containsCredential(catalogs.text));
     if (!listedBot || !listing) return;
     check(home && isDeepStrictEqual(home.direct?.bot(listedBot.id), listedBot));
     check(!home.containsCredential(listing) && !listing.includes(owner.id) && !listing.includes(options.binding));
-    if (catalogs) check(!home.containsCredential(catalogs.text));
   }
 
   function refresh() {

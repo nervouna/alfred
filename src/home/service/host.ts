@@ -29,6 +29,7 @@ const { DeviceStore } = await import("../../workbench/devices.ts");
 let listing = approval;
 let catalogs = catalogApproval;
 let unlistOnCatalog = false;
+let withdrawAfterApproval = false;
 let checkingList = false;
 if (faultyRead || fault || boundaryFault === "unlist-after-bot-read") {
   const read = fs.readFileSync;
@@ -48,7 +49,18 @@ if (faultyRead || fault || boundaryFault === "unlist-after-bot-read") {
       if (faultyRead === "replace") return JSON.stringify({ bots: [{ ...approval.bot, instructions: "Unlisted role" }] });
     }
     const result = encoding === undefined ? read(path) : read(path, encoding);
-    if (fault && path === join(options.state, "workbench", fault.name + ".json")) checkingList = true;
+    if (fault && path === join(options.state, "workbench", fault.name + ".json")) {
+      checkingList = true;
+      if (fault.action === "withdraw-after-approval") withdrawAfterApproval = true;
+      if (fault.action === "device") {
+        new DeviceStore(join(options.directory, "devices")).revokeDevice(options.owner.id);
+      }
+      if (fault.action === "source" || fault.action === "mirror") {
+        const file = fault.action === "source" ? join(options.directory, "bots.json") : path;
+        fs.copyFileSync(file, file + ".other", fs.constants.COPYFILE_EXCL);
+        fs.renameSync(file + ".other", file);
+      }
+    }
     if (checkingList && fault.after && path === join(options.directory, fault.after)) {
       checkingList = false;
       if (fault.action === "move") fs.renameSync(join(options.directory, fault.name + ".json"), fault.moved);
@@ -194,7 +206,9 @@ try {
         listing = undefined;
         process.send?.("listing-withdrawn");
       }
-      return catalogs;
+      const current = catalogs;
+      if (withdrawAfterApproval) catalogs = undefined;
+      return current;
     } }),
     async answer(request: LocalRequest) {
       release = Promise.withResolvers<void>();
