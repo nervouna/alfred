@@ -6,7 +6,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 import { DEFAULT_BOT_ID } from "../../api/schema.ts";
 import { MeteredExternal, type ExternalHost, type ExternalOperation, type ExternalResult } from "../external/index.ts";
-import { authority, parseOperation, prepare, validateOffer } from "../external/policy.ts";
+import { authority, parseOperation, prepare, validateOffer, type Prepared } from "../external/policy.ts";
 import { catalog, checkedResponse, invocationResult, page, parseJson, requireValid } from "./protocol.ts";
 
 const endpoint = "https://posts.invalid/mcp";
@@ -16,6 +16,8 @@ interface McpHost extends Omit<ExternalHost, "call"> {
   syntheticFetch(request: Request): Promise<Response>;
   timeoutMs?: number;
 }
+
+type Choose = (tools: ReturnType<typeof catalog>) => unknown;
 
 function session(host: McpHost, stop: AbortSignal, current: () => boolean) {
   const client = new Client({ name: "alfred-home", version: "1" }, { enforceStrictCapabilities: true });
@@ -108,23 +110,45 @@ export function createMcp(db: DatabaseSync, options: McpHost) {
   requireValid(host.timeoutMs === undefined || (Number.isInteger(host.timeoutMs) && host.timeoutMs > 0 && host.timeoutMs <= 30000));
   if (typeof host.syntheticFetch !== "function" || host.syntheticFetch === globalThis.fetch) throw new Error("HTTP fixture required");
   const policy = validateOffer(host.offer);
-  const active = new Map<string, ExternalHost["call"]>();
+  const active = new Map<string, { granted(): boolean; call: ExternalHost["call"] }>();
+  const { ask } = host;
   const ledger = new MeteredExternal(db, {
     ...host,
-    call: async (request, signal) => active.get(request.operationId)?.(request, signal),
+    ask: ask && (async (id, card, signal) => {
+      const pending = active.get(id);
+      requireValid(pending && pending.granted());
+      const reply = await ask(id, card, signal);
+      requireValid(active.get(id) === pending && pending.granted());
+      return reply;
+    }),
+    call: async (request, signal) => active.get(request.operationId)?.call(request, signal),
   });
 
-  async function run(context: ExternalOperation, choose: (tools: ReturnType<typeof catalog>) => unknown): Promise<ExternalResult> {
+  async function perform(context: ExternalOperation, plan: { choose: Choose } | { deferred: unknown }): Promise<ExternalResult> {
     const operation = parseOperation(context);
     const operationId = operation?.operationId ?? "";
     const refused = { operationId, status: "refused", count: 0 } as const;
     if (!operation || operation.signal.aborted || active.has(operationId)) return refused;
     const { assignment, signal } = operation;
     if (assignment.role !== "primary" || assignment.bot !== DEFAULT_BOT_ID) return refused;
+    const selection = "deferred" in plan ? new AbortController() : undefined;
+    const deadline = selection && AbortSignal.timeout(15000);
+    const stop = selection ? AbortSignal.any([signal, selection.signal]) : signal;
+    const expiry = selection && deadline && addAbortListener(deadline, () => selection.abort(deadline.reason));
     const { offer } = policy;
     let connection: ReturnType<typeof session> | undefined;
+    let effect: Promise<ExternalResult> | undefined;
     try {
       const grant = structuredClone(host.current());
+      const validate = (selection: unknown) => {
+        const prepared = prepare(policy, operation, selection, () => grant, Boolean(ask));
+        if (prepared && Buffer.byteLength(JSON.stringify(prepared.request.arguments)) <= 8192) return prepared;
+      };
+      let prepared: Prepared | undefined;
+      if ("deferred" in plan) {
+        prepared = validate(plan.deferred);
+        if (!prepared) return refused;
+      }
       const allowed = new Set<string>();
       for (const tool of offer.tools) {
         if (offer.confirm[tool] && !host.ask) continue;
@@ -133,38 +157,58 @@ export function createMcp(db: DatabaseSync, options: McpHost) {
       }
       if (!allowed.size || ledger.inspect(operationId)) return refused;
       let approval: { intentId: string; expiresAt: number } | undefined;
-      function current() {
-        if (signal.aborted || !isDeepStrictEqual(host.offer, offer) || !isDeepStrictEqual(host.current(), grant)) return false;
-        if (!approval) return true;
-        const charge = ledger.inspect(operationId);
-        return charge?.status === "dispatched" && charge.purpose === approval.intentId && host.now().getTime() < approval.expiresAt;
+      function granted() {
+        if (stop.aborted || !isDeepStrictEqual(host.offer, offer) || !isDeepStrictEqual(host.current(), grant)) return false;
+        return !approval || host.now().getTime() < approval.expiresAt;
       }
-      connection = session(host, signal, current);
+      function current() {
+        if (!granted()) return false;
+        const charge = ledger.inspect(operationId);
+        if (!approval) return !charge;
+        return charge?.status === "dispatched" && charge.purpose === approval.intentId;
+      }
+      connection = session(host, stop, current);
       const { call } = connection;
-      active.set(operationId, async (request, signal) => {
-        if (request.intentId !== approval?.intentId) return;
-        return call(request, signal);
+      active.set(operationId, {
+        granted,
+        async call(request, signal) {
+          if (request.intentId !== approval?.intentId) return;
+          const receipt = await call(request, signal);
+          if (current()) return receipt;
+        },
       });
       const entries = await connection.discover();
       const tools = catalog(offer, entries).filter(tool => allowed.has(tool.name));
       if (!tools.length || !current()) return refused;
-      const available = new Set(tools.map(tool => tool.name));
-      const selected = choose(tools);
-      if (!current()) return refused;
-      const prepared = prepare(policy, operation, selected, host.current, Boolean(host.ask));
-      if (!prepared || !available.has(prepared.attempt.model)) return refused;
-      if (Buffer.byteLength(JSON.stringify(prepared.request.arguments)) > 8192) return refused;
-      approval = { intentId: prepared.request.intentId, expiresAt: host.now().getTime() + approvalLifetimeMs };
-      return await ledger.execute(operation, selected);
+      const available = new Map(tools.map(tool => [tool.name, tool]));
+      if ("choose" in plan) prepared = validate(plan.choose(tools));
+      if (!prepared || !current()) return refused;
+      const { request, attempt } = prepared;
+      const definition = available.get(attempt.model);
+      if (!definition) return refused;
+      const dispatch = () => {
+        requireValid(!approval && current() && !deadline?.aborted);
+        expiry?.[Symbol.dispose]();
+        approval = { intentId: request.intentId, expiresAt: host.now().getTime() + approvalLifetimeMs };
+        effect = ledger.execute(operation, { name: attempt.model, input: request.arguments });
+        return effect;
+      };
+      if ("choose" in plan) return await dispatch();
+      const { runScript } = await import("./deferred.ts");
+      await runScript(definition, request, stop, current, dispatch);
+      return await (effect ?? refused);
     } catch {
-      return refused;
+      return await (effect ?? refused);
     } finally {
+      expiry?.[Symbol.dispose]();
       if (connection) active.delete(operationId);
       await connection?.close();
     }
   }
 
   return {
-    run, inspect: ledger.inspect.bind(ledger), report: ledger.report.bind(ledger), reconcile: ledger.reconcile.bind(ledger),
+    run: (context: ExternalOperation, choose: Choose) => perform(context, { choose }),
+    runDeferred: (context: ExternalOperation, deferred: unknown) => perform(context, { deferred }),
+    inspect: ledger.inspect.bind(ledger), report: ledger.report.bind(ledger), reconcile: ledger.reconcile.bind(ledger),
   };
 }
