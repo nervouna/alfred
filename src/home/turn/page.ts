@@ -70,6 +70,7 @@ function decode(response: unknown, { url, title, maxBytes }: PageHost["approved"
 }
 
 export class SelectedPage extends SelectedRead {
+  readonly kind = "page";
   readonly text: string;
   readonly #load: () => Promise<string | undefined>;
 

@@ -2,6 +2,7 @@ import type { Budget } from "../budget/index.ts";
 import type { JournalEvent } from "../journal/index.ts";
 import type { Assignment, Choice, ModelPolicy } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
+import type { SelectedFind } from "./find.ts";
 import { PrivateAnswer, type History } from "./history.ts";
 import type { SelectedPage } from "./page.ts";
 import type { SelectedNote } from "./read.ts";
@@ -11,7 +12,7 @@ import { maxMicros, responsesDestination, type Destination, type ModelCall, type
 export interface Dispatch {
   history: History;
   note?: SelectedNote;
-  page?: SelectedPage;
+  selected?: SelectedPage | SelectedFind;
   search?: SelectedSearch;
   steering?: Steering;
   models: ModelPolicy;
@@ -32,7 +33,7 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
   const { principal: ownerId, turn: runId } = assignment;
   if (!turn.active()) return false;
   const events = turn.events();
-  const source = turn.page ?? turn.note;
+  const source = turn.selected ?? turn.note;
   const read = source?.result();
   const hasTool = !!read || events.some((event) => event.runId === runId && event.kind === "progress" && event.key === "tool");
   const extra = events.find(event => event.runId === runId && event.kind === "steered");
@@ -43,7 +44,7 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
   const phase = hasTool ? "result" : "initial";
   let facts;
   try {
-    facts = history.project(assignment, choice, events, turn.credentialCheck(), turn.operation, read, turn.page?.text);
+    facts = history.project(assignment, choice, events, turn.credentialCheck(), turn.operation, read, turn.selected?.text);
   } catch (error) {
     if (!(error instanceof PrivateAnswer)) throw error;
     const ref = error.message;
@@ -72,10 +73,13 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
       if (turn.search && (hasTool || !turn.search.matches(request) || history.attempts(runId).length)) {
         return { kind: "transport" };
       }
-      if (turn.page && (hasTool !== !!read || history.attempts(runId).length !== Number(!!read))) {
+      if (turn.selected && (hasTool !== !!read || history.attempts(runId).length !== Number(!!read))) {
         return { kind: "transport" };
       }
       const prepared = call(request, attemptId);
+      if (turn.selected && turn.selected.kind !== "page" && !turn.selected.prepare(attemptId, read)) {
+        return { kind: "transport" };
+      }
       if ("blocked" in prepared) {
         blocked = prepared.blocked === "context" ? "Essential context exceeds the input byte limit" : "Invalid input window";
         return { kind: "transport" };
@@ -118,8 +122,14 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
       }
       if (turn.search && (response.kind !== "answer" || blocked || turn.credentialCheck()(response.text) ||
           !turn.search.reviewed(response.text))) return { kind: "transport" };
-      if (turn.page && response.kind !== (read ? "answer" : "page")) blocked = "Unexpected page response";
-      if (response.kind === "page" && (!turn.page?.matches(response.input) || hasTool)) blocked = "Page unavailable";
+      if (turn.selected && response.kind !== (read ? "answer" : turn.selected.kind)) blocked = "Unexpected tool response";
+      if (turn.selected && turn.selected.kind !== "page" && response.kind === "answer" &&
+          (read?.kind !== "tool" || read.outcome.state !== "success" || response.text !== read.outcome.text)) {
+        blocked = "Unexpected search result";
+      }
+      if (response.kind === "page" || response.kind === "glob" || response.kind === "grep") {
+        if (hasTool || response.kind !== turn.selected?.kind || !turn.selected.matches(response.input)) blocked = "Tool unavailable";
+      }
       if ((textOnly || turn.note) && response.kind === "write") blocked = "write unavailable";
       if (response.kind === "read" && (textOnly || hasTool || !turn.note?.matches(response.input))) blocked = "read unavailable";
       if (hasTool && response.kind === "write") blocked = "second write refused";

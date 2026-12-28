@@ -36,8 +36,8 @@ export class History {
   readTurns() {
     const runs = new Set<string>();
     const markers = this.db.prepare(`
-      SELECT run FROM turn_devices WHERE action IN ('read', 'page')
-      UNION SELECT run FROM turn_calls WHERE phase = 'initial' AND json_extract(response, '$.kind') IN ('read', 'page')
+      SELECT run FROM turn_devices WHERE action IN ('read', 'page', 'find')
+      UNION SELECT run FROM turn_calls WHERE phase = 'initial' AND json_extract(response, '$.kind') IN ('read', 'page', 'glob', 'grep')
     `);
     for (const row of markers.iterate()) runs.add(String(row.run));
     if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'turn_reads'").get()) {
@@ -46,14 +46,14 @@ export class History {
     return runs;
   }
 
-  audit(run: string, action: "submit" | "answer" | "search" | "page", device: string) {
+  audit(run: string, action: "submit" | "answer" | "search" | "page" | "find", device: string) {
     this.db.prepare(`
       INSERT INTO turn_devices VALUES (?, ?, ?)
       ON CONFLICT(run, action) DO UPDATE SET device = excluded.device
     `).run(run, action, device);
   }
 
-  selectedDevice(run: string, action: "search" | "page") {
+  selectedDevice(run: string, action: "search" | "page" | "find") {
     return this.db.prepare("SELECT device FROM turn_devices WHERE run = ? AND action = ?").get(run, action)?.device;
   }
 
@@ -185,10 +185,10 @@ export class History {
 
   project(
     assignment: Assignment, choice: Choice, events: JournalEvent[], containsCredential: (value: string) => boolean,
-    inspect: (runId: string) => OperationResult | undefined, read?: PublicFact, pageText?: string,
+    inspect: (runId: string) => OperationResult | undefined, read?: PublicFact, selectedText?: string,
   ): AuthorizedFact[] {
-    const facts: PublicFact[] = pageText === undefined ? this.#portable(assignment, events, inspect) :
-      [{ kind: "text", ref: "request." + assignment.turn, speaker: "owner", text: pageText }];
+    const facts: PublicFact[] = selectedText === undefined ? this.#portable(assignment, events, inspect) :
+      [{ kind: "text", ref: "request." + assignment.turn, speaker: "owner", text: selectedText }];
     if (read) facts.push(read);
     const disclosures: AuthorizedFact[] = [];
     for (const fact of facts) {
