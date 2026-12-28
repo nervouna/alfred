@@ -14,7 +14,7 @@ import {
 } from "./paired.ts";
 import { check, readDatabase, single } from "./selection.ts";
 
-const selection = pairedSelection.extend({
+const gatewaySelection = pairedSelection.extend({
   profile: z.literal("paired-busy-text"),
   primary: ChoiceSchema.strict(),
   clock: z.literal("2026-01-02T00:00:00.000Z"),
@@ -22,6 +22,11 @@ const selection = pairedSelection.extend({
     timeZone: z.literal("UTC"), dayMicros: z.literal(50_000), monthMicros: z.literal(100_000), runCapMicros: z.literal(20_000),
   }),
 });
+const serviceSelection = gatewaySelection.extend({
+  profile: z.literal("paired-service-busy-text"),
+  clock: z.literal("2026-01-02T12:00:00.000Z"),
+});
+const selection = z.discriminatedUnion("profile", [gatewaySelection, serviceSelection]);
 type Selection = z.infer<typeof selection>;
 const TextCharge = Charge.extend({ purpose: z.enum(["initial", "followUp"]) });
 
@@ -29,7 +34,7 @@ function plain(value: string) {
   check(value.trim() && value.isWellFormed() && !value.includes("\0") && !looksLikeSecret(value) && !/\bBearer\s+\S+/i.test(value));
 }
 
-function history(db: DatabaseSync, { principal, device, primary }: Selection) {
+function history(db: DatabaseSync, { principal, device, primary, profile }: Selection) {
   checkSchema(db, pairedSchema.commands);
   const { commands, events } = readBusyTextHistory(db, principal);
   const admissions = ordered(db, "journal_commands", commands.length);
@@ -93,6 +98,11 @@ function history(db: DatabaseSync, { principal, device, primary }: Selection) {
     return { receipt, intent, inputs, accepted, claimed, steering, replied, waiting, last };
   });
   check(cursor === events.length);
+  if (profile === "paired-service-busy-text") {
+    check(records.length === 1 && records[0]?.replied);
+    const { last } = records[0];
+    check(last.kind === "done" || (last.kind === "waiting" && last.text === "Interrupted text assignment"));
+  }
   return { records, events };
 }
 
