@@ -12,6 +12,7 @@ import { openHomeWithSpend } from "../budget/settings.ts";
 import { AppFeed } from "../feed/index.ts";
 import { homeGateway } from "../gateway/index.ts";
 import { openAppRunView } from "../run-view/index.ts";
+import type { DirectHost } from "../turn/direct.ts";
 import type { TurnHome } from "../turn/index.ts";
 import { piRuntime } from "../turn/pi.ts";
 import type { LocalRequest } from "../turn/runtime.ts";
@@ -24,7 +25,25 @@ export interface PrivateHomeOptions extends Scratch {
 
 const routes = /^\/api\/(ping|commands|settings|events|runs(?:\/[a-z0-9]{6})?)$/;
 
+async function interruptible<T>(signal: AbortSignal, invoke: () => T | Promise<T>) {
+  const cancelled = Promise.withResolvers<never>();
+  const abort = () => cancelled.reject(new Error("Interrupted"));
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    signal.throwIfAborted();
+    return await Promise.race([invoke(), cancelled.promise]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 async function recover(home: TurnHome, device: string) {
+  const direct = home.direct;
+  if (direct) {
+    const facts = home.pairedEvents(0);
+    const last = facts.findLast(fact => fact.conversationId === direct.botId);
+    if (last?.kind === "accepted") check(await direct.stop(last.runId));
+  }
   const history = home.events(0);
   const last = history.at(-1);
   if (!last || last.kind === "done" || last.kind === "failed" || last.kind === "stopped") return;
@@ -44,9 +63,8 @@ async function recover(home: TurnHome, device: string) {
 
 export async function openPrivateHome(options: PrivateHomeOptions) {
   const { answer, directory, mode, state, transport } = options;
-  const owner = { ...options.owner };
   check(typeof answer === "function");
-  const { devices, sources, database, workspace, verify } = provision({ ...options, owner });
+  const { owner, direct, devices, sources, database, workspace, verify, profile } = provision(options);
   const resources = new Resources();
   const rememberMirror = resources.remember.bind(resources);
   const hub = new JobHub();
@@ -98,6 +116,7 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
     try {
       check(!failed && !closing);
       verify();
+      profile?.verifyCommands();
       if (ready) check(resources.current(command) && resources.current(workbench));
       check(home?.authorizeApp(owner.id) && view && !view.error && view.refresh(rememberMirror));
     } catch (error) {
@@ -118,35 +137,44 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
 
   const runtime = piRuntime(async (request, signal) => {
     check(current() && request.provider === choice.provider && request.model === choice.model);
-    const cancelled = Promise.withResolvers<never>();
-    const abort = () => cancelled.reject(new Error("Interrupted"));
-    signal.addEventListener("abort", abort, { once: true });
-    try {
-      signal.throwIfAborted();
-      const text = await Promise.race([answer(request, signal), cancelled.promise]);
-      check(typeof text === "string" && text.trim() && current() && !home?.containsCredential(text));
-      return { kind: "answer", text };
-    } finally {
-      signal.removeEventListener("abort", abort);
-    }
+    const text = await interruptible(signal, () => answer(request, signal));
+    check(typeof text === "string" && text.trim() && current() && !home?.containsCredential(text));
+    return { kind: "answer", text };
   });
   const drive = runtime.drive;
   runtime.drive = host => ready ? drive(host) : Promise.resolve({ kind: "interrupted" });
 
+  const selected: DirectHost | undefined = direct && {
+    store: direct.store, botId: direct.botId, tier: direct.tier, choice: structuredClone(direct.choice),
+    current(clientId) {
+      if (!current()) return;
+      const decision = direct.current(clientId);
+      verify();
+      return decision;
+    },
+    async script(request, signal) {
+      check(current() && request.provider === direct.choice.provider && request.model === direct.choice.model);
+      const response = await interruptible(signal, () => direct.script(request, signal));
+      check(current());
+      return response;
+    },
+  };
+
   try {
     const session = openHomeWithSpend({
-      directory, token: owner.token, runCapMicros: cap, policy, runtime,
+      directory, token: owner.token, runCapMicros: cap, policy, runtime, direct: selected,
       computer: { id: "locked", hub, unlocked: () => false },
     });
     home = session.home;
     await recover(home, owner.id);
-    const gateway = homeGateway(home, choice);
+    verify();
+    const gateway = homeGateway(home, choice, undefined, selected && { direct: true });
     const changes = new EventLog(join(directory, "changes.jsonl"));
     const cursor = new AppFeed({
       database, mode, binding: sources, home: gateway.events, store: changes, onError: invalidate,
     });
     feed = cursor;
-    view = await openAppRunView(state, cursor);
+    view = await openAppRunView(state, cursor, selected && { directBotId: selected.botId });
     try {
       check(!view.error);
       resources.remember(viewRoot);
@@ -184,6 +212,7 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
             throw error;
           }
         },
+        bots: gateway.bots,
         uploads: { maxBytes: 4096, publish: () => ({ status: 403, body: { error: "No uploads" } }) },
       });
       const handle = createHandler({

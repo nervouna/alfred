@@ -7,7 +7,10 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 import type { Event, Run } from "../../api/schema.ts";
+import { BotStore } from "../../bots/store.ts";
+import { EventLog } from "../../events.ts";
 import { SPEECH_VOICE, SPEECH_VOICES } from "../../speech.ts";
+import type { DirectDecision } from "../turn/direct.ts";
 import { fixture } from "./fixture.ts";
 import type { BoundaryFault } from "./host.ts";
 
@@ -622,3 +625,391 @@ test("a broken read view or revoked binding cannot serve a previously valid snap
   await f.refused("resume");
   assert.deepEqual(f.attempts, []);
 });
+
+const walk = { type: "message.send", botId: "guide", clientId: "walk", text: "Which path?" } as const;
+const later = { ...walk, clientId: "later", text: "And then?" };
+const guide = {
+  provider: "maple", model: "maple-2",
+  turns: [
+    { role: "system", content: ["Guide\nLocal guide\nPRIVATE-route"] },
+    { role: "user", content: [walk.text] },
+  ],
+};
+const again = {
+  ...guide,
+  turns: [...guide.turns, { role: "assistant", content: ["Take the bridge."] }, { role: "user", content: [later.text] }],
+};
+
+function pair(f: ReturnType<typeof fixture>) {
+  const file = join(f.directory, "bots.json");
+  const store = new BotStore({ file, events: new EventLog(join(f.scratch("setup-"), "events.jsonl")) });
+  const bot = store.create({
+    id: walk.botId, name: "Guide", description: "Local guide", instructions: "PRIVATE-route",
+    model: "haiku", tools: [], runBudgetUsd: 0.002,
+  });
+  const choice = { provider: guide.provider, model: guide.model, disclose: ["text"] } as const;
+  const decisions: DirectDecision[] = [walk, later].map(command => ({
+    command: { ...command, input: "text" }, bot, choice, principal: "owner", origin: "paired-app",
+    deviceId: f.owner.id, actor: "main", role: "primary", attended: true, scope: "direct-text",
+  }));
+  return { file, store, paired: { botId: bot.id, tier: bot.model, choice, decisions } };
+}
+
+function receipts(directory: string) {
+  const db = new DatabaseSync(join(directory, "commands.sqlite"), { readOnly: true });
+  try {
+    return db.prepare("SELECT conversationId, clientId, runId FROM journal_commands ORDER BY rowid").all()
+      .map(row => [row.conversationId, row.clientId, row.runId]);
+  } finally {
+    db.close();
+  }
+}
+
+function admitted(events: Event[], request: { text: string; clientId: string; botId?: string }) {
+  const [input, running] = events;
+  assert.ok(input?.type === "message.created" && running?.type === "run.updated");
+  const id = running.data.id;
+  const speaker = request.botId ? { botId: request.botId } : {};
+  assert.deepEqual(input.data, {
+    ...speaker, id: "in-" + id, runId: id, direction: "in", channel: "app", clientId: request.clientId,
+    text: request.text, files: [], at: input.at,
+  });
+  assert.deepEqual(running.data, {
+    ...speaker, id, kind: "task", title: request.text, startedAt: input.at, status: "running", files: [], costUsd: 0,
+  });
+  return running.data;
+}
+
+async function cursors(host: Host, events: Event[]) {
+  await compare(host, events);
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE-|provider|deviceId|attemptId|bot\.updated/);
+  for (let after = 0; after <= events.length; after++) assert.deepEqual(await host.replay(after), events.slice(after));
+}
+
+test("paired chats recover a lost acknowledgement and a killed dispatch without sharing context or charges", async t => {
+  const f = fixture(t);
+  const { paired } = pair(f);
+  const a = await f.start("create", { paired });
+  const mainCall = a.next();
+  assert.equal((await a.api("commands", greeting)).status, 202);
+  assert.deepEqual(await mainCall, first);
+  const botCall = a.next();
+  await a.discard(walk, botCall);
+  assert.deepEqual(await botCall, guide);
+  const active = await a.until(4);
+  const primary = admitted(active, greeting);
+  const direct = admitted(active.slice(2), walk);
+  assert.notEqual(primary.id, direct.id);
+  const before = ledger(f.directory);
+  assert.deepEqual(before.attempts.map(row => [row.runId, row.model, row.runCapMicros, row.status]), [
+    [primary.id, first.model, 20_000, "dispatched"], [direct.id, guide.model, 2_000, "dispatched"],
+  ]);
+  await f.refused("resume", { paired });
+  assert.deepEqual(ledger(f.directory), before);
+  await compare(a, active);
+  assert.deepEqual(await a.api("commands", { ...walk, input: "text" }), duplicate);
+  assert.equal((await a.api("commands", { ...walk, text: "Changed" })).status, 409);
+  assert.equal((await a.api("commands", { ...greeting, clientId: walk.clientId })).status, 409);
+  assert.equal((await a.api("commands", { ...walk, clientId: greeting.clientId })).status, 409);
+  a.releaseDirect();
+  const partial = await a.until(6);
+  assert.deepEqual(partial.slice(0, 4), active);
+  const [reply, header] = partial.slice(4);
+  assert.ok(reply?.type === "message.created" && header?.type === "run.updated");
+  assert.deepEqual(reply.data, {
+    channel: "app", direction: "out", botId: walk.botId, runId: direct.id, id: "out-" + direct.id,
+    text: "Take the bridge.", files: [], at: reply.at,
+  });
+  assert.deepEqual(header.data, {
+    ...direct, status: "done", endedAt: reply.at, model: guide.model, costUsd: header.data.costUsd,
+  });
+  assert.ok(header.data.costUsd > 0);
+  await compare(a, partial);
+  a.release();
+  const done = await a.until(8);
+  assert.deepEqual(done.slice(0, 6), partial);
+  const main = done[7];
+  assert.ok(main?.type === "run.updated" && main.data.status === "done" && main.data.id === primary.id);
+  assert.ok(main.data.model === first.model && main.data.costUsd > 0);
+  const settled = ledger(f.directory);
+  const amounts = [main.data.costUsd, header.data.costUsd].map(cost => Math.round(cost * 1_000_000));
+  assert.deepEqual(settled.attempts, before.attempts.map((row, i) => ({ ...row, actualMicros: amounts[i], status: "settled" })));
+  const settings = await a.api("settings");
+  assert.equal(settings.status, 200);
+  assert.equal(settings.body.spentMonthUsd, (amounts[0]! + amounts[1]!) / 1_000_000);
+  assert.equal(settings.body.spentTodayUsd, settings.body.spentMonthUsd);
+  await cursors(a, done);
+  await a.close();
+
+  const b = await f.start("resume", { paired });
+  await cursors(b, done);
+  assert.deepEqual(await b.api("settings"), settings);
+  const next = b.next();
+  assert.equal((await b.api("commands", follow)).status, 202);
+  assert.deepEqual(await next, second);
+  const held = b.next();
+  assert.equal((await b.api("commands", later)).status, 202);
+  assert.deepEqual(await held, again);
+  b.release();
+  const pending = await b.until(14);
+  const nextMain = admitted(pending.slice(8), follow);
+  const nextBot = admitted(pending.slice(10), later);
+  assert.deepEqual(pending.slice(0, 8), done);
+  await compare(b, pending);
+  await b.kill();
+  const lost = ledger(f.directory);
+  assert.deepEqual(lost.attempts.slice(0, 2), settled.attempts);
+  const [complete, interrupted] = lost.attempts.slice(2);
+  assert.ok(complete?.runId === nextMain.id && complete.status === "settled");
+  assert.ok(interrupted?.runId === nextBot.id && interrupted.status === "dispatched");
+  assert.equal(interrupted.model, guide.model);
+  assert.equal(interrupted.actualMicros, null);
+  const maximum = Number(interrupted.maxMicros);
+  assert.ok(maximum > 0);
+  await f.refused("resume", { paired: { ...paired, choice: { ...paired.choice, model: first.model, provider: first.provider } } });
+  await f.refused("resume", { paired: { ...paired, decisions: [] } });
+  assert.deepEqual(ledger(f.directory), lost);
+  const c = await f.start("resume", { paired });
+  assert.notEqual(c.state, b.state);
+  assert.notEqual(c.transport, b.transport);
+  const recovered = await c.until(15);
+  assert.deepEqual(recovered.slice(0, 14), pending);
+  const last = recovered[14]!;
+  assert.equal(last.type, "run.updated");
+  assert.deepEqual(last.data, {
+    ...nextBot, status: "stopped", endedAt: last.at, model: guide.model,
+    costUsd: maximum / 1_000_000, error: "Unresolved model charge",
+  });
+  for (const body of [greeting, walk, follow, later]) assert.deepEqual(await c.api("commands", body), duplicate);
+  assert.deepEqual(await c.api("settings"), { status: 503, body: { error: "The spend is not available." } });
+  await cursors(c, recovered);
+  await c.close();
+  const d = await f.start("resume", { paired });
+  await cursors(d, recovered);
+  assert.deepEqual(await d.api("commands", later), duplicate);
+  await d.close();
+  assert.deepEqual(receipts(f.directory), [
+    ["alfred", greeting.clientId, primary.id], [walk.botId, walk.clientId, direct.id],
+    ["alfred", follow.clientId, nextMain.id], [walk.botId, later.clientId, nextBot.id],
+  ]);
+  const final = ledger(f.directory);
+  assert.deepEqual(final.approvals, lost.approvals);
+  assert.deepEqual(final.attempts, [
+    ...lost.attempts.slice(0, 3), { ...interrupted, status: "unresolved", reason: "dispatched at restart" },
+  ]);
+  assert.deepEqual(f.attempts, [first, guide, second, again]);
+  assert.deepEqual(fs.readdirSync(f.workspace), []);
+});
+
+test("a targeted stop does not wait for the direct script or affect the primary turn", { timeout: 30_000 }, async t => {
+  const f = fixture(t);
+  const { paired } = pair(f);
+  const a = await f.start("create", { paired });
+  const mainCall = a.next();
+  assert.equal((await a.api("commands", { ...greeting, botId: "alfred" })).status, 202);
+  assert.deepEqual(await mainCall, first);
+  const botCall = a.next();
+  assert.equal((await a.api("commands", walk)).status, 202);
+  assert.deepEqual(await botCall, guide);
+  const active = await a.until(4);
+  const main = admitted(active, greeting);
+  const bot = admitted(active.slice(2), walk);
+  const stop = { type: "run.stop", runId: bot.id };
+  assert.equal((await a.api("commands", stop, f.other.token)).status, 403);
+  assert.deepEqual(await a.api("commands", stop), { status: 202, body: { stopped: true } });
+  a.releaseDirect();
+  const stopped = await a.until(5);
+  assert.deepEqual(stopped.slice(0, 4), active);
+  const runs = await compare(a, stopped);
+  assert.deepEqual(runs.find(run => run.id === main.id), main);
+  const held = ledger(f.directory).attempts[1]!;
+  assert.equal(held.status, "unresolved");
+  assert.equal(held.runId, bot.id);
+  assert.deepEqual(runs.find(run => run.id === bot.id), {
+    ...bot, status: "stopped", endedAt: stopped[4]!.at, model: guide.model,
+    costUsd: Number(held.maxMicros) / 1_000_000, error: "Unresolved model charge",
+  });
+  a.release();
+  const done = await a.until(7);
+  assert.deepEqual(done.slice(0, 5), stopped);
+  const end = done[6];
+  assert.ok(end?.type === "run.updated" && end.data.id === main.id && end.data.status === "done");
+  assert.equal((await a.api("settings")).status, 503);
+  await a.close();
+  const b = await f.start("resume", { paired });
+  await cursors(b, done);
+  assert.deepEqual(await b.api("commands", walk), duplicate);
+  assert.deepEqual(f.attempts, [first, guide]);
+  await b.close();
+});
+
+test("a stored profile cannot enable direct chat or change an existing private home", async t => {
+  const f = fixture(t);
+  const a = await f.start("create");
+  assert.equal((await a.api("commands", walk)).status, 503);
+  await a.close();
+  const before = ledger(f.directory);
+  const { file, paired } = pair(f);
+  await f.refused("resume", { paired });
+  await f.refused("resume");
+  fs.unlinkSync(file);
+  await f.refused("resume", { paired });
+  await f.refused("resume", { direct: null });
+  assert.deepEqual(ledger(f.directory), before);
+  const b = await f.start("resume");
+  assert.deepEqual(await b.replay(), []);
+  await b.close();
+  assert.deepEqual(f.attempts, []);
+});
+
+test("a paired home refuses an identical replacement between opens and resumes with the original source", async t => {
+  const f = fixture(t);
+  const { file, paired } = pair(f);
+  const a = await f.start("create", { paired });
+  const call = a.next();
+  assert.equal((await a.api("commands", walk)).status, 202);
+  assert.deepEqual(await call, guide);
+  a.releaseDirect();
+  const done = await a.until(4);
+  await a.close();
+
+  const b = await f.start("resume", { paired });
+  await cursors(b, done);
+  await b.close();
+  const snapshot = ledger(f.directory);
+  const original = join(f.scratch("original-"), "bots.json");
+  fs.renameSync(file, original);
+  fs.copyFileSync(original, file);
+  assert.notEqual(fs.statSync(file).ino, fs.statSync(original).ino);
+  assert.deepEqual(fs.readFileSync(file), fs.readFileSync(original));
+  await f.refused("resume", { paired });
+  assert.deepEqual(ledger(f.directory), snapshot);
+
+  fs.renameSync(original, file);
+  const c = await f.start("resume", { paired });
+  await cursors(c, done);
+  assert.deepEqual(await c.api("commands", walk), duplicate);
+  await c.close();
+  assert.deepEqual(f.attempts, [guide]);
+});
+
+test("verify the selected bot, device and profile before creating or recovering the writer", async t => {
+  const f = fixture(t);
+  const { paired, store, file } = pair(f);
+  await f.refused("create");
+  for (const change of [
+    { tier: "opus" }, { botId: "other" }, { choice: undefined }, { choice: { ...paired.choice, disclose: ["tool"] } },
+  ]) await f.refused("create", { paired: { ...paired, ...change } });
+  assert.deepEqual(fs.readdirSync(f.directory).sort(), ["bots.json", "devices", "workspace"]);
+  const a = await f.start("create", { paired });
+  for (const command of [
+    { ...walk, clientId: "no-decision" }, { ...walk, text: "Changed" }, { ...walk, input: "voice" },
+    { ...walk, text: "/stop" }, { ...walk, text: f.owner.token },
+  ]) assert.equal((await a.api("commands", command)).status, 400);
+  assert.equal((await a.api("commands", { ...walk, botId: "other" })).status, 404);
+  for (const device of [f.other, f.computer, f.trigger]) {
+    assert.equal((await a.api("commands", walk, device.token)).status, 403);
+  }
+  for (const path of ["bots", "tasks", "runner/stream", "files/bots.json"]) assert.equal((await a.api(path)).status, 404);
+  assert.deepEqual(await a.replay(), []);
+  assert.deepEqual(receipts(f.directory), []);
+  await a.close();
+  const snapshot = ledger(f.directory);
+  await f.refused("resume");
+  await f.refused("resume", { paired, owner: f.other });
+  await f.refused("resume", { paired, binding: randomUUID() });
+  const saved = fs.readFileSync(file);
+  const original = join(f.scratch("original-"), "bots.json");
+  fs.renameSync(file, original);
+  const bot = store.update(walk.botId, { instructions: "Different route." });
+  const changed = fs.readFileSync(file);
+  fs.renameSync(original, file);
+  fs.writeFileSync(file, changed);
+  await f.refused("resume", { paired: { ...paired, decisions: paired.decisions.map(decision => ({ ...decision, bot })) } });
+  fs.writeFileSync(file, saved);
+  assert.deepEqual(ledger(f.directory), snapshot);
+  const b = await f.start("resume", { paired });
+  const replacement = join(f.scratch("replacement-"), "bots.json");
+  fs.copyFileSync(file, replacement);
+  fs.renameSync(replacement, file);
+  assert.equal((await b.api("runs")).status, 503);
+  assert.equal((await b.api("commands", walk)).status, 503);
+  await b.close();
+  assert.deepEqual(f.attempts, []);
+});
+
+test("a role with tools cannot open a private service", async t => {
+  const f = fixture(t);
+  const { paired, store } = pair(f);
+  store.update(walk.botId, { tools: ["WebFetch"] });
+  await f.refused("create", { paired });
+  assert.deepEqual(fs.readdirSync(f.directory).sort(), ["bots.json", "devices", "workspace"]);
+});
+
+test("a replacement run mirror remains untouched after losing the direct host", async t => {
+  const f = fixture(t);
+  const { paired } = pair(f);
+  const host = await f.start("create", { paired });
+  const call = host.next();
+  assert.equal((await host.api("commands", walk)).status, 202);
+  assert.deepEqual(await call, guide);
+  await host.until(2);
+  await host.change("withdraw");
+  const root = join(host.state, "workbench");
+  const mirror = join(root, "runs.jsonl");
+  const replacement = join(f.scratch("replacement-"), "runs.jsonl");
+  fs.copyFileSync(mirror, replacement);
+  const original = fs.statSync(replacement);
+  fs.renameSync(replacement, mirror);
+  host.releaseDirect();
+  assert.equal((await host.api("runs")).status, 503);
+  await host.close();
+  assert.deepEqual(fs.readdirSync(root), ["runs.jsonl"]);
+  assert.equal(fs.statSync(mirror).ino, original.ino);
+});
+
+for (const change of ["withdraw", "replace", "device", "stall"] as const) {
+  test("a direct dispatch cannot retain a listener or publish after " + change, { timeout: 30_000 }, async t => {
+    const f = fixture(t);
+    const { paired } = pair(f);
+    const a = await f.start("create", { paired });
+    const botCall = a.next();
+    assert.equal((await a.api("commands", walk)).status, 202);
+    assert.deepEqual(await botCall, guide);
+    const active = await a.until(2);
+    const stream = await a.open("/api/events");
+    stream.resume();
+    try {
+      if (change === "device") f.devices.revokeDevice(f.owner.id);
+      if (change === "withdraw" || change === "replace") await a.change(change);
+      if (change !== "stall") {
+        a.releaseDirect();
+        for (const path of ["runs", "settings", "events"]) assert.equal((await a.api(path)).status, 503);
+        assert.equal((await a.api("commands", greeting)).status, 503);
+      }
+      await a.close();
+    } finally {
+      stream.destroy();
+    }
+    assert.deepEqual(fs.readdirSync(a.transport), []);
+    assert.deepEqual(fs.readdirSync(a.state), []);
+    const db = new DatabaseSync(join(f.directory, "commands.sqlite"), { readOnly: true });
+    try {
+      const events = db.prepare("SELECT body FROM journal_events ORDER BY id").all();
+      assert.deepEqual(events.map(row => JSON.parse(String(row.body)).kind), ["accepted", "claimed", "stopped"]);
+    } finally {
+      db.close();
+    }
+    if (change === "device") {
+      await f.refused("resume", { paired });
+    } else {
+      const b = await f.start("resume", { paired });
+      const stopped = await b.until(3);
+      assert.deepEqual(stopped.slice(0, 2), active);
+      await cursors(b, stopped);
+      assert.deepEqual(await b.api("commands", walk), duplicate);
+      await b.close();
+    }
+    assert.deepEqual(f.attempts, [guide]);
+  });
+}

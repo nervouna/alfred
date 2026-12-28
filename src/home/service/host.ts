@@ -4,6 +4,9 @@ import { registerHooks } from "node:module";
 import { join } from "node:path";
 import { mock } from "node:test";
 
+import type { DirectDecision, DirectHost } from "../turn/direct.ts";
+import type { LocalRequest } from "../turn/runtime.ts";
+
 let resolved = 0;
 registerHooks({
   resolve(specifier, context, next) {
@@ -16,9 +19,11 @@ registerHooks({
 });
 process.umask(0o077);
 export type BoundaryFault = "replace-settings";
-const [{ failPublish, boundaryFault: requested, ...options }] = await once(process, "message");
+const [{ failPublish, paired, boundaryFault: requested, ...options }] = await once(process, "message");
 const boundaryFault: BoundaryFault | undefined = requested;
 const { openPrivateHome } = await import("./index.ts");
+const { BotStore } = await import("../../bots/store.ts");
+const { EventLog } = await import("../../events.ts");
 const rename = fs.renameSync;
 const interruptPublish = failPublish || boundaryFault === "replace-settings";
 if (interruptPublish) {
@@ -36,22 +41,55 @@ if (interruptPublish) {
 }
 const finished = Promise.withResolvers<void>();
 let release = Promise.withResolvers<void>();
+let releaseDirect = Promise.withResolvers<void>();
+let direct: DirectHost | undefined;
+const decisions = new Map<string, DirectDecision>();
+
+function report({ provider, model, messages }: LocalRequest) {
+  const turns = messages.map(entry => {
+    const message = entry as { role: string; content: string | { text: string }[] };
+    const content = typeof message.content === "string" ? [message.content] : message.content.map(part => part.text);
+    return { role: message.role, content };
+  });
+  process.send?.({ provider, model, turns });
+}
+
 function control(message: string) {
   if (message === "close") finished.resolve();
   if (message === "release") release.resolve();
+  if (message === "release-direct") releaseDirect.resolve();
+  if (message === "withdraw") {
+    decisions.clear();
+    process.send?.(message);
+  }
+  if (message === "replace" && direct) {
+    direct.script = () => ({ kind: "answer", text: "Unexpected script" });
+    process.send?.(message);
+  }
 }
 process.on("message", control);
 try {
+  if (paired) {
+    for (const decision of paired.decisions) decisions.set(decision.command.clientId, decision);
+    const store = new BotStore({
+      file: join(options.directory, "bots.json"), events: new EventLog(join(options.transport, "private.jsonl")),
+    });
+    direct = {
+      store, botId: paired.botId, tier: paired.tier, choice: paired.choice,
+      current: id => decisions.get(id),
+      async script(request) {
+        releaseDirect = Promise.withResolvers<void>();
+        report(request);
+        await releaseDirect.promise;
+        return { kind: "answer", text: "Take the bridge." };
+      },
+    };
+  }
   const service = await openPrivateHome({
-    ...options,
-    async answer({ provider, model, messages }) {
+    direct, ...options,
+    async answer(request: LocalRequest) {
       release = Promise.withResolvers<void>();
-      const turns = messages.map(entry => {
-        const message = entry as { role: string; content: string | { text: string }[] };
-        const content = typeof message.content === "string" ? [message.content] : message.content.map(part => part.text);
-        return { role: message.role, content };
-      });
-      process.send?.({ provider, model, turns });
+      report(request);
       await release.promise;
       return "Synthetic answer.";
     },
