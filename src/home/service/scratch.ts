@@ -7,8 +7,10 @@ import { isDeepStrictEqual } from "node:util";
 
 import { BotSchema, DEFAULT_BOT_ID } from "../../api/schema.ts";
 import { BotStore } from "../../bots/store.ts";
+import { EventLog } from "../../events.ts";
 import { STATE_DIR, WORKSPACE_DIR } from "../../store.ts";
 import { DeviceStore } from "../../workbench/devices.ts";
+import { selectCatalogs, type Catalogs } from "../run-view/catalogs.ts";
 import type { DirectDecision, DirectHost } from "../turn/direct.ts";
 import { destinations } from "../turn/runtime.ts";
 import { safe } from "../turn/search.ts";
@@ -29,6 +31,12 @@ export interface Scratch {
     bot: DirectDecision["bot"];
     choice: DirectDecision["choice"];
   } | undefined;
+  catalogs?: () => (Catalogs & {
+    principal: "owner";
+    scope: "read-synthetic-catalogs";
+    binding: string;
+    deviceId: string;
+  }) | undefined;
   speech?: {
     record(request: { bin: string; args: string[]; timeoutMs: number }): boolean | Promise<boolean>;
     observe?(id: string): void | Promise<void>;
@@ -67,6 +75,7 @@ function verifyBinding(path: string, binding: { owner: string; home: string; sto
 }
 
 const files = ["writer.sqlite", "commands.sqlite", "core.sqlite", "changes.jsonl"];
+const catalogFiles = ["tasks.json", "ideas.json"];
 const allowed = ["devices", "workspace", ...files, "engines", "feed.sqlite"];
 const environment = new Set(["HOME", "TMPDIR", "ALFRED_STATE_DIR", "ALFRED_WORKSPACE", "ALFRED_WORKBENCH_STATE"]);
 
@@ -116,6 +125,56 @@ function bindDirect(host: DirectHost, directory: string, owner: Scratch["owner"]
 
   verify();
   return { scope, bot, choice, verify, verifyCommands };
+}
+
+function bindCatalogs(options: Scratch, botId: string) {
+  const { catalogs, directory, binding, mode } = options;
+  const deviceId = options.owner.id;
+  check(typeof catalogs === "function");
+  const requested = catalogs();
+  check(requested && Array.isArray(requested.history));
+  const taskFile = join(directory, "tasks.json");
+  const ideaFile = join(directory, "ideas.json");
+  const log = join(directory, "changes.jsonl");
+  const events = new EventLog(log);
+
+  function stamp(path: string) {
+    return privatePath(path, false) + ":" + fs.lstatSync(path, { bigint: true }).ctimeNs;
+  }
+
+  const source = [stamp(taskFile), stamp(ideaFile), privatePath(log, false)];
+  const selected = selectCatalogs({
+    tasks: JSON.parse(fs.readFileSync(taskFile, "utf8")),
+    ideas: JSON.parse(fs.readFileSync(ideaFile, "utf8")),
+    history: events.contiguousSnapshot().readSince(0, requested.history.length),
+  }, botId);
+  const approval = { ...selected, principal: "owner", scope: "read-synthetic-catalogs", binding, deviceId };
+  check(isDeepStrictEqual(requested, approval));
+  const text = JSON.stringify(selected);
+  check(!text.includes(deviceId) && !text.includes(binding));
+  const scope = createHash("sha256").update(JSON.stringify([source, approval])).digest("hex");
+  function verifyApproval() {
+    check(catalogs && options.catalogs === catalogs && isDeepStrictEqual(catalogs(), approval));
+  }
+  function verifySources() {
+    check(stamp(taskFile) === source[0] && stamp(ideaFile) === source[1] && privatePath(log, false) === source[2]);
+  }
+  function verify() {
+    verifyApproval();
+    verifySources();
+    check(isDeepStrictEqual(JSON.parse(fs.readFileSync(taskFile, "utf8")), selected.tasks));
+    check(isDeepStrictEqual(JSON.parse(fs.readFileSync(ideaFile, "utf8")), selected.ideas));
+    const snapshot = events.contiguousSnapshot();
+    const count = selected.history.length;
+    check(isDeepStrictEqual(snapshot.readSince(0, count), selected.history));
+    const tail = snapshot.readSince(count, snapshot.lastId());
+    check(tail.every(event => event.type === "settings.updated"));
+    const lines = [...selected.history, ...tail].map(event => JSON.stringify(event) + "\n");
+    check(fs.readFileSync(log, "utf8") === lines.join(""));
+  }
+  verify();
+  if (mode === "create") check(events.lastId() === selected.history.length);
+  return { selected, text, scope, taskFile, verify, verifyApproval, verifySources };
 }
 
 export function provision(options: Scratch) {
@@ -170,13 +229,20 @@ export function provision(options: Scratch) {
     check(isDeepStrictEqual(devices.authenticate(owner.token), phone));
   }
   verifyListing();
+  if (options.catalogs !== undefined) check(listed);
+  const catalogs = listed && options.catalogs !== undefined ? bindCatalogs(options, listed.bot.id) : undefined;
   if (mode === "create") {
-    check(entries.length === (profile ? 3 : 2));
-    for (const name of files) fs.closeSync(fs.openSync(join(directory, name), "wx", 0o600));
+    const expected = 2 + Number(!!profile) + (catalogs ? catalogFiles.length + 1 : 0);
+    check(entries.length === expected);
+    for (const name of files) {
+      if (catalogs && name === "changes.jsonl") continue;
+      fs.closeSync(fs.openSync(join(directory, name), "wx", 0o600));
+    }
     fs.mkdirSync(engines, { mode: 0o700 });
   } else {
     for (const name of entries) {
       if (allowed.includes(name) || (profile && name === "bots.json")) continue;
+      if (catalogs && catalogFiles.includes(name)) continue;
       check(/^(writer|commands|core|feed)\.sqlite-journal$/.test(name));
       privatePath(join(directory, name), false);
     }
@@ -196,6 +262,10 @@ export function provision(options: Scratch) {
       stamp.push(listed.scope, JSON.stringify(phone), privatePath(file, false), String(fs.lstatSync(file, { bigint: true }).ctimeNs));
     }
     if (speech) stamp.push("synthetic-speech");
+    if (catalogs) {
+      catalogs.verifySources();
+      stamp.push("read-synthetic-catalogs", catalogs.scope);
+    }
     return JSON.stringify([binding, directory, roots[0], tokenSha256, privatePath(engines, true), ...stamp]);
   }
   const sources = { owner: phone.id, home: source(), store: "voice" };
@@ -205,6 +275,7 @@ export function provision(options: Scratch) {
   }
   function verify() {
     verifyListing();
+    catalogs?.verify();
     paths.forEach((path, i) => check(privatePath(path, true) === roots[i]));
     privatePath(workspace, true);
     privatePath(devicesDir, true);
@@ -219,8 +290,14 @@ export function provision(options: Scratch) {
       profile?.verify();
     }
   }
+  function verifyResponse() {
+    if (!catalogs) return;
+    catalogs.verifyApproval();
+    verifyListing();
+    check(source() === sources.home);
+  }
   verify();
-  return { owner, direct, speech, devices, sources, database, workspace, verify, profile, listedBot: listed?.bot };
+  return { owner, direct, speech, devices, sources, database, workspace, verify, verifyResponse, profile, listedBot: listed?.bot, catalogs };
 }
 
 export class Resources {

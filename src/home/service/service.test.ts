@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
-import { BotListSchema, type Bot, type Event, type Run } from "../../api/schema.ts";
+import { BotListSchema, IdeaListSchema, SettingsDetailSchema, TaskListSchema, type Bot, type Event, type Run } from "../../api/schema.ts";
 import { BotStore } from "../../bots/store.ts";
 import { EventLog } from "../../events.ts";
+import { IdeaStore } from "../../ideas/store.ts";
 import { SPEECH_VOICE, SPEECH_VOICES } from "../../speech.ts";
+import { writeJson } from "../../store.ts";
+import { TaskStore } from "../../tasks/store.ts";
 import type { DirectDecision } from "../turn/direct.ts";
 import { fixture } from "./fixture.ts";
 import type { BoundaryFault } from "./host.ts";
@@ -1203,6 +1207,385 @@ test("a listed profile cannot publish a credential or keep a mirror after failed
     paired: { ...paired, decisions: [] }, approval: { ...approval, bot },
   });
 });
+
+function startup(f: ReturnType<typeof fixture>, populated = true) {
+  const options = listed(f);
+  const file = join(f.directory, "changes.jsonl");
+  const taskFile = join(f.directory, "tasks.json");
+  const ideaFile = join(f.directory, "ideas.json");
+  fs.writeFileSync(file, "", { flag: "wx", mode: 0o600 });
+  const events = new EventLog(file);
+  let instant = Date.parse("2026-01-02T08:00:00Z");
+  function now() {
+    instant += 1000;
+    return new Date(instant);
+  }
+  const taskStore = new TaskStore({ file: taskFile, events, now });
+  const ideaStore = new IdeaStore({ file: ideaFile, events, now });
+  if (populated) {
+    const task = taskStore.create({
+      botId: options.paired.botId, title: "Crossings", brief: "Review the crossings.",
+      schedule: { kind: "weekly", days: [2, 5], time: "09:15", until: "2026-04-01" },
+    }, "manual");
+    taskStore.update(task.id, { status: "paused" });
+    const draft = {
+      title: "A trail map", why: "Compare the paths.", brief: "Sketch the trails.",
+      model: "haiku", estimateUsd: 0.01, kind: "once",
+    } as const;
+    const runId = "k7m2qa";
+    const ideas = ideaStore.add([draft, { ...draft, title: "A footbridge map" }], runId);
+    assert.equal(ideas.length, 2);
+    writeJson(ideaFile, {
+      ideas, lastGeneration: {
+        runId, endedAt: now().toISOString(), status: "done", trigger: "requested", added: 2, note: "Two maps.",
+      },
+    });
+  } else {
+    writeJson(taskFile, { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, tasks: taskStore.list() });
+    writeJson(ideaFile, { ideas: ideaStore.list() });
+  }
+  const tasks = TaskListSchema.parse(JSON.parse(fs.readFileSync(taskFile, "utf8")));
+  const ideas = IdeaListSchema.parse(JSON.parse(fs.readFileSync(ideaFile, "utf8")));
+  assert.deepEqual(tasks.tasks, taskStore.list());
+  const reopened = new IdeaStore({ events, file: ideaFile });
+  assert.deepEqual(ideas.ideas, reopened.list());
+  assert.deepEqual(ideas.lastGeneration, reopened.lastGeneration());
+  const catalogApproval = {
+    principal: "owner", scope: "read-synthetic-catalogs", binding: f.binding, deviceId: f.owner.id,
+    tasks, ideas, history: events.readSince(0),
+  };
+  return { ...options, catalogApproval };
+}
+
+async function connected(host: Host, options: ReturnType<typeof startup>) {
+  const approval = options.catalogApproval;
+  async function read(name: "tasks" | "ideas") {
+    const response = await host.open("/api/" + name);
+    let text = "";
+    response.setEncoding("utf8");
+    for await (const chunk of response) text += chunk;
+    assert.equal(response.statusCode, 200);
+    assert.equal(response.headers["content-type"], "application/json; charset=utf-8");
+    assert.equal(text, JSON.stringify(approval[name]));
+    const schema = name === "tasks" ? TaskListSchema : IdeaListSchema;
+    assert.deepEqual(schema.parse(JSON.parse(text)), approval[name]);
+  }
+  const [bot, settings] = await Promise.all([
+    directory(host, options.approval.bot), host.api("settings"), read("tasks"), read("ideas"),
+  ]);
+  assert.equal(settings.status, 200);
+  const detail = SettingsDetailSchema.parse(settings.body);
+  assert.equal(detail.settings.ideasAt, null);
+  return { bot, detail };
+}
+
+async function deniedCatalogs(f: ReturnType<typeof fixture>, host: Host, options: ReturnType<typeof startup>) {
+  const { tasks, ideas } = options.catalogApproval;
+  const taskId = tasks.tasks[0]?.id ?? "a2m3qa";
+  const ideaId = ideas.ideas[0]?.id ?? "b3n4qa";
+  for (const name of ["tasks", "ideas"]) {
+    for (const device of [f.other, f.trigger, f.computer]) {
+      const response = await host.api(name, undefined, device.token, { "Alfred-Device-Id": f.owner.id });
+      assert.equal(response.status, 403);
+      assert.doesNotMatch(JSON.stringify(response), /Crossings|trail map/);
+    }
+    assert.equal((await host.api(name, undefined, "unknown")).status, 401);
+    assert.equal((await host.api(name, {})).status, 405);
+  }
+  for (const path of ["tasks/" + taskId, "ideas/" + ideaId, "files/tasks.json", "push", "speech/out"]) {
+    assert.equal((await host.api(path)).status, 404);
+  }
+  const run = { type: "task.run", taskId, payload: "Start" };
+  assert.equal((await host.api("commands", run, f.trigger.token)).status, 403);
+  const brief = { title: "Trip", brief: "Prepare a map.", model: "haiku", budgetUsd: 1 };
+  for (const command of [
+    run, { type: "task.update", taskId, status: "active" },
+    { type: "task.create", ...brief, schedule: { kind: "interval", hours: 8 } },
+    { type: "idea.generate" }, { type: "idea.accept", ideaId, ...brief }, { type: "idea.reject", ideaId, reason: "not-now" },
+  ]) assert.equal((await host.api("commands", command)).status, 503);
+}
+
+for (const kind of ["empty", "populated"]) {
+  test("paired startup reads " + kind + " catalogs alongside chat and after restart", async t => {
+    const f = fixture(t);
+    const options = startup(f, kind === "populated");
+    const { history } = options.catalogApproval;
+    const a = await f.start("create", options);
+    const before = ledger(f.directory);
+    const { bot, detail } = await connected(a, options);
+    assert.equal(detail.spentTodayUsd, 0);
+    await deniedCatalogs(f, a, options);
+    await f.refused("resume", options);
+    await cursors(a, history);
+    assert.deepEqual(ledger(f.directory), before);
+    assert.deepEqual(f.attempts, []);
+    const command = { ...walk, botId: bot.id };
+    const dispatch = a.next();
+    assert.equal((await a.api("commands", command)).status, 202);
+    const expected = {
+      ...guide, turns: [
+        { role: "system", content: [[bot.name, bot.description, bot.instructions].join("\n")] },
+        { role: "user", content: [walk.text] },
+      ],
+    };
+    assert.deepEqual(await dispatch, expected);
+    const active = await a.until(history.length + 2);
+    assert.deepEqual(active.slice(0, history.length), history);
+    const direct = admitted(active.slice(history.length), command);
+    await connected(a, options);
+    a.releaseDirect();
+    const done = await a.until(history.length + 4);
+    assert.deepEqual(done.slice(0, active.length), active);
+    const reply = done.at(-2);
+    const terminal = done.at(-1);
+    assert.ok(reply?.type === "message.created" && reply.data.text === "Take the bridge." && reply.data.botId === bot.id);
+    assert.ok(terminal?.type === "run.updated" && terminal.data.status === "done" && terminal.data.id === direct.id);
+    assert.ok(terminal.data.costUsd > 0);
+    const settled = ledger(f.directory);
+    const after = await connected(a, options);
+    assert.equal(after.detail.spentTodayUsd, terminal.data.costUsd);
+    await cursors(a, done);
+    await a.close();
+    assert.deepEqual(fs.readdirSync(a.state), []);
+    assert.deepEqual(fs.readdirSync(a.transport), []);
+    const b = await f.start("resume", options);
+    assert.notEqual(b.state, a.state);
+    assert.notEqual(b.transport, a.transport);
+    assert.deepEqual(await connected(b, options), after);
+    await deniedCatalogs(f, b, options);
+    assert.deepEqual(await b.api("commands", command), duplicate);
+    await cursors(b, done);
+    assert.deepEqual(ledger(f.directory).attempts, settled.attempts);
+    assert.deepEqual(ledger(f.directory).approvals, settled.approvals);
+    const primary = b.next();
+    assert.equal((await b.api("commands", greeting)).status, 202);
+    assert.deepEqual(await primary, first);
+    await connected(b, options);
+    b.release();
+    const complete = await b.until(done.length + 4);
+    assert.deepEqual(complete.slice(0, done.length), done);
+    const main = admitted(complete.slice(done.length), greeting);
+    await cursors(b, complete);
+    assert.deepEqual(receipts(f.directory), [[bot.id, walk.clientId, direct.id], ["alfred", greeting.clientId, main.id]]);
+    assert.deepEqual(f.attempts, [expected, first]);
+    assert.equal(ledger(f.directory).attempts.length, 2);
+    assert.deepEqual(new EventLog(join(f.directory, "changes.jsonl")).readSince(0), history);
+    assert.deepEqual(fs.readdirSync(f.workspace), []);
+    await b.close();
+    assert.deepEqual(fs.readdirSync(b.state), []);
+  });
+}
+
+test("a later listed mirror read cannot transfer ownership of a replaced settings file", async t => {
+  const f = fixture(t);
+  const options = startup(f);
+  const a = await f.start("create", { ...options, fault: { name: "ideas", action: "swap-settings" } });
+  assert.equal((await a.api("commands", update)).status, 200);
+  assert.equal((await a.api("settings")).body.settings.speechVoice, update.speechVoice);
+  const root = join(a.state, "workbench");
+  const file = join(root, "settings.json");
+  const before = fs.lstatSync(file);
+  const contents = fs.readFileSync(file);
+  const response = await a.api("ideas");
+  const replacement = fs.lstatSync(file);
+  assert.notEqual(replacement.ino, before.ino);
+  await a.close();
+  assert.deepEqual(fs.readdirSync(root), ["settings.json"]);
+  assert.equal(fs.lstatSync(file).ino, replacement.ino);
+  assert.deepEqual(fs.readFileSync(file), contents);
+  assert.deepEqual(response, { status: 503, body: "" });
+  assert.deepEqual(f.attempts, []);
+});
+
+for (const [name, action, after] of [
+  ["tasks", "move", "ideas.json"], ["ideas", "move", "changes.jsonl"],
+  ["tasks", "unlist-late", "ideas.json"], ["bots", "withdraw-late", "ideas.json"],
+  ["bots", "different-bots"], ["ideas", "malformed"],
+] as const) {
+  test("close the live stream on " + action + " before publishing listed " + name, async t => {
+    const f = fixture(t);
+    const options = startup(f);
+    const moved = join(f.scratch("moved-"), name + ".json");
+    const source = join(f.directory, name + ".json");
+    const before = fs.readFileSync(source);
+    const contents = action === "different-bots" ? JSON.stringify({ bots: [] }) : "{";
+    const a = await f.start("create", { ...options, fault: { name, action, after, moved, contents } });
+    const stream = await a.open("/api/events");
+    assert.equal(stream.statusCode, 200);
+    const closed = new Promise<void>(resolve => stream.once("close", resolve));
+    stream.resume();
+    const response = await a.api(name);
+    if (action === "move") {
+      assert.deepEqual(fs.readFileSync(moved), before);
+      assert.equal(fs.existsSync(source), false);
+    }
+    assert.deepEqual(response, { status: 503, body: "" });
+    const deadline = AbortSignal.timeout(5_000);
+    await Promise.race([closed, once(deadline, "abort")]);
+    assert.ok(!deadline.aborted && stream.destroyed);
+    assert.deepEqual(await a.api("settings"), { status: 503, body: "" });
+    await a.close();
+    if (action === "different-bots" || action === "malformed") {
+      assert.deepEqual(fs.readdirSync(join(a.state, "workbench")), [name + ".json"]);
+      assert.equal(fs.readFileSync(join(a.state, "workbench", name + ".json"), "utf8"), contents);
+    } else assert.deepEqual(fs.readdirSync(a.state), []);
+    assert.deepEqual(f.attempts, []);
+  });
+}
+
+test("an interrupted catalog reopen preserves a byte-identical replacement settings mirror", async t => {
+  const f = fixture(t);
+  const options = startup(f);
+  const { history } = options.catalogApproval;
+  const a = await f.start("create", options);
+  assert.equal((await connected(a, options)).detail.settings.speechVoice, SPEECH_VOICE);
+  assert.equal((await a.api("commands", update)).status, 200);
+  const changed = await a.until(history.length + 1);
+  assert.deepEqual(changed.slice(0, -1), history);
+  assert.equal(changed.at(-1)?.type, "settings.updated");
+  const before = await connected(a, options);
+  assert.equal(before.detail.settings.speechVoice, update.speechVoice);
+  const bytes = fs.readFileSync(join(a.state, "workbench", "settings.json"));
+  await a.close();
+  const state = f.scratch("view-");
+  const boundaryFault: BoundaryFault = "replace-settings";
+  await f.refused("resume", { ...options, state, boundaryFault });
+  const root = join(state, "workbench");
+  assert.deepEqual(fs.readdirSync(state), ["workbench"]);
+  assert.deepEqual(fs.readdirSync(root), ["settings.json"]);
+  assert.deepEqual(fs.readFileSync(join(root, "settings.json")), bytes);
+  const b = await f.start("resume", options);
+  assert.deepEqual(await connected(b, options), before);
+  await cursors(b, changed);
+  await b.close();
+  assert.deepEqual(fs.readFileSync(join(root, "settings.json")), bytes);
+  assert.deepEqual(f.attempts, []);
+});
+
+test("a catalog approval cannot publish a bot withdrawn after the directory read", async t => {
+  const f = fixture(t);
+  const boundaryFault: BoundaryFault = "unlist-after-bot-read";
+  const a = await f.start("create", { ...startup(f), boundaryFault });
+  assert.equal((await a.api("tasks")).status, 200);
+  const withdrawn = a.next();
+  const response = await a.api("bots");
+  assert.equal(await withdrawn, "listing-withdrawn");
+  assert.deepEqual(response, { status: 503, body: "" });
+  assert.deepEqual(await a.api("ideas"), { status: 503, body: "" });
+  await a.close();
+  assert.deepEqual(fs.readdirSync(a.state), []);
+  assert.deepEqual(f.attempts, []);
+});
+
+test("startup catalogs require the exact selected lists, evidence, paired device and independent live rights", async t => {
+  const f = fixture(t);
+  const options = startup(f);
+  const { catalogApproval, paired, approval } = options;
+  const { tasks, ideas, history } = catalogApproval;
+  for (const change of [
+    { principal: "peer" }, { deviceId: f.other.id }, { binding: randomUUID() }, { scope: "show-synthetic-bot" },
+    { tasks: { ...tasks, tasks: [] } }, { ideas: { ideas: ideas.ideas } }, { history: history.slice(1) },
+    { ideas: { ...ideas, ideas: ideas.ideas.toReversed() } }, { path: f.workspace },
+  ]) await f.refused("create", { ...options, catalogApproval: { ...catalogApproval, ...change } });
+  await f.refused("create", { paired, catalogApproval });
+  await f.refused("create", { paired, approval });
+  await f.refused("create", { ...options, catalogApproval: null });
+  await f.refused("create", { ...options, failPublish: true });
+  const a = await f.start("resume", options);
+  assert.equal((await a.api("commands", update)).status, 200);
+  const changed = await a.until(history.length + 1);
+  assert.deepEqual(changed.slice(0, -1), history);
+  assert.equal(changed.at(-1)?.type, "settings.updated");
+  await a.close();
+  await f.refused("resume", { paired, approval });
+  const b = await f.start("resume", options);
+  const { detail } = await connected(b, options);
+  assert.equal(detail.settings.speechVoice, update.speechVoice);
+  await cursors(b, changed);
+  const stream = await b.open("/api/events");
+  const closed = new Promise<void>(resolve => stream.once("close", resolve));
+  stream.resume();
+  await b.change("hide-catalogs");
+  for (const path of ["ideas", "bots", "tasks", "settings", "events"]) {
+    assert.deepEqual(await b.api(path), { status: 503, body: "" });
+  }
+  await closed;
+  assert.equal((await b.api("commands", walk)).status, 503);
+  await b.close();
+  assert.deepEqual(f.attempts, []);
+});
+
+test("a fully selected catalog still refuses active and inconsistent state without recovering it", async t => {
+  const f = fixture(t);
+  const options = startup(f);
+  const { catalogApproval } = options;
+  const { tasks, ideas, history } = catalogApproval;
+  const [created] = history;
+  assert.ok(created?.type === "task.updated");
+  const taskFile = join(f.directory, "tasks.json");
+  const ideaFile = join(f.directory, "ideas.json");
+  const log = join(f.directory, "changes.jsonl");
+  for (const change of [
+    { ideas: { ...ideas, generatingRunId: "a2m3qa" } },
+    { ideas: { ...ideas, lastGeneration: { ...ideas.lastGeneration, added: 0 } } },
+    { tasks: { ...tasks, tasks: [created.data] }, history: [created] },
+    { tasks: { ...tasks, tasks: [{ ...tasks.tasks[0], updatedAt: created.data.createdAt }] } },
+    { tasks: { ...tasks, tasks: [] } }, { ideas: { ideas: [] } }, { history: [] },
+  ]) {
+    const selected = { ...catalogApproval, ...change };
+    writeJson(taskFile, selected.tasks);
+    writeJson(ideaFile, selected.ideas);
+    fs.writeFileSync(log, selected.history.map(event => JSON.stringify(event) + "\n").join(""));
+    const before = fs.readFileSync(ideaFile);
+    await f.refused("create", { ...options, catalogApproval: selected });
+    assert.deepEqual(fs.readFileSync(ideaFile), before);
+    assert.equal(fs.existsSync(join(f.directory, "feed.sqlite")), false);
+  }
+});
+
+for (const name of ["tasks", "ideas"]) {
+  for (const action of ["withdraw", "substitute", "failure"]) {
+    test("verify the paired " + name + " result before publication after " + action, async t => {
+      const f = fixture(t);
+      const a = await f.start("create", { ...startup(f), fault: { name, action } });
+      assert.deepEqual(await a.api(name), { status: 503, body: "" });
+      await a.close();
+      assert.deepEqual(fs.readdirSync(a.state), []);
+      assert.deepEqual(f.attempts, []);
+    });
+  }
+
+  for (const target of ["source", "view", "missing", "append", "device"]) {
+    test("stop serving the " + name + " catalog on a changed " + target, async t => {
+      const f = fixture(t);
+      const options = startup(f, target !== "missing");
+      const a = await f.start("create", options);
+      await connected(a, options);
+      const source = join(f.directory, name + ".json");
+      const view = join(a.state, "workbench", name + ".json");
+      assert.notEqual(fs.statSync(view).ino, fs.statSync(source).ino);
+      assert.equal(fs.statSync(view).mode & 0o777, 0o600);
+      const path = target === "view" ? view : source;
+      const text = fs.readFileSync(path);
+      if (target === "device") f.devices.revokeDevice(f.owner.id);
+      else if (target === "append") {
+        const log = new EventLog(join(f.directory, "changes.jsonl"));
+        log.append("idea.updated", options.catalogApproval.ideas.ideas[0]!);
+      } else {
+        fs.renameSync(path, join(f.scratch("moved-"), name + ".json"));
+        if (target !== "missing") fs.writeFileSync(path, text, { flag: "wx", mode: 0o600 });
+      }
+      assert.deepEqual(await a.api(name), { status: 503, body: "" });
+      assert.equal((await a.api("bots")).status, 503);
+      assert.equal((await a.api("events")).status, 503);
+      await a.close();
+      if (target !== "missing") assert.deepEqual(fs.readFileSync(path), text);
+      if (target === "view") assert.deepEqual(fs.readdirSync(join(a.state, "workbench")), [name + ".json"]);
+      else await f.refused("resume", options);
+      assert.deepEqual(f.attempts, []);
+    });
+  }
+}
 
 const recording = { recording: true };
 const dictated = { ...greeting, text: "  春天的 cafe\u0301 ☕\n还开着吗？  ", input: "voice" };

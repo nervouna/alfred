@@ -18,8 +18,8 @@ registerHooks({
   },
 });
 process.umask(0o077);
-export type BoundaryFault = "replace-settings";
-const [{ failPublish, paired, approval, faultyRead, recording, replies, revokeOnPublish, observer, boundaryFault: requested, ...options }] =
+export type BoundaryFault = "replace-settings" | "unlist-after-bot-read";
+const [{ failPublish, paired, approval, catalogApproval, fault, faultyRead, recording, replies, revokeOnPublish, observer, boundaryFault: requested, ...options }] =
   await once(process, "message");
 const boundaryFault: BoundaryFault | undefined = requested;
 const { openPrivateHome } = await import("./index.ts");
@@ -27,16 +27,47 @@ const { BotStore } = await import("../../bots/store.ts");
 const { EventLog } = await import("../../events.ts");
 const { DeviceStore } = await import("../../workbench/devices.ts");
 let listing = approval;
-if (faultyRead) {
+let catalogs = catalogApproval;
+let unlistOnCatalog = false;
+let checkingList = false;
+if (faultyRead || fault || boundaryFault === "unlist-after-bot-read") {
   const read = fs.readFileSync;
   mock.method(fs, "readFileSync", (path: fs.PathOrFileDescriptor, encoding?: BufferEncoding) => {
+    if (fault && path === join(options.state, "workbench", fault.name + ".json")) {
+      if (fault.action === "different-bots" || fault.action === "malformed") {
+        fs.writeFileSync(path + ".other", fault.contents, { mode: 0o600, flag: "wx" });
+        fs.renameSync(path + ".other", path);
+      }
+      if (fault.action === "failure") throw new Error("List read failed");
+      if (fault.action === "withdraw") catalogs = undefined;
+      if (fault.action === "substitute") return JSON.stringify({ timeZone: "UTC", [fault.name]: [] });
+    }
     if (path === join(options.state, "workbench", "bots.json")) {
       if (faultyRead === "failure") throw new Error("Directory read failed");
       if (faultyRead === "revoke") listing = undefined;
       if (faultyRead === "replace") return JSON.stringify({ bots: [{ ...approval.bot, instructions: "Unlisted role" }] });
     }
-    if (encoding === undefined) return read(path);
-    return read(path, encoding);
+    const result = encoding === undefined ? read(path) : read(path, encoding);
+    if (fault && path === join(options.state, "workbench", fault.name + ".json")) checkingList = true;
+    if (checkingList && fault.after && path === join(options.directory, fault.after)) {
+      checkingList = false;
+      if (fault.action === "move") fs.renameSync(join(options.directory, fault.name + ".json"), fault.moved);
+      if (fault.action === "withdraw-late") catalogs = undefined;
+      if (fault.action === "unlist-late") listing = undefined;
+    }
+    if (checkingList && fault.action === "swap-settings" && typeof path === "number") {
+      const root = join(options.state, "workbench");
+      if (fs.fstatSync(path).ino === fs.lstatSync(join(root, "ideas.json")).ino) {
+        checkingList = false;
+        const settings = join(root, "settings.json");
+        fs.copyFileSync(settings, settings + ".other", fs.constants.COPYFILE_EXCL);
+        fs.renameSync(settings + ".other", settings);
+      }
+    }
+    if (boundaryFault === "unlist-after-bot-read" && path === join(options.state, "workbench", "bots.json")) {
+      unlistOnCatalog = true;
+    }
+    return result;
   });
 }
 const rename = fs.renameSync;
@@ -123,6 +154,10 @@ function control(message: string | { reads: number } | RecordingResult | Recordi
     listing = undefined;
     process.send?.(message);
   }
+  if (message === "hide-catalogs") {
+    catalogs = undefined;
+    process.send?.(message);
+  }
   if (message === "withdraw") {
     decisions.clear();
     process.send?.(message);
@@ -153,6 +188,14 @@ try {
   const service = await openPrivateHome({
     direct, ...options, ...(recording === true && { speech: witness }),
     ...(approval !== undefined && { listing: () => listing }),
+    ...(catalogApproval !== undefined && { catalogs: () => {
+      if (unlistOnCatalog) {
+        unlistOnCatalog = false;
+        listing = undefined;
+        process.send?.("listing-withdrawn");
+      }
+      return catalogs;
+    } }),
     async answer(request: LocalRequest) {
       release = Promise.withResolvers<void>();
       report(request);

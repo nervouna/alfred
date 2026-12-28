@@ -12,6 +12,7 @@ import { SETTINGS_MIRROR_FILE, SettingsStore } from "../../settings/store.ts";
 import { createSpeech, SPEECH_VOICE, SPEECH_VOICES, type SpeechResult } from "../../speech.ts";
 import { writeJson } from "../../store.ts";
 import { TaskStore } from "../../tasks/store.ts";
+import type { Catalogs } from "../run-view/catalogs.ts";
 import type { TurnHome } from "../turn/index.ts";
 import { destinations } from "../turn/runtime.ts";
 import { check, type Resources, type Scratch } from "./scratch.ts";
@@ -29,11 +30,14 @@ const models = {
   tasks: { provider: "disabled", sonnet: "disabled", opus: "disabled", haiku: "disabled" },
 };
 
-export function mirrors(events: EventLog, transport: string, resources: Resources, verify: () => void) {
+export function mirrors(
+  events: EventLog, transport: string, resources: Resources, verify: () => void,
+  catalogs?: { selected: Catalogs; taskFile: string },
+) {
   const file = join(transport, "voice.json");
   const overrides: { speechVoice?: string } = {};
   const last = events.lastId();
-  if (last) {
+  if (last > (catalogs?.selected.history.length ?? 0)) {
     const [event] = events.readSince(last - 1);
     check(event?.type === "settings.updated" && event.data.speechVoice);
     const voice = event.data.speechVoice;
@@ -50,8 +54,8 @@ export function mirrors(events: EventLog, transport: string, resources: Resource
       ALFRED_MEMORY_SCAN_MINUTES: "0", ALFRED_IDEAS_AT: "", ALFRED_SESSION_IDLE_HOURS: "0", ALFRED_COMPACT_TOKENS: "0",
     }),
   });
-  const tasks = new TaskStore({ events, file: TASKS_FILE });
-  writeJson(TASKS_FILE, { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, tasks: tasks.list() });
+  const tasks = new TaskStore({ events, file: catalogs?.taskFile ?? TASKS_FILE });
+  if (!catalogs) writeJson(TASKS_FILE, { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, tasks: tasks.list() });
   const commands = settingsCommands(settings, { async setModel() { throw new Error("Fixed synthetic model"); } });
   const voices: SettingsCommands = {
     async update(command) {
@@ -74,7 +78,7 @@ export function mirrors(events: EventLog, transport: string, resources: Resource
       return reply;
     },
   };
-  return { stores: { settings, tasks, models }, voices };
+  return { stores: { settings, tasks, models, catalogs: catalogs?.selected }, voices };
 }
 
 function committedReply(home: TurnHome, events: ApiEvents, id: string) {
