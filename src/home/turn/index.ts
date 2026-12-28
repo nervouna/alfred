@@ -18,6 +18,7 @@ import { OperationStore } from "../operations/store.ts";
 import { type AttachmentHost, type AttachmentMessage, Evidence, selectAttachment } from "./attachment.ts";
 import { deliveryCharge } from "./charge.ts";
 import { computerOperations, type ScratchComputer } from "./computer.ts";
+import { directChat, type DirectHost } from "./direct.ts";
 import { dispatch } from "./dispatch.ts";
 import { admitFind, type FindHost, SelectedFind } from "./find.ts";
 import { History } from "./history.ts";
@@ -50,6 +51,7 @@ export interface HomeOptions {
   page?: PageHost;
   find?: FindHost;
   initiative?: InitiativeHost;
+  direct?: DirectHost;
 }
 
 type State = NonNullable<ReturnType<Journal["get"]>>["state"];
@@ -84,6 +86,7 @@ export class TurnHome {
   readonly #history: History;
   readonly #budget: Budget;
   readonly #initiative?: Initiative;
+  readonly #direct?: ReturnType<typeof directChat>;
   readonly #listeners = new Set<(runId: string, delta: string) => void>();
   readonly #tasks = new Set<Promise<unknown>>();
   #closing?: Promise<void>;
@@ -114,6 +117,15 @@ export class TurnHome {
       this.#history = new History(this.#core);
       this.#budget = new Budget(this.#core, this.#options.policy);
       mkdirSync(join(directory, "engines"), { mode: 0o700, recursive: true });
+      if (options.direct) {
+        this.#direct = directChat(options.direct, {
+          directory: join(directory, "engines"), principal: this.#owner, deviceId: this.#device,
+          journal: this.#journal, history: this.#history, models: this.#models, budget: this.#budget,
+          now: () => now().getTime(), runCapMicros: options.runCapMicros,
+          current: () => this.#authorized(), credentialCheck: () => this.#credentialCheck(),
+          paired: id => this.#devices.isActive(id), charge: fact => this.#charge(fact),
+        });
+      }
       if (this.#options.initiative) {
         const { tasks, taskEvents, grant, choice, adapter, helper } = this.#options.initiative;
         this.#initiative = new Initiative({
@@ -201,6 +213,11 @@ export class TurnHome {
   get initiative() {
     this.#authorize();
     return this.#initiative;
+  }
+
+  get direct() {
+    this.#authorize();
+    return this.#direct?.chat;
   }
 
   get dictationEnabled() {
@@ -522,9 +539,14 @@ export class TurnHome {
     if (!isDeepStrictEqual(saved, fact) || !["stopped", "done", "failed"].includes(fact.kind)) {
       throw new Error("Invalid terminal event");
     }
-    const { runId } = fact;
+    return this.#charge(fact);
+  }
+
+  #charge(fact: JournalEvent) {
+    const { runId, conversationId } = fact;
     return deliveryCharge(this.#core, fact, () => {
-      const model = this.#models.inspect(this.#assignment(runId))?.choice?.model ?? null;
+      const assignment = { ...this.#assignment(runId), bot: conversationId, conversation: conversationId };
+      const model = this.#models.inspect(assignment)?.choice?.model ?? null;
       const spend = this.#budget.report(this.#owner, runId);
       if (spend.runMicros > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("Charge out of range");
       const unresolved = spend.pending.some((charge) => charge.runId === runId);
@@ -923,6 +945,7 @@ export class TurnHome {
 
   async stop(runId: string) {
     this.#authorize();
+    if (!this.#journal.get(this.#owner, bot, runId)) return false;
     if (this.#journal.stop(this.#owner, runId).status !== "applied") return false;
     this.#operations(runId).stop(operationId(runId));
     if (this.#active?.runId === runId) {
@@ -949,7 +972,7 @@ export class TurnHome {
     this.#active?.closing.resolve();
     this.#active?.controller.abort();
     try {
-      await Promise.allSettled([...this.#tasks, this.#active?.work, this.#initiative?.close()]);
+      await Promise.allSettled([...this.#tasks, this.#active?.work, this.#initiative?.close(), this.#direct?.close()]);
     } finally {
       this.#release();
     }
