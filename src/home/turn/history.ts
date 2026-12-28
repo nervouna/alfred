@@ -112,6 +112,7 @@ export class History {
     const last = this.store.context(scope(principal)).lastVerified;
     let lastProgress = 0;
     for (const event of events) {
+      if (event.kind === "replied") recorded.add(event.runId);
       const progress = event.kind === "progress" && event.key === "tool";
       if (!progress && (event.kind !== "stopped" || recorded.has(event.runId))) continue;
       const result = inspect(event.runId);
@@ -163,7 +164,13 @@ export class History {
         if (entry?.kind !== "request") throw new Error("Missing request");
         facts.push({ kind: "text", ref, speaker: "owner", text: entry.text });
       }
-      if (event.kind === "done" && !steered.has(runId)) {
+      if (event.kind === "replied") {
+        const text = steered.get(runId);
+        if (!text || assignment.role !== "primary" || assignment.bot !== bot) throw new Error("Missing follow-up");
+        facts.push({ kind: "text", ref: "first." + runId, speaker: "assistant", text: event.text });
+        facts.push({ kind: "text", ref: "follow." + runId, speaker: "owner", text });
+      }
+      if (event.kind === "done" && (!steered.has(runId) || event.answer)) {
         facts.push({ kind: "text", ref: "answer." + runId, speaker: "assistant", text: event.text });
       }
       const result = results.get(event.id);

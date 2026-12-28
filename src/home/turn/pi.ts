@@ -18,12 +18,13 @@ import { bool, lit, obj, str } from "@earendil-works/pi-schema";
 import type { ModelRequest } from "../models/index.ts";
 import { plain, writeCall } from "../operations/policy.ts";
 import { askCall } from "./asked.ts";
+import { BusyText } from "./busy-text.ts";
 import { findCall } from "./find.ts";
 import { imageRuntimes } from "./image.ts";
 import { ImageAttempt } from "./image-attempt.ts";
 import { responsesProvider, type ResponsesFixture } from "./responses.ts";
 import { SearchAttempt } from "./search.ts";
-import type { InputWindow, LocalScript, Response, Runtime, RuntimeResult, TurnHost } from "./runtime.ts";
+import { textRuntimes, type InputWindow, type LocalScript, type Response, type Runtime, type RuntimeResult, type TurnHost } from "./runtime.ts";
 import { steer, verifySteering } from "./steering.ts";
 
 const maxTokens = 1024;
@@ -223,7 +224,7 @@ function project(request: ModelRequest, textOnly: boolean, host: TurnHost) {
   if (host.directPrompt) return normalizeContext({ systemPrompt: host.directPrompt, tools: [], messages });
   return normalizeContext({
     systemPrompt: host.search ? undefined : systemPrompt,
-    tools: textOnly || complete ? [] : [available], messages,
+    tools: textOnly || complete || host.busy ? [] : [available], messages,
   });
 }
 
@@ -279,7 +280,9 @@ type Source =
   | { script: LocalScript; parked?: () => Promise<void>; window?: InputWindow }
   | { responses: ReturnType<typeof responsesProvider> };
 
-function localProvider(host: TurnHost, script: LocalScript) {
+type PiHost = TurnHost & { busy?: BusyText };
+
+function localProvider(host: PiHost, script: LocalScript) {
   const { provider, model } = host.destination;
   const local = fauxProvider({
     provider, api: "local-" + provider, models: [{ id: model, maxTokens }], tokenSize: { min: 2, max: 2 },
@@ -291,10 +294,13 @@ function localProvider(host: TurnHost, script: LocalScript) {
     const inputBound = Math.ceil(JSON.stringify(transcript.messages).length / fauxCharactersPerToken);
     async function invoke() {
       local.appendResponses([async (actual, options, _, selected) => {
-        if (selectedTool(host) && !host.selectedCurrent?.()) throw new Error("Selection unavailable");
+        if ((host.busy || selectedTool(host)) && !host.selectedCurrent?.()) throw new Error("Selection unavailable");
         host.signal.throwIfAborted();
-        const reply = script({ provider: selected.provider, model: selected.id, messages: actual.messages, options }, host.signal);
-        const response = host.closing ? await Promise.race([reply, host.closing]) : await reply;
+        const call = async () => {
+          const reply = script({ provider: selected.provider, model: selected.id, messages: actual.messages, options }, host.signal);
+          return host.closing ? Promise.race([reply, host.closing]) : reply;
+        };
+        const response = host.busy ? await host.busy.during(call) : await call();
         if (!response) throw new Error("Home closed");
         return message(response, host.requestId);
       }]);
@@ -314,7 +320,7 @@ function localProvider(host: TurnHost, script: LocalScript) {
   return { ...local.provider, prepare };
 }
 
-function modelsFor(host: TurnHost, source: Source, pending: Set<Promise<void>>, session: () => Harness) {
+function modelsFor(host: PiHost, source: Source, pending: Set<Promise<void>>, session: () => Harness) {
   const models = createModels();
   const provider = "responses" in source
     ? { ...source.responses, textOnly: true as const }
@@ -327,8 +333,10 @@ function modelsFor(host: TurnHost, source: Source, pending: Set<Promise<void>>, 
     }
     async function run() {
       if (host.steering) await verifySteering(session(), host, host.steering);
+      if (host.busy) await host.busy.prepare(await session().root(context), piContext);
       const destination = { provider: target.provider, model: target.id, vision: target.input.includes("image") };
       const allowed = await host.dispatch(destination, (request, attemptId) => {
+        host.busy?.verify(request, attemptId);
         const selected = selectedTool(host);
         if (selected && !selectedCheckpoint(host.requestId, selected.name, piContext, request)) {
           throw new Error("Selection checkpoint unavailable");
@@ -375,18 +383,31 @@ function modelsFor(host: TurnHost, source: Source, pending: Set<Promise<void>>, 
 }
 
 async function drive(
-  host: TurnHost, harness: Harness, root: Conversation, parked?: () => Promise<void>,
+  host: PiHost, harness: Harness, root: Conversation, parked?: () => Promise<void>,
 ): Promise<RuntimeResult> {
-  const { requestId } = host;
-  const submission = host.steering
+  let { requestId } = host;
+  let submission = host.steering
     ? await steer(harness, root, host, host.steering, decision.key("waiting"))
-    : await root.submit({ type: "input", requestId, content: requestId }, context);
+    : await root.submit({ type: "input", requestId, content: host.busy?.start.text ?? requestId }, context);
   const deadline = performance.now() + 15_000;
   let wake = host.wake;
-  while (!host.signal.aborted && (host.ask || host.asked || performance.now() < deadline)) {
+  while (!host.signal.aborted && (host.ask || host.asked || host.busy || performance.now() < deadline)) {
     const result = await submission.status(context);
     if (result.type !== "input" || result.requestId !== requestId || result.status === "unanswered") break;
     if (result.status === "done") {
+      if (host.busy) {
+        const { follow } = host.busy;
+        if (follow && requestId === host.requestId) {
+          const second = await harness.submission(follow.id, context);
+          if (!second) break;
+          submission = second;
+          requestId = follow.requestId;
+          continue;
+        }
+        const busy = host.busy;
+        const verified = await root.commit(tx => busy.finish(tx, result.answer), context);
+        return { kind: "answer", ...verified };
+      }
       if (host.steering) await verifySteering(harness, host, host.steering, result.answer);
       const entry = await root.commit((tx) => tx.entry(AssistantEntry, result.answer), context);
       const answer = entry?.model?.[0];
@@ -418,19 +439,23 @@ async function drive(
 
 function runtime(source: Source): Runtime {
   const textOnly = "responses" in source;
-  async function open(host: TurnHost, cancel: boolean): Promise<RuntimeResult> {
+  async function open(turn: TurnHost, cancel: boolean): Promise<RuntimeResult> {
+    const { busy } = turn;
+    if (busy && !(busy instanceof BusyText)) throw new Error("Incompatible text session");
+    const host = { ...turn, busy };
     const file = join(host.directory, host.requestId + ".sqlite");
+    if (host.busy && !cancel && existsSync(file)) return { kind: "interrupted" };
     if ((cancel || host.steering) && !existsSync(file)) return { kind: "interrupted" };
     const pending = new Set<Promise<void>>();
     const storage = await openNodeSqliteStorage(file);
     const harness: Harness = await Harness.open(storage, {
       models: modelsFor(host, source, pending, () => harness),
-      registry: textOnly || host.directPrompt ? createRegistry() : registryFor(host),
+      registry: textOnly || host.directPrompt || host.busy ? createRegistry() : registryFor(host),
       settings: { retry: { maxRetries: 0 }, compaction: { enabled: false } },
     }, context);
     try {
       const model = { provider: host.destination.provider, modelId: host.destination.model };
-      const root = await harness.root(context, { agent: { model, maxTurns: textOnly || host.directPrompt ? 1 : 2 } });
+      const root = await harness.root(context, { agent: { model, maxTurns: textOnly || host.directPrompt || host.busy ? 1 : 2 } });
       if (cancel || host.signal.aborted) {
         await root.abort(context);
         const live = await harness.snapshot(LiveDoc, root.id, context);
@@ -453,7 +478,9 @@ function runtime(source: Source): Runtime {
 }
 
 export function piRuntime(script: LocalScript, parked?: () => Promise<void>, window?: InputWindow): Runtime {
-  return { ...runtime({ script, parked, window }), syntheticPi: true };
+  const result = { ...runtime({ script, parked, window }), syntheticPi: true } as const;
+  textRuntimes.set(result, start => new BusyText(start));
+  return result;
 }
 
 export function piResponsesRuntime(fixture: ResponsesFixture): Runtime {

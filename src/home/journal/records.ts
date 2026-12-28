@@ -6,11 +6,16 @@ import { BotIdSchema, DEFAULT_BOT_ID, MessageSendSchema, RunStopSchema } from ".
 export const RunId = RunStopSchema.shape.runId;
 export const Identifier = z.string().refine((value) => value.trim() !== "" && !value.includes("\0") && value.isWellFormed());
 const Text = z.string().min(1);
+const Answer = z.strictObject({
+  client: MessageSendSchema.shape.clientId, attemptId: z.uuid(),
+});
+export type AnswerEvidence = z.infer<typeof Answer>;
 export const Steering = z.strictObject({
   kind: z.literal("steered"),
   clientId: MessageSendSchema.shape.clientId,
   after: z.int().positive(),
   text: MessageSendSchema.shape.text.and(Identifier).refine(text => !text.trimStart().startsWith("/")),
+  queue: Answer.optional(),
 });
 export const Delivery = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("accepted") }),
@@ -20,7 +25,9 @@ export const Delivery = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("waiting"), decisionId: Identifier, text: Text }),
   z.strictObject({ kind: z.literal("resumed"), decisionId: Identifier }),
   z.strictObject({ kind: z.literal("stopped") }),
-  z.strictObject({ kind: z.enum(["done", "failed"]), text: Text }),
+  z.strictObject({ kind: z.literal("replied"), text: Identifier, answer: Answer }),
+  z.strictObject({ kind: z.literal("done"), text: Text, answer: Answer.optional() }),
+  z.strictObject({ kind: z.literal("failed"), text: Text }),
 ]);
 const Receipt = z.object({
   clientId: MessageSendSchema.shape.clientId,
@@ -87,6 +94,7 @@ function stateOf(event: JournalEvent) {
   switch (event.kind) {
     case "claimed":
     case "steered":
+    case "replied":
     case "progress":
     case "resumed":
       return "running";
@@ -109,25 +117,40 @@ type Run = ReturnType<typeof decodeCommand> & {
   position: number;
   pending?: Extract<JournalEvent, { kind: "waiting" }>;
   steering?: Extract<JournalEvent, { kind: "steered" }>;
+  replied?: Extract<JournalEvent, { kind: "replied" }>;
 };
 
 export function decodeRun(row: Row, latest = decodeEvent(row), previous?: Run): Run {
   const { receipt, intent } = previous ?? decodeCommand(row);
   const pending = latest.kind === "waiting" ? latest : undefined;
   const steering = latest.kind === "steered" ? latest : previous?.steering;
-  return { receipt, intent, state: stateOf(latest), pending, position: latest.id, steering };
+  const replied = latest.kind === "replied" ? latest : previous?.replied;
+  return { receipt, intent, state: stateOf(latest), pending, position: latest.id, steering, ...(replied && { replied }) };
 }
 
 export function allowed(run: Run, body: Body) {
+  const { steering, replied, receipt } = run;
+  const queue = steering?.queue;
   switch (body.kind) {
     case "accepted":
       return false;
     case "claimed":
       return run.state === "accepted";
     case "steered":
+      if (body.queue && (body.queue.client !== receipt.clientId || run.intent.files || run.intent.input !== "text" ||
+          receipt.conversationId !== DEFAULT_BOT_ID)) return false;
       return run.state === "running" && !run.steering && body.after === run.position;
+    case "replied":
+      return !!queue && !replied && steering?.id === run.position && body.answer.client === receipt.clientId &&
+        body.answer.attemptId === queue.attemptId;
+    case "done":
+      if (!queue) return run.state === "running" && !body.answer;
+      return !!body.answer && !!replied && replied.id === run.position && body.answer.client === steering?.clientId &&
+        body.answer.attemptId !== queue.attemptId;
     case "resumed":
-      return run.pending?.decisionId === body.decisionId;
+      return !queue && run.pending?.decisionId === body.decisionId;
+    case "progress":
+      return !queue && run.state === "running";
     case "stopped":
       return run.state === "accepted" || run.state === "running" || run.state === "waiting";
     default:

@@ -104,6 +104,7 @@ export function readJournalHistory(db: DatabaseSync, principal: string) {
     check(command);
     const record = { ...command, id: row.id, at: text(row.at), eventKey: text(row.eventKey), body: text(row.body) };
     const event = decodeEvent(record);
+    check(event.kind !== "replied" && !(event.kind === "steered" && event.queue));
     const prior = runs.get(runId);
     check(prior ? allowed(prior, event) : event.kind === "accepted");
     if ("text" in event) check(event.text.isWellFormed());
