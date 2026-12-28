@@ -9,14 +9,18 @@ import { test } from "node:test";
 
 import { BotListSchema, IdeaListSchema, SettingsDetailSchema, TaskListSchema, type Bot, type Event, type Run } from "../../api/schema.ts";
 import { BotStore } from "../../bots/store.ts";
+import { JobHub } from "../../computers/hub.ts";
 import { EventLog } from "../../events.ts";
 import { IdeaStore } from "../../ideas/store.ts";
 import { SPEECH_VOICE, SPEECH_VOICES } from "../../speech.ts";
 import { writeJson } from "../../store.ts";
 import { TaskStore } from "../../tasks/store.ts";
 import type { DirectDecision } from "../turn/direct.ts";
+import { TurnHome } from "../turn/index.ts";
+import { piRuntime } from "../turn/pi.ts";
 import { fixture } from "./fixture.ts";
 import type { BoundaryFault } from "./host.ts";
+import { cap, choice, policy } from "./profile.ts";
 
 type Host = Awaited<ReturnType<ReturnType<typeof fixture>["start"]>>;
 const update = { type: "settings.update", speechVoice: SPEECH_VOICES[1]!.id };
@@ -2222,3 +2226,399 @@ test("a reset can read a warm voice while a stale recording for another voice re
   assert.deepEqual(fs.readdirSync(host.transport), []);
   assert.deepEqual(ledger(f.directory), settled);
 });
+
+const busyText = { busyText: true };
+const nextTurn = { ...follow, clientId: "another", text: "What did we say?" };
+
+async function retries(host: Host, extra = follow) {
+  assert.deepEqual(await Promise.all([
+    host.api("commands", greeting),
+    host.api("commands", { ...extra, input: "text", botId: "alfred" }),
+  ]), [duplicate, duplicate]);
+  for (const message of [greeting, extra]) {
+    assert.equal((await host.api("commands", { ...message, text: "Changed" })).status, 409);
+    assert.equal((await host.api("commands", { ...message, input: "voice" })).status, 400);
+  }
+}
+
+async function startText(host: Host) {
+  const sent = host.next();
+  await host.discard(greeting, sent);
+  assert.deepEqual(await sent, first);
+  return admitted(await host.until(2), greeting);
+}
+
+async function releaseFirst(host: Host, runId: string) {
+  const sent = host.next();
+  host.release();
+  assert.deepEqual(await sent, second);
+  const partial = await host.until(4);
+  const extra = partial[2];
+  const reply = partial[3];
+  assert.ok(extra?.type === "message.created" && reply?.type === "message.created");
+  assert.deepEqual(extra.data, {
+    id: "steer-" + runId, runId, direction: "in", channel: "app", clientId: follow.clientId,
+    text: follow.text, files: [], at: extra.at,
+  });
+  assert.deepEqual(reply.data, {
+    id: "first-" + runId, runId, direction: "out", channel: "app", text: "Synthetic answer.", files: [], at: reply.at,
+  });
+  return partial;
+}
+
+test("only an explicitly bound private text home can queue an ordinary message", async t => {
+  const f = fixture(t);
+  for (const option of [false, null, "current", { target: "chosen" }]) await f.refused("create", { busyText: option });
+  await f.refused("create", { ...busyText, ...recording });
+  assert.deepEqual(fs.readdirSync(f.directory).sort(), ["devices", "workspace"]);
+  const direct = fixture(t);
+  const { paired } = pair(direct);
+  await direct.refused("create", { ...busyText, paired });
+  const ordinary = await f.start("create");
+  await startText(ordinary);
+  assert.equal((await ordinary.api("commands", follow)).status, 409);
+  ordinary.release();
+  await ordinary.until(4);
+  await ordinary.close();
+  await f.refused("resume", busyText);
+  const fresh = fixture(t);
+  const enabled = await fresh.start("create", busyText);
+  await enabled.close();
+  const before = ledger(fresh.directory);
+  await fresh.refused("resume");
+  await fresh.refused("resume", recording);
+  await fresh.refused("resume", { ...busyText, owner: fresh.other });
+  assert.deepEqual(ledger(fresh.directory), before);
+  assert.deepEqual(fresh.attempts, []);
+});
+
+test("the paired sockets admit one follow-up and replay both receipts and replies across assignments", async t => {
+  const f = fixture(t);
+  const host = await f.start("create", { ...busyText, replies: ["Synthetic answer.", "Another answer."] });
+  const run = await startText(host);
+  const { id } = run;
+  assert.deepEqual(await host.api("commands", greeting), duplicate);
+  const viewer = await host.open("/api/events?after=2");
+  assert.equal(viewer.statusCode, 200);
+  viewer.destroy();
+  for (const device of [f.other, f.trigger, f.computer]) {
+    assert.equal((await host.api("commands", follow, device.token, { "Alfred-Device-Id": f.owner.id })).status, 403);
+  }
+  assert.equal((await host.api("/commands", follow)).status, 403);
+  assert.equal((await host.api("/commands", follow, "", { "Alfred-Device-Id": f.other.id })).status, 403);
+  for (const changes of [
+    { input: "voice" }, { text: " /stop" }, { text: f.owner.token }, { files: [{ path: "inbox/missing" }] },
+    { runId: id }, { target: id }, { text: "Bearer synthetic" },
+  ]) assert.equal((await host.api("commands", { ...follow, ...changes })).status, 400);
+  assert.equal((await host.api("commands", { ...follow, botId: "guide" })).status, 503);
+  assert.equal((await host.api("commands", { type: "question.answer", questionId: "ask", answers: { a: "yes" } })).status, 404);
+  assert.equal((await host.api("speech/out-" + id)).status, 404);
+  assert.equal((await host.api("commands", { type: "settings.update", runBudgetUsd: 7 })).status, 400);
+  assert.equal((await host.replay()).length, 2);
+  const queued = await Promise.all([host.api("commands", follow), host.api("commands", { ...follow, input: "text" })]);
+  assert.deepEqual(queued.map(reply => reply.status).sort(), [200, 202]);
+  const accepted = await host.until(3);
+  await cursors(host, accepted);
+  await retries(host);
+  assert.equal((await host.api("commands", nextTurn)).status, 409);
+  assert.deepEqual(f.attempts, [first]);
+  const partial = await releaseFirst(host, id);
+  assert.deepEqual(partial.slice(0, 3), accepted);
+  await cursors(host, partial);
+  await retries(host);
+  assert.equal((await host.api("commands", nextTurn)).status, 409);
+  const pending = ledger(f.directory);
+  assert.deepEqual(pending.attempts.map(row => [row.runId, row.model, row.runCapMicros, row.purpose, row.status]), [
+    [id, first.model, 20_000, "initial", "settled"], [id, first.model, 20_000, "followUp", "dispatched"],
+  ]);
+  assert.equal((await host.api("settings")).body.spentTodayUsd, Number(pending.attempts[0]!.actualMicros) / 1_000_000);
+  host.release();
+  const full = await host.until(6);
+  assert.deepEqual(full.slice(0, 4), partial);
+  const reply = full[4];
+  const end = full[5];
+  assert.ok(reply?.type === "message.created" && end?.type === "run.updated");
+  assert.deepEqual(reply.data, {
+    id: "out-" + id, runId: id, direction: "out", channel: "app", text: "Another answer.", files: [], at: reply.at,
+  });
+  const settled = ledger(f.directory);
+  assert.deepEqual(settled.attempts.map(row => row.status), ["settled", "settled"]);
+  assert.notEqual(settled.attempts[0]!.attemptId, settled.attempts[1]!.attemptId);
+  assert.equal(settled.approvals.length, 1);
+  const total = settled.attempts.reduce((sum, row) => sum + Number(row.actualMicros), 0) / 1_000_000;
+  assert.ok(total > 0);
+  assert.deepEqual(end.data, { ...run, status: "done", endedAt: reply.at, model: first.model, costUsd: total });
+  assert.deepEqual(receipts(f.directory), [["alfred", greeting.clientId, id]]);
+  const settings = await host.api("settings");
+  assert.equal(settings.status, 200);
+  assert.equal(settings.body.spentTodayUsd, total);
+  assert.equal(settings.body.spentMonthUsd, total);
+  await cursors(host, full);
+  await retries(host);
+  const next = host.next();
+  assert.equal((await host.api("commands", nextTurn)).status, 202);
+  const third = {
+    ...first,
+    turns: [...second.turns, { role: "assistant", content: ["Another answer."] }, { role: "user", content: [nextTurn.text] }],
+  };
+  assert.deepEqual(await next, third);
+  await retries(host);
+  const active = await host.until(8);
+  assert.notEqual(admitted(active.slice(6), nextTurn).id, id);
+  host.release();
+  const all = await host.until(10);
+  assert.deepEqual(all.slice(0, 6), full);
+  await host.close();
+  const before = ledger(f.directory);
+  await f.refused("resume");
+  assert.deepEqual(ledger(f.directory), before);
+  const resumed = await f.start("resume", busyText);
+  await retries(resumed);
+  assert.deepEqual(await resumed.api("commands", nextTurn), duplicate);
+  await cursors(resumed, all);
+  reopenedLedger(f.directory, before);
+  assert.deepEqual(f.attempts, [first, second, third]);
+  await resumed.close();
+});
+
+test("two new IDs racing for the same held answer cannot both win", async t => {
+  const f = fixture(t);
+  const host = await f.start("create", busyText);
+  const { id } = await startText(host);
+  const candidates = [follow, { ...follow, clientId: randomUUID().slice(0, 8) }];
+  const results = await Promise.all(candidates.map(command => host.api("commands", command)));
+  assert.deepEqual(results.map(result => result.status).sort(), [202, 409]);
+  const winner = candidates[results.findIndex(result => result.status === 202)]!;
+  const queued = await host.until(3);
+  assert.equal(queued[2]?.type, "message.created");
+  assert.partialDeepStrictEqual(queued[2], { data: { clientId: winner.clientId, runId: id } });
+  await retries(host, winner);
+  assert.equal((await host.api("commands", { type: "run.stop", runId: id })).status, 202);
+  host.release();
+  const stopped = await host.until(4);
+  assert.deepEqual(stopped.slice(0, 3), queued);
+  assert.partialDeepStrictEqual(stopped[3], { type: "run.updated", data: { id, status: "stopped" } });
+  await host.close();
+  const resumed = await f.start("resume", busyText);
+  await retries(resumed, winner);
+  await cursors(resumed, stopped);
+  assert.deepEqual(f.attempts, [first]);
+  await resumed.close();
+});
+
+for (const action of ["kill", "close", "stop", "revoke"] as const) {
+  test(action + " during the second request preserves the committed reply without another dispatch", { timeout: 30_000 }, async t => {
+    const f = fixture(t);
+    const host = await f.start("create", busyText);
+    const { id } = await startText(host);
+    await host.discard(follow, host.until(3));
+    await retries(host);
+    const partial = await releaseFirst(host, id);
+    const before = ledger(f.directory);
+    assert.deepEqual(before.attempts.map(row => row.status), ["settled", "dispatched"]);
+    if (action === "kill") {
+      await host.kill();
+      assert.deepEqual(ledger(f.directory), before);
+      await f.refused("resume");
+      assert.deepEqual(ledger(f.directory), before);
+    } else if (action === "revoke") {
+      f.devices.revokeDevice(f.owner.id);
+      host.release();
+      assert.ok((await host.api("commands", follow)).status! >= 400);
+      await host.close();
+      await f.refused("resume", busyText);
+    } else {
+      if (action === "stop") {
+        assert.equal((await host.api("commands", { type: "run.stop", runId: id })).status, 202);
+        host.release();
+      }
+      await host.close();
+      assert.deepEqual(fs.readdirSync(host.transport), []);
+      assert.deepEqual(fs.readdirSync(host.state), []);
+    }
+    if (action !== "revoke") {
+      const resumed = await f.start("resume", busyText);
+      const recovered = await resumed.until(5);
+      assert.deepEqual(recovered.slice(0, 4), partial);
+      const last = recovered[4];
+      assert.ok(last?.type === "run.updated" && last.data.id === id);
+      if (action === "stop") {
+        assert.equal(last.data.status, "stopped");
+        assert.equal(last.data.error, "Unresolved model charge");
+      } else {
+        assert.equal(last.data.status, "running");
+        assert.match(last.data.title, /^Pending: /);
+        assert.equal((await resumed.api("commands", nextTurn)).status, 409);
+      }
+      await retries(resumed);
+      await cursors(resumed, recovered);
+      assert.equal((await resumed.api("settings")).status, 503);
+      await resumed.close();
+    }
+    const after = ledger(f.directory);
+    assert.deepEqual(after.approvals, before.approvals);
+    assert.equal(after.attempts.length, 2);
+    assert.deepEqual(after.attempts[0], before.attempts[0]);
+    assert.equal(after.attempts[1]!.attemptId, before.attempts[1]!.attemptId);
+    assert.equal(after.attempts[1]!.status, "unresolved");
+    assert.deepEqual(f.attempts, [first, second]);
+  });
+}
+
+test("a changed destination cannot turn an earlier retry into input for a later request", async t => {
+  const f = fixture(t);
+  const host = await f.start("create", busyText);
+  const { id } = await startText(host);
+  assert.equal((await host.api("commands", follow)).status, 202);
+  await releaseFirst(host, id);
+  host.release();
+  await host.until(6);
+  const request = host.next();
+  assert.equal((await host.api("commands", nextTurn)).status, 202);
+  await request;
+  const active = await host.until(8);
+  const before = ledger(f.directory);
+  const db = new DatabaseSync(join(f.directory, "commands.sqlite"));
+  try {
+    const change = db.prepare(`
+      UPDATE gateway_routes SET route = json_set(route, '$.choice.provider', 'maple', '$.choice.model', 'maple-2')
+      WHERE clientId = ?
+    `);
+    for (const command of [follow, greeting]) {
+      assert.equal(change.run(command.clientId).changes, 1);
+      assert.equal((await host.api("commands", command)).status, 409);
+    }
+  } finally {
+    db.close();
+  }
+  assert.deepEqual(await host.replay(), active);
+  assert.deepEqual(ledger(f.directory), before);
+  assert.equal(f.attempts.length, 3);
+  await host.close();
+  await f.refused("resume", busyText);
+  assert.equal(f.attempts.length, 3);
+});
+
+async function beforeSelection(f: ReturnType<typeof fixture>, proposed = false) {
+  const service = await f.start("create", busyText);
+  await service.close();
+  const hub = new JobHub();
+  const home = new TurnHome({
+    directory: f.directory, token: f.owner.token, policy, runCapMicros: cap,
+    computer: { id: "locked", hub, unlocked: () => false },
+    runtime: piRuntime(() => assert.fail("Unexpected model invocation")),
+  });
+  try {
+    home.bindBusyText(choice, () => assert.fail("No viewer before startup"));
+    const admission = home.submit(greeting, choice);
+    assert.ok(admission.status === "accepted");
+    const { runId } = admission.receipt;
+    if (proposed) home.offer(runId, choice);
+    assert.equal(home.inspect(runId).model, undefined);
+    assert.deepEqual(home.inspect(runId).devices, { submit: f.owner.id });
+    const facts = home.events(0);
+    assert.deepEqual(facts.map(event => event.kind), ["accepted"]);
+    return facts[0]!;
+  } finally {
+    await home.close();
+    hub.close();
+  }
+}
+
+test("an interruption before destination binding keeps the unanswered receipt without approving or running it", async t => {
+  const f = fixture(t);
+  const { runId, at } = await beforeSelection(f);
+  const before = ledger(f.directory);
+  assert.deepEqual(before.approvals, []);
+  assert.deepEqual(before.attempts, []);
+  const host = await f.start("resume", busyText);
+  const events = await host.replay();
+  assert.equal(events.length, 2);
+  const [message, terminal] = events;
+  assert.ok(message?.type === "message.created" && terminal?.type === "run.updated");
+  assert.deepEqual(message.data, {
+    id: "in-" + runId, runId, direction: "in", channel: "app", clientId: greeting.clientId,
+    text: greeting.text, files: [], at,
+  });
+  assert.deepEqual(terminal.data, {
+    id: runId, kind: "task", title: greeting.text, startedAt: at, endedAt: terminal.at,
+    status: "stopped", costUsd: 0, files: [],
+  });
+  await cursors(host, events);
+  assert.deepEqual(await host.api("commands", greeting), duplicate);
+  assert.equal((await host.api("commands", { ...greeting, text: "Changed" })).status, 409);
+  assert.equal((await host.api("settings")).body.spentTodayUsd, 0);
+  const recovered = reopenedLedger(f.directory, before);
+  await host.close();
+  const fresh = await f.start("resume", busyText);
+  await cursors(fresh, events);
+  assert.deepEqual(await fresh.api("commands", greeting), duplicate);
+  reopenedLedger(f.directory, recovered);
+  assert.deepEqual(f.attempts, []);
+  const next = fresh.next();
+  assert.equal((await fresh.api("commands", follow)).status, 202);
+  assert.deepEqual(await next, { ...first, turns: [first.turns[0], { role: "user", content: [follow.text] }] });
+  fresh.release();
+  const done = await fresh.until(6);
+  assert.deepEqual(done.slice(0, 2), events);
+  assert.notEqual(admitted(done.slice(2), follow).id, runId);
+  assert.partialDeepStrictEqual(done[5], { type: "run.updated", data: { status: "done" } });
+  assert.deepEqual(await fresh.api("commands", greeting), duplicate);
+  assert.equal(ledger(f.directory).approvals.length, 1);
+  assert.equal(f.attempts.length, 1);
+  await fresh.close();
+});
+
+for (const damage of ["route", "device", "proposal", "attempt"] as const) {
+  test("interrupted admission does not bypass the original " + damage + " evidence", async t => {
+    const f = fixture(t);
+    const { runId } = await beforeSelection(f, damage === "proposal");
+    const file = damage === "route" ? "commands.sqlite" : "core.sqlite";
+    const db = new DatabaseSync(join(f.directory, file));
+    try {
+      if (damage === "route") db.exec("UPDATE gateway_routes SET route = json_set(route, '$.choice.model', 'maple-2')");
+      if (damage === "device") db.exec("DELETE FROM turn_devices WHERE action = 'submit'");
+      if (damage === "attempt") {
+        db.prepare("INSERT INTO turn_calls(id, run, request, phase) VALUES (?, ?, ?, 'initial')")
+          .run(randomUUID(), runId, runId + ".0");
+      }
+    } finally {
+      db.close();
+    }
+    const before = ledger(f.directory);
+    await f.refused("resume", busyText);
+    assert.deepEqual(ledger(f.directory).approvals, before.approvals);
+    assert.deepEqual(ledger(f.directory).attempts, before.attempts);
+    assert.deepEqual(f.attempts, []);
+  });
+}
+
+for (const command of [greeting, follow]) {
+  test("an extra identity on the " + command.clientId + " text route refuses retries and reopen", async t => {
+    const f = fixture(t);
+    const host = await f.start("create", busyText);
+    const { id } = await startText(host);
+    assert.equal((await host.api("commands", follow)).status, 202);
+    await releaseFirst(host, id);
+    host.release();
+    const events = await host.until(6);
+    const before = ledger(f.directory);
+    const db = new DatabaseSync(join(f.directory, "commands.sqlite"));
+    try {
+      const row = db.prepare("SELECT route FROM gateway_routes WHERE clientId = ?").get(command.clientId);
+      assert.ok(typeof row?.route === "string");
+      const { busyText, ...fields } = JSON.parse(row.route);
+      const altered = JSON.stringify({ ...fields, identity: "a".repeat(64), busyText });
+      db.prepare("UPDATE gateway_routes SET route = ? WHERE clientId = ?").run(altered, command.clientId);
+    } finally {
+      db.close();
+    }
+    assert.equal((await host.api("commands", command)).status, 409);
+    assert.deepEqual(await host.replay(), events);
+    await host.close();
+    await f.refused("resume", busyText);
+    assert.deepEqual(ledger(f.directory).approvals, before.approvals);
+    assert.deepEqual(ledger(f.directory).attempts, before.attempts);
+    assert.deepEqual(f.attempts, [first, second]);
+  });
+}
