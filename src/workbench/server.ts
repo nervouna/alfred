@@ -227,6 +227,7 @@ export interface HandlerOptions {
   workspace: string;
   appDeviceId?: string;
   pairedSpeech?: true;
+  verifyBotList?: (body: string) => boolean;
   readHomeSpend?: (deviceId: string) => { settledTodayMicros: bigint; settledMonthMicros: bigint };
   /** Checks the Access JWT; undefined for the Unix socket and --dev. */
   access?: AccessVerifier;
@@ -735,12 +736,18 @@ export function createHandler(opts: HandlerOptions): (req: http.IncomingMessage,
     } catch {
       // Answered as a page request below.
     }
+    const verifyList = req.method === "GET" && url?.pathname === "/api/bots" && opts.verifyBotList;
+    const unavailable = () => send({ status: 503, headers: { Connection: "close" }, body: "" });
     try {
       if (url?.pathname.startsWith(API_PREFIX)) {
-        return send(await apiRoute(req, url, {
+        const reply = await apiRoute(req, url, {
           access: opts.access, devices, appDeviceId: opts.appDeviceId, readHomeSpend: opts.readHomeSpend, workspace: opts.workspace,
           alfred, pairedSpeech: opts.pairedSpeech, gone: gone.signal, revokeCheckMs: opts.revokeCheckMs ?? REVOKE_CHECK_MS,
-        }));
+        });
+        if (verifyList && (reply.status ?? 200) === 200) {
+          if (typeof reply.body !== "string" || verifyList(reply.body) !== true) return unavailable();
+        }
+        return send(reply);
       }
       if (req.method !== "GET") {
         res.writeHead(405, { ...BASE_HEADERS, Allow: "GET", "Content-Type": "text/plain; charset=utf-8" });
@@ -764,6 +771,7 @@ export function createHandler(opts: HandlerOptions): (req: http.IncomingMessage,
       if (url?.pathname.startsWith(API_PREFIX)) {
         // A client that went away mid-request is not an error of ours.
         if (gone.signal.aborted) return;
+        if (verifyList) return unavailable();
         log.error(`workbench ${url.pathname} failed: ${describeError(err)}`);
         return send(jsonError(500, "Something went wrong; see the log."));
       }

@@ -19,13 +19,26 @@ registerHooks({
 });
 process.umask(0o077);
 export type BoundaryFault = "replace-settings";
-const [{ failPublish, paired, recording, replies, revokeOnPublish, observer, boundaryFault: requested, ...options }] =
+const [{ failPublish, paired, approval, faultyRead, recording, replies, revokeOnPublish, observer, boundaryFault: requested, ...options }] =
   await once(process, "message");
 const boundaryFault: BoundaryFault | undefined = requested;
 const { openPrivateHome } = await import("./index.ts");
 const { BotStore } = await import("../../bots/store.ts");
 const { EventLog } = await import("../../events.ts");
 const { DeviceStore } = await import("../../workbench/devices.ts");
+let listing = approval;
+if (faultyRead) {
+  const read = fs.readFileSync;
+  mock.method(fs, "readFileSync", (path: fs.PathOrFileDescriptor, encoding?: BufferEncoding) => {
+    if (path === join(options.state, "workbench", "bots.json")) {
+      if (faultyRead === "failure") throw new Error("Directory read failed");
+      if (faultyRead === "revoke") listing = undefined;
+      if (faultyRead === "replace") return JSON.stringify({ bots: [{ ...approval.bot, instructions: "Unlisted role" }] });
+    }
+    if (encoding === undefined) return read(path);
+    return read(path, encoding);
+  });
+}
 const rename = fs.renameSync;
 const interruptPublish = failPublish || boundaryFault === "replace-settings";
 if (interruptPublish || revokeOnPublish) {
@@ -106,6 +119,10 @@ function control(message: string | { reads: number } | RecordingResult | Recordi
   if (message === "close") finished.resolve();
   if (message === "release") release.resolve();
   if (message === "release-direct") releaseDirect.resolve();
+  if (message === "unlist") {
+    listing = undefined;
+    process.send?.(message);
+  }
   if (message === "withdraw") {
     decisions.clear();
     process.send?.(message);
@@ -135,6 +152,7 @@ try {
   }
   const service = await openPrivateHome({
     direct, ...options, ...(recording === true && { speech: witness }),
+    ...(approval !== undefined && { listing: () => listing }),
     async answer(request: LocalRequest) {
       release = Promise.withResolvers<void>();
       report(request);

@@ -1,5 +1,5 @@
 import {
-  BotSchema,
+  BotSchema, type Bot,
   SettingsModelsSchema, SettingsSchema, TaskSchema, type Event, type Run, type Settings, type SettingsModels, type Task,
 } from "../../api/schema.ts";
 import { SettingsStore } from "../../settings/store.ts";
@@ -10,6 +10,7 @@ export interface Stores {
   settings: SettingsStore;
   models: SettingsModels;
   tasks: TaskStore;
+  listedBot?: Bot;
 }
 
 interface BoundStores extends Stores {
@@ -50,10 +51,12 @@ export function appSource(feed: AppFeed, options?: AppProfile) {
   };
   let stores: BoundStores | undefined;
 
-  function bindStores({ tasks, settings, models }: Stores) {
+  function bindStores({ tasks, settings, models, listedBot }: Stores) {
     check(!stores && tasks instanceof TaskStore && settings instanceof SettingsStore);
+    const bot = BotSchema.optional().parse(listedBot);
+    if (bot) check(bot.id === directBotId && !bot.tools.length);
     const startupSettings = SettingsSchema.parse(settings.get());
-    stores = { tasks, settings, models: SettingsModelsSchema.parse(models), startupCursor, startupSettings };
+    stores = { tasks, settings, models: SettingsModelsSchema.parse(models), startupCursor, startupSettings, listedBot: bot };
   }
 
   const paired = directBotId !== undefined || askedBotId !== undefined;
@@ -131,7 +134,7 @@ class AppHistory {
   finish(): Mirror[] {
     check(!this.#delivery?.taskId);
     if (!this.#stores) return [];
-    const { settings, tasks, models, startupCursor, startupSettings } = this.#stores;
+    const { settings, tasks, models, listedBot, startupCursor, startupSettings } = this.#stores;
     const current = settings.get();
     const expected = this.#settingsVersion > startupCursor ? this.#settings : startupSettings;
     check(JSON.stringify(SettingsSchema.parse(current)) === JSON.stringify(expected));
@@ -142,10 +145,12 @@ class AppHistory {
       this.#tasks.delete(task.id);
     }
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    return [
+    const mirrors = [
       { name: "tasks.json", text: JSON.stringify({ timeZone, tasks: list }, null, 2), version: this.#taskVersion },
       { name: "settings.json", text: JSON.stringify(current, null, 2), version: this.#settingsVersion },
       { name: "models.json", text: JSON.stringify(models, null, 2), version: 0 },
     ];
+    if (listedBot) mirrors.push({ name: "bots.json", text: JSON.stringify({ bots: [listedBot] }), version: 0 });
+    return mirrors;
   }
 }

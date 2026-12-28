@@ -21,6 +21,14 @@ export interface Scratch {
   binding: string;
   owner: { id: string; token: string };
   direct?: DirectHost;
+  listing?: () => {
+    principal: "owner";
+    scope: "show-synthetic-bot";
+    binding: string;
+    deviceId: string;
+    bot: DirectDecision["bot"];
+    choice: DirectDecision["choice"];
+  } | undefined;
   speech?: {
     record(request: { bin: string; args: string[]; timeoutMs: number }): boolean | Promise<boolean>;
     observe?(id: string): void | Promise<void>;
@@ -107,11 +115,12 @@ function bindDirect(host: DirectHost, directory: string, owner: Scratch["owner"]
   }
 
   verify();
-  return { scope, verify, verifyCommands };
+  return { scope, bot, choice, verify, verifyCommands };
 }
 
 export function provision(options: Scratch) {
-  const { directory, state, transport, mode, binding, direct, speech } = options;
+  const { directory, state, transport, mode, binding, direct, speech, listing } = options;
+  if (listing !== undefined) check(direct !== undefined && typeof listing === "function");
   const owner = { ...options.owner };
   const record = speech?.record;
   const observe = speech?.observe;
@@ -152,6 +161,15 @@ export function provision(options: Scratch) {
   const database = join(directory, "feed.sqlite");
   const engines = join(directory, "engines");
   const profile = direct === undefined ? undefined : bindDirect(direct, directory, owner);
+  const listed = listing && profile && {
+    principal: "owner", scope: "show-synthetic-bot", binding, deviceId: owner.id, bot: profile.bot, choice: profile.choice,
+  };
+  function verifyListing() {
+    if (!listed) return;
+    check(listing && options.listing === listing && options.binding === binding && isDeepStrictEqual(listing(), listed));
+    check(isDeepStrictEqual(devices.authenticate(owner.token), phone));
+  }
+  verifyListing();
   if (mode === "create") {
     check(entries.length === (profile ? 3 : 2));
     for (const name of files) fs.closeSync(fs.openSync(join(directory, name), "wx", 0o600));
@@ -173,6 +191,10 @@ export function provision(options: Scratch) {
   function source() {
     const stamp = files.map(name => privatePath(join(directory, name), false));
     if (profile) stamp.push(profile.scope, privatePath(join(directory, "bots.json"), false));
+    if (listed) {
+      const file = join(directory, "bots.json");
+      stamp.push(listed.scope, JSON.stringify(phone), privatePath(file, false), String(fs.lstatSync(file, { bigint: true }).ctimeNs));
+    }
     if (speech) stamp.push("synthetic-speech");
     return JSON.stringify([binding, directory, roots[0], tokenSha256, privatePath(engines, true), ...stamp]);
   }
@@ -182,6 +204,7 @@ export function provision(options: Scratch) {
     profile?.verifyCommands();
   }
   function verify() {
+    verifyListing();
     paths.forEach((path, i) => check(privatePath(path, true) === roots[i]));
     privatePath(workspace, true);
     privatePath(devicesDir, true);
@@ -197,12 +220,25 @@ export function provision(options: Scratch) {
     }
   }
   verify();
-  return { owner, direct, speech, devices, sources, database, workspace, verify, profile };
+  return { owner, direct, speech, devices, sources, database, workspace, verify, profile, listedBot: listed?.bot };
 }
 
 export class Resources {
   readonly #publishing = new Map<string, fs.Stats>();
   readonly #paths = new Map<string, fs.Stats>();
+
+  create(path: string, text: string) {
+    const fd = fs.openSync(path, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, text);
+    } finally {
+      try {
+        this.remember(path, fs.fstatSync(fd));
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  }
 
   remember(path: string, source?: fs.Stats) {
     const stat = fs.lstatSync(path, { throwIfNoEntry: false });
