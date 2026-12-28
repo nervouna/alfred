@@ -5,6 +5,10 @@ import { dirname, join } from "node:path";
 
 import { EventSchema, type Run } from "../../api/schema.ts";
 import type { ApiEvents } from "../../api/server.ts";
+import type { AppFeed } from "../feed/index.ts";
+import type { appSource, Mirror, Stores } from "./app.ts";
+
+type AppSource = ReturnType<typeof appSource>;
 
 interface Snapshot {
   cursor: number;
@@ -32,16 +36,18 @@ function* history(events: ApiEvents, end: number) {
   check(events.readSince(end, 1).length === 0 && events.lastId() === end);
 }
 
-function snapshot(events: ApiEvents, previous?: Snapshot): Snapshot {
+function snapshot(events: ApiEvents, previous?: Snapshot, app?: AppSource) {
   const cursor = events.lastId();
   check(Number.isSafeInteger(cursor) && cursor >= (previous?.cursor ?? 0));
   const hash = createHash("sha256");
   const records = new Map<string, Run>();
   const clients = new Set<string>();
+  const combined = app?.history();
   let current: { id: string; startedAt: string; steered: boolean } | undefined;
   for (const event of history(events, cursor)) {
     hash.update(JSON.stringify(event));
     if (event.id === previous?.cursor) check(hash.copy().digest("hex") === previous.digest);
+    if (combined?.accept(event, current?.id, records)) continue;
     if (event.type === "message.created" && event.data.direction === "in") {
       const { runId, clientId, id, channel, files, input } = event.data;
       check(runId && clientId && !clients.has(clientId) && channel === "app" && event.data.at === event.at);
@@ -77,7 +83,8 @@ function snapshot(events: ApiEvents, previous?: Snapshot): Snapshot {
   }
   let text = "";
   for (const record of records.values()) text += JSON.stringify(record) + "\n";
-  return { cursor, digest: hash.digest("hex"), text };
+  const next = { cursor, digest: hash.digest("hex"), text };
+  return { next, mirrors: combined?.finish() ?? [] };
 }
 
 function same(a: fs.Stats, b: fs.Stats) {
@@ -91,6 +98,21 @@ function privateDirectory(path: string) {
   return stat;
 }
 
+function verifyFile(path: string, text: string, expected?: fs.Stats) {
+  const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    check(stat.isFile() && stat.uid === process.getuid?.() && stat.nlink === 1 && !(stat.mode & 0o077));
+    if (expected) check(same(stat, expected) && stat.size === expected.size);
+    const contents = Buffer.from(text);
+    check(stat.size === contents.length && fs.readFileSync(fd).equals(contents));
+    check(same(stat, fs.lstatSync(path)));
+    return stat;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function destination(root: string) {
   check(dirname(root) === fs.realpathSync(tmpdir()));
   const state = privateDirectory(root);
@@ -100,28 +122,29 @@ function destination(root: string) {
   const workbench = privateDirectory(directory);
   const file = join(directory, "runs.jsonl");
   let published: fs.Stats | undefined;
+  const siblings = new Map<string, { stat: fs.Stats; version: number }>();
 
-  function verify(previous?: Snapshot, temporary?: string) {
+  function verify(mirrors: Mirror[], previous?: Snapshot, temporary?: string) {
     check(same(state, privateDirectory(root)) && fs.readdirSync(root).length === 1);
     check(same(workbench, privateDirectory(directory)));
     const names = fs.readdirSync(directory).filter(name => name !== temporary);
     if (!published || !previous) {
-      check(!names.length);
+      check(!names.length && !mirrors.length);
       return;
     }
-    check(names.length === 1 && names[0] === "runs.jsonl");
-    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    try {
-      const stat = fs.fstatSync(fd);
-      check(same(stat, published) && stat.nlink === 1 && !(stat.mode & 0o077));
-      check(stat.size === published.size && fs.readFileSync(fd).equals(Buffer.from(previous.text)));
-    } finally {
-      fs.closeSync(fd);
+    check(names.length === 1 + mirrors.length && names.includes("runs.jsonl"));
+    verifyFile(file, previous.text, published);
+    for (const { name, text, version } of mirrors) {
+      check(names.includes(name));
+      const prior = siblings.get(name);
+      const expected = prior?.version === version ? prior.stat : undefined;
+      const stat = verifyFile(join(directory, name), text, expected);
+      siblings.set(name, { stat, version });
     }
   }
 
-  return (next: Snapshot, previous?: Snapshot) => {
-    verify(previous);
+  return (next: Snapshot, mirrors: Mirror[], previous?: Snapshot) => {
+    verify(mirrors, previous);
     if (next.text === previous?.text) return;
     const name = "." + randomUUID() + ".tmp";
     const temporary = join(directory, name);
@@ -130,7 +153,7 @@ function destination(root: string) {
       fs.writeFileSync(fd, next.text);
       fs.fsyncSync(fd);
       const staged = fs.fstatSync(fd);
-      verify(previous, name);
+      verify(mirrors, previous, name);
       check(staged.nlink === 1 && same(staged, fs.lstatSync(temporary)));
       fs.renameSync(temporary, file);
       published = staged;
@@ -146,6 +169,17 @@ function destination(root: string) {
 }
 
 export function openRunView(stateDirectory: string, events: ApiEvents) {
+  return openView(stateDirectory, events).view;
+}
+
+export async function openAppRunView(stateDirectory: string, feed: AppFeed) {
+  const { appSource } = await import("./app.ts");
+  const source = appSource(feed);
+  const { view, bindStores } = openView(stateDirectory, source.events, source);
+  return Object.assign(view, { bindStores });
+}
+
+function openView(stateDirectory: string, events: ApiEvents, app?: AppSource) {
   const publish = destination(stateDirectory);
   let previous: Snapshot | undefined;
   let error: Error | undefined;
@@ -153,15 +187,21 @@ export function openRunView(stateDirectory: string, events: ApiEvents) {
   let refreshing = false;
   let closed = false;
 
+  function bindStores(stores: Stores) {
+    check(app && previous && !closed && !refreshing);
+    app.bindStores(stores);
+    return refresh();
+  }
+
   function refresh() {
     if (closed || refreshing) return false;
     clearImmediate(scheduled);
     scheduled = undefined;
     refreshing = true;
     try {
-      const next = snapshot(events, previous);
+      const { next, mirrors } = snapshot(events, previous, app);
       if (closed) return false;
-      publish(next, previous);
+      publish(next, mirrors, previous);
       previous = next;
       error = undefined;
       return true;
@@ -177,7 +217,7 @@ export function openRunView(stateDirectory: string, events: ApiEvents) {
     if ("id" in event && !closed && !scheduled) scheduled = setImmediate(refresh);
   });
   refresh();
-  return {
+  const view = {
     refresh,
     get error() { return error; },
     close() {
@@ -188,4 +228,5 @@ export function openRunView(stateDirectory: string, events: ApiEvents) {
       clearImmediate(scheduled);
     },
   };
+  return { view, bindStores };
 }
