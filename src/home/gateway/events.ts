@@ -1,5 +1,5 @@
 import {
-  EventSchema, LiveEventSchema, QuestionSchema,
+  DEFAULT_BOT_ID, EventSchema, LiveEventSchema, QuestionSchema,
   type Event, type LiveEvent, type Question, type Run,
 } from "../../api/schema.ts";
 import type { ApiEvents } from "../../api/server.ts";
@@ -16,21 +16,25 @@ interface OpenQuestion {
 
 export class Deliveries implements ApiEvents {
   readonly #home: TurnHome;
-  readonly #stopping: () => boolean;
+  readonly #direct?: TurnHome["direct"];
+  readonly #stopping: (runId: string) => boolean;
   readonly #listeners = new Set<EventListener>();
   readonly #stored: Event[] = [];
   #cursor = 0;
   #publishing = false;
-  #run?: Run;
+  readonly #runs = new Map<string, Run>();
   #open?: OpenQuestion;
 
-  constructor(home: TurnHome, stopping: () => boolean) {
+  constructor(home: TurnHome, stopping: (runId: string) => boolean, paired = false) {
     this.#home = home;
+    this.#direct = paired ? home.direct : undefined;
+    if (paired && !this.#direct) throw new Error("Direct chat unavailable");
     this.#stopping = stopping;
     this.refresh();
+    this.#direct?.subscribe(() => this.refresh());
     home.subscribe((runId, text) => {
       this.refresh();
-      if (this.#run?.id !== runId || !text) return;
+      if (this.#runs.get(DEFAULT_BOT_ID)?.id !== runId || !text) return;
       const data = { runId, streamId: "reply-" + runId, text };
       this.#notify(LiveEventSchema.parse({ at: new Date().toISOString(), type: "message.delta", data }));
     });
@@ -65,8 +69,9 @@ export class Deliveries implements ApiEvents {
   refresh() {
     const from = this.#stored.length;
     try {
-      for (const fact of this.#home.events(this.#cursor)) {
-        if (fact.kind === "stopped" && this.#stopping()) break;
+      const facts = this.#direct ? this.#home.pairedEvents(this.#cursor) : this.#home.events(this.#cursor);
+      for (const fact of facts) {
+        if (fact.kind === "stopped" && this.#stopping(fact.runId)) break;
         const batch = this.#project(fact);
         this.#cursor = fact.id;
         this.#stored.push(...batch);
@@ -89,23 +94,33 @@ export class Deliveries implements ApiEvents {
   }
 
   #project(fact: JournalEvent) {
-    const { at, runId } = fact;
+    const { at, runId, conversationId } = fact;
+    const direct = conversationId === DEFAULT_BOT_ID ? undefined : this.#direct;
+    if (conversationId !== DEFAULT_BOT_ID && direct?.botId !== conversationId) throw new Error("Unknown conversation");
+    if (direct && !["accepted", "claimed", "waiting", "done", "stopped"].includes(fact.kind)) {
+      throw new Error("Unexpected direct event");
+    }
+    const speaker = direct ? { botId: conversationId } : {};
     const batch: Event[] = [];
     const add = <T extends Event["type"]>(type: T, data: Extract<Event, { type: T }>["data"]) => {
       const id = this.#stored.length + batch.length + 1;
       batch.push(EventSchema.parse({ id, at, type, data }));
     };
-    const message = { at, runId, channel: "app" } as const;
+    const message = { ...speaker, at, runId, channel: "app" } as const;
+    const run = this.#runs.get(conversationId);
     if (fact.kind === "accepted") {
-      const { text, files = [], input } = this.#home.request(runId);
+      if (run) throw new Error("Overlapping chat turns");
+      const request = direct ? { files: [], ...direct.request(runId) } : this.#home.request(runId);
+      const { text, files = [], input } = request;
       add("message.created", {
         ...message, files, id: "in-" + runId, direction: "in", text, clientId: fact.clientId,
         ...(input === "voice" && { input }),
       });
-      this.#run = { id: runId, kind: "task", title: text, status: "running", startedAt: at, costUsd: 0, files: [] };
+      this.#runs.set(conversationId, {
+        ...speaker, id: runId, kind: "task", title: text, status: "running", startedAt: at, costUsd: 0, files: [],
+      });
       return batch;
     }
-    const run = this.#run;
     if (!run || run.id !== runId) throw new Error("Missing request");
     switch (fact.kind) {
       case "steered":
@@ -117,7 +132,10 @@ export class Deliveries implements ApiEvents {
         add("run.updated", run);
         break;
       case "waiting":
-        if (fact.decisionId === "write." + runId) {
+        if (direct) {
+          if (fact.decisionId === "write." + runId) throw new Error("Unexpected direct question");
+          add("run.updated", { ...run, title: "Pending: Review required" });
+        } else if (fact.decisionId === "write." + runId) {
           const card = QuestionSchema.parse(JSON.parse(fact.text));
           this.#home.decision(runId, card);
           const id = "write-" + runId;
@@ -134,7 +152,7 @@ export class Deliveries implements ApiEvents {
       case "stopped":
       case "done":
       case "failed": {
-        if (this.#open) {
+        if (!direct && this.#open) {
           const { id, card } = this.#open;
           const decision = this.#home.decision(runId, card);
           if (decision === "confirm" || decision === "decline") {
@@ -151,7 +169,9 @@ export class Deliveries implements ApiEvents {
         if (fact.kind === "done") {
           add("message.created", { ...message, files: [], id: "out-" + runId, direction: "out", text: fact.text });
         }
-        const { model, micros, unresolved } = this.#home.terminalCharge(fact);
+        const charge = direct ? direct.inspect(runId).charge : this.#home.terminalCharge(fact);
+        if (!charge) throw new Error("Missing terminal charge");
+        const { model, micros, unresolved } = charge;
         const terminal: Run = { ...run, status: fact.kind, endedAt: at, costUsd: micros / 1_000_000 };
         if (model) terminal.model = model;
         if (fact.kind === "failed") terminal.error = fact.text;
@@ -159,8 +179,8 @@ export class Deliveries implements ApiEvents {
           terminal.error = [terminal.error, "Unresolved model charge"].filter(Boolean).join(". ");
         }
         add("run.updated", terminal);
-        this.#open = undefined;
-        this.#run = undefined;
+        if (!direct) this.#open = undefined;
+        this.#runs.delete(conversationId);
         break;
       }
     }
