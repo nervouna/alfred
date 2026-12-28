@@ -18,6 +18,7 @@ import { EventLog } from "../../events.ts";
 import { DeviceStore } from "../../workbench/devices.ts";
 import type { BudgetCharge } from "../budget/index.ts";
 import { Deliveries } from "../gateway/events.ts";
+import { homeGateway } from "../gateway/index.ts";
 import type { AskedDecision, AskedHost } from "./asked.ts";
 import { alpha, beta, initial, messages, policy } from "./fixtures.ts";
 import { TurnHome, type HomeOptions } from "./index.ts";
@@ -167,6 +168,22 @@ for (const stage of ["initial", "result"] as const) {
     assert.deepEqual(again.inspect(run), evidence);
   });
 }
+
+test("paired ask cannot install an injected standalone confirmation on the gateway", async t => {
+  const f = setup(t);
+  const { confirm, ...target } = f.asked;
+  const pairedAsk = { ...target, text: parent.text };
+  const standalone = f.open();
+  assert.throws(() => homeGateway(standalone, choice), /Conflicting ask host/);
+  assert.throws(() => homeGateway(standalone, choice, undefined, { pairedAsk }), /Conflicting ask host/);
+  await standalone.close();
+  const home = f.open({ asked: undefined });
+  Object.assign(pairedAsk, { confirm });
+  assert.throws(() => homeGateway(home, choice, undefined, { pairedAsk }), /Conflicting ask host/);
+  assert.deepEqual(f.questions, []);
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.child, []);
+});
 
 test("the configured host receives its own callbacks without access to private Core handles", async t => {
   const f = setup(t);

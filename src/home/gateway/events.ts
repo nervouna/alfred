@@ -141,6 +141,11 @@ export class Deliveries implements ApiEvents {
           const id = "write-" + runId;
           add("question.asked", { id, runId, questions: [card] });
           this.#open = { id, runId, decisionId: fact.decisionId, card };
+        } else if (fact.decisionId.startsWith("ask.")) {
+          const id = fact.decisionId.slice(4);
+          const { question } = this.#home.askRecord(runId, id);
+          add("question.asked", question);
+          this.#open = { id, runId, decisionId: fact.decisionId, card: question.questions[0]! };
         } else {
           add("run.updated", { ...run, title: "Pending: " + fact.text });
         }
@@ -153,8 +158,13 @@ export class Deliveries implements ApiEvents {
       case "done":
       case "failed": {
         if (!direct && this.#open) {
-          const { id, card } = this.#open;
-          const decision = this.#home.decision(runId, card);
+          const { id, card, decisionId } = this.#open;
+          if (this.#open.runId !== runId || (fact.kind === "resumed" && fact.decisionId !== decisionId)) {
+            throw new Error("Question identity changed");
+          }
+          const decision = decisionId === "ask." + id
+            ? this.#home.askRecord(runId, id).decision
+            : this.#home.decision(runId, card);
           if (decision === "confirm" || decision === "decline") {
             const label = card.options[decision === "confirm" ? 0 : 1]!.label;
             add("question.answered", { id, runId, answers: { [card.question]: label } });

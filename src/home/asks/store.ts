@@ -96,6 +96,22 @@ export class AskStore {
     return row;
   }
 
+  question(runId: string, questionId: string) {
+    const row = this.#db.prepare("SELECT id FROM home_asks_v1 WHERE runId = ? AND questionId = ? AND shown")
+      .get(runId, questionId);
+    if (typeof row?.id === "string") return this.get(row.id);
+  }
+
+  interrupt(runId: string, now: number) {
+    if (!Number.isSafeInteger(now) || now < 0) throw new Error("Invalid interruption time");
+    this.expire(now);
+    this.#db.prepare(`
+      UPDATE home_asks_v1 SET status = CASE WHEN status = 'waiting' THEN 'cancelled' ELSE 'refused' END
+      WHERE runId = ? AND status IN ('queued', 'waiting', 'approved')
+    `).run(runId);
+    return true;
+  }
+
   reserve({ request, question, identity }: Prepared) {
     const inserted = this.#db.prepare(`
       INSERT INTO home_asks_v1 (id, request, runId, questionId, question, identity, status)

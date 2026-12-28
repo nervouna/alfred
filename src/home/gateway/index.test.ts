@@ -12,12 +12,16 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { getCurrentTools } from "@earendil-works/pi-ai";
 
 import { request, streamEvents, type Frame } from "../../api/client.ts";
 import { EventSchema, LiveEventSchema, MAX_COMMAND_BYTES, type Event } from "../../api/schema.ts";
 import type { ApiOptions } from "../../api/server.ts";
+import type { BudgetCharge } from "../budget/index.ts";
 import type { Choice } from "../models/index.ts";
-import type { InputWindow, LocalRequest, LocalScript, WindowReport } from "../turn/runtime.ts";
+import type { PairedAskHost } from "../turn/asked.ts";
+import type { DirectHost } from "../turn/direct.ts";
+import type { InputWindow, LocalRequest, LocalScript, Response, WindowReport } from "../turn/runtime.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "gw-"));
 const workspace = join(tmp, "workspace");
@@ -27,6 +31,9 @@ mkdirSync(join(workspace, "inbox"), { recursive: true });
 after(() => rmSync(tmp, { recursive: true, force: true }));
 
 const { startApi } = await import("../../api/server.ts");
+const { askCard, wrappedAnswer } = await import("../../agent/ask-format.ts");
+const { ASK_TIMEOUT_MS } = await import("../../agent/config.ts");
+const { BotStore } = await import("../../bots/store.ts");
 const { writeArgv } = await import("../../computers/calls.ts");
 const { ComputerAccess } = await import("../../computers/access.ts");
 const { FakeRunner } = await import("../../computers/fake-runner.ts");
@@ -64,6 +71,7 @@ function scratch(
     wrap?: (admit: NonNullable<ApiOptions["admit"]>) => NonNullable<ApiOptions["admit"]>,
     online = true,
     choice: Choice = alpha,
+    selection?: { pairedAsk: PairedAskHost; direct?: DirectHost; now(): Date },
   ) {
     const hub = new JobHub(automatic ? { reconnectWindowMs: 0 } : {});
     const runtime = piRuntime((input, signal) => {
@@ -73,7 +81,8 @@ function scratch(
       return { kind: "answer", text: "茶" };
     }, undefined, window);
     const options = {
-      directory, token: owner.token, policy, runCapMicros: 20_000, runtime,
+      directory, token: owner.token, policy: selection ? { ...policy, now: selection.now } : policy, runCapMicros: 20_000, runtime,
+      direct: selection?.direct,
       computer: { id: computer.id, unlocked: () => true, hub },
     };
     const service = automatic ? await openRunnerGateway(options, choice, targets) : undefined;
@@ -95,7 +104,9 @@ function scratch(
       else await home.close();
     }
     t.after(close);
-    const gateway = service ?? homeGateway(home, choice, targets);
+    const gateway = service ?? homeGateway(home, choice, targets, {
+      pairedAsk: selection?.pairedAsk, direct: selection?.direct && true,
+    });
     closeApi = await startApi({
       socket, ...gateway, admit: wrap?.(gateway.admit) ?? gateway.admit, computers: service?.computers ?? hub, pageSize: 1,
     });
@@ -136,7 +147,7 @@ function scratch(
         return text;
       };
     }
-    return { home, gateway, runner, post, stream, close, url, hub, service };
+    return { home, gateway, runner, post, stream, close, url, hub, service, runtime };
   }
   async function post(body: unknown, signal = timeout(), appId = owner.id) {
     const req = httpRequest({
@@ -1497,3 +1508,489 @@ test("a report received while publishing the tap cannot overtake the committed w
   assert.equal(g.runner.of("exec").length, 1);
   assert.equal(f.calls.length, 2);
 });
+
+const parentMessage = { type: "message.send", clientId: "question", text: "Ask about the route." } as const;
+const fullBrief = "Which [route](https://park.example)?\n" + "Step *one*. ".repeat(60) + "Include the final turn.";
+const privateAnswer = "PRIVATE-child: turn left.";
+const parentAnswer = "Start with the left turn.";
+const childChoice = { ...beta, disclose: ["text"] } as const;
+const parentChoice = { ...alpha, disclose: ["text", "tool"] } as const;
+
+function pairedQuestion(t: TestContext) {
+  const f = scratch(t);
+  const store = new BotStore({ file: join(f.directory, "bots.json"), events: new EventLog(join(f.directory, "events.jsonl")) });
+  const bot = store.create({
+    id: "guide", name: "Guide", description: "Local guide", instructions: "PRIVATE-role: prefer quiet paths.",
+    model: "haiku", runBudgetUsd: 0.01, tools: [],
+  });
+  const child: LocalRequest[] = [];
+  const entered = Promise.withResolvers<AbortSignal>();
+  const late = Promise.withResolvers<Response>();
+  t.after(() => late.resolve({ kind: "answer", text: privateAnswer }));
+  const state = {
+    revision: 1, at: policy.now().getTime(), summary: parentAnswer,
+    onCurrent: undefined as (() => void) | undefined,
+    reply: (): Response | Promise<Response> => ({ kind: "answer", text: privateAnswer }),
+  };
+  const now = () => new Date(state.at);
+  function rows(sql: string) {
+    const db = new DatabaseSync(join(f.directory, "core.sqlite"), { readOnly: true });
+    try { return db.prepare(sql).all(); } finally { db.close(); }
+  }
+  function charges() {
+    return rows("SELECT * FROM budget_attempts ORDER BY rowid") as unknown as BudgetCharge[];
+  }
+  function receipts() {
+    return rows("SELECT id, runId, questionId, question, status, result FROM home_asks_v1 ORDER BY sequence");
+  }
+  async function open(clientId: string = parentMessage.clientId, direct?: DirectHost) {
+    let active: InstanceType<typeof TurnHome> | undefined;
+    const pairedAsk: PairedAskHost = {
+      clientId, text: parentMessage.text, store, botId: bot.id, tier: bot.model, choice: childChoice,
+      current() {
+        const parent = active?.events(0).find(event => event.clientId === clientId);
+        if (!parent) return;
+        state.onCurrent?.();
+        return {
+          assignment: { principal: "owner", bot: "alfred", conversation: "alfred", turn: parent.runId, role: "primary" },
+          actor: "main", kind: "chat", origin: "paired-app", attended: true, deviceId: f.owner.id,
+          revision: state.revision, bot, choice: childChoice, discloseRole: true,
+        };
+      },
+      script(request, signal) {
+        child.push(request);
+        entered.resolve(signal);
+        return state.reply();
+      },
+    };
+    const g = await f.open(request => {
+      if (messages(request).at(-1)?.content === send.text) return { kind: "answer", text: "Follow up." };
+      if (messages(request).at(-1)?.role === "toolResult") return { kind: "answer", text: state.summary };
+      return { kind: "ask", input: { botId: bot.id, brief: fullBrief } };
+    }, undefined, false, parentChoice, { pairedAsk, now, direct });
+    active = g.home;
+    return g;
+  }
+  async function pendingCard(
+    g: Awaited<ReturnType<typeof open>>, clientId: string = parentMessage.clientId, after = 0,
+  ) {
+    const live = await g.stream(after);
+    assert.equal(await live(), ": ping\n\n" + caughtUp);
+    const count = child.length;
+    assert.equal(await g.post({ ...parentMessage, clientId }), 202);
+    const prefix = await live("id: " + (after + 3) + "\n") + await live("\n\n");
+    const events = g.gateway.events.readSince(after);
+    assert.deepEqual(events.map(event => event.type), [message, run, ask]);
+    const question = events[2];
+    assert.ok(question?.type === ask);
+    const { id, runId } = question.data;
+    const card = askCard(bot, undefined, fullBrief);
+    assert.deepEqual(question.data, { id, runId, questions: [card] });
+    const receipt = receipts().at(-1)!;
+    assert.equal(receipt.questionId, id);
+    assert.equal(receipt.runId, runId);
+    assert.equal(receipt.status, "waiting");
+    assert.deepEqual(JSON.parse(String(receipt.question)), question.data);
+    const before = await f.frames(ask, after);
+    assert.equal(prefix, sse(before));
+    assert.equal(child.length, count);
+    assert.equal(g.home.inspect(runId).state, "waiting");
+    const tap = { type: "question.answer", questionId: id, answers: { [card.question]: "确认" } };
+    return { before, live, card, tap, runId, stop: { type: "run.stop", runId } };
+  }
+  function checkSpend(g: Awaited<ReturnType<typeof open>>, runId: string, statuses: string[]) {
+    const records = charges();
+    assert.deepEqual(records.map(row => row.status), statuses);
+    assert.equal(new Set(records.map(row => row.attemptId)).size, records.length);
+    const { spend } = g.home.inspect(runId);
+    let total = 0n;
+    let parent = 0n;
+    for (const row of records) {
+      const cost = BigInt(row.actualMicros ?? row.maxMicros);
+      assert.ok(cost > 0n);
+      total += cost;
+      if (row.runId === runId) parent += cost;
+    }
+    assert.equal(spend.dayMicros, total);
+    assert.equal(spend.monthMicros, total);
+    assert.equal(spend.runMicros, parent);
+    assert.equal(spend.pending.length, statuses.filter(status => status === "unresolved").length);
+    return records;
+  }
+  return { ...f, open, store, bot, child, state, entered, late, pendingCard, charges, receipts, checkSpend };
+}
+
+async function replayQuestions(g: Awaited<ReturnType<ReturnType<typeof pairedQuestion>["open"]>>, all: Frame[]) {
+  assert.equal(g.gateway.events.lastId(), all.length);
+  for (let i = 0; i <= all.length; i++) {
+    const read = await g.stream(i);
+    assert.equal(await read(), ": ping\n\n" + sse(all.slice(i)) + caughtUp);
+  }
+}
+
+test("paired ask takes one exact tap through a lost command receipt and replays only the parent", async t => {
+  const f = pairedQuestion(t);
+  f.state.reply = () => f.late.promise;
+  const g = await f.open();
+  assert.equal(await g.post({ ...parentMessage, text: "Changed" }), 400);
+  const { before, live, tap, card, runId } = await f.pendingCard(g);
+  const other = f.devices.createDevice("tablet");
+  for (const token of [other.token, f.trigger.token, f.computer.token]) {
+    const headers = { "Alfred-Device-Id": f.owner.id, Authorization: "Bearer " + token };
+    assert.equal(await g.post(tap, token, headers), 403);
+    const stream = await fetch(g.url + "/api/events", { headers, signal: timeout() });
+    await stream.body?.cancel();
+    assert.equal(stream.status, 403);
+  }
+  assert.equal((await f.post(tap, timeout(), other.id)).status, 403);
+  assert.equal(await g.post({ ...send, text: "确认" }), 409);
+  assert.equal(await g.post({ ...tap, questionId: "stale" }), 404);
+  for (const answers of [{ [card.question.slice(0, -1)]: "确认" }, { [card.question]: "yes" }, { ...tap.answers, extra: "确认" }]) {
+    assert.equal(await g.post({ ...tap, answers }), 400);
+  }
+  for (const field of ["botId", "provider", "role", "scope", "confirm"]) {
+    assert.equal(await g.post({ ...tap, [field]: "other" }), 400);
+  }
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.child.length, 0);
+  assert.equal(f.receipts()[0]?.status, "waiting");
+  const committed = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const answerQuestion = g.gateway.handler.answerQuestion;
+  t.mock.method(g.gateway.handler, "answerQuestion", async (id: string, answers: Record<string, string>) => {
+    const accepted = await answerQuestion(id, answers);
+    if (accepted) {
+      committed.resolve();
+      await release.promise;
+    }
+    return accepted;
+  });
+  const lost = new AbortController();
+  const dropped = assert.rejects(f.post(tap, AbortSignal.any([lost.signal, timeout()])), /abort/i);
+  try {
+    await Promise.race([committed.promise, once(timeout(), "abort").then(() => assert.fail("Tap was blocked"))]);
+    lost.abort();
+    await dropped;
+    assert.equal(await g.post(tap), 404);
+  } finally {
+    release.resolve();
+  }
+  await f.entered.promise;
+  assert.equal(f.child.length, 1);
+  const answeredOnce = await f.frames(answered, before.length);
+  const [decision] = checked(answeredOnce, [answered], before.length);
+  assert.deepEqual(decision?.data, { id: tap.questionId, runId, answers: tap.answers });
+  assert.equal(await live(sse(answeredOnce)), sse(answeredOnce));
+  assert.deepEqual(getCurrentTools(messages(f.child[0]!)), []);
+  assert.ok(String(messages(f.child[0]!).at(-1)?.content).endsWith("\n" + fullBrief));
+  assert.equal(f.receipts()[0]?.status, "uncertain");
+  f.late.resolve({ kind: "answer", text: privateAnswer });
+  const all = await f.frames("done");
+  const events = checked(all, [message, run, ask, answered, message, run]);
+  assert.equal(await live(sse(all.slice(4))), sse(all.slice(4)));
+  const out = events[4];
+  assert.ok(out?.type === message && out.data.direction === "out" && out.data.text === parentAnswer);
+  assert.ok(events.every(event => !("botId" in event.data)));
+  assert.doesNotMatch(JSON.stringify(all), /PRIVATE-|bot_answer|bot_ask|maple|message.delta/);
+  assert.deepEqual(f.calls.map(call => call.model), [alpha.model, alpha.model]);
+  assert.deepEqual(f.child.map(call => call.model), [beta.model]);
+  const receipt = f.receipts()[0]!;
+  const wrapped = wrappedAnswer({ kind: "done", botName: f.bot.name, botId: f.bot.id, runId: String(receipt.id), answer: privateAnswer });
+  assert.deepEqual(messages(f.calls[1]!).at(-1)?.content, [{ type: "text", text: wrapped }]);
+  assert.equal(receipt.status, "done");
+  const charges = f.checkSpend(g, runId, ["settled", "settled", "settled"]);
+  assert.deepEqual(charges.map(row => row.runId), [runId, receipt.id, runId]);
+  assert.equal(g.runner.of("exec").length, 0);
+  await g.close();
+  const next = await f.open();
+  assert.equal(await next.post(parentMessage), 200);
+  assert.equal(await next.post(tap), 404);
+  await replayQuestions(next, all);
+  assert.deepEqual(f.charges(), charges);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.child.length, 1);
+});
+
+function checkpoint(directory: string) {
+  const paths = ["core.sqlite", "commands.sqlite"].map(name => join(directory, name));
+  for (const path of paths) {
+    const db = new DatabaseSync(path);
+    try { db.prepare("VACUUM INTO ?").run(path + ".saved"); } finally { db.close(); }
+  }
+  return () => {
+    for (const path of paths) renameSync(path + ".saved", path);
+  };
+}
+
+for (const action of ["decline", "stop", "stale", "changed", "restart"] as const) {
+  test("paired ask closes the exact card without dispatch on " + action, async t => {
+    const f = pairedQuestion(t);
+    let g = await f.open();
+    const { before, tap, card, runId, stop } = await f.pendingCard(g);
+    const decline = { [card.question]: "不要" };
+    if (action === "restart") {
+      const restore = checkpoint(f.directory);
+      await g.close();
+      restore();
+      g = await f.open();
+    } else if (action === "stop") {
+      assert.equal(await g.post(stop), 202);
+    } else if (action === "decline") {
+      assert.equal(await g.post({ ...tap, answers: decline }), 202);
+    } else {
+      if (action === "stale") f.state.revision++;
+      if (action === "changed") f.store.update(f.bot.id, { instructions: "Another role" });
+      assert.equal(await g.post(tap), 404);
+    }
+    const all = await f.frames("stopped");
+    const events = checked(all, [message, run, ask, answered, run]);
+    assert.deepEqual(all.slice(0, 3), before);
+    const result = action === "decline" ? { answers: decline } : { answers: {}, cancelled: true };
+    assert.deepEqual(events[3]?.data, { id: tap.questionId, runId, ...result });
+    assert.equal(await g.post(tap), 404);
+    assert.equal(await g.post(parentMessage), 200);
+    assert.ok(["declined", "cancelled", "refused"].includes(String(f.receipts()[0]?.status)));
+    const charges = f.checkSpend(g, runId, ["settled"]);
+    await g.close();
+    const next = await f.open();
+    await replayQuestions(next, all);
+    assert.equal(await next.post(tap), 404);
+    assert.equal(f.calls.length, 1);
+    assert.deepEqual(f.child, []);
+    assert.deepEqual(f.charges(), charges);
+  });
+}
+
+test("paired ask denies the revoked owner at both command boundaries", async t => {
+  const f = pairedQuestion(t);
+  const g = await f.open();
+  const { tap } = await f.pendingCard(g);
+  f.devices.revokeDevice(f.owner.id);
+  assert.equal(await g.post(tap), 401);
+  assert.equal((await f.post(tap)).status, 403);
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(f.child, []);
+  assert.equal(f.charges().length, 1);
+});
+
+for (const action of ["stop", "restart", "expired"] as const) {
+  test("paired ask never reissues a confirmed request after " + action, async t => {
+    const f = pairedQuestion(t);
+    f.state.reply = () => f.late.promise;
+    let g = await f.open();
+    const { tap, runId, stop } = await f.pendingCard(g);
+    const accepted = Promise.withResolvers<() => void>();
+    if (action === "expired") {
+      g.gateway.events.subscribe(event => {
+        if (event.type === answered) accepted.resolve(checkpoint(f.directory));
+      });
+    }
+    assert.deepEqual((await Promise.all([g.post(tap), g.post(tap)])).sort(), [202, 404]);
+    const signal = await f.entered.promise;
+    const prefix = await f.frames(answered);
+    if (action === "stop") {
+      assert.equal(await g.post(stop), 202);
+    } else {
+      const restore = action === "expired" ? await accepted.promise : checkpoint(f.directory);
+      await g.close();
+      restore();
+      f.state.at += ASK_TIMEOUT_MS;
+      g = await f.open();
+    }
+    assert.equal(signal.aborted, true);
+    f.late.resolve({ kind: "answer", text: privateAnswer });
+    const all = await f.frames("stopped");
+    const events = checked(all, [message, run, ask, answered, run]);
+    assert.deepEqual(all.slice(0, 4), prefix);
+    assert.deepEqual(events[3]?.data, { id: tap.questionId, runId, answers: tap.answers });
+    const statuses = action === "expired" ? ["settled"] : ["settled", "unresolved"];
+    const charges = f.checkSpend(g, runId, statuses);
+    const receipt = f.receipts()[0]!;
+    if (action !== "expired") assert.equal(charges[1]?.runId, receipt.id);
+    assert.equal(receipt.status, action === "expired" ? "expired" : "uncertain");
+    assert.equal(receipt.result, null);
+    assert.doesNotMatch(JSON.stringify(all), /PRIVATE-|bot_answer|message.delta/);
+    await g.close();
+    const next = await f.open();
+    assert.equal(await next.post(tap), 404);
+    assert.equal(await next.post(parentMessage), 200);
+    await replayQuestions(next, all);
+    assert.deepEqual(f.charges(), charges);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.child.length, 1);
+  });
+}
+
+test("paired ask preserves another chat between the card and the decision, then refuses a borrowed card", async t => {
+  const f = pairedQuestion(t);
+  const command = { type: "message.send", input: "text", botId: f.bot.id, clientId: "chat", text: "Separate chat" } as const;
+  const direct: DirectHost = {
+    store: f.store, botId: f.bot.id, tier: f.bot.model, choice: childChoice,
+    script: () => ({ kind: "answer", text: "Separate reply" }),
+    current: () => ({
+      command, principal: "owner", deviceId: f.owner.id, origin: "paired-app", actor: "main",
+      role: "primary", scope: "direct-text", attended: true, bot: f.bot, choice: childChoice,
+    }),
+  };
+  const g = await f.open(parentMessage.clientId, direct);
+  const { tap, runId } = await f.pendingCard(g);
+  assert.equal(await g.post(command), 202);
+  const interleaved = await f.frames("done");
+  const chat = checked(interleaved, [message, run, ask, message, run, message, run]);
+  assert.ok(chat.slice(3).every(event => "botId" in event.data && event.data.botId === f.bot.id));
+  assert.equal(await g.post({ ...tap, botId: f.bot.id }), 400);
+  assert.equal(await g.post(tap), 202);
+  const tail = await f.frames("done", interleaved.length);
+  const events = checked(tail, [answered, message, run], interleaved.length);
+  assert.deepEqual(events[0]?.data, { id: tap.questionId, runId, answers: tap.answers });
+  assert.ok(events.every(event => !("botId" in event.data)));
+  assert.doesNotMatch(JSON.stringify([...f.child, ...f.calls]), /Separate/);
+  await g.close();
+  const next = await f.open("second", direct);
+  const all = [...interleaved, ...tail];
+  await replayQuestions(next, all);
+  const second = await f.pendingCard(next, "second", all.length);
+  assert.notEqual(second.tap.questionId, tap.questionId);
+  assert.equal(await next.post(tap), 404);
+  assert.equal(await next.post(second.stop), 202);
+  const final = await f.frames("stopped", all.length);
+  checked(final, [message, run, ask, answered, run], all.length);
+  await replayQuestions(next, [...all, ...final]);
+  assert.equal(f.child.length, 1);
+  assert.equal(f.calls.length, 3);
+});
+
+test("paired ask keeps a parent echo of private evidence out of the app", async t => {
+  const f = pairedQuestion(t);
+  f.state.summary = "<bot_answer>" + f.bot.instructions + "</bot_answer>";
+  const g = await f.open();
+  const { tap, runId } = await f.pendingCard(g);
+  assert.equal(await g.post(tap), 202);
+  assert.equal(await g.home.drive(runId), "waiting");
+  const history = await backlog(g, [message, run, ask, answered, run]);
+  assert.doesNotMatch(history.raw, /PRIVATE-|bot_answer|message.delta/);
+  assert.equal(f.child.length, 1);
+  assert.equal(f.calls.length, 2);
+  f.checkSpend(g, runId, ["settled", "settled", "settled"]);
+});
+
+for (const action of ["decline", "withdraw"] as const) {
+  test("paired ask refuses a new turn while cleaning up after " + action, async t => {
+    const f = pairedQuestion(t);
+    const g = await f.open();
+    const { tap, card } = await f.pendingCard(g);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const abort = g.runtime.abort;
+    t.mock.method(g.runtime, "abort", async (...args: Parameters<typeof abort>) => {
+      entered.resolve();
+      await release.promise;
+      return abort(...args);
+    });
+    const decline = { ...tap, answers: { [card.question]: "不要" } };
+    if (action === "withdraw") f.state.revision++;
+    const closing = g.post(action === "withdraw" ? tap : decline);
+    try {
+      await Promise.race([entered.promise, closing.then(() => assert.fail("Stop skipped Pi cleanup"))]);
+      assert.equal(await g.post(parentMessage), 200);
+      assert.equal(await g.post(tap), 404);
+      assert.equal(await g.post(send), 409);
+      assert.equal(g.home.events(0).at(-1)?.kind, "stopped");
+      assert.equal(f.calls.length, 1);
+    } finally {
+      release.resolve();
+      await closing;
+    }
+    assert.equal(await closing, action === "withdraw" ? 404 : 202);
+    assert.equal(await g.post(send), 202);
+    const tail = await f.frames("done", 5);
+    const events = checked(tail, [message, run, message, run], 5);
+    const out = events[2];
+    assert.ok(out?.type === message && out.data.text === "Follow up.");
+    assert.equal(f.calls.length, 2);
+    assert.equal(f.child.length, 0);
+    assert.equal(await g.post(send), 200);
+    assert.equal(f.charges().length, 2);
+  });
+}
+
+for (const phase of ["current", "answered"] as const) {
+  test("paired ask tolerates synchronous stop during " + phase, async t => {
+    const f = pairedQuestion(t);
+    const g = await f.open();
+    const { tap, runId } = await f.pendingCard(g);
+    const { handler, events } = g.gateway;
+    let stopped: Promise<unknown> | undefined;
+    let duplicate: Promise<unknown> | undefined;
+    let competing: string | undefined;
+    function interrupt() {
+      f.state.onCurrent = undefined;
+      stopped = handler.stopRun(runId).catch(error => error);
+      duplicate = handler.answerQuestion(tap.questionId, tap.answers).catch(error => error);
+      competing = g.gateway.admit(send);
+    }
+    if (phase === "current") f.state.onCurrent = interrupt;
+    else events.subscribe(event => {
+      if (event.type === answered) interrupt();
+    });
+    const status = await g.post(tap);
+    assert.equal(await stopped, true);
+    assert.equal(await duplicate, false);
+    assert.equal(competing, "conflict");
+    assert.equal(status, phase === "current" ? 404 : 202);
+    const all = await f.frames("stopped");
+    const delivered = checked(all, [message, run, ask, answered, run]);
+    const decision = phase === "current" ? { cancelled: true, answers: {} } : { answers: tap.answers };
+    assert.deepEqual(delivered[3]?.data, { id: tap.questionId, runId, ...decision });
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.child.length, 0);
+    assert.equal(f.charges().length, 1);
+    assert.equal(await g.post(tap), 404);
+    await g.close();
+    const next = await f.open();
+    await replayQuestions(next, all);
+    assert.equal(await next.post(tap), 404);
+    assert.equal(f.child.length, 0);
+    assert.equal(f.charges().length, 1);
+  });
+}
+
+for (const change of ["device", "revision", "role"] as const) {
+  test("paired ask rechecks " + change + " between the saved answer and its claim", async t => {
+    const f = pairedQuestion(t);
+    const g = await f.open();
+    const { tap, runId, stop } = await f.pendingCard(g);
+    const work = g.home.drive(runId);
+    let statusBefore: unknown;
+    g.gateway.events.subscribe(event => {
+      if (event.type !== answered) return;
+      statusBefore = f.receipts()[0]?.status;
+      if (change === "device") f.devices.revokeDevice(f.owner.id);
+      if (change === "revision") f.state.revision++;
+      if (change === "role") f.store.update(f.bot.id, { instructions: "Another role" });
+    });
+    assert.equal(await g.post(tap), 202);
+    assert.equal(statusBefore, "approved");
+    assert.equal(await work, "waiting");
+    assert.equal(f.receipts()[0]?.status, "refused");
+    if (change === "device") {
+      assert.equal(await g.post(tap), 401);
+      assert.equal((await f.post(tap)).status, 403);
+    } else {
+      f.state.revision = 1;
+      if (change === "role") f.store.update(f.bot.id, { instructions: f.bot.instructions });
+      assert.equal(await g.post(tap), 404);
+      assert.equal(await g.post(stop), 202);
+      await g.close();
+      const next = await f.open();
+      assert.equal(await next.post(tap), 404);
+      const all = await f.frames("stopped");
+      const events = checked(all, [message, run, ask, answered, run, run]);
+      assert.deepEqual(events[3]?.data, { id: tap.questionId, runId, answers: tap.answers });
+      await replayQuestions(next, all);
+    }
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.child.length, 0);
+    assert.equal(f.charges().length, 1);
+  });
+}

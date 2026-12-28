@@ -6,8 +6,9 @@ import { isDeepStrictEqual } from "node:util";
 
 import { looksLikeSecret } from "../../agent/memory.ts";
 import type { QuestionOutcome } from "../../agent/questions.ts";
-import { DEFAULT_BOT_ID as bot, MessageSendSchema, type Question, QuestionSchema, RunStopSchema } from "../../api/schema.ts";
+import { DEFAULT_BOT_ID as bot, MessageSendSchema, type Question, type QuestionAsked, QuestionSchema, RunStopSchema } from "../../api/schema.ts";
 import { DeviceStore } from "../../workbench/devices.ts";
+import { AskStore } from "../asks/store.ts";
 import { Budget, type BudgetPolicy } from "../budget/index.ts";
 import { Initiative, type InitiativeHost } from "../initiative/index.ts";
 import { Journal, type JournalEvent } from "../journal/index.ts";
@@ -15,7 +16,7 @@ import type { MessageSend } from "../journal/records.ts";
 import { ModelPolicy, type Assignment, type Choice, type Proposal } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
 import { OperationStore } from "../operations/store.ts";
-import { type AskedHost, captureAsked, SelectedAsk } from "./asked.ts";
+import { type AskedHost, type AskTap, captureAsked, type PairedAskHost, SelectedAsk, storedQuestion } from "./asked.ts";
 import { type AttachmentHost, type AttachmentMessage, Evidence, selectAttachment } from "./attachment.ts";
 import { deliveryCharge } from "./charge.ts";
 import { computerOperations, type ScratchComputer } from "./computer.ts";
@@ -91,6 +92,8 @@ export class TurnHome {
   readonly #direct?: ReturnType<typeof directChat>;
   readonly #listeners = new Set<(runId: string, delta: string) => void>();
   readonly #tasks = new Set<Promise<unknown>>();
+  #pairedAsk?: { host: PairedAskHost; refresh(): void };
+  #pendingAsk?: { runId: string; id: string; apply?: AskTap; resolve(approved: boolean): void };
   #closing?: Promise<void>;
   #credited?: string;
   #active?: { runId: string; controller: AbortController; closing: PromiseWithResolvers<void>; work: Promise<State> };
@@ -249,6 +252,8 @@ export class TurnHome {
   }
 
   #askedFor(clientId: string) {
+    const paired = this.#pairedAsk?.host;
+    if (paired?.clientId === clientId) return paired;
     const { asked } = this.#options;
     if (asked?.clientId === clientId) return asked;
   }
@@ -272,6 +277,7 @@ export class TurnHome {
     const page = this.#pageFor(clientId);
     const find = this.#findFor(clientId);
     const asked = this.#askedFor(clientId);
+    if (asked && !asked.confirm && asked.text !== text) return { status: "unsupported" } as const;
     const image = this.#imageFor(clientId);
     const selected = [search, page, find, image, asked].filter(Boolean).length;
     if ((this.#options.search || page || find || asked) && !this.#plain(message)) return { status: "unsupported" } as const;
@@ -452,6 +458,7 @@ export class TurnHome {
     const digest = hash.update(input).digest("hex");
     return JSON.stringify({
       principal: this.#owner, bot, device: this.#device, computer: this.#options.computer.id, choice, digest, upload, target, identity, image,
+      pairedAsk: this.#pairedAsk?.host.clientId === clientId || undefined,
     });
   }
 
@@ -564,6 +571,71 @@ export class TurnHome {
 
   authorizeApp(id: string) {
     return this.#authorized() && id === this.#device;
+  }
+
+  bindPairedAsk(host: PairedAskHost | undefined, refresh: () => void, stop: (runId: string) => Promise<boolean>) {
+    this.#authorize();
+    if (this.#options.asked || this.#pairedAsk || (host && "confirm" in host)) throw new Error("Conflicting ask host");
+    if (host) this.#pairedAsk = { host: captureAsked(host), refresh };
+    const last = this.events(0).at(-1);
+    if (last && !this.#active && !["done", "stopped", "failed"].includes(last.kind)) {
+      const route = this.#savedRoute(last.clientId);
+      if (route && JSON.parse(route).pairedAsk && (last.kind !== "waiting" || last.decisionId.startsWith("ask."))) {
+        if (this.#history.devices(last.runId).submit !== this.#device) throw new Error("Ask owner unavailable");
+        this.#interruptAsk(last.runId);
+        if (this.#journal.stop(this.#owner, last.runId).status !== "applied") throw new Error("Ask recovery failed");
+      }
+    }
+    return async (id: string, answers: Record<string, string>) => {
+      this.#authorize();
+      const pending = this.#pendingAsk;
+      if (!host || !pending?.apply || pending.id !== id) return false;
+      const { runId, apply } = pending;
+      const decisionId = "ask." + id;
+      if (this.#run(runId).pending?.decisionId !== decisionId || this.#active?.runId !== runId) return false;
+      pending.apply = undefined;
+      let approved = false;
+      try {
+        const status = apply({ via: "tap", answers });
+        if (status !== "approved") {
+          await stop(runId);
+          return status === "declined";
+        }
+        if (this.#journal.resume(this.#owner, runId, decisionId).status !== "applied") throw new Error("Ask not resumed");
+        this.#pendingAsk = undefined;
+        refresh();
+        approved = true;
+        return true;
+      } finally {
+        pending.resolve(approved);
+      }
+    };
+  }
+
+  askRecord(runId: string, id: string) {
+    this.#authorize();
+    return storedQuestion(this.#history, this.#assignment(runId), this.#device, id);
+  }
+
+  async #waitForAsk(question: QuestionAsked, apply: AskTap) {
+    const { runId, id } = question;
+    if (!this.#pairedAsk || this.#pendingAsk || this.#active?.runId !== runId || !this.#authorized()) return false;
+    const decision = Promise.withResolvers<boolean>();
+    const saved = this.#journal.wait(this.#owner, runId, "ask." + id, "Waiting for owner confirmation");
+    if (saved.status !== "applied") return false;
+    this.#pendingAsk = { id, runId, apply, resolve: decision.resolve };
+    this.#pairedAsk.refresh();
+    return decision.promise;
+  }
+
+  #interruptAsk(runId: string) {
+    if (this.#pendingAsk?.runId === runId) {
+      this.#pendingAsk.resolve(false);
+      this.#pendingAsk = undefined;
+    }
+    const store = new AskStore(this.#core);
+    const now = this.#options.policy.now().getTime();
+    if (!store.transaction(() => store.interrupt(runId, now))) throw new Error("Ask interruption failed");
   }
 
   resumeWrite(runId: string) {
@@ -754,11 +826,14 @@ export class TurnHome {
       const assignment = this.#assignment(runId);
       return new SelectedAsk(asked, {
         assignment, directory: join(directory, "engines"), deviceId: this.#device, signal,
+        wait: this.#pairedAsk && ((question, apply) => this.#waitForAsk(question, apply)),
         history: this.#history, budget: this.#budget, models: this.#models, runCapMicros: this.#options.runCapMicros,
         now: () => this.#options.policy.now().getTime(), credentialCheck: () => this.#credentialCheck(),
         used: id => !!this.#commands.prepare("SELECT 1 FROM journal_commands WHERE runId = ?").get(id),
         active: () => this.#active?.controller.signal === signal && !signal.aborted && this.#authorized() &&
-          this.#run(runId).state === "running" && isDeepStrictEqual(this.#run(runId).intent, intent) &&
+          (this.#run(runId).state === "running" || (this.#pendingAsk?.runId === runId &&
+            this.#run(runId).pending?.decisionId === "ask." + this.#pendingAsk.id)) &&
+          isDeepStrictEqual(this.#run(runId).intent, intent) &&
           this.#history.devices(runId).submit === this.#device && this.#history.selectedDevice(runId, "ask") === this.#device &&
           isDeepStrictEqual(this.#models.inspect(assignment)?.choice, choice),
       }, intent.text);
@@ -822,7 +897,8 @@ export class TurnHome {
     const id = operationId(runId);
     const progress = this.#journal.readAfter(this.#owner, bot, 0, Number.MAX_SAFE_INTEGER);
     const retries = progress.filter((event) =>
-      event.runId === runId && event.kind === "resumed" && event.decisionId !== id && event.decisionId !== "receipt." + runId);
+      event.runId === runId && event.kind === "resumed" && event.decisionId !== id &&
+      !event.decisionId.startsWith("ask.") && event.decisionId !== "receipt." + runId);
     const requestId = runId + "." + retries.length;
     let steering: Steering | undefined;
     const { intent, steering: extra } = this.#run(runId);
@@ -1045,6 +1121,8 @@ export class TurnHome {
     this.#authorize();
     if (!this.#journal.get(this.#owner, bot, runId)) return false;
     if (this.#journal.stop(this.#owner, runId).status !== "applied") return false;
+    if (this.#pairedAsk && this.#core.isTransaction) await Promise.resolve();
+    if (this.#pairedAsk && this.#history.selectedDevice(runId, "ask")) this.#interruptAsk(runId);
     this.#operations(runId).stop(operationId(runId));
     if (this.#active?.runId === runId) {
       const asking = this.#history.selectedDevice(runId, "ask") !== undefined;
@@ -1070,6 +1148,11 @@ export class TurnHome {
   }
 
   async #shutdown() {
+    if (this.#pendingAsk) {
+      const { runId } = this.#pendingAsk;
+      this.#journal.stop(this.#owner, runId);
+      this.#interruptAsk(runId);
+    }
     this.#active?.closing.resolve();
     this.#active?.controller.abort();
     try {
