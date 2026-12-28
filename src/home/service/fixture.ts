@@ -120,7 +120,7 @@ export function fixture(t: TestContext) {
       finish(attempt: number, success = true) {
         child.send({ attempt, success });
       },
-      async change(action: "withdraw" | "replace" | "unlist") {
+      async change(action: "withdraw" | "replace" | "unlist" | "hide-catalogs") {
         const changed = next();
         child.send(action);
         assert.equal(await changed, action);

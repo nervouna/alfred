@@ -5,12 +5,14 @@ import {
 import { SettingsStore } from "../../settings/store.ts";
 import { TaskStore } from "../../tasks/store.ts";
 import { AppFeed } from "../feed/index.ts";
+import { selectCatalogs, type Catalogs } from "./catalogs.ts";
 
 export interface Stores {
   settings: SettingsStore;
   models: SettingsModels;
   tasks: TaskStore;
   listedBot?: Bot;
+  catalogs?: Catalogs;
 }
 
 interface BoundStores extends Stores {
@@ -51,12 +53,16 @@ export function appSource(feed: AppFeed, options?: AppProfile) {
   };
   let stores: BoundStores | undefined;
 
-  function bindStores({ tasks, settings, models, listedBot }: Stores) {
+  function bindStores({ tasks, settings, models, listedBot, catalogs }: Stores) {
     check(!stores && tasks instanceof TaskStore && settings instanceof SettingsStore);
     const bot = BotSchema.optional().parse(listedBot);
     if (bot) check(bot.id === directBotId && !bot.tools.length);
+    if (catalogs !== undefined) check(bot);
     const startupSettings = SettingsSchema.parse(settings.get());
-    stores = { tasks, settings, models: SettingsModelsSchema.parse(models), startupCursor, startupSettings, listedBot: bot };
+    stores = {
+      tasks, settings, models: SettingsModelsSchema.parse(models), startupCursor, startupSettings, listedBot: bot,
+      catalogs: catalogs && bot && selectCatalogs(catalogs, bot.id),
+    };
   }
 
   const paired = directBotId !== undefined || askedBotId !== undefined;
@@ -69,6 +75,7 @@ class AppHistory {
   readonly #tasks = new Map<string, Task>();
   #settings?: Settings;
   #taskVersion = 0;
+  #catalogVersion = 0;
   #settingsVersion = 0;
   #delivery?: Run;
 
@@ -78,6 +85,11 @@ class AppHistory {
   }
 
   accept(event: Event, admitted: ReadonlySet<string>, records: Map<string, Run>) {
+    const catalogs = this.#stores?.catalogs;
+    if (catalogs && (event.type === "task.updated" || event.type === "idea.updated")) {
+      check(JSON.stringify(event) === JSON.stringify(catalogs.history[this.#catalogVersion]));
+      this.#catalogVersion++;
+    }
     const delivery = this.#delivery;
     this.#delivery = undefined;
     if (delivery && event.type === "message.created" && event.data.runId === delivery.id) {
@@ -134,7 +146,7 @@ class AppHistory {
   finish(): Mirror[] {
     check(!this.#delivery?.taskId);
     if (!this.#stores) return [];
-    const { settings, tasks, models, listedBot, startupCursor, startupSettings } = this.#stores;
+    const { settings, tasks, models, listedBot, catalogs, startupCursor, startupSettings } = this.#stores;
     const current = settings.get();
     const expected = this.#settingsVersion > startupCursor ? this.#settings : startupSettings;
     check(JSON.stringify(SettingsSchema.parse(current)) === JSON.stringify(expected));
@@ -144,13 +156,17 @@ class AppHistory {
       check(JSON.stringify(TaskSchema.parse(task)) === JSON.stringify(this.#tasks.get(task.id)));
       this.#tasks.delete(task.id);
     }
-    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const timeZone = catalogs?.tasks.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
     const mirrors = [
       { name: "tasks.json", text: JSON.stringify({ timeZone, tasks: list }, null, 2), version: this.#taskVersion },
       { name: "settings.json", text: JSON.stringify(current, null, 2), version: this.#settingsVersion },
       { name: "models.json", text: JSON.stringify(models, null, 2), version: 0 },
     ];
     if (listedBot) mirrors.push({ name: "bots.json", text: JSON.stringify({ bots: [listedBot] }), version: 0 });
+    if (catalogs) {
+      check(this.#catalogVersion === catalogs.history.length);
+      mirrors.push({ name: "ideas.json", text: JSON.stringify(catalogs.ideas, null, 2), version: 0 });
+    }
     return mirrors;
   }
 }

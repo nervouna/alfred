@@ -8,6 +8,8 @@ import { startApi, type ApiEvents } from "../../api/server.ts";
 import { BOTS_FILE } from "../../bots/store.ts";
 import { JobHub } from "../../computers/hub.ts";
 import { EventLog } from "../../events.ts";
+import { IDEAS_FILE } from "../../ideas/store.ts";
+import { TASKS_FILE } from "../../runs.ts";
 import { createHandler } from "../../workbench/server.ts";
 import { openHomeWithSpend } from "../budget/settings.ts";
 import { AppFeed } from "../feed/index.ts";
@@ -66,7 +68,7 @@ async function recover(home: TurnHome, device: string) {
 export async function openPrivateHome(options: PrivateHomeOptions) {
   const { answer, directory, mode, state, transport } = options;
   check(typeof answer === "function");
-  const { owner, direct, speech, devices, sources, database, workspace, verify, profile, listedBot } = provision(options);
+  const { owner, direct, speech, devices, sources, database, workspace, verify, verifyResponse, profile, listedBot, catalogs } = provision(options);
   const listing = listedBot && JSON.stringify({ bots: [listedBot] });
   const pairedSpeech: true | undefined = speech ? true : undefined;
   const closingSpeech = new AbortController();
@@ -123,6 +125,7 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
     if (!listedBot || !listing) return;
     check(home && isDeepStrictEqual(home.direct?.bot(listedBot.id), listedBot));
     check(!home.containsCredential(listing) && !listing.includes(owner.id) && !listing.includes(options.binding));
+    if (catalogs) check(!home.containsCredential(catalogs.text));
   }
 
   function refresh() {
@@ -132,6 +135,7 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
       profile?.verifyCommands();
       verifyBot();
       if (listing) check(resources.current(BOTS_FILE));
+      if (catalogs) check(resources.current(TASKS_FILE) && resources.current(IDEAS_FILE));
       if (ready) check(resources.current(command) && resources.current(workbench));
       check(home?.authorizeApp(owner.id) && view && !view.error && view.refresh(rememberMirror));
     } catch (error) {
@@ -140,14 +144,27 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
     }
   }
 
-  function current() {
+  function current(list?: "bots" | "catalogs") {
     if (!ready || failed) return false;
     try {
       refresh();
+      if (list && catalogs) {
+        verifyResponse();
+        check(resources.current(BOTS_FILE) && resources.current(TASKS_FILE) && resources.current(IDEAS_FILE));
+      }
       return true;
     } catch {
+      if (!failed) invalidate();
       return false;
     }
+  }
+
+  function verifyCatalog(expected: object) {
+    const approved = JSON.stringify(expected);
+    return (body: string) => {
+      if (body !== approved) invalidate();
+      return current("catalogs");
+    };
   }
 
   const runtime = piRuntime(async (request, signal) => {
@@ -195,8 +212,9 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
       check(!view.error);
       resources.remember(viewRoot);
       check(view.refresh(rememberMirror));
-      const { stores, voices } = mirrors(changes, transport, resources, refresh);
+      const { stores, voices } = mirrors(changes, transport, resources, refresh, catalogs);
       for (const name of ["settings.json", "models.json", "tasks.json"]) {
+        if (catalogs && name === "tasks.json") continue;
         resources.remember(join(viewRoot, name));
       }
       if (listing) {
@@ -204,6 +222,11 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
         verifyBot();
         check(BOTS_FILE === join(viewRoot, "bots.json"));
         resources.create(BOTS_FILE, listing);
+        if (catalogs) {
+          check(TASKS_FILE === join(viewRoot, "tasks.json") && IDEAS_FILE === join(viewRoot, "ideas.json"));
+          resources.create(TASKS_FILE, JSON.stringify(catalogs.selected.tasks, null, 2));
+          resources.create(IDEAS_FILE, JSON.stringify(catalogs.selected.ideas, null, 2));
+        }
       }
       check(view.bindStores({ ...stores, listedBot }));
       const events: ApiEvents = {
@@ -246,17 +269,25 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
       });
       const handle = createHandler({
         workspace, devices, streams, apiSocket: command, appDeviceId: owner.id, pairedSpeech, readHomeSpend: session.readHomeSpend,
-        verifyBotList: listing ? body => body === listing && current() : undefined,
+        verifyBotList: listing ? body => body === listing && current("bots") : undefined,
+        verifyTaskList: catalogs && verifyCatalog(catalogs.selected.tasks),
+        verifyIdeaList: catalogs && verifyCatalog(catalogs.selected.ideas),
       });
       server.on("request", (req, res) => {
         const path = req.url?.split("?")[0] ?? "";
-        if (!routes.test(path) && !(listing && path === "/api/bots") && !(pairedSpeech && speechRoute.test(path))) {
+        const catalog = catalogs && (path === "/api/tasks" || path === "/api/ideas");
+        if (!routes.test(path) && !catalog && !(listing && path === "/api/bots") && !(pairedSpeech && speechRoute.test(path))) {
           res.writeHead(404, { Connection: "close" }).end();
           return;
         }
         if (!current()) {
           res.writeHead(503, { Connection: "close" }).end();
           return;
+        }
+        if (catalogs && req.method === "GET" && (catalog || path === "/api/bots")) {
+          res.once("finish", () => {
+            if (res.statusCode === 503) invalidate();
+          });
         }
         void handle(req, res);
       });

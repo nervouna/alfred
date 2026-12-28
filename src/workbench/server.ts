@@ -228,6 +228,8 @@ export interface HandlerOptions {
   appDeviceId?: string;
   pairedSpeech?: true;
   verifyBotList?: (body: string) => boolean;
+  verifyTaskList?: (body: string) => boolean;
+  verifyIdeaList?: (body: string) => boolean;
   readHomeSpend?: (deviceId: string) => { settledTodayMicros: bigint; settledMonthMicros: bigint };
   /** Checks the Access JWT; undefined for the Unix socket and --dev. */
   access?: AccessVerifier;
@@ -736,7 +738,12 @@ export function createHandler(opts: HandlerOptions): (req: http.IncomingMessage,
     } catch {
       // Answered as a page request below.
     }
-    const verifyList = req.method === "GET" && url?.pathname === "/api/bots" && opts.verifyBotList;
+    let verifyList: ((body: string) => boolean) | undefined;
+    if (req.method === "GET") {
+      if (url?.pathname === "/api/bots") verifyList = opts.verifyBotList;
+      if (url?.pathname === "/api/tasks") verifyList = opts.verifyTaskList;
+      if (url?.pathname === "/api/ideas") verifyList = opts.verifyIdeaList;
+    }
     const unavailable = () => send({ status: 503, headers: { Connection: "close" }, body: "" });
     try {
       if (url?.pathname.startsWith(API_PREFIX)) {
