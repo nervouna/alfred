@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 
 import { checkToolInput } from "../../agent/guard.ts";
-import type { Assignment, Choice } from "../models/index.ts";
+import type { Assignment, Choice, PublicFact } from "../models/index.ts";
 import type { AttachmentMessage } from "./attachment.ts";
 import { digest, identity, notePath, readFile, SelectedRead } from "./read.ts";
 import { safe } from "./search.ts";
@@ -77,6 +77,15 @@ function matches(name: string, pattern: string) {
   return name.length >= pattern.length - 1 && name.startsWith(pattern.slice(0, star)) && name.endsWith(pattern.slice(star + 1));
 }
 
+function validOutput(text: string, { files, call }: FindHost["approved"]) {
+  if (text.length > JSON.stringify(files).length) return false;
+  const hits: unknown = JSON.parse(text);
+  if (!Array.isArray(hits)) return false;
+  const expected = files.filter(file => call.kind === "glob"
+    ? matches(basename(file), call.input.pattern) : hits.includes(file));
+  return text === JSON.stringify(expected.sort());
+}
+
 interface FindContext {
   host: FindHost;
   assignment: Assignment;
@@ -96,6 +105,10 @@ export class SelectedFind extends SelectedRead {
   readonly text: string;
   readonly kind: FindCall["kind"];
   readonly #load: () => string | undefined;
+  readonly #recorded: (pending?: "initial" | "result") => boolean;
+  #request = "";
+  #attempts: string[] = [];
+  #fact: PublicFact | undefined;
 
   constructor(db: DatabaseSync, context: FindContext) {
     const { host, assignment, intent, workspace, choice, deviceId, signal } = context;
@@ -120,7 +133,27 @@ export class SelectedFind extends SelectedRead {
     });
     this.text = text;
     this.kind = call.kind;
-    if (!this.result() && snapshot(workspace, files).key !== this.identity) throw new Error("Selection changed");
+    this.#fact = this.result();
+    if (!this.#fact && snapshot(workspace, files).key !== this.identity) throw new Error("Selection changed");
+    const calls = db.prepare(`
+      SELECT id, run, request, phase, response FROM turn_calls WHERE run = ? OR request = ? ORDER BY rowid LIMIT 3
+    `);
+    this.#recorded = pending => {
+      const fact = this.#fact;
+      if (!isDeepStrictEqual(this.result(), fact)) return false;
+      let answer: string | undefined;
+      if (fact) {
+        if (fact.kind !== "tool" || fact.outcome.state !== "success" || !validOutput(fact.outcome.text, grant)) return false;
+        answer = JSON.stringify({ kind: "answer", text: fact.outcome.text });
+      }
+      const expected = this.#attempts.map((id, index) => {
+        const phase = index === 0 ? "initial" : "result";
+        const response = index === 0 ? JSON.stringify(call) : answer;
+        return { id, run: runId, request: this.#request, phase, response: phase === pending ? null : response };
+      });
+      const recorded = calls.all(runId, this.#request).map(row => ({ ...row }));
+      return isDeepStrictEqual(recorded, expected);
+    };
     this.#load = () => {
       if (!permitted(workspace, grant) || !files.every(context.allowed)) return;
       const before = snapshot(workspace, files);
@@ -140,13 +173,33 @@ export class SelectedFind extends SelectedRead {
     };
   }
 
+  restore(request: string, attempts: readonly string[]) {
+    this.#request = request;
+    this.#attempts = [...attempts];
+    if (attempts.length > 2 || !!this.#fact !== (attempts.length > 0) || !this.#recorded()) {
+      throw new Error("Find evidence unavailable");
+    }
+  }
+
+  prepare(id: string, fact: PublicFact | undefined) {
+    if (this.#attempts.length !== Number(!!fact) || !isDeepStrictEqual(fact, this.#fact) || !this.#recorded()) return false;
+    this.#attempts.push(id);
+    return true;
+  }
+
+  current() {
+    return this.#attempts.length === (this.#fact ? 2 : 1) && this.#recorded(this.#fact ? "result" : "initial");
+  }
+
   execute(input: unknown, ref: string) {
-    return this.read(input, ref, this.#load);
+    if (this.#attempts.length !== 1 || !this.#recorded() || !this.read(input, ref, this.#load)) return false;
+    this.#fact = this.result();
+    return !!this.#fact;
   }
 
   override reviewed(text: string) {
-    const fact = this.result();
-    return fact?.kind === "tool" && fact.outcome.state === "success" && fact.outcome.text === text &&
-      super.reviewed(text) && isDeepStrictEqual(this.result(), fact);
+    const fact = this.#fact;
+    return this.#attempts.length === 2 && fact?.kind === "tool" && fact.outcome.state === "success" &&
+      fact.outcome.text === text && this.#recorded() && super.reviewed(text) && this.#recorded();
   }
 }

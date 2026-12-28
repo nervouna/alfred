@@ -210,6 +210,12 @@ export class TurnHome {
     if (targets?.has(clientId) && !target) return { status: "conflict" } as const;
     if (prior) {
       const { receipt } = prior;
+      if (choice !== undefined && this.#history.selectedDevice(receipt.runId, "find") !== undefined) {
+        const saved = this.#commands.prepare("SELECT route FROM gateway_routes WHERE clientId = ? AND version = 1").get(clientId);
+        if (typeof saved?.route !== "string" || !isDeepStrictEqual(JSON.parse(saved.route).choice, choice)) {
+          return { status: "conflict" } as const;
+        }
+      }
       if (target && (prior.kind !== "steered" || receipt.runId !== target.runId ||
           this.#run(receipt.runId).steering?.after !== target.position)) return { status: "conflict" } as const;
       if (files) this.request(receipt.runId);
@@ -352,7 +358,11 @@ export class TurnHome {
     const route = JSON.parse(row.route);
     const upload = intent.files ? Evidence.safeParse(route.upload).data : undefined;
     if (intent.files && (!upload || !isDeepStrictEqual(intent.files, [upload.file]))) throw new Error("Attachment unavailable");
-    if (row.route !== this.#route(intent, choice ?? route.choice, upload, target, route.identity)) throw new Error("Destination changed");
+    const find = this.#findFor(intent.clientId);
+    if (find && choice !== undefined && !isDeepStrictEqual(route.choice, choice)) throw new Error("Destination changed");
+    if (row.route !== this.#route(intent, find ? route.choice : choice ?? route.choice, upload, target, route.identity)) {
+      throw new Error("Destination changed");
+    }
     return upload;
   }
 
@@ -646,11 +656,7 @@ export class TurnHome {
         active() && note.execute(input, ref),
       page: selected?.kind === "page" ? execute : undefined,
       find: selected && selected.kind !== "page" ? { kind: selected.kind, execute } : undefined,
-      selectedCurrent: selected && (() => {
-        if (!active()) return false;
-        if (selected.kind !== "page" && this.#history.attempts(runId).length === 2) return !!selected.result();
-        return true;
-      }),
+      selectedCurrent: selected && (() => active() && (selected.kind === "page" || selected.current())),
       dispatch: (target, call) => dispatch(turn, target, call),
       stream: (piece) => {
         if (read || search || !active()) return;
@@ -719,9 +725,11 @@ export class TurnHome {
     }
     if (steering && operation?.outcome === "approved" && !this.resumeWrite(runId)) return this.#run(runId).state;
     const spend = this.#budget.report(this.#owner, runId);
-    const missing = this.#history.attempts(runId).some((attemptId) => {
+    const attempts = this.#history.attempts(runId);
+    const missing = attempts.some((attemptId, index) => {
       const charge = this.#budget.inspect(this.#owner, attemptId);
-      return !charge || charge.runId !== runId || charge.model !== model.choice?.model || charge.status !== "settled";
+      return !charge || charge.runId !== runId || charge.model !== model.choice?.model || charge.status !== "settled" ||
+        (!!find && charge.purpose !== (index === 0 ? "initial" : "result"));
     });
     if (spend.pending.length || spend.needsRecovery || missing) {
       this.#block(runId, "Unknown charge");
@@ -742,6 +750,7 @@ export class TurnHome {
     }
     const read = this.#read(runId, model.choice, signal);
     const host = this.#host(runId, model.choice, signal, read);
+    if (read instanceof SelectedFind) read.restore(host.requestId, attempts);
     const result = await this.#options.runtime.drive(host);
     const current = this.#run(runId).state;
     if (current !== "running") return current;

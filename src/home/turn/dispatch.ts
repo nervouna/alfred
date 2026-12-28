@@ -1,5 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
-
 import type { Budget } from "../budget/index.ts";
 import type { JournalEvent } from "../journal/index.ts";
 import type { Assignment, Choice, ModelPolicy } from "../models/index.ts";
@@ -79,7 +77,7 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
         return { kind: "transport" };
       }
       const prepared = call(request, attemptId);
-      if (turn.selected && turn.selected.kind !== "page" && !isDeepStrictEqual(turn.selected.result(), read)) {
+      if (turn.selected && turn.selected.kind !== "page" && !turn.selected.prepare(attemptId, read)) {
         return { kind: "transport" };
       }
       if ("blocked" in prepared) {

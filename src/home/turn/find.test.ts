@@ -559,3 +559,117 @@ for (const change of ["body", "receipt", "result", "call", "identity", "attempt"
     assert.deepEqual(f.opened, []);
   });
 }
+
+for (const boundary of ["projection", "model callback", "final review"]) {
+  test("changed find call evidence at " + boundary + " prevents delivery", async t => {
+    const f = setup(t);
+    let changed = false;
+    function extraCall() {
+      const changes = f.database(db => db.prepare(`
+        INSERT INTO turn_calls (id, run, request, phase)
+        SELECT id || '.extra', run, request || '.extra', 'result'
+        FROM turn_calls WHERE run = ? AND phase = 'initial'
+      `).run(f.selection.runId).changes);
+      assert.equal(changes, 1);
+      changed = true;
+    }
+    const engine = piRuntime(f.script, undefined, {
+      ...choice, maxInputBytes: 8192, settledTurns: [],
+      observe(report) {
+        if (boundary === "projection" && report.retained.length === 2 && !changed) extraCall();
+      },
+    });
+    if (boundary === "final review") {
+      f.find.review = text => {
+        f.reviews.push(text);
+        const changes = f.database(db => db.prepare(`
+          UPDATE turn_calls SET request = request || '.changed' WHERE run = ? AND phase = 'result'
+        `).run(f.selection.runId).changes);
+        assert.equal(changes, 1);
+        changed = true;
+        return true;
+      };
+    }
+    const home = f.open({ runtime: {
+      ...engine,
+      drive(host) {
+        return engine.drive({
+          ...host,
+          selectedCurrent() {
+            if (boundary === "model callback" && f.views.length === 1 && !changed) extraCall();
+            return host.selectedCurrent!();
+          },
+        });
+      },
+    } });
+    const id = f.start(home);
+    assert.equal(await home.drive(id), "waiting");
+    assert.equal(changed, true);
+    assert.equal(await home.drive(id), "waiting");
+    assert.ok(home.inspect(id).pending);
+    assert.equal(f.views.length, boundary === "final review" ? 2 : 1);
+    assert.equal(f.reviews.length, Number(boundary === "final review"));
+    assert.deepEqual(f.opened, files);
+    const outbound = new Deliveries(home, () => false).readSince(0)
+      .filter(event => event.type === "message.created" && event.data.direction === "out");
+    assert.deepEqual(outbound, []);
+  });
+}
+
+test("duplicate find submissions preserve the recorded destination", async t => {
+  const f = setup(t);
+  const home = f.open();
+  const id = f.start(home);
+  assert.equal(home.submit(f.message, { ...beta, disclose: choice.disclose }).status, "conflict");
+  assert.equal(home.submit(f.message, choice).status, "duplicate");
+  assert.equal(home.submit(f.message).status, "duplicate");
+  assert.equal(f.views.length, 0);
+  assert.equal(await home.drive(id), "done");
+  f.check(home, 2, files.length, 1);
+  assert.ok(f.views.every(view => view.provider === choice.provider && view.model === choice.model));
+});
+
+for (const content of [JSON.stringify([unselected]), JSON.stringify([files[0], files[0]]), JSON.stringify([files[0], files[2]]), "[ ]"]) {
+  test("recovery rejects a checksummed noncanonical find result " + content, async t => {
+    const f = setup(t);
+    const id = await interrupt(f);
+    const proof = f.database(db => db.prepare(`
+      SELECT r.binding, r.identity, r.attempt, c.request, c.response
+      FROM turn_reads r JOIN turn_calls c ON c.id = r.attempt WHERE r.run = ?
+    `).get(id));
+    assert.ok(proof);
+    const fields = [proof.binding, proof.identity, proof.attempt, "read." + String(proof.request), proof.response, content];
+    const hash = await globalThis.crypto.subtle.digest("SHA-256", Buffer.from(JSON.stringify(fields)));
+    const receipt = Buffer.from(hash).toString("hex");
+    f.database(db => db.prepare("UPDATE turn_reads SET content = ?, receipt = ? WHERE run = ?").run(content, receipt, id));
+    const home = f.open();
+    assert.equal(await home.drive(id), "waiting");
+    assert.ok(home.inspect(id).pending);
+    assert.deepEqual(f.views, []);
+    assert.deepEqual(f.reviews, []);
+    assert.deepEqual(f.opened, []);
+  });
+}
+
+test("find accepts reordered destination keys across retry and restart", async t => {
+  const f = setup(t);
+  const home = f.open();
+  const reordered = { disclose: choice.disclose, provider: choice.provider, model: choice.model };
+  const admission = home.submit(f.message, reordered);
+  assert.equal(admission.status, "accepted");
+  const { runId } = admission.receipt;
+  f.selection.runId = runId;
+  const duplicate = { status: "duplicate", receipt: admission.receipt };
+  assert.deepEqual(home.submit(f.message, reordered), duplicate);
+  const extra = { ...reordered, unexpected: undefined };
+  assert.equal(home.submit(f.message, extra).status, "conflict");
+  assert.throws(() => home.bindDestination(runId, extra), /Destination changed/);
+  home.bindDestination(runId, reordered);
+  await home.close();
+  const next = f.open();
+  assert.deepEqual(next.submit(f.message, reordered), duplicate);
+  next.bindDestination(runId, reordered);
+  assert.equal(await next.drive(runId), "done");
+  f.check(next, 2, files.length, 1);
+  assert.deepEqual(f.reviews, [JSON.stringify([files[2], files[0]])]);
+});
