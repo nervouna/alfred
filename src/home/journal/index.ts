@@ -6,7 +6,8 @@ import { newRunId } from "../../runs.ts";
 import { messageOwner, transaction } from "./database.ts";
 import {
   allowed, decodeEvent, decodeRun, Delivery, eventKey, Identifier, normalize, RunId, Steering,
-  type Admission, type Body, type JournalEvent, type Lookup, type MessageSend, type Receipt, type SteeringMessage, type Transition,
+  type Admission, type AnswerEvidence, type Body, type JournalEvent, type Lookup, type MessageSend,
+  type Receipt, type SteeringMessage, type Transition,
 } from "./records.ts";
 
 export type { Admission, JournalEvent, Lookup, Receipt, SteeringMessage, Transition } from "./records.ts";
@@ -118,19 +119,22 @@ export class Journal {
     });
   }
 
-  steer(principal: string, runId: string, expectedPosition: number, message: SteeringMessage): Admission {
+  steer(principal: string, runId: string, expectedPosition: number, message: SteeringMessage, queue?: AnswerEvidence): Admission {
     Identifier.parse(principal);
     RunId.parse(runId);
     const intent = normalize(message);
     const { botId: conversationId, clientId, text } = intent;
     if (intent.input !== "text" || intent.files) throw new Error("Plain text required");
-    const body = Steering.parse({ kind: "steered", after: expectedPosition, clientId, text });
+    const body = Steering.parse({ kind: "steered", after: expectedPosition, clientId, text, ...(queue && { queue }) });
     return transaction(this.db, "write", () => {
       const { runs, lookup } = history(this.db, principal, { runId, clientId });
       const prior = lookup(intent, runId);
       if (prior?.status === "conflict") return prior;
-      if (prior) return { status: "duplicate", receipt: prior.receipt };
       const run = runs.get(runId);
+      const saved = run?.steering;
+      if (prior && (queue || saved?.queue) && (saved?.after !== expectedPosition ||
+          saved.queue?.client !== queue?.client || saved.queue?.attemptId !== queue?.attemptId)) return { status: "conflict" };
+      if (prior) return { status: "duplicate", receipt: prior.receipt };
       if (!run || run.receipt.conversationId !== conversationId || !allowed(run, body)) return { status: "conflict" };
       const receipt = { clientId, conversationId, runId };
       this.record(principal, receipt, body);
@@ -178,8 +182,12 @@ export class Journal {
     return this.transition(principal, runId, { kind: "stopped" });
   }
 
-  settle(principal: string, runId: string, kind: "done" | "failed", text: string) {
-    return this.transition(principal, runId, { kind, text });
+  reply(principal: string, runId: string, text: string, answer: AnswerEvidence) {
+    return this.transition(principal, runId, { kind: "replied", text, answer });
+  }
+
+  settle(principal: string, runId: string, kind: "done" | "failed", text: string, answer?: AnswerEvidence) {
+    return this.transition(principal, runId, { kind, text, ...(answer && { answer }) });
   }
 
   private transition(principal: string, runId: string, input: Body): Transition {

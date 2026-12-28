@@ -140,6 +140,9 @@ export class Deliveries implements ApiEvents {
           ...message, files: [], id: "steer-" + runId, direction: "in", text: fact.text, clientId: fact.clientId,
         });
         break;
+      case "replied":
+        add("message.created", { ...message, files: [], id: "first-" + runId, direction: "out", text: fact.text });
+        break;
       case "claimed":
         add("run.updated", run);
         break;

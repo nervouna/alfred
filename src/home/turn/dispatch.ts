@@ -12,6 +12,7 @@ import type { SelectedPage } from "./page.ts";
 import type { SelectedNote } from "./read.ts";
 import type { SelectedSearch } from "./search.ts";
 import { maxMicros, responsesDestination, type Destination, type ModelCall, type ModelResponse, type Steering } from "./runtime.ts";
+import type { TextSession } from "./runtime.ts";
 
 export interface Dispatch {
   history: History;
@@ -22,6 +23,7 @@ export interface Dispatch {
   search?: SelectedSearch;
   image?: SelectedImage;
   steering?: Steering;
+  busy?: TextSession;
   dictated: boolean;
   direct?: Extract<PublicFact, { kind: "text" }>[];
   models: ModelPolicy;
@@ -46,11 +48,19 @@ export async function dispatch(turn: Dispatch, target: Destination & { vision?: 
   const read = source?.result();
   const hasTool = !!read || events.some((event) => event.runId === runId && event.kind === "progress" && event.key === "tool");
   const extra = events.find(event => event.runId === runId && event.kind === "steered");
-  if (extra && (!turn.steering || !hasTool || read || extra.kind !== "steered" || extra.text !== turn.steering.text)) {
+  const follow = turn.busy?.follow;
+  if (turn.busy && (hasTool || source || !!extra !== !!follow || (follow &&
+      (extra?.kind !== "steered" || !extra.queue || extra.clientId !== follow.clientId ||
+        extra.text !== follow.text || events.at(-1)?.kind !== "replied")))) {
+    turn.block("Follow-up evidence unavailable");
+    return false;
+  }
+  if (!turn.busy && extra && (!turn.steering || !hasTool || read || extra.kind !== "steered" || extra.text !== turn.steering.text)) {
     turn.block("Steering evidence unavailable");
     return false;
   }
-  const phase = hasTool ? "result" : "initial";
+  let phase = hasTool ? "result" : "initial";
+  if (follow) phase = "followUp";
   const image = turn.image;
   if (image && (source || hasTool || turn.search || turn.steering || turn.dictated || history.attempts(runId).length)) {
     turn.block("Image unavailable");
@@ -67,7 +77,7 @@ export async function dispatch(turn: Dispatch, target: Destination & { vision?: 
     turn.block("Omit private response " + ref + " for this turn?", "exclude." + runId + "." + ref);
     return false;
   }
-  const textOnly = !!turn.direct || !!turn.brief || choice.provider === responsesDestination.provider;
+  const textOnly = !!turn.busy || !!turn.direct || !!turn.brief || choice.provider === responsesDestination.provider;
   let blocked: string | undefined;
   const state = await models.attempt(assignment, facts, {
     provider: target.provider, model: target.model,
@@ -152,6 +162,8 @@ export async function dispatch(turn: Dispatch, target: Destination & { vision?: 
         blocked ??= response.reason;
         return { kind: "transport" };
       }
+      if (turn.busy && (response.kind !== "answer" || !response.text.trim() || response.text.includes("\0") ||
+          !response.text.isWellFormed() || turn.credentialCheck()(response.text))) return { kind: "transport" };
       if (turn.search && (response.kind !== "answer" || blocked || turn.credentialCheck()(response.text) ||
           !turn.search.reviewed(response.text))) return { kind: "transport" };
       if (image && (response.kind !== "answer" || blocked || turn.credentialCheck()(response.text) ||

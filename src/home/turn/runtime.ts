@@ -1,8 +1,37 @@
+import type { AnswerEvidence } from "../journal/records.ts";
 import type { ModelRequest } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
 import type { FindCall } from "./find.ts";
 import type { SelectedImage } from "./image.ts";
 import type { SelectedSearch } from "./search.ts";
+
+export interface BusyTextTarget {
+  runId: string;
+  position: number;
+  clientId: string;
+  attemptId: string;
+}
+
+export interface TextInput {
+  clientId: string;
+  text: string;
+}
+
+export interface TextStart extends TextInput, Destination {
+  requestId: string;
+  runId: string;
+  position: number;
+  publish(text: string, answer: AnswerEvidence): void;
+}
+
+export interface TextSession {
+  readonly follow?: TextInput;
+  readonly admission?: Promise<void>;
+  target(): BusyTextTarget | undefined;
+  enqueue(target: BusyTextTarget, input: TextInput, persist: () => void): Promise<void>;
+}
+
+export const textRuntimes = new WeakMap<Runtime, (start: TextStart) => TextSession>();
 
 export const responsesDestination = { provider: "synthetic-responses", model: "gpt-6-luna" } as const;
 
@@ -75,6 +104,7 @@ export interface TurnHost {
   image?: SelectedImage;
   wake: boolean;
   steering?: Steering;
+  busy?: TextSession;
   reading: boolean;
   selector?: string;
   read(input: unknown, actor: "main" | "child" | "nested", callId: string): boolean;
@@ -89,7 +119,7 @@ export interface TurnHost {
 
 export type RuntimeResult =
   | { kind: "parked" | "interrupted" }
-  | { kind: "answer"; text: string };
+  | { kind: "answer"; text: string; answer?: AnswerEvidence };
 
 export interface Runtime {
   readonly responses?: true;

@@ -12,7 +12,7 @@ import { AskStore } from "../asks/store.ts";
 import { Budget, type BudgetPolicy } from "../budget/index.ts";
 import { Initiative, type InitiativeHost } from "../initiative/index.ts";
 import { Journal, type JournalEvent } from "../journal/index.ts";
-import type { MessageSend } from "../journal/records.ts";
+import type { AnswerEvidence, MessageSend } from "../journal/records.ts";
 import { ModelPolicy, type Assignment, type Choice, type Proposal } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
 import { OperationStore } from "../operations/store.ts";
@@ -32,12 +32,16 @@ import {
 import { capturePage, pageChoice, SelectedPage, type PageHost } from "./page.ts";
 import { type NoteHost, SelectedNote } from "./read.ts";
 import { captureSearch, searchChoice, selectSearch, textMessage, type SearchHost, type SelectedSearch } from "./search.ts";
-import { destinations, responsesDestination, type Runtime, type Steering, type TurnHost } from "./runtime.ts";
+import {
+  destinations, responsesDestination, textRuntimes, type BusyTextTarget, type Runtime, type Steering, type TextSession, type TurnHost,
+} from "./runtime.ts";
 
 export interface SteeringTarget {
   runId: string;
   position: number;
 }
+
+export type { BusyTextTarget } from "./runtime.ts";
 
 export interface HomeOptions {
   directory: string;
@@ -96,6 +100,7 @@ export class TurnHome {
   #pairedAsk?: { host: PairedAskHost; refresh(): void };
   #askHistory?: AskHistory;
   #pendingAsk?: { runId: string; id: string; apply?: AskTap; resolve(approved: boolean): void };
+  #busy?: { choice: Choice; restoredThrough: number; refresh(): void; live?: TextSession };
   #closing?: Promise<void>;
   #credited?: string;
   #active?: { runId: string; controller: AbortController; closing: PromiseWithResolvers<void>; work: Promise<State> };
@@ -273,6 +278,8 @@ export class TurnHome {
     if (!parsed.success || parsed.data.botId) return { status: "unsupported" } as const;
     const message = parsed.data;
     const { clientId, text, files, input } = message;
+    if (this.#busy && (files || input === "voice" || !this.#plain(message) || !text.isWellFormed() || text.includes("\0") ||
+        targets?.has(clientId) || !isDeepStrictEqual(this.#busy.choice, choice))) return { status: "unsupported" } as const;
     if (input === "voice" && (!choice || targets?.has(clientId) || !this.#allowsDictation(message, choice) ||
         !text.isWellFormed() || text.includes("\0") || !this.#plain(message))) return { status: "unsupported" } as const;
     const search = this.#searchFor(clientId);
@@ -306,6 +313,10 @@ export class TurnHome {
         if (typeof saved?.route !== "string" || !isDeepStrictEqual(JSON.parse(saved.route).choice, choice)) {
           return { status: "conflict" } as const;
         }
+      }
+      if (this.#busy && prior.kind === "steered") {
+        const { steering } = this.#checkText(receipt.runId);
+        if (!steering?.queue || steering.id > this.#busy.restoredThrough) return { status: "conflict" } as const;
       }
       if (input === "voice" && (!choice || !this.#matchesDictation(message, choice))) return { status: "conflict" } as const;
       if (target && (prior.kind !== "steered" || receipt.runId !== target.runId ||
@@ -393,6 +404,145 @@ export class TurnHome {
       !/\bBearer\s+\S+/i.test(text) && !this.containsCredential(clientId + "\n" + text);
   }
 
+  bindBusyText(choice: Choice | undefined, refresh: () => void) {
+    this.#authorize();
+    if (this.#busy) throw new Error("Busy text already bound");
+    if (!choice) {
+      if (this.#commands.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'gateway_routes'").get() &&
+          this.#commands.prepare("SELECT 1 FROM gateway_routes WHERE json_extract(route, '$.busyText') = 1").get()) {
+        throw new Error("Busy text profile required");
+      }
+      return;
+    }
+    const { runtime, direct, asked, note, attachment, dictation, image, search, page, find, initiative } = this.#options;
+    if (!textRuntimes.has(runtime) || !runtime.syntheticPi || runtime.responses || direct || asked || note || attachment ||
+        dictation || image || search || page || find || initiative || this.#pairedAsk || this.#active ||
+        !this.#supports(choice) || !isDeepStrictEqual(choice.disclose, ["text"])) throw new Error("Incompatible busy text profile");
+    const history = this.events(0);
+    this.#busy = { choice, refresh, restoredThrough: history.at(-1)?.id ?? 0 };
+    for (const event of history) {
+      if (event.kind === "accepted") this.#checkText(event.runId);
+      if (event.kind === "replied" || (event.kind === "done" && event.answer)) {
+        this.#textReceipt(event.runId, event.text, event.answer!);
+      }
+    }
+  }
+
+  #checkText(runId: string) {
+    const choice = this.#busy!.choice;
+    const run = this.#run(runId);
+    const { intent, steering } = run;
+    this.#destination(intent, choice);
+    const devices = this.#history.devices(runId);
+    if (intent.input !== "text" || intent.files || !this.#plain(intent) || devices.submit !== this.#device ||
+        devices.answer || this.#operations(runId).inspect(operationId(runId))) throw new Error("Invalid text assignment");
+    if (steering) {
+      const { queue } = steering;
+      if (!queue || !this.#plain(steering)) throw new Error("Invalid text queue");
+      const target = { runId, position: steering.after, clientId: queue.client, attemptId: queue.attemptId };
+      this.#destination(steering, choice, target);
+    }
+    const assignment = this.#assignment(runId);
+    const model = this.#models.inspect(assignment);
+    if (!model && run.state === "accepted") return run;
+    const row = this.#core.prepare("SELECT proposal FROM model_turns WHERE turn = ? AND scope = ?")
+      .get(runId, JSON.stringify([this.#owner, bot, bot, "primary"]));
+    const approval = row && this.#models.proposal(assignment, String(row.proposal));
+    if (approval?.decision !== "accept" || approval.proposal.id !== row?.proposal || !isDeepStrictEqual(approval.proposal.assignment, assignment) ||
+        !isDeepStrictEqual(approval.proposal.choice, choice) || !isDeepStrictEqual(model?.choice, choice)) {
+      throw new Error("Text selection changed");
+    }
+    return run;
+  }
+
+  #textReceipt(runId: string, text: string, answer: AnswerEvidence, run = this.#checkText(runId)) {
+    const first = run.intent.clientId === answer.client;
+    if (!first && run.steering?.clientId !== answer.client) throw new Error("Text reply has no matching input");
+    const phase = first ? "initial" : "followUp";
+    const charge = this.#budget.inspect(this.#owner, answer.attemptId);
+    const call = this.#core.prepare("SELECT response FROM turn_calls WHERE id = ? AND run = ? AND request = ? AND phase = ?")
+      .get(answer.attemptId, runId, runId + ".0", phase);
+    if (charge?.runId !== runId || charge.status !== "settled" || charge.purpose !== phase ||
+        charge.model !== this.#busy!.choice.model || charge.actualMicros === null || charge.reason ||
+        call?.response !== JSON.stringify({ kind: "answer", text })) throw new Error("Text receipt unavailable");
+  }
+
+  #currentText(runId: string, intent: RoutedMessage) {
+    try {
+      const run = this.#checkText(runId);
+      const { replied } = run;
+      if (replied) this.#textReceipt(runId, replied.text, replied.answer, run);
+      return isDeepStrictEqual(run.intent, intent);
+    } catch {
+      return false;
+    }
+  }
+
+  busyTarget() {
+    this.#authorize();
+    const target = this.#busy?.live?.target();
+    if (!target || this.#active?.runId !== target.runId || this.#active.controller.signal.aborted) return;
+    const { runId, position } = target;
+    const model = this.#models.inspect(this.#assignment(runId));
+    const last = this.events(0).at(-1);
+    if (last?.kind !== "claimed" || last.id !== position || last.runId !== runId || last.clientId !== target.clientId ||
+        model?.status !== "running" || model.id !== target.attemptId ||
+        this.#budget.inspect(this.#owner, model.id)?.status !== "dispatched") return;
+    this.#checkText(runId);
+    return target;
+  }
+
+  async submitBusy(command: MessageSend, observed: BusyTextTarget): Promise<"accepted" | "duplicate" | "conflict" | "unsupported"> {
+    this.#authorize();
+    const parsed = MessageSendSchema.safeParse(command);
+    if (!parsed.success || parsed.data.botId || parsed.data.files || parsed.data.input === "voice" ||
+        !this.#plain(parsed.data) || !parsed.data.text.isWellFormed() || parsed.data.text.includes("\0")) return "unsupported";
+    const { text, clientId } = parsed.data;
+    const busy = this.#busy;
+    if (!busy || !observed || !RunStopSchema.shape.runId.safeParse(observed.runId).success) return "conflict";
+    const { runId, position } = observed;
+    const target = { runId, position, clientId: observed.clientId, attemptId: observed.attemptId };
+    if (!isDeepStrictEqual(target, observed)) return "conflict";
+    if (this.#active?.runId === runId && busy.live?.admission) {
+      try {
+        await busy.live.admission;
+        this.#authorize();
+      } catch {
+        return "conflict";
+      }
+    }
+    const request = { type: "message.send", clientId, text } as const;
+    const prior = this.#journal.lookup(this.#owner, request, runId);
+    if (prior) {
+      if (prior.status === "conflict") return "conflict";
+      const { steering } = this.#checkText(runId);
+      if (steering?.after !== position || this.#savedRoute(clientId) !== this.#route(request, busy.choice, undefined, target)) {
+        return "conflict";
+      }
+      return "duplicate";
+    }
+    const live = busy.live;
+    if (!live || !isDeepStrictEqual(this.busyTarget(), target)) return "conflict";
+    try {
+      await live.enqueue(target, { clientId, text }, () => {
+        this.#authorize();
+        const queue = { client: target.clientId, attemptId: target.attemptId };
+        const { state, position: current } = this.#checkText(runId);
+        const model = this.#models.inspect(this.#assignment(runId));
+        if (state !== "running" || current !== position || model?.status !== "running" || model.id !== queue.attemptId ||
+            this.#active?.runId !== runId || this.#active.controller.signal.aborted ||
+            this.#budget.inspect(this.#owner, model.id)?.status !== "dispatched") throw new Error("Text assignment ended");
+        this.#saveRoute(clientId, this.#route(request, busy.choice, undefined, target));
+        const saved = this.#journal.steer(this.#owner, runId, position, request, queue);
+        if (saved.status !== "accepted") throw new Error("Text admission failed");
+      });
+    } catch {
+      return "conflict";
+    }
+    busy.refresh();
+    return "accepted";
+  }
+
   #steeringCall(runId: string, position: number, choice: Choice) {
     const { runtime, computer } = this.#options;
     if (!runtime.syntheticPi || runtime.responses || !this.#supports(choice) ||
@@ -461,6 +611,7 @@ export class TurnHome {
     return JSON.stringify({
       principal: this.#owner, bot, device: this.#device, computer: this.#options.computer.id, choice, digest, upload, target, identity, image,
       pairedAsk: this.#pairedAsk?.host.clientId === clientId || undefined,
+      busyText: this.#busy && true,
     });
   }
 
@@ -955,6 +1106,29 @@ export class TurnHome {
     const requestId = runId + "." + retries.length;
     let steering: Steering | undefined;
     const { intent, steering: extra } = this.#run(runId);
+    let busy: TextSession | undefined;
+    if (this.#busy && !signal.aborted) {
+      const profile = this.#busy;
+      const run = this.#checkText(runId);
+      if (read || extra || retries.length || progress.at(-1)?.kind !== "claimed" || this.#history.attempts(runId).length) {
+        throw new Error("Unexpected text history");
+      }
+      const createSession = textRuntimes.get(this.#options.runtime);
+      if (!createSession) throw new Error("Text runtime unavailable");
+      busy = createSession({
+        runId, requestId, clientId: intent.clientId, text: intent.text, position: run.position,
+        provider: choice.provider, model: choice.model,
+        publish: (text, answer) => {
+          this.#authorize();
+          this.#textReceipt(runId, text, answer);
+          if (signal.aborted || this.#journal.reply(this.#owner, runId, text, answer).status !== "applied") {
+            throw new Error("Initial answer not committed");
+          }
+          profile.refresh();
+        },
+      });
+      profile.live = busy;
+    }
     if (extra && !signal.aborted) {
       const call = this.#steeringCall(runId, extra.after, choice);
       if (read || retries.length || !call || !this.#plain(extra)) throw new Error("Steering evidence unavailable");
@@ -996,11 +1170,12 @@ export class TurnHome {
     }
     const dictated = intent.input === "voice";
     const active = () => current() && (!search || search.authorized()) && (!image || image.authorized()) &&
-      (!dictated || this.#currentDictation(runId, intent, choice));
+      (!dictated || this.#currentDictation(runId, intent, choice)) &&
+      (!busy || this.#currentText(runId, intent));
     const block = (reason: string, decision?: string) => this.#block(runId, reason, decision);
     const turn = {
       history: this.#history, models: this.#models, budget: this.#budget, note, search, selected, image,
-      assignment, choice, requestId, runCapMicros, active, block, steering, dictated, events: () => this.events(0),
+      assignment, choice, requestId, runCapMicros, active, block, steering, busy, dictated, events: () => this.events(0),
       credentialCheck: () => this.#credentialCheck(),
       operation: (run: string) => this.#operations(run).inspect(operationId(run)),
     };
@@ -1014,7 +1189,7 @@ export class TurnHome {
     return {
       requestId, directory: join(directory, "engines"), destination: { provider: choice.provider, model: choice.model },
       closing: this.#active?.closing.promise,
-      signal, steering, search, image, wake: facts.inspect(id)?.outcome !== "waiting" && !!this.#history.devices(runId).answer,
+      signal, steering, busy, search, image, wake: facts.inspect(id)?.outcome !== "waiting" && !!this.#history.devices(runId).answer,
       reading: !!note || (signal.aborted && this.#history.readTurns().has(runId)),
       selector: note?.selector,
       read: (input, actor, ref) => actor === "main" && !!note && ref === "read." + requestId &&
@@ -1022,7 +1197,7 @@ export class TurnHome {
       page: selected?.kind === "page" ? execute : undefined,
       ask: selected?.kind === "ask" ? execute : undefined,
       find: selected?.kind === "glob" || selected?.kind === "grep" ? { kind: selected.kind, execute } : undefined,
-      selectedCurrent: selected && (() => {
+      selectedCurrent: busy ? active : selected && (() => {
         if (!active()) return false;
         if (selected.kind === "ask") {
           if (this.#history.attempts(runId).length === 2) return !!selected.result();
@@ -1039,7 +1214,7 @@ export class TurnHome {
       },
       write: async (input, actor) => {
         const refused = { operationId: id, outcome: "refused", bytes: 0 } as const;
-        if (dictated || read || search || image || actor !== "main" || !active()) return refused;
+        if (busy || dictated || read || search || image || actor !== "main" || !active()) return refused;
         const call = this.#history.call(runId);
         if (!call || !isDeepStrictEqual(call.input, input)) return refused;
         const retained = facts.inspect(id);
@@ -1073,6 +1248,10 @@ export class TurnHome {
     const id = operationId(runId);
     const { state, pending, intent, steering } = this.#run(runId);
     if (state === "done" || state === "failed" || state === "stopped") return state;
+    if (this.#busy && state !== "accepted") {
+      if (state === "running") this.#block(runId, "Interrupted text assignment");
+      return "waiting";
+    }
     const image = imageIntent(intent);
     if (image && !this.#models.inspect(assignment)?.choice) throw new Error("Image destination not pinned");
     if (intent.input === "voice") {
@@ -1141,7 +1320,14 @@ export class TurnHome {
         (!read || read.reviewed(result.text)) && (!host.search || host.search.authorized()) &&
         (!image || host.image?.authorized()) &&
         (intent.input !== "voice" || this.#currentDictation(runId, intent, model.choice))) {
-      this.#journal.settle(this.#owner, runId, "done", result.text);
+      if (host.busy) {
+        if (!result.answer) throw new Error("Missing text receipt");
+        this.#textReceipt(runId, result.text, result.answer);
+      }
+      const answer = host.busy?.follow ? result.answer : undefined;
+      if (this.#journal.settle(this.#owner, runId, "done", result.text, answer).status !== "applied") {
+        throw new Error("Turn not settled");
+      }
     } else {
       this.#block(runId, "Interrupted turn");
     }
@@ -1165,7 +1351,10 @@ export class TurnHome {
       if (this.#run(runId).state !== "stopped") return state;
       await this.#abort(runId);
       return "stopped" as const;
-    }).finally(() => { this.#active = undefined; });
+    }).finally(() => {
+      if (this.#busy) this.#busy.live = undefined;
+      this.#active = undefined;
+    });
     this.#active = { runId, controller, closing: Promise.withResolvers<void>(), work };
     return work;
   }
@@ -1179,7 +1368,7 @@ export class TurnHome {
     this.#operations(runId).stop(operationId(runId));
     if (this.#active?.runId === runId) {
       const asking = this.#history.selectedDevice(runId, "ask") !== undefined;
-      if (asking) this.#active.closing.resolve();
+      if (asking || this.#busy) this.#active.closing.resolve();
       this.#active.controller.abort();
       await this.#active.work;
       if (asking) await Promise.allSettled(this.#tasks);
