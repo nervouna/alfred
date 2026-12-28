@@ -10,14 +10,14 @@ import { transaction } from "./database.ts";
 import { allowed, decodeEvent, decodeRun, Identifier, type JournalEvent } from "./records.ts";
 
 const name = "commands.sqlite";
-const member = z.strictObject({
+export const frozenMember = z.strictObject({
   length: z.int().positive().max(4 * 1024 * 1024),
   sha256: z.string().regex(/^[0-9a-f]{64}$/),
 });
 const selection = z.strictObject({
   version: z.literal(1),
   principal: Identifier.max(256),
-  files: z.strictObject({ [name]: member }),
+  files: z.strictObject({ [name]: frozenMember }),
 });
 
 function stamp(path: string, directory = false) {
@@ -28,16 +28,9 @@ function stamp(path: string, directory = false) {
   return { dev: stat.dev, ino: stat.ino, changed: stat.ctimeNs, size: Number(stat.size) };
 }
 
-function verify(directory: string, expected: z.infer<typeof member>) {
-  check(isAbsolute(directory) && realpathSync.native(directory) === directory);
-  const root = stamp(directory, true);
-  const entries = opendirSync(directory);
-  try {
-    check(entries.readSync()?.name === name && entries.readSync() === null);
-  } finally {
-    entries.closeSync();
-  }
-  const path = join(directory, name);
+type Member = z.infer<typeof frozenMember>;
+
+function verifyFile(path: string, expected: Member) {
   const file = stamp(path);
   check(file.size === expected.length);
   const bytes = readFileSync(path, { flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK });
@@ -45,13 +38,31 @@ function verify(directory: string, expected: z.infer<typeof member>) {
   check(bytes[18] === 1 && bytes[19] === 1);
   const pageSize = bytes.readUInt16BE(16);
   check((pageSize === 1 ? 65536 : pageSize) * bytes.readUInt32BE(28) === file.size);
-  check(isDeepStrictEqual(file, stamp(path)) && isDeepStrictEqual(root, stamp(directory, true)));
-  return { root, file };
+  check(isDeepStrictEqual(file, stamp(path)));
+  return file;
+}
+
+export function verifyJournalFiles(directory: string, expected: { [name]: Member; "core.sqlite"?: Member }) {
+  check(isAbsolute(directory) && realpathSync.native(directory) === directory);
+  const root = stamp(directory, true);
+  const core = expected["core.sqlite"];
+  const names = new Set(core ? [name, "core.sqlite"] : [name]);
+  const entries = opendirSync(directory);
+  try {
+    for (let entry = entries.readSync(); entry; entry = entries.readSync()) check(names.delete(entry.name));
+    check(names.size === 0);
+  } finally {
+    entries.closeSync();
+  }
+  const commands = verifyFile(join(directory, name), expected[name]);
+  const database = core && verifyFile(join(directory, "core.sqlite"), core);
+  check(isDeepStrictEqual(root, stamp(directory, true)));
+  return { root, commands, database };
 }
 
 const decoder = new TextDecoder("utf8", { fatal: true, ignoreBOM: true });
 
-function text(value: unknown) {
+export function text(value: unknown) {
   check(value instanceof Uint8Array && value.length <= 128 * 1024);
   return decoder.decode(value);
 }
@@ -74,11 +85,8 @@ function readCommands(db: DatabaseSync, principal: string) {
   return commands;
 }
 
-function history(db: DatabaseSync, principal: string) {
-  const extra = db.prepare(`
-    SELECT 1 FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'journal_*' AND name != 'sqlite_sequence'
-  `).get();
-  check(!extra && db.prepare("PRAGMA integrity_check(1)").get()?.integrity_check === "ok");
+export function readJournalHistory(db: DatabaseSync, principal: string) {
+  check(db.prepare("PRAGMA integrity_check(1)").get()?.integrity_check === "ok");
   const sequence = single(db, "SELECT CAST(name AS BLOB) AS name, seq FROM sqlite_sequence");
   check(text(sequence.name) === "journal_events");
   const inputs = readCommands(db, principal);
@@ -121,9 +129,15 @@ function history(db: DatabaseSync, principal: string) {
 export function inspectJournal(directory: string, manifest: unknown) {
   try {
     const { files, principal } = selection.parse(manifest);
-    const before = verify(directory, files[name]);
-    const result = readDatabase(directory, name, db => transaction(db, "read", () => history(db, principal)));
-    check(isDeepStrictEqual(before, verify(directory, files[name])));
+    const before = verifyJournalFiles(directory, files);
+    const result = readDatabase(directory, name, db => transaction(db, "read", () => {
+      const extra = db.prepare(`
+        SELECT 1 FROM sqlite_schema WHERE sql IS NOT NULL AND name NOT GLOB 'journal_*' AND name != 'sqlite_sequence'
+      `).get();
+      check(!extra);
+      return readJournalHistory(db, principal);
+    }));
+    check(isDeepStrictEqual(before, verifyJournalFiles(directory, files)));
     return result;
   } catch {
     throw new Error("Invalid frozen journal");

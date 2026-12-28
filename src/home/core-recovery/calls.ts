@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 
@@ -16,19 +16,26 @@ const Status = z.discriminatedUnion("status", [
   z.strictObject({ status: z.literal("blocked"), id: z.uuid(), reason: z.enum(["transport", "timeout", "refusal"]) }),
 ]);
 
-function selection(db: DatabaseSync, { assignment }: Command) {
-  const proposal = single(db, "SELECT * FROM model_proposals");
-  const turn = single(db, "SELECT * FROM model_turns");
+type Row = Record<string, SQLOutputValue>;
+
+export function readSelection(proposal: Row, turn: Row, assignment: Command["assignment"]) {
   const card = Proposal.parse(JSON.parse(String(proposal.card)));
   const scope = JSON.stringify([assignment.principal, assignment.bot, assignment.conversation, assignment.role]);
   check(proposal.scope === scope && turn.scope === scope && turn.turn === assignment.turn);
   check(proposal.id === card.id && turn.proposal === card.id && proposal.decision === "accept" && proposal.trial === "untried");
   check(isDeepStrictEqual(assignment, card.assignment) && JSON.stringify(card) === proposal.card);
   const state = Status.parse(JSON.parse(String(turn.state)));
-  return { id: card.id, choice: card.choice, decision: proposal.decision, state };
+  return { card, decision: proposal.decision, state };
 }
 
-const Charge = z.strictObject({
+function selection(db: DatabaseSync, { assignment }: Command) {
+  const proposal = single(db, "SELECT * FROM model_proposals");
+  const turn = single(db, "SELECT * FROM model_turns");
+  const { card, decision, state } = readSelection(proposal, turn, assignment);
+  return { id: card.id, choice: card.choice, decision, state };
+}
+
+export const Charge = z.strictObject({
   attemptId: z.uuid(), ownerId: z.string(), runId: z.string(), model: z.string(),
   purpose: z.enum(["initial", "result"]), maxMicros: z.int().positive().max(4096), runCapMicros: z.int().positive(),
   day: z.iso.date(), month: z.string(), actualMicros: z.int().nonnegative().nullable(),

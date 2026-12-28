@@ -75,7 +75,7 @@ export function single(db: DatabaseSync, sql: string) {
   return rows[0]!;
 }
 
-const columns = {
+export const coreColumns = {
   continuity_schema: "version",
   continuity_projects: "scope entries",
   continuity_events: "scope position id record",
@@ -92,13 +92,17 @@ const columns = {
 
 export function checkCore(db: DatabaseSync) {
   const tables = db.prepare("SELECT * FROM pragma_table_list WHERE schema = 'main' AND name != 'sqlite_schema'").all();
-  check(tables.length === Object.keys(columns).length);
-  for (const [table, fields] of Object.entries(columns)) {
+  check(tables.length === Object.keys(coreColumns).length);
+  for (const [table, fields] of Object.entries(coreColumns)) {
     const info = tables.find(item => item.name === table);
     check(info?.type === "table" && info.strict === 1);
     const actual = db.prepare("SELECT name FROM pragma_table_xinfo(?) ORDER BY cid").all(table);
     check(actual.map(row => row.name).join(" ") === fields);
   }
+  checkVersions(db);
+}
+
+export function checkVersions(db: DatabaseSync) {
   for (const table of ["model_version", "budget_meta", "operation_schema", "continuity_schema"]) {
     check(single(db, "SELECT version FROM " + table).version === 1);
   }
