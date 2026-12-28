@@ -276,9 +276,10 @@ function localProvider(host: TurnHost, script: LocalScript) {
     async function invoke() {
       local.appendResponses([async (actual, options, _, selected) => {
         if (selectedTool(host) && !host.selectedCurrent?.()) throw new Error("Selection unavailable");
-        const response = await script({
-          provider: selected.provider, model: selected.id, messages: actual.messages, options,
-        }, host.signal);
+        host.signal.throwIfAborted();
+        const reply = script({ provider: selected.provider, model: selected.id, messages: actual.messages, options }, host.signal);
+        const response = host.closing ? await Promise.race([reply, host.closing]) : await reply;
+        if (!response) throw new Error("Home closed");
         return message(response, host.requestId);
       }]);
       const source = local.provider.streamSimple(target, transcript, { signal: host.signal, maxRetries: 0, maxTokens });

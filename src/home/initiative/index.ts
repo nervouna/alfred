@@ -11,7 +11,7 @@ import type { EventLog } from "../../events.ts";
 import { newRunId } from "../../runs.ts";
 import type { TaskStore } from "../../tasks/store.ts";
 import type { Budget, BudgetCharge } from "../budget/index.ts";
-import type { Assignment, AuthorizedFact, ModelPolicy, ModelRequest } from "../models/index.ts";
+import type { Assignment, AuthorizedFact, Choice, ModelPolicy, ModelRequest } from "../models/index.ts";
 
 const ref = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,239}$/);
 const text = z.string().refine((value) => value.trim().length > 0);
@@ -65,6 +65,15 @@ interface Options {
   grant(id: string): Occurrence | undefined;
   adapter: Endpoint;
   helper?: Endpoint & { capabilities: readonly "text"[] };
+  home?: { current(): boolean; choice: InitiativeHost["choice"] };
+}
+
+export interface InitiativeHost extends Pick<Options, "tasks" | "taskEvents" | "grant" | "adapter" | "helper"> {
+  choice(this: void, grantId: string, role: Assignment["role"]): Choice | undefined;
+}
+
+function projectChoice({ provider, model }: Pick<Choice, "provider" | "model">): Choice {
+  return { provider, model, disclose: ["project"] };
 }
 
 function matches(destination: Pick<Endpoint, "provider" | "model">, endpoint: Pick<Endpoint, "provider" | "model">) {
@@ -134,7 +143,9 @@ function appendEvents(events: Event[], offset: number, { run, message }: z.infer
 export class Initiative {
   readonly #options: Options;
   readonly #observers = new Set<() => void>();
-  readonly close: () => void;
+  readonly #running = new Map<string, { interrupted: PromiseWithResolvers<void>; finished: PromiseWithResolvers<void> }>();
+  #closed = false;
+  readonly close: () => Promise<void>;
 
   constructor(options: Options) {
     this.#options = { ...options };
@@ -151,19 +162,35 @@ export class Initiative {
       id INTEGER PRIMARY KEY CHECK (id = 1), generation TEXT NOT NULL
     ) STRICT`);
     db.prepare("INSERT OR IGNORE INTO initiative_meta VALUES (1, ?)").run(randomUUID());
-    this.close = tasks.onStatusChange((task) => {
+    const detach = tasks.onStatusChange((task) => {
       if (task.status === "active") return;
       db.prepare(`UPDATE initiative SET status = 'stopped'
         WHERE owner = ? AND bot = ? AND status IN ('queued', 'uncertain')
           AND json_extract(occurrence, '$.source') = 'task' AND json_extract(occurrence, '$.id') = ?`)
         .run(owner, bot, task.id);
     });
+    this.close = async () => {
+      this.#closed = true;
+      detach();
+      this.#observers.clear();
+      const running = [...this.#running.values()];
+      for (const job of running) job.interrupted.resolve();
+      await Promise.all(running.map(job => job.finished.promise));
+    };
+  }
+
+  #current() {
+    return !this.#closed && (this.#options.home?.current() ?? true);
+  }
+
+  #checkOpen() {
+    if (!this.#current()) throw new Error("Initiative closed");
   }
 
   #granted(o: Occurrence) {
     const { tasks, taskEvents, grant, now } = this.#options;
     const time = now().getTime();
-    if (!(o.scheduledAt <= time && time < o.expiresAt) || !isDeepStrictEqual(grant(o.grantId), o)) return false;
+    if (!(o.scheduledAt <= time && time < o.expiresAt) || !this.#current() || !isDeepStrictEqual(grant(o.grantId), o)) return false;
     const helper = o.helper;
     if (helper && (helper.parentGrantId !== o.grantId || helper.principal !== o.owner || helper.bot !== o.bot ||
       helper.expiresAt > o.expiresAt || time >= helper.expiresAt)) return false;
@@ -172,6 +199,7 @@ export class Initiative {
   }
 
   queue(input: Occurrence): string {
+    this.#checkOpen();
     const o = Trigger.parse(input);
     const { db, owner, bot } = this.#options;
     if (o.owner !== owner || o.bot !== bot || o.actor !== "main") throw new Error("Initiative denied");
@@ -184,6 +212,7 @@ export class Initiative {
       return z.string().parse(existing.runId);
     }
     if (!this.#granted(o)) throw new Error("Initiative denied");
+    this.#checkOpen();
     if (o.continueFrom) this.#checkpoint(o);
     const id = newRunId((candidate) => !!db.prepare("SELECT 1 FROM initiative WHERE runId = ?").get(candidate));
     db.prepare(`INSERT INTO initiative(runId, owner, bot, occurrenceKey, grantId, occurrence, status)
@@ -192,6 +221,7 @@ export class Initiative {
   }
 
   inspect(id: string) {
+    this.#checkOpen();
     return this.#inspect(id);
   }
 
@@ -219,12 +249,14 @@ export class Initiative {
   }
 
   stop(id: string) {
+    this.#checkOpen();
     const { db, owner, bot } = this.#options;
     db.prepare(`UPDATE initiative SET status = 'stopped' WHERE runId = ? AND owner = ? AND bot = ?
       AND status IN ('queued', 'uncertain')`).run(id, owner, bot);
   }
 
   events(): Event[] {
+    this.#checkOpen();
     const { db, owner, bot } = this.#options;
     const rows = db.prepare(`SELECT outcome FROM initiative WHERE owner = ? AND bot = ?
       AND outcome IS NOT NULL ORDER BY sequence`).all(owner, bot);
@@ -267,6 +299,7 @@ export class Initiative {
   }
 
   static deliveries(source: Initiative, owner: string, bot: string | undefined, store: EventLog) {
+    source.#checkOpen();
     const options = source.#options;
     const { db } = options;
     if (options.owner !== ref.parse(owner) || options.bot !== BotIdSchema.parse(bot) || options.taskEvents !== store) {
@@ -288,6 +321,7 @@ export class Initiative {
         length: positions.length,
         sequence: (id: number) => positions[id - 1]?.sequence,
         readSince(after: number, limit: number) {
+          source.#checkOpen();
           if (db.isTransaction || !isDeepStrictEqual(revision, version.get())) throw new Error("Stale initiative view");
           const events: Event[] = [];
           let start = after;
@@ -305,6 +339,7 @@ export class Initiative {
     return {
       generation,
       snapshot() {
+        source.#checkOpen();
         if (db.isTransaction) throw new Error("Uncommitted initiative");
         const current = version.get();
         if (current?.generation !== generation) throw new Error("Changed initiative generation");
@@ -315,6 +350,7 @@ export class Initiative {
         return view;
       },
       subscribe(listener: () => void) {
+        source.#checkOpen();
         source.#observers.add(listener);
         return () => { source.#observers.delete(listener); };
       },
@@ -322,13 +358,29 @@ export class Initiative {
   }
 
   #active(id: string, o: Occurrence) {
-    return this.#granted(o) && this.inspect(id).status === "uncertain";
+    return this.#granted(o) && this.#current() && this.#inspect(id).status === "uncertain";
   }
 
   #available(o: Occurrence) {
+    const { home, adapter, helper } = this.#options;
+    if (home) {
+      const { choice } = home;
+      if (!this.#current() || !matches(o, adapter) || !isDeepStrictEqual(choice(o.grantId, "primary"), projectChoice(o))) return false;
+      if (o.helper && (!this.#current() || !isDeepStrictEqual(choice(o.grantId, "specialist"), projectChoice(o.helper)))) return false;
+    }
     if (!o.helper) return true;
-    const { adapter, helper } = this.#options;
     return !!helper && matches(o, adapter) && matches(o.helper, helper) && helper.capabilities.includes("text");
+  }
+
+  #select(o: Occurrence, assignment: Assignment) {
+    const { models } = this.#options;
+    if (!this.#available(o) || !this.#active(assignment.turn, o)) return false;
+    const primary = models.propose(assignment, projectChoice(o), o.expiresAt);
+    if (!models.ownerDecision(primary, "accept")) return false;
+    if (!o.helper) return true;
+    const helper = { ...assignment, role: o.helper.role };
+    const proposal = models.propose(helper, projectChoice(o.helper), o.helper.expiresAt);
+    return models.ownerDecision(proposal, "accept");
   }
 
   #charge(owner: string, attemptId: string) {
@@ -351,7 +403,8 @@ export class Initiative {
     if (!destination || !adapter || !capabilities) return "blocked";
     const { provider, model } = destination;
     const facts: AuthorizedFact[] = input.map((fact) => ({ provider, model, assignment, fact }));
-    const active = () => this.#active(id, o) && this.#available(o);
+    const active = () => this.#available(o) && this.#active(id, o);
+    const interrupted = this.#running.get(id)!.interrupted.promise;
     const record = specialist
       ? db.prepare(`INSERT INTO initiative_helpers(attemptId, parentRunId)
           SELECT ?, runId FROM initiative WHERE runId = ? AND status = 'uncertain'`)
@@ -361,7 +414,7 @@ export class Initiative {
     let settled: "unresolved" | "settled" | undefined;
     const response = await models.attempt(assignment, facts, {
       provider: adapter.provider, model: adapter.model, capabilities,
-      async invoke(request, attemptId) {
+      invoke: async (request, attemptId) => {
         const attempt = {
           ownerId: o.owner, runId: id, attemptId, model: request.model, purpose: specialist ? "specialist" : o.source,
           maxMicros: adapter.boundMicros, runCapMicros: o.maxMicros,
@@ -376,7 +429,8 @@ export class Initiative {
             micros = 0;
             return { kind: "transport" };
           }
-          const receipt = await adapter.invoke(request, attemptId);
+          const receipt = await Promise.race([adapter.invoke(request, attemptId), interrupted]);
+          if (!receipt || this.#closed) return { kind: "transport" };
           micros = receipt.micros;
           const result = schema.parse(receipt.result);
           return { kind: "answer", text: JSON.stringify(result) };
@@ -397,23 +451,36 @@ export class Initiative {
   }
 
   async run(id: string) {
-    const { db, now } = this.#options;
+    const { db } = this.#options;
     const { occurrence: o, status } = this.inspect(id);
     if (status !== "queued") return status;
     const claim = db.prepare("UPDATE initiative SET status = 'uncertain' WHERE runId = ? AND status = 'queued'").run(id);
     if (!claim.changes) return this.inspect(id).status;
+    const job = { interrupted: Promise.withResolvers<void>(), finished: Promise.withResolvers<void>() };
+    this.#running.set(id, job);
+    try {
+      return await this.#execute(id, o);
+    } finally {
+      this.#running.delete(id);
+      job.finished.resolve();
+    }
+  }
+
+  async #execute(id: string, o: Occurrence) {
+    const { db, now, home } = this.#options;
     const finish = (state: z.infer<typeof Status>, outcome?: z.infer<typeof Committed>) => {
-      if (state === "uncertain") return this.inspect(id).status;
+      if (state === "uncertain") return this.#inspect(id).status;
       db.prepare(`UPDATE initiative SET status = ?, outcome = ?,
         sequence = (SELECT COALESCE(MAX(sequence), 0) + 1 FROM initiative)
         WHERE runId = ? AND status = 'uncertain'`).run(state, outcome ? JSON.stringify(outcome) : null, id);
-      return this.inspect(id).status;
+      return this.#inspect(id).status;
     };
     if (!this.#active(id, o)) return finish("stopped");
     const startedAt = now().toISOString();
     const assignment: Assignment = {
       principal: o.owner, bot: o.bot, conversation: "initiative", role: "primary", turn: id,
     };
+    if (home && !this.#select(o, assignment)) return finish("blocked");
     const fact = (ref: string, text: string): z.infer<typeof ProjectFact> => ({ kind: "project", ref, text });
     const facts = [fact(o.source + "." + o.id, o.instruction)];
     if (o.continueFrom) facts.push(fact("checkpoint." + o.continueFrom, this.#checkpoint(o)));
@@ -426,7 +493,7 @@ export class Initiative {
       const input = [fact("brief." + id, o.helper.brief), ...o.helper.facts];
       const review = await this.#attempt(o, specialist, input, Report);
       if (typeof review === "string") return finish(review);
-      if (!this.#active(id, o) || !this.#available(o)) return finish("stopped");
+      if (!this.#available(o) || !this.#active(id, o)) return finish("stopped");
       helper = review.charge;
       if (!isDeepStrictEqual(this.#charge(o.owner, helper.attemptId), helper)) return finish("uncertain");
       facts.push(fact("report." + helper.attemptId, review.result.text));
@@ -436,7 +503,7 @@ export class Initiative {
     const { result, charge } = answer;
     if (result.kind === "checkpoint" && o.source !== "wake") return finish("blocked");
     const outcome = completed(o, result, charge, startedAt, now().toISOString(), helper);
-    if (!this.#active(id, o) || !this.#available(o)) return finish("stopped");
+    if (!this.#available(o) || !this.#active(id, o)) return finish("stopped");
     db.exec("BEGIN IMMEDIATE");
     let committed;
     try {
@@ -448,6 +515,7 @@ export class Initiative {
     }
     if (committed === result.kind) {
       for (const observer of [...this.#observers]) {
+        if (!this.#current()) break;
         if (!this.#observers.has(observer)) continue;
         try {
           observer();
