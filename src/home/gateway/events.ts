@@ -5,7 +5,7 @@ import {
 import type { ApiEvents } from "../../api/server.ts";
 import type { EventListener } from "../../events.ts";
 import type { JournalEvent } from "../journal/index.ts";
-import type { TurnHome } from "../turn/index.ts";
+import { TurnHome } from "../turn/index.ts";
 
 interface OpenQuestion {
   id: string;
@@ -16,6 +16,7 @@ interface OpenQuestion {
 
 export class Deliveries implements ApiEvents {
   readonly #home: TurnHome;
+  readonly #profile?: ReturnType<typeof TurnHome.askProfile>;
   readonly #direct?: TurnHome["direct"];
   readonly #stopping: (runId: string) => boolean;
   readonly #listeners = new Set<EventListener>();
@@ -25,8 +26,13 @@ export class Deliveries implements ApiEvents {
   readonly #runs = new Map<string, Run>();
   #open?: OpenQuestion;
 
-  constructor(home: TurnHome, stopping: (runId: string) => boolean, paired = false) {
+  constructor(home: TurnHome, stopping: (runId: string) => boolean, paired = false, askHistory = false) {
     this.#home = home;
+    if (askHistory) {
+      this.#profile = TurnHome.askProfile(home);
+      if (paired || !this.#profile || new.target !== Deliveries) throw new Error("Missing paired ask history");
+      Object.freeze(this);
+    }
     this.#direct = paired ? home.direct : undefined;
     if (paired && !this.#direct) throw new Error("Direct chat unavailable");
     this.#stopping = stopping;
@@ -40,6 +46,10 @@ export class Deliveries implements ApiEvents {
     });
   }
 
+  static askProfile(events: Deliveries) {
+    return events.#profile;
+  }
+
   lastId() {
     this.refresh();
     return this.#stored.length;
@@ -47,7 +57,8 @@ export class Deliveries implements ApiEvents {
 
   readSince(after: number, limit = 1000) {
     this.refresh();
-    return this.#stored.slice(after, after + limit);
+    const events = this.#stored.slice(after, after + limit);
+    return this.#profile ? structuredClone(events) : events;
   }
 
   subscribe(listener: EventListener) {
@@ -57,16 +68,17 @@ export class Deliveries implements ApiEvents {
 
   question(id: string) {
     this.refresh();
-    if (this.#open?.id === id) return this.#open;
+    if (this.#open?.id === id) return this.#profile ? structuredClone(this.#open) : this.#open;
   }
 
   #notify(event: Event | LiveEvent) {
     for (const listener of this.#listeners) {
-      try { listener(event); } catch { this.#listeners.delete(listener); }
+      try { listener(this.#profile ? structuredClone(event) : event); } catch { this.#listeners.delete(listener); }
     }
   }
 
   refresh() {
+    if (this.#profile && this.#profile !== TurnHome.askProfile(this.#home)) throw new Error("Changed paired ask history");
     const from = this.#stored.length;
     try {
       const facts = this.#direct ? this.#home.pairedEvents(this.#cursor) : this.#home.events(this.#cursor);
@@ -175,6 +187,10 @@ export class Deliveries implements ApiEvents {
         if (fact.kind === "resumed") {
           this.#open = undefined;
           break;
+        }
+        if (this.#profile) {
+          const asked = this.#home.terminalAsk(runId);
+          if (asked) add("run.updated", asked);
         }
         if (fact.kind === "done") {
           add("message.created", { ...message, files: [], id: "out-" + runId, direction: "out", text: fact.text });

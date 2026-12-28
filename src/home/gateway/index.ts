@@ -13,9 +13,9 @@ import { runnerChannel } from "./runner.ts";
 
 export function homeGateway(
   home: TurnHome, approved: Choice, targets?: ReadonlyMap<string, SteeringTarget>,
-  options?: { direct?: true; pairedAsk?: PairedAskHost },
+  options?: { direct?: true; pairedAsk?: PairedAskHost; askHistory?: true },
 ) {
-  return gateway(home, approved, targets, false, options?.direct, options?.pairedAsk).api;
+  return gateway(home, approved, targets, false, options?.direct, options?.pairedAsk, options?.askHistory).api;
 }
 
 export async function openRunnerGateway(options: HomeOptions, approved: Choice, targets?: ReadonlyMap<string, SteeringTarget>) {
@@ -48,13 +48,14 @@ function runnerWait(facts: JournalEvent[]) {
 
 function gateway(
   home: TurnHome, approved: Choice, targets: ReadonlyMap<string, SteeringTarget> | undefined, automatic: boolean, paired = false,
-  pairedAsk?: PairedAskHost,
+  pairedAsk?: PairedAskHost, askHistory = false,
 ) {
   const choice = ChoiceSchema.parse(approved);
   if (!destinations.some((item) => item.provider === choice.provider && item.model === choice.model)) {
     throw new Error("Unsupported destination");
   }
-  const answerAsk = home.bindPairedAsk(pairedAsk, () => events.refresh(), id => handler.stopRun(id));
+  if (askHistory && (askHistory !== true || paired || !pairedAsk)) throw new Error("Incompatible ask history");
+  const answerAsk = home.bindPairedAsk(pairedAsk, () => events.refresh(), id => handler.stopRun(id), askHistory ? choice : undefined);
   const facts = home.events(0);
   const latest = facts.at(-1);
   const active = latest && !["done", "failed", "stopped"].includes(latest.kind) ? latest : undefined;
@@ -64,7 +65,7 @@ function gateway(
   let stoppingDirect: string | undefined;
   let signal: { position: number; live: () => boolean } | undefined;
   const direct = paired ? home.direct : undefined;
-  const events = new Deliveries(home, id => id === stopping || id === stoppingDirect, paired);
+  const events = new Deliveries(home, id => id === stopping || id === stoppingDirect, paired, askHistory);
 
   function driveDirect(runId: string) {
     if (!direct) throw new Error("Direct chat unavailable");

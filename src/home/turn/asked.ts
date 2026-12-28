@@ -13,6 +13,7 @@ import { AskStore } from "../asks/store.ts";
 import type { Budget } from "../budget/index.ts";
 import type { Assignment, Choice, ModelPolicy, PublicFact } from "../models/index.ts";
 import { plain } from "../operations/policy.ts";
+import type { AskHistory } from "./ask-history.ts";
 import { dispatch } from "./dispatch.ts";
 import type { History } from "./history.ts";
 import { destinations, type LocalScript, type TurnHost } from "./runtime.ts";
@@ -85,18 +86,23 @@ export function captureAsked(host: AskedHost | PairedAskHost): AskedHost | Paire
 }
 
 export function storedQuestion(history: History, assignment: Assignment, deviceId: string, id: string) {
+  const { question, decision } = askEvidence(history, assignment, deviceId, id);
+  return { question, decision };
+}
+
+export function askEvidence(history: History, assignment: Assignment, deviceId: string, id: string) {
   const store = new AskStore(history.db);
   const runId = assignment.turn;
   const row = store.transaction(() => store.question(runId, id));
   if (!row) throw new Error("Missing ask evidence");
   const request = parseRequest(JSON.parse(row.request));
   const question = QuestionAskedSchema.parse(JSON.parse(row.question));
-  if (!request || request.runId !== runId || request.deviceId !== deviceId ||
+  if (!request || request.id !== row.id || request.runId !== runId || request.deviceId !== deviceId ||
       !isDeepStrictEqual(request.assignment, assignment) || history.devices(runId).submit !== deviceId ||
       history.selectedDevice(runId, "ask") !== deviceId || question.id !== id || question.runId !== runId ||
       question.botId !== undefined || question.questions.length !== 1) throw new Error("Invalid ask evidence");
   const decision = row.tapped !== null ? "confirm" : row.status === "declined" ? "decline" : null;
-  return { question, decision };
+  return { question, decision, request, row };
 }
 
 export type AskTap = (outcome: QuestionOutcome) => ReturnType<HomeAsks["answer"]>["status"];
@@ -114,6 +120,7 @@ interface Core {
   active(): boolean;
   credentialCheck(): (value: string) => boolean;
   used(id: string): boolean;
+  askHistory?: AskHistory;
   wait?(question: QuestionAsked, apply: AskTap): Promise<boolean>;
 }
 
@@ -224,6 +231,7 @@ export class SelectedAsk {
         !isDeepStrictEqual(JSON.parse(row.response), { kind: "ask", input })) return false;
     const view = this.#asks.propose(request);
     if (view.status !== "waiting" || !view.question) return false;
+    this.#core.askHistory?.show(request, view.question, this.#approved.bot);
     if (!await this.#confirmed(request, view.question)) return false;
     const replyView = await this.#asks.consume(request, execution => this.#run(request, execution));
     if (replyView.status !== "done" || !replyView.result || !this.authorized()) return false;
@@ -286,6 +294,7 @@ export class SelectedAsk {
         "You may decline. Your answer returns only to Alfred.\n" + claim.assignment.brief;
       const turn = {
         history, models, budget, assignment, choice, requestId, runCapMicros, brief, credentialCheck, active,
+        reserved: this.#core.askHistory?.reserved,
         dictated: false, events: () => [], operation: () => undefined, block() {},
       };
       const runtime = piRuntime(async (payload, signal) => {

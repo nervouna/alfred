@@ -27,9 +27,20 @@ function check(valid: unknown): asserts valid {
   if (!valid) throw new Error("Inconsistent app run view");
 }
 
-export function appSource(feed: AppFeed, options?: { directBotId: string }) {
+export type AppProfile = { directBotId: string } | { askedBotId: string };
+
+export function appSource(feed: AppFeed, options?: AppProfile) {
   check(feed instanceof AppFeed);
-  const directBotId = options === undefined ? undefined : BotSchema.shape.id.parse(options.directBotId);
+  let directBotId: string | undefined;
+  let askedBotId: string | undefined;
+  if (options !== undefined) {
+    check(Reflect.ownKeys(options).length === 1);
+    if ("askedBotId" in options) {
+      check(Object.hasOwn(options, "askedBotId"));
+      askedBotId = BotSchema.shape.id.parse(options.askedBotId);
+    } else directBotId = BotSchema.shape.id.parse(options.directBotId);
+  }
+  check(askedBotId === AppFeed.askedBotId(feed));
   const { lastId, readSince, subscribe } = AppFeed.prototype;
   const startupCursor = lastId.call(feed);
   const events = {
@@ -45,7 +56,8 @@ export function appSource(feed: AppFeed, options?: { directBotId: string }) {
     stores = { tasks, settings, models: SettingsModelsSchema.parse(models), startupCursor, startupSettings };
   }
 
-  return { events, bindStores, directBotId, history: () => new AppHistory(stores, directBotId !== undefined) };
+  const paired = directBotId !== undefined || askedBotId !== undefined;
+  return { events, bindStores, directBotId, askedBotId, paired, history: () => new AppHistory(stores, paired) };
 }
 
 class AppHistory {

@@ -16,6 +16,7 @@ import type { MessageSend } from "../journal/records.ts";
 import { ModelPolicy, type Assignment, type Choice, type Proposal } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
 import { OperationStore } from "../operations/store.ts";
+import { AskHistory } from "./ask-history.ts";
 import { type AskedHost, type AskTap, captureAsked, type PairedAskHost, SelectedAsk, storedQuestion } from "./asked.ts";
 import { type AttachmentHost, type AttachmentMessage, Evidence, selectAttachment } from "./attachment.ts";
 import { deliveryCharge } from "./charge.ts";
@@ -93,6 +94,7 @@ export class TurnHome {
   readonly #listeners = new Set<(runId: string, delta: string) => void>();
   readonly #tasks = new Set<Promise<unknown>>();
   #pairedAsk?: { host: PairedAskHost; refresh(): void };
+  #askHistory?: AskHistory;
   #pendingAsk?: { runId: string; id: string; apply?: AskTap; resolve(approved: boolean): void };
   #closing?: Promise<void>;
   #credited?: string;
@@ -575,17 +577,45 @@ export class TurnHome {
     return this.#authorized() && id === this.#device;
   }
 
-  bindPairedAsk(host: PairedAskHost | undefined, refresh: () => void, stop: (runId: string) => Promise<boolean>) {
+  bindPairedAsk(
+    host: PairedAskHost | undefined, refresh: () => void, stop: (runId: string) => Promise<boolean>, historyChoice?: Choice,
+  ) {
     this.#authorize();
     if (this.#options.asked || this.#pairedAsk || (host && "confirm" in host)) throw new Error("Conflicting ask host");
-    if (host) this.#pairedAsk = { host: captureAsked(host), refresh };
+    const selected = host && captureAsked(host);
+    if (!historyChoice && this.#core.prepare("SELECT 1 FROM sqlite_schema WHERE name IN ('ask_profile', 'ask_cards')").get() &&
+        (this.#core.prepare("SELECT 1 FROM ask_cards").get() ||
+          (this.#core.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'home_asks_v1'").get() &&
+            this.#core.prepare("SELECT 1 FROM home_asks_v1 WHERE shown = 1").get()))) {
+      throw new Error("Incompatible ask history");
+    }
+    if (historyChoice) {
+      if (!selected || this.#direct || !this.#options.runtime.syntheticPi || this.#options.runtime.responses) {
+        throw new Error("Incompatible ask history");
+      }
+      this.#askHistory = new AskHistory({
+        history: this.#history, commands: this.#commands, models: this.#models, budget: this.#budget,
+        host: selected, parent: historyChoice, principal: this.#owner, deviceId: this.#device,
+        facts: runId => {
+          const { intent } = this.#run(runId);
+          if (intent.text !== selected.text || intent.input !== "text" || intent.files) throw new Error("Changed ask request");
+          this.#destination(intent, historyChoice);
+          return this.events(0).filter(event => event.runId === runId);
+        },
+      });
+    }
+    if (selected) this.#pairedAsk = { host: selected, refresh };
     const last = this.events(0).at(-1);
     if (last && !this.#active && !["done", "stopped", "failed"].includes(last.kind)) {
       const route = this.#savedRoute(last.clientId);
       if (route && JSON.parse(route).pairedAsk && (last.kind !== "waiting" || last.decisionId.startsWith("ask."))) {
         if (this.#history.devices(last.runId).submit !== this.#device) throw new Error("Ask owner unavailable");
-        this.#interruptAsk(last.runId);
-        if (this.#journal.stop(this.#owner, last.runId).status !== "applied") throw new Error("Ask recovery failed");
+        const assignment = this.#assignment(last.runId);
+        const interrupted = last.kind === "claimed" ? this.#askHistory?.beforeWait(assignment) : undefined;
+        if (interrupted !== "cancelled") this.#interruptAsk(last.runId, interrupted);
+        const stopped = this.#journal.stop(this.#owner, last.runId);
+        if (stopped.status !== "applied") throw new Error("Ask recovery failed");
+        if (interrupted) this.#askHistory?.terminal(assignment, stopped.event);
       }
     }
     return async (id: string, answers: Record<string, string>) => {
@@ -616,7 +646,22 @@ export class TurnHome {
 
   askRecord(runId: string, id: string) {
     this.#authorize();
+    if (this.#askHistory) return this.#askHistory.question(this.#assignment(runId), id);
     return storedQuestion(this.#history, this.#assignment(runId), this.#device, id);
+  }
+
+  static askProfile(home: TurnHome) {
+    home.#authorize();
+    home.#askHistory?.verify();
+    return home.#askHistory?.profile;
+  }
+
+  terminalAsk(runId: string) {
+    this.#authorize();
+    if (!this.#askHistory) return;
+    const terminal = this.events(0).findLast(event => event.runId === runId);
+    if (!terminal || !["done", "failed", "stopped"].includes(terminal.kind)) throw new Error("Missing terminal");
+    return this.#askHistory.terminal(this.#assignment(runId), terminal);
   }
 
   async #waitForAsk(question: QuestionAsked, apply: AskTap) {
@@ -630,14 +675,18 @@ export class TurnHome {
     return decision.promise;
   }
 
-  #interruptAsk(runId: string) {
+  #interruptAsk(runId: string, prepare?: () => void) {
     if (this.#pendingAsk?.runId === runId) {
       this.#pendingAsk.resolve(false);
       this.#pendingAsk = undefined;
     }
     const store = new AskStore(this.#core);
     const now = this.#options.policy.now().getTime();
-    if (!store.transaction(() => store.interrupt(runId, now))) throw new Error("Ask interruption failed");
+    const interrupted = store.transaction(() => {
+      prepare?.();
+      return store.interrupt(runId, now);
+    });
+    if (!interrupted) throw new Error("Ask interruption failed");
   }
 
   resumeWrite(runId: string) {
@@ -675,7 +724,8 @@ export class TurnHome {
     if (!isDeepStrictEqual(saved, fact) || !["stopped", "done", "failed"].includes(fact.kind)) {
       throw new Error("Invalid terminal event");
     }
-    return this.#charge(fact);
+    const charge = this.#charge(fact);
+    return this.#askHistory?.parentCharge(fact.runId, charge) ?? charge;
   }
 
   #charge(fact: JournalEvent) {
@@ -828,6 +878,7 @@ export class TurnHome {
       const assignment = this.#assignment(runId);
       return new SelectedAsk(asked, {
         assignment, directory: join(directory, "engines"), deviceId: this.#device, signal,
+        askHistory: this.#askHistory,
         wait: this.#pairedAsk && ((question, apply) => this.#waitForAsk(question, apply)),
         history: this.#history, budget: this.#budget, models: this.#models, runCapMicros: this.#options.runCapMicros,
         now: () => this.#options.policy.now().getTime(), credentialCheck: () => this.#credentialCheck(),

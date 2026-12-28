@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 
-import type { Budget } from "../budget/index.ts";
+import type { Budget, BudgetAttempt } from "../budget/index.ts";
 import type { JournalEvent } from "../journal/index.ts";
 import type { Assignment, Choice, ModelPolicy, PublicFact } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
@@ -18,6 +18,7 @@ export interface Dispatch {
   note?: SelectedNote;
   selected?: SelectedPage | SelectedFind | SelectedAsk;
   brief?: string;
+  reserved?(attempt: BudgetAttempt): void;
   search?: SelectedSearch;
   image?: SelectedImage;
   steering?: Steering;
@@ -122,6 +123,12 @@ export async function dispatch(turn: Dispatch, target: Destination & { vision?: 
       if (!budget.reserve(attempt)) {
         blocked = "budget denied";
         return { kind: "transport" };
+      }
+      try {
+        turn.reserved?.(attempt);
+      } catch (error) {
+        budget.release(attempt);
+        throw error;
       }
       if (!turn.active() || !budget.dispatch(attempt)) {
         budget.release(attempt);

@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { EventSchema, type Event, type Question, type Run } from "../../api/schema.ts";
 import type { ApiEvents } from "../../api/server.ts";
 import type { AppFeed } from "../feed/index.ts";
-import type { appSource, Mirror, Stores } from "./app.ts";
+import type { AppProfile, appSource, Mirror, Stores } from "./app.ts";
 
 type AppSource = ReturnType<typeof appSource>;
 
@@ -23,6 +23,9 @@ interface Chat {
   title: string;
   steered: boolean;
   card?: Question;
+  askId?: string;
+  confirmedAt?: string;
+  childAt?: string;
   decision?: "confirmed" | "declined" | "cancelled";
   waiting?: boolean;
   pending?: boolean;
@@ -48,25 +51,33 @@ function* history(events: ApiEvents, end: number) {
   check(events.readSince(end, 1).length === 0 && events.lastId() === end);
 }
 
-function question(chat: Chat, event: Extract<Event, { type: "question.asked" | "question.answered" }>) {
-  check(!event.data.botId && event.data.id === "write-" + chat.id && !chat.decision);
+function question(chat: Chat, event: Extract<Event, { type: "question.asked" | "question.answered" }>, askedBotId?: string) {
+  check(!event.data.botId && !chat.decision);
+  const write = event.data.id === "write-" + chat.id;
+  if (!write) check(askedBotId && !chat.waiting && !chat.pending);
   if (event.type === "question.asked") {
     check(!chat.card && event.data.questions.length === 1);
     const card = event.data.questions[0]!;
+    if (!write) {
+      check(card.header === "问助手" && card.options[0]?.label === "确认" && card.options[1]?.label === "不要");
+      chat.askId = event.data.id;
+    }
     check(!card.multiSelect && card.options.length === 2 && card.options[0]!.label !== card.options[1]!.label);
     chat.card = card;
     return;
   }
   const card = chat.card;
-  check(card);
+  check(card && (chat.askId ?? "write-" + chat.id) === event.data.id);
   const { answers, cancelled } = event.data;
   if (cancelled) {
+    if (chat.askId) check(!Object.keys(answers).length);
     chat.decision = "cancelled";
   } else {
     check(Object.keys(answers).length === 1 && Object.hasOwn(answers, card.question));
     const selected = answers[card.question];
     check(selected === card.options[0]!.label || selected === card.options[1]!.label);
     chat.decision = selected === card.options[0]!.label ? "confirmed" : "declined";
+    if (chat.askId && chat.decision === "confirmed") chat.confirmedAt = event.at;
   }
   chat.card = undefined;
 }
@@ -78,7 +89,7 @@ function pairedHeader(chat: Chat, run: Run, claimed: boolean, replied: boolean) 
     if (!claimed) {
       check(run.title === chat.title);
     } else if (!run.botId && run.title.startsWith("Waiting for computer ")) {
-      check(chat.decision === "confirmed" && !chat.waiting && !chat.pending);
+      check(!chat.askId && chat.decision === "confirmed" && !chat.waiting && !chat.pending);
       chat.waiting = true;
     } else {
       check(!chat.pending && /^Pending: \S/.test(run.title));
@@ -102,7 +113,7 @@ function snapshot(events: ApiEvents, previous?: Snapshot, app?: AppSource) {
   const records = new Map<string, Run>();
   const clients = new Set<string>();
   const combined = app?.history();
-  const paired = app?.directBotId !== undefined;
+  const paired = app?.paired;
   const admitted = new Set<string>();
   const chats = new Map<string | undefined, Chat>();
   let reply: { id: string; at: string } | undefined;
@@ -111,6 +122,24 @@ function snapshot(events: ApiEvents, previous?: Snapshot, app?: AppSource) {
     if (event.id === previous?.cursor) check(hash.copy().digest("hex") === previous.digest);
     if (reply) {
       check(event.type === "run.updated" && event.data.status === "done" && event.data.id === reply.id && event.at === reply.at);
+    }
+    const parent = chats.get(undefined);
+    if (parent?.childAt) {
+      check(event.at === parent.childAt);
+      const message = event.type === "message.created" && event.data.direction === "out" && event.data.runId === parent.id;
+      check(message || (event.type === "run.updated" && event.data.id === parent.id && event.data.status !== "running"));
+    }
+    if (app?.askedBotId && event.type === "run.updated" && event.data.kind === "ask") {
+      const run = event.data;
+      check(parent?.askId && parent.confirmedAt && parent.id === run.parentRunId && !parent.childAt);
+      check(!admitted.has(run.id) && !records.has(run.id) && run.askedBy === "alfred" && run.botId === app.askedBotId);
+      check(run.startedAt === parent.confirmedAt && Date.parse(event.at) >= Date.parse(parent.lastAt) && run.endedAt === event.at);
+      check(run.title === "ask" && run.model?.trim() && run.costUsd >= 0 && !run.files.length);
+      check(!run.taskId && !run.documentId && !run.quietNote && ["done", "failed", "stopped"].includes(run.status));
+      check(run.error === undefined || (run.status === "stopped" && run.error === "Unresolved model charge" && run.costUsd === 0));
+      parent.childAt = event.at;
+      records.set(run.id, run);
+      continue;
     }
     if (combined?.accept(event, admitted, records)) continue;
     check(event.type === "run.updated" || event.type === "message.created" ||
@@ -151,7 +180,7 @@ function snapshot(events: ApiEvents, previous?: Snapshot, app?: AppSource) {
         check(!message.input && message.error === undefined && message.text.trim());
         reply = { id: current.id, at: event.at };
       } else {
-        question(current, event);
+        question(current, event, app?.askedBotId);
       }
       continue;
     }
@@ -166,11 +195,12 @@ function snapshot(events: ApiEvents, previous?: Snapshot, app?: AppSource) {
     } else {
       check(run.status === "done" || run.status === "failed" || run.status === "stopped");
       check(run.endedAt === event.at && (records.has(run.id) || run.status === "stopped"));
+      if (current.askId && run.status === "done") check(current.childAt);
       chats.delete(botId);
     }
     records.set(run.id, run);
   }
-  check(!reply);
+  check(!reply && !chats.get(undefined)?.childAt);
   let text = "";
   for (const record of records.values()) text += JSON.stringify(record) + "\n";
   const next = { cursor, digest: hash.digest("hex"), text };
@@ -270,7 +300,7 @@ export function openRunView(stateDirectory: string, events: ApiEvents) {
   return openView(stateDirectory, events).view;
 }
 
-export async function openAppRunView(stateDirectory: string, feed: AppFeed, options?: { directBotId: string }) {
+export async function openAppRunView(stateDirectory: string, feed: AppFeed, options?: AppProfile) {
   const { appSource } = await import("./app.ts");
   const source = appSource(feed, options);
   const { view, bindStores } = openView(stateDirectory, source.events, source);

@@ -5,6 +5,7 @@ import { ASK_TIMEOUT_MS, MAX_ASKS_PER_RUN } from "../../agent/config.ts";
 import { digest, type Prepared } from "./policy.ts";
 
 const Row = z.object({
+  id: z.string(),
   request: z.string(),
   runId: z.string(),
   questionId: z.uuid(),

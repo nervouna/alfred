@@ -18,9 +18,11 @@ import { AppFeed } from "../feed/index.ts";
 import { homeGateway } from "../gateway/index.ts";
 import type { Occurrence } from "../initiative/index.ts";
 import type { ModelRequest } from "../models/index.ts";
+import type { PairedAskHost } from "../turn/asked.ts";
 import type { DirectHost } from "../turn/direct.ts";
 import { alpha, policy } from "../turn/fixtures.ts";
 import { piRuntime } from "../turn/pi.ts";
+import type { LocalScript } from "../turn/runtime.ts";
 import type { openAppRunView } from "./index.ts";
 
 const identity = { owner: "owner", bot: "alfred" };
@@ -34,9 +36,10 @@ interface Options {
   computer: string;
   clock: { at: number };
   paired?: { direct: DirectHost; confirm: boolean };
+  ask?: { host: PairedAskHost; script: LocalScript };
 }
 
-export function open({ directory, phone, computer, clock, paired }: Options, mode: "create" | "resume") {
+export function open({ directory, phone, computer, clock, paired, ask }: Options, mode: "create" | "resume") {
   const now = () => new Date(clock.at);
   const calls: string[] = [];
   const started = Promise.withResolvers<void>();
@@ -53,14 +56,14 @@ export function open({ directory, phone, computer, clock, paired }: Options, mod
       return { result: { kind: "message", text: "A shorter route." }, micros: 30 };
     },
   };
-  const runtime = piRuntime(async () => {
+  const runtime = piRuntime(ask?.script ?? (async () => {
     calls.push("chat");
     if (mode === "resume") throw new Error("Missing receipt");
     started.resolve();
     if (paired?.confirm) return { kind: "write", input: { computer, path: "notes/route.md", content: "PRIVATE-note" } };
     await release.promise;
     return { kind: "answer", text: "Chat complete." };
-  });
+  }));
   const { home, readHomeSpend } = openHomeWithSpend({
     directory, token: phone.token, policy: { ...policy, now }, runtime, runCapMicros: 20_000,
     direct: paired?.direct,
@@ -70,7 +73,9 @@ export function open({ directory, phone, computer, clock, paired }: Options, mod
       choice: id => grants.has(id) ? { ...model, disclose: ["project"] } : undefined,
     },
   });
-  const gateway = homeGateway(home, alpha, undefined, paired && { direct: true });
+  const gateway = ask
+    ? homeGateway(home, { ...alpha, disclose: ["text", "tool"] }, undefined, { pairedAsk: ask.host, askHistory: true })
+    : homeGateway(home, alpha, undefined, paired && { direct: true });
   const initiative = home.initiative!;
   const errors: Error[] = [];
   const feed = new AppFeed({
@@ -114,7 +119,7 @@ export function open({ directory, phone, computer, clock, paired }: Options, mod
     closeApi = await startApi({ socket, ...gateway, events: feed, pageSize: 1 });
     assert.ok(!closing);
     server.on("request", (req, res) => {
-      if (paired && (view.error || !view.refresh())) {
+      if ((paired || ask) && (view.error || !view.refresh())) {
         res.writeHead(503, { "Content-Type": "application/json" }).end("{}");
         return;
       }
