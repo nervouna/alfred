@@ -5,15 +5,17 @@ import { InvalidAnswer } from "../../channels.ts";
 import { log } from "../../log.ts";
 import type { JournalEvent } from "../journal/index.ts";
 import { ChoiceSchema, type Choice } from "../models/history.ts";
+import type { PairedAskHost } from "../turn/asked.ts";
 import { TurnHome, type HomeOptions, type SteeringTarget } from "../turn/index.ts";
 import { destinations } from "../turn/runtime.ts";
 import { Deliveries } from "./events.ts";
 import { runnerChannel } from "./runner.ts";
 
 export function homeGateway(
-  home: TurnHome, approved: Choice, targets?: ReadonlyMap<string, SteeringTarget>, options?: { direct: true },
+  home: TurnHome, approved: Choice, targets?: ReadonlyMap<string, SteeringTarget>,
+  options?: { direct?: true; pairedAsk?: PairedAskHost },
 ) {
-  return gateway(home, approved, targets, false, options?.direct).api;
+  return gateway(home, approved, targets, false, options?.direct, options?.pairedAsk).api;
 }
 
 export async function openRunnerGateway(options: HomeOptions, approved: Choice, targets?: ReadonlyMap<string, SteeringTarget>) {
@@ -46,11 +48,13 @@ function runnerWait(facts: JournalEvent[]) {
 
 function gateway(
   home: TurnHome, approved: Choice, targets: ReadonlyMap<string, SteeringTarget> | undefined, automatic: boolean, paired = false,
+  pairedAsk?: PairedAskHost,
 ) {
   const choice = ChoiceSchema.parse(approved);
   if (!destinations.some((item) => item.provider === choice.provider && item.model === choice.model)) {
     throw new Error("Unsupported destination");
   }
+  const answerAsk = home.bindPairedAsk(pairedAsk, () => events.refresh(), id => handler.stopRun(id));
   const facts = home.events(0);
   const latest = facts.at(-1);
   const active = latest && !["done", "failed", "stopped"].includes(latest.kind) ? latest : undefined;
@@ -123,7 +127,7 @@ function gateway(
         home.containsCredential(clientId + "\n" + text)) return "unsupported";
     const { botId, input = "text" } = command;
     if (botId) {
-      if (!direct || input !== "text" || files || targets?.has(clientId)) return "unsupported";
+      if (!direct || input !== "text" || files || targets?.has(clientId) || pairedAsk?.clientId === clientId) return "unsupported";
       const result = direct.submit({ ...command, input, botId });
       if (result.status === "accepted") driveDirect(result.receipt.runId);
       events.refresh();
@@ -171,6 +175,10 @@ function gateway(
       if (Object.keys(answers).length !== 1 || !Object.hasOwn(answers, card.question) ||
           !card.options.some((option) => option.label === answers[card.question])) {
         throw new InvalidAnswer("Select one option on the current card");
+      }
+      if (decisionId === "ask." + id) {
+        if (stopping) return false;
+        return answerAsk(id, answers);
       }
       if (work) await work;
       if (!home.answer(runId, decisionId, { via: "tap", answers })) return false;

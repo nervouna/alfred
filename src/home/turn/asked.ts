@@ -4,11 +4,12 @@ import { z } from "zod";
 
 import { ASK_TIMEOUT_MS } from "../../agent/config.ts";
 import type { QuestionOutcome } from "../../agent/questions.ts";
-import { BotSchema, type Bot, type QuestionAsked } from "../../api/schema.ts";
+import { BotSchema, QuestionAskedSchema, type Bot, type QuestionAsked } from "../../api/schema.ts";
 import { BotStore } from "../../bots/store.ts";
 import { newRunId } from "../../runs.ts";
 import { HomeAsks, type AskExecution, type AskOutcome, type AskRequest } from "../asks/index.ts";
 import { parseRequest } from "../asks/policy.ts";
+import { AskStore } from "../asks/store.ts";
 import type { Budget } from "../budget/index.ts";
 import type { Assignment, Choice, ModelPolicy, PublicFact } from "../models/index.ts";
 import { plain } from "../operations/policy.ts";
@@ -56,22 +57,49 @@ export interface AskedHost {
   script: LocalScript;
 }
 
-export function captureAsked(host: AskedHost): AskedHost {
+export interface PairedAskHost extends Omit<AskedHost, "confirm"> {
+  text: string;
+  confirm?: never;
+}
+
+export function captureAsked(host: AskedHost): AskedHost;
+export function captureAsked(host: PairedAskHost): PairedAskHost;
+export function captureAsked(host: AskedHost | PairedAskHost): AskedHost | PairedAskHost {
   const { clientId, store, botId, tier, current, confirm, script } = host;
   const choice = structuredClone(host.choice);
-  return {
+  const text = "text" in host ? host.text : undefined;
+  const selected: Omit<AskedHost, "confirm"> = {
     clientId, store, botId, tier, choice,
     script: (payload, signal) => script.call(host, payload, signal),
-    confirm: (question, signal) => confirm.call(host, question, signal),
     current() {
       const decision = current.call(host);
       if (host.store !== store || host.clientId !== clientId || host.botId !== botId || host.tier !== tier ||
           host.current !== current || host.confirm !== confirm || host.script !== script ||
-          !isDeepStrictEqual(host.choice, choice)) return;
+          !isDeepStrictEqual(host.choice, choice) || ("text" in host && host.text !== text)) return;
       return decision;
     },
   };
+  if (confirm) return { ...selected, confirm: (question, signal) => confirm.call(host, question, signal) };
+  if (!text) throw new Error("Missing paired request");
+  return { ...selected, text };
 }
+
+export function storedQuestion(history: History, assignment: Assignment, deviceId: string, id: string) {
+  const store = new AskStore(history.db);
+  const runId = assignment.turn;
+  const row = store.transaction(() => store.question(runId, id));
+  if (!row) throw new Error("Missing ask evidence");
+  const request = parseRequest(JSON.parse(row.request));
+  const question = QuestionAskedSchema.parse(JSON.parse(row.question));
+  if (!request || request.runId !== runId || request.deviceId !== deviceId ||
+      !isDeepStrictEqual(request.assignment, assignment) || history.devices(runId).submit !== deviceId ||
+      history.selectedDevice(runId, "ask") !== deviceId || question.id !== id || question.runId !== runId ||
+      question.botId !== undefined || question.questions.length !== 1) throw new Error("Invalid ask evidence");
+  const decision = row.tapped !== null ? "confirm" : row.status === "declined" ? "decline" : null;
+  return { question, decision };
+}
+
+export type AskTap = (outcome: QuestionOutcome) => ReturnType<HomeAsks["answer"]>["status"];
 
 interface Core {
   assignment: Assignment;
@@ -86,13 +114,14 @@ interface Core {
   active(): boolean;
   credentialCheck(): (value: string) => boolean;
   used(id: string): boolean;
+  wait?(question: QuestionAsked, apply: AskTap): Promise<boolean>;
 }
 
 export class SelectedAsk {
   readonly kind = "ask";
   readonly text: string;
   readonly #core: Core;
-  readonly #host: AskedHost;
+  readonly #host: AskedHost | PairedAskHost;
   readonly #approved: AskedDecision;
   readonly #roleLines: string[];
   readonly #asks: HomeAsks;
@@ -100,7 +129,7 @@ export class SelectedAsk {
   #tappedAt?: number;
   #result?: PublicFact;
 
-  constructor(host: AskedHost, core: Core, text: string) {
+  constructor(host: AskedHost | PairedAskHost, core: Core, text: string) {
     this.text = text;
     this.#core = core;
     this.#host = host;
@@ -108,7 +137,8 @@ export class SelectedAsk {
     const { store, botId, tier, choice } = host;
     const bot = BotSchema.parse(store.get(botId));
     const revision = host.current()?.revision;
-    if (!(store instanceof BotStore) || bot.id !== botId || bot.model !== tier || bot.tools.length ||
+    if ((!host.confirm && (!core.wait || text !== host.text)) || (host.confirm && core.wait) ||
+        !(store instanceof BotStore) || bot.id !== botId || bot.model !== tier || bot.tools.length ||
         !revision || !Number.isSafeInteger(revision) || revision < 1 || history.attempts(assignment.turn).length ||
         ![destinations[0], destinations[1]].some(item => isDeepStrictEqual(choice, { ...item, disclose: ["text"] })) ||
         ![bot.id, bot.name, bot.description, bot.instructions].every(safe) || this.#private(JSON.stringify(bot))) {
@@ -186,7 +216,7 @@ export class SelectedAsk {
   }
 
   async execute(input: unknown, ref: string) {
-    const { history, assignment, signal, deviceId } = this.#core;
+    const { history, assignment } = this.#core;
     const request = this.#request(input);
     if (!request || !this.authorized()) return false;
     const row = history.db.prepare("SELECT request, response FROM turn_calls WHERE run = ? AND phase = 'initial'").get(assignment.turn);
@@ -194,23 +224,30 @@ export class SelectedAsk {
         !isDeepStrictEqual(JSON.parse(row.response), { kind: "ask", input })) return false;
     const view = this.#asks.propose(request);
     if (view.status !== "waiting" || !view.question) return false;
+    if (!await this.#confirmed(request, view.question)) return false;
+    const replyView = await this.#asks.consume(request, execution => this.#run(request, execution));
+    if (replyView.status !== "done" || !replyView.result || !this.authorized()) return false;
+    this.#result = {
+      kind: "tool", ref, name: "bot_ask", input: { text: JSON.stringify({ botId: request.botId, brief: request.brief }) },
+      outcome: { state: "success", text: replyView.result },
+    };
+    return true;
+  }
+
+  async #confirmed(request: AskRequest, question: QuestionAsked) {
+    const { signal, deviceId, wait } = this.#core;
     const { confirm } = this.#host;
+    if (wait) return wait(question, outcome => this.#asks.answer(request, question.id, outcome).status);
+    if (!confirm) return false;
     const cancelled = Promise.withResolvers<undefined>();
     const listener = addAbortListener(signal, () => cancelled.resolve(undefined));
     try {
-      const reply = await Promise.race([confirm(structuredClone(view.question), signal), cancelled.promise]);
-      if (!reply || !plain(reply) || reply.id !== view.question.id || reply.deviceId !== deviceId || !this.authorized()) {
-        this.#asks.answer(request, view.question.id, { cancelled: true });
+      const reply = await Promise.race([confirm(structuredClone(question), signal), cancelled.promise]);
+      if (!reply || !plain(reply) || reply.id !== question.id || reply.deviceId !== deviceId || !this.authorized()) {
+        this.#asks.answer(request, question.id, { cancelled: true });
         return false;
       }
-      if (this.#asks.answer(request, reply.id, reply.outcome).status !== "approved") return false;
-      const replyView = await this.#asks.consume(request, execution => this.#run(request, execution));
-      if (replyView.status !== "done" || !replyView.result || !this.authorized()) return false;
-      this.#result = {
-        kind: "tool", ref, name: "bot_ask", input: { text: JSON.stringify({ botId: request.botId, brief: request.brief }) },
-        outcome: { state: "success", text: replyView.result },
-      };
-      return true;
+      return this.#asks.answer(request, reply.id, reply.outcome).status === "approved";
     } finally {
       listener[Symbol.dispose]();
     }
@@ -298,6 +335,7 @@ export class SelectedAsk {
   }
 
   reviewed(text: string) {
+    if (this.#core.wait && (/<\s*\/?\s*bot_answer/i.test(text) || text.includes(this.#approved.bot.instructions))) return false;
     return !!this.#result && this.authorized() && safe(text) && !this.#private(text) && !this.#echoesRole(text);
   }
 }
