@@ -107,7 +107,7 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
       let micros: number | null = 0;
       let response: ModelResponse;
       try {
-        if ((source || turn.search || turn.dictated) && !turn.active()) return { kind: "transport" };
+        if (!turn.active()) return { kind: "transport" };
         micros = null;
         const receipt = await prepared.invoke();
         response = receipt.response;

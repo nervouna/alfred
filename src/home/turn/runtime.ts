@@ -66,6 +66,7 @@ export interface TurnHost {
   requestId: string;
   destination: Destination;
   signal: AbortSignal;
+  closing?: Promise<void>;
   search?: SelectedSearch;
   wake: boolean;
   steering?: Steering;

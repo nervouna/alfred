@@ -9,6 +9,7 @@ import type { QuestionOutcome } from "../../agent/questions.ts";
 import { DEFAULT_BOT_ID as bot, MessageSendSchema, type Question, QuestionSchema, RunStopSchema } from "../../api/schema.ts";
 import { DeviceStore } from "../../workbench/devices.ts";
 import { Budget, type BudgetPolicy } from "../budget/index.ts";
+import { Initiative, type InitiativeHost } from "../initiative/index.ts";
 import { Journal, type JournalEvent } from "../journal/index.ts";
 import type { MessageSend } from "../journal/records.ts";
 import { ModelPolicy, type Assignment, type Choice, type Proposal } from "../models/index.ts";
@@ -43,6 +44,7 @@ export interface HomeOptions {
   search?: SearchHost;
   page?: PageHost;
   find?: FindHost;
+  initiative?: InitiativeHost;
 }
 
 type State = NonNullable<ReturnType<Journal["get"]>>["state"];
@@ -76,11 +78,12 @@ export class TurnHome {
   readonly #models: ModelPolicy;
   readonly #history: History;
   readonly #budget: Budget;
+  readonly #initiative?: Initiative;
   readonly #listeners = new Set<(runId: string, delta: string) => void>();
   readonly #tasks = new Set<Promise<unknown>>();
   #closing?: Promise<void>;
   #credited?: string;
-  #active?: { runId: string; controller: AbortController; work: Promise<State> };
+  #active?: { runId: string; controller: AbortController; closing: PromiseWithResolvers<void>; work: Promise<State> };
 
   constructor(options: HomeOptions) {
     const { directory, search, page, find } = options;
@@ -100,10 +103,19 @@ export class TurnHome {
       this.#journal = new Journal(commands);
       this.#core = new DatabaseSync(join(directory, "core.sqlite"));
       this.#connections.push(this.#core);
-      this.#models = new ModelPolicy(this.#core);
+      const now = () => this.#options.policy.now();
+      this.#models = new ModelPolicy(this.#core, () => now().getTime());
       this.#history = new History(this.#core);
-      this.#budget = new Budget(this.#core, options.policy);
+      this.#budget = new Budget(this.#core, this.#options.policy);
       mkdirSync(join(directory, "engines"), { mode: 0o700, recursive: true });
+      if (this.#options.initiative) {
+        const { tasks, taskEvents, grant, choice, adapter, helper } = this.#options.initiative;
+        this.#initiative = new Initiative({
+          tasks, taskEvents, grant, adapter, helper, now, owner: this.#owner, bot,
+          db: this.#core, budget: this.#budget, models: this.#models,
+          home: { current: () => this.#authorized(), choice },
+        });
+      }
     } catch (error) {
       this.#release();
       throw error;
@@ -177,6 +189,11 @@ export class TurnHome {
 
   get attachmentsEnabled() {
     return !!this.#options.attachment && !!this.#options.runtime.syntheticPi && !this.#options.note;
+  }
+
+  get initiative() {
+    this.#authorize();
+    return this.#initiative;
   }
 
   get dictationEnabled() {
@@ -523,7 +540,7 @@ export class TurnHome {
     const { state, model } = this.inspect(runId);
     if (model?.choice || (state !== "accepted" && state !== "waiting")) throw new Error("Turn already pinned");
     if (!this.#supports(choice)) throw new Error("Unsupported destination");
-    return this.#models.propose(this.#assignment(runId), choice, Date.now() + 600_000);
+    return this.#models.propose(this.#assignment(runId), choice, this.#options.policy.now().getTime() + 600_000);
   }
 
   approve(proposal: Proposal) {
@@ -694,6 +711,7 @@ export class TurnHome {
       ref === "read." + requestId && active() && selected.execute(input, ref);
     return {
       requestId, directory: join(directory, "engines"), destination: { provider: choice.provider, model: choice.model },
+      closing: this.#active?.closing.promise,
       signal, steering, search, wake: facts.inspect(id)?.outcome !== "waiting" && !!this.#history.devices(runId).answer,
       reading: !!note || (signal.aborted && this.#history.readTurns().has(runId)),
       selector: note?.selector,
@@ -780,7 +798,8 @@ export class TurnHome {
       return !charge || charge.runId !== runId || charge.model !== model.choice?.model || charge.status !== "settled" ||
         (!!find && charge.purpose !== (index === 0 ? "initial" : "result"));
     });
-    if (spend.pending.length || spend.needsRecovery || missing) {
+    const uncertain = spend.pending.some(charge => charge.runId === runId || charge.status === "unresolved");
+    if (uncertain || spend.needsRecovery || missing) {
       this.#block(runId, "Unknown charge");
       return "waiting";
     }
@@ -832,7 +851,7 @@ export class TurnHome {
       await this.#abort(runId);
       return "stopped" as const;
     }).finally(() => { this.#active = undefined; });
-    this.#active = { runId, controller, work };
+    this.#active = { runId, controller, closing: Promise.withResolvers<void>(), work };
     return work;
   }
 
@@ -856,14 +875,15 @@ export class TurnHome {
   }
 
   close(): Promise<void> {
-    this.#closing ??= this.#shutdown();
+    this.#closing ??= Promise.resolve().then(() => this.#shutdown());
     return this.#closing;
   }
 
   async #shutdown() {
+    this.#active?.closing.resolve();
     this.#active?.controller.abort();
     try {
-      await Promise.allSettled([...this.#tasks, this.#active?.work]);
+      await Promise.allSettled([...this.#tasks, this.#active?.work, this.#initiative?.close()]);
     } finally {
       this.#release();
     }
