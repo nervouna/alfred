@@ -10,9 +10,11 @@ import { readProviderResult, type ProviderResult } from "./index.ts";
 const destination = { provider: "synthetic-responses", model: "gpt-6-luna" };
 const baseUrl = "https://responses.invalid";
 const microsPerToken = 1;
+const readingLimits = { maxInputTokens: 256 * 1024, maxOutputTokens: 8192 };
 const bounds = {
   ideas: { maxInputTokens: 8192, maxOutputTokens: 1024 },
-  friction: { maxInputTokens: 256 * 1024, maxOutputTokens: 8192 },
+  friction: readingLimits,
+  memory: readingLimits,
 };
 
 export interface Simulation {
@@ -31,7 +33,7 @@ interface StructuredInput {
   systemPrompt: string;
   schema: object;
   content(request: ModelRequest): string | undefined;
-  current?(): boolean;
+  current?(attemptId?: string): boolean;
 }
 
 function isolated() {
@@ -50,10 +52,20 @@ function charge(usage: ProviderResult["usage"], terminals: number, limits: typeo
   return actual;
 }
 
-function singleResult(event: object) {
+interface CompletedMessage {
+  item: object;
+  index: unknown;
+}
+
+function singleResult(event: object, expected?: CompletedMessage) {
   if (!("response" in event)) return false;
   const response = event.response;
   if (!response || typeof response !== "object" || !("output" in response) || !Array.isArray(response.output)) return false;
+  if (expected) {
+    const { index, item } = expected;
+    if (typeof index !== "number" || !Number.isInteger(index) || !isDeepStrictEqual(response.output[index], item)) return false;
+    if (Buffer.byteLength(JSON.stringify(response.output)) > bounds.memory.maxOutputTokens) return false;
+  }
   const messages = response.output.filter(item => item?.type === "message");
   return messages.length === 1 && messages[0].content?.length === 1;
 }
@@ -64,6 +76,7 @@ export async function meteredResponse(simulation: Simulation, input: StructuredI
   if (assignment.principal !== "synthetic" || assignment.role !== "specialist" || assignment.bot !== purpose || assignment.turn !== runId) return;
   if (!isolated() || signal.aborted || !(fixture?.response instanceof Response) || fixture.response.bodyUsed) return;
   if (!Array.isArray(fixture.requests) || fixture.requests.length !== 0) return;
+  const { requests, response } = fixture;
   if (budget.report(assignment.principal, runId).runCapMicros !== null) return;
   const selected = openaiProvider().getModels().find(model => model.id === destination.model);
   if (!selected || selected.api !== "openai-responses") return;
@@ -81,6 +94,36 @@ export async function meteredResponse(simulation: Simulation, input: StructuredI
     let terminals = 0;
     let single = false;
     let messages = 0;
+    let completed: CompletedMessage | undefined;
+    let added: { index: number; id: string } | undefined;
+    let consistent = true;
+
+    function trackItem(event: object, done: boolean) {
+      const item = "item" in event ? event.item : undefined;
+      if (!item || typeof item !== "object" || !("type" in item)) {
+        if (purpose === "memory") consistent = false;
+        return;
+      }
+      if (item.type !== "message") return;
+      if (done) messages++;
+      if (purpose !== "memory") return;
+
+      const index = "output_index" in event ? event.output_index : undefined;
+      const id = "id" in item ? item.id : undefined;
+      if (done) {
+        completed = { item, index };
+        if (added && (added.index !== index || added.id !== id)) consistent = false;
+        return;
+      }
+      if (added || completed || typeof index !== "number" || !Number.isInteger(index) || index < 0
+        || typeof id !== "string" || !id || !("role" in item) || item.role !== "assistant"
+        || !("status" in item) || item.status !== "in_progress") {
+        consistent = false;
+        return;
+      }
+      added = { index, id };
+    }
+
     const { outcome, usage } = await readProviderResult(signal, async options => {
       if (!isolated()) throw new Error("Configured provider");
       return stream(model, transcript, {
@@ -96,6 +139,7 @@ export async function meteredResponse(simulation: Simulation, input: StructuredI
           const body = { ...payload, text: { format } };
           encoded = JSON.stringify(body);
           if (Buffer.byteLength(encoded) > maxInputTokens) throw new Error("Oversized request");
+          if (purpose === "memory" && !current(attempt.attemptId)) throw new Error("Stale request");
           if (dispatched || signal.aborted || !isolated() || !budget.dispatch(attempt)) throw new Error("Dispatch denied");
           dispatched = true;
           if (signal.aborted || !isolated()) throw new Error("Dispatch interrupted");
@@ -104,12 +148,10 @@ export async function meteredResponse(simulation: Simulation, input: StructuredI
         async onProviderStreamEvent(event, target) {
           if (event && typeof event === "object" && "type" in event) {
             const { type } = event;
-            if (type === "response.output_item.done" && "item" in event) {
-              const { item } = event;
-              if (item && typeof item === "object" && "type" in item && item.type === "message") messages++;
-            }
+            const done = type === "response.output_item.done";
+            if (done || (purpose === "memory" && type === "response.output_item.added")) trackItem(event, done);
             if (type === "response.completed" || type === "response.incomplete" || type === "response.failed") terminals++;
-            if (type === "response.completed") single = singleResult(event);
+            if (type === "response.completed") single = singleResult(event, completed);
           }
           await options.onProviderStreamEvent?.(event, target);
         },
@@ -117,7 +159,8 @@ export async function meteredResponse(simulation: Simulation, input: StructuredI
           const request = new Request(input, {
             ...init, signal: options.signal, redirect: "error", headers: { "content-type": "application/json" },
           });
-          if (init?.body !== encoded || !current() || fixture.requests.length || fixture.response.bodyUsed) {
+          if (init?.body !== encoded || !current() || fixture.requests !== requests || fixture.response !== response
+            || requests.length || response.bodyUsed) {
             throw new Error("Stale request");
           }
           const active = policy.inspect(assignment);
@@ -130,8 +173,8 @@ export async function meteredResponse(simulation: Simulation, input: StructuredI
           }
           options.signal.throwIfAborted();
           sent = true;
-          fixture.requests.push(request);
-          return fixture.response;
+          requests.push(request);
+          return response;
         },
       }).result();
     });
@@ -140,8 +183,8 @@ export async function meteredResponse(simulation: Simulation, input: StructuredI
       return { kind: "transport" } as const;
     }
     const status = budget.settle(attempt, sent ? charge(usage, terminals, limits) : 0);
-    if (purpose === "friction" && messages !== 1) return { kind: "transport" } as const;
-    if (!sent || status !== "settled" || !single || outcome.kind !== "answer") return { kind: "transport" } as const;
+    if (purpose !== "ideas" && messages !== 1) return { kind: "transport" } as const;
+    if (!sent || status !== "settled" || !consistent || !single || outcome.kind !== "answer") return { kind: "transport" } as const;
     return outcome;
   }
 
