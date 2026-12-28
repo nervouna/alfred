@@ -11,6 +11,11 @@ export interface Stores {
   tasks: TaskStore;
 }
 
+interface BoundStores extends Stores {
+  startupCursor: number;
+  startupSettings: Settings;
+}
+
 export interface Mirror {
   name: string;
   text: string;
@@ -24,31 +29,32 @@ function check(valid: unknown): asserts valid {
 export function appSource(feed: AppFeed) {
   check(feed instanceof AppFeed);
   const { lastId, readSince, subscribe } = AppFeed.prototype;
-  lastId.call(feed);
+  const startupCursor = lastId.call(feed);
   const events = {
     lastId: lastId.bind(feed),
     readSince: readSince.bind(feed),
     subscribe: subscribe.bind(feed),
   };
-  let stores: Stores | undefined;
+  let stores: BoundStores | undefined;
 
   function bindStores({ tasks, settings, models }: Stores) {
     check(!stores && tasks instanceof TaskStore && settings instanceof SettingsStore);
-    stores = { tasks, settings, models: SettingsModelsSchema.parse(models) };
+    const startupSettings = SettingsSchema.parse(settings.get());
+    stores = { tasks, settings, models: SettingsModelsSchema.parse(models), startupCursor, startupSettings };
   }
 
   return { events, bindStores, history: () => new AppHistory(stores) };
 }
 
 class AppHistory {
-  readonly #stores?: Stores;
+  readonly #stores?: BoundStores;
   readonly #tasks = new Map<string, Task>();
   #settings?: Settings;
   #taskVersion = 0;
   #settingsVersion = 0;
   #delivery?: Run;
 
-  constructor(stores?: Stores) {
+  constructor(stores?: BoundStores) {
     this.#stores = stores;
   }
 
@@ -105,9 +111,10 @@ class AppHistory {
   finish(): Mirror[] {
     check(!this.#delivery?.taskId);
     if (!this.#stores) return [];
-    const { settings, tasks, models } = this.#stores;
+    const { settings, tasks, models, startupCursor, startupSettings } = this.#stores;
     const current = settings.get();
-    if (this.#settings) check(JSON.stringify(SettingsSchema.parse(current)) === JSON.stringify(this.#settings));
+    const expected = this.#settingsVersion > startupCursor ? this.#settings : startupSettings;
+    check(JSON.stringify(SettingsSchema.parse(current)) === JSON.stringify(expected));
     const list = tasks.list();
     check(list.length === this.#tasks.size);
     for (const task of list) {

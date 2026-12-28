@@ -20,6 +20,8 @@ process.env.ALFRED_STATE_DIR = state;
 process.env.ALFRED_WORKSPACE = workspace;
 process.env.ALFRED_WORKBENCH_STATE = join(directory, "devices");
 
+const { envSettings } = await import("../../agent/config.ts");
+const { SettingsStore } = await import("../../settings/store.ts");
 const { SPEECH_VOICES } = await import("../../speech.ts");
 const { DeviceStore } = await import("../../workbench/devices.ts");
 const { notificationFor } = await import("../../workbench/push.ts");
@@ -288,6 +290,57 @@ test("a quiet task and a voluntary message leave the active chat in the paired r
   await first.close();
   await restart(options, history, current, changed, total, original);
   assert.equal(fs.readFileSync(join(directory, "first", "workbench", "runs.jsonl"), "utf8"), original);
+});
+
+test("a resumed view uses startup settings until the next settings event", { timeout: 60_000 }, async t => {
+  const initial = await prepare(t);
+  const { first, start, reader } = initial;
+  const { changed } = await initial.update();
+  first.release.resolve();
+  await waitFor(first, 11);
+  const history = first.feed.readSince(0);
+  assert.deepEqual(history.flatMap(event => event.type === "settings.updated" ? [event.data] : []), [changed]);
+  initial.view.close();
+  await first.close();
+  fs.renameSync(state, join(directory, "first"));
+  fs.mkdirSync(state, { mode: 0o700 });
+
+  const session = start("resume");
+  const { feed, store, tasks, initiative, approve } = session;
+  const view = await reader(feed);
+  const settings = new SettingsStore({
+    file: join(directory, "overrides.json"), events: store, models: () => models,
+    env: () => envSettings({ ALFRED_IDEAS_AT: "", ALFRED_COMPACT_TOKENS: "250000" }),
+  });
+  session.mirrorTasks();
+  const startup = { ...changed, compactTokens: 250_000 };
+  assert.notDeepEqual(startup, changed);
+  assert.deepEqual(settings.get(), startup);
+  assert.deepEqual(feed.readSince(0), history);
+  assert.ok(view.bindStores({ settings, tasks, models }));
+  assert.deepEqual(session.calls, []);
+
+  const mirror = join(workbench, "settings.json");
+  fs.writeFileSync(mirror, JSON.stringify(changed, null, 2));
+  assert.equal(view.refresh(), false);
+  fs.writeFileSync(mirror, JSON.stringify(startup, null, 2));
+  assert.ok(view.refresh());
+  const wake = approve("wake", "after-restart");
+  assert.equal(await initiative.run(wake), "message");
+  await waitFor(session, history.length + 2);
+  assert.equal(view.error, undefined);
+  const run = feed.readSince(history.length)[0];
+  assert.ok(run?.type === "run.updated" && run.data.id === wake);
+  const published = fs.readFileSync(file, "utf8");
+  assert.equal(published.trimEnd().split("\n").at(-1), JSON.stringify(run.data));
+
+  assert.ok(store.append("settings.updated", changed));
+  assert.equal(view.refresh(), false);
+  const live = settings.update({ dailyBudgetUsd: 45 });
+  assert.ok(view.refresh());
+  assert.deepEqual(JSON.parse(fs.readFileSync(mirror, "utf8")), live);
+  assert.ok(store.append("settings.updated", startup));
+  assert.equal(view.refresh(), false);
 });
 
 test("an interrupted initial publication grants no mirrors or reusable destination", { timeout: 60_000 }, async t => {
