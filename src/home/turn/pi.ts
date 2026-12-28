@@ -207,6 +207,7 @@ function project(request: ModelRequest, textOnly: boolean, host: TurnHost) {
   if (host.page) systemPrompt += " Answer in one sentence, then cite the exact title and URL on the next line.";
   if (host.find) systemPrompt += " Return exactly the JSON array of matching names from the tool.";
   const complete = selected && request.facts.some(fact => fact.kind === "tool");
+  if (host.directPrompt) return normalizeContext({ systemPrompt: host.directPrompt, tools: [], messages });
   return normalizeContext({
     systemPrompt: host.search ? undefined : systemPrompt,
     tools: textOnly || complete ? [] : [available], messages,
@@ -411,12 +412,12 @@ function runtime(source: Source): Runtime {
     const storage = await openNodeSqliteStorage(file);
     const harness: Harness = await Harness.open(storage, {
       models: modelsFor(host, source, pending, () => harness),
-      registry: textOnly ? createRegistry() : registryFor(host),
+      registry: textOnly || host.directPrompt ? createRegistry() : registryFor(host),
       settings: { retry: { maxRetries: 0 }, compaction: { enabled: false } },
     }, context);
     try {
       const model = { provider: host.destination.provider, modelId: host.destination.model };
-      const root = await harness.root(context, { agent: { model, maxTurns: textOnly ? 1 : 2 } });
+      const root = await harness.root(context, { agent: { model, maxTurns: textOnly || host.directPrompt ? 1 : 2 } });
       if (cancel || host.signal.aborted) {
         await root.abort(context);
         const live = await harness.snapshot(LiveDoc, root.id, context);

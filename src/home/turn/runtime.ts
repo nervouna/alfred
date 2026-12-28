@@ -68,6 +68,7 @@ export interface TurnHost {
   destination: Destination;
   signal: AbortSignal;
   closing?: Promise<void>;
+  directPrompt?: string;
   search?: SelectedSearch;
   image?: SelectedImage;
   wake: boolean;

@@ -1,6 +1,6 @@
 import type { Budget } from "../budget/index.ts";
 import type { JournalEvent } from "../journal/index.ts";
-import type { Assignment, Choice, ModelPolicy } from "../models/index.ts";
+import type { Assignment, Choice, ModelPolicy, PublicFact } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
 import type { SelectedFind } from "./find.ts";
 import { PrivateAnswer, type History } from "./history.ts";
@@ -18,6 +18,7 @@ export interface Dispatch {
   image?: SelectedImage;
   steering?: Steering;
   dictated: boolean;
+  direct?: Extract<PublicFact, { kind: "text" }>[];
   models: ModelPolicy;
   budget: Budget;
   assignment: Assignment;
@@ -54,14 +55,14 @@ export async function dispatch(turn: Dispatch, target: Destination & { vision?: 
   let facts;
   try {
     facts = history.project(assignment, choice, events, turn.credentialCheck(), turn.operation,
-      media ?? read, image?.text ?? turn.selected?.text);
+      media ?? read, turn.direct ?? image?.text ?? turn.selected?.text);
   } catch (error) {
     if (!(error instanceof PrivateAnswer)) throw error;
     const ref = error.message;
     turn.block("Omit private response " + ref + " for this turn?", "exclude." + runId + "." + ref);
     return false;
   }
-  const textOnly = choice.provider === responsesDestination.provider;
+  const textOnly = !!turn.direct || choice.provider === responsesDestination.provider;
   let blocked: string | undefined;
   const state = await models.attempt(assignment, facts, {
     provider: target.provider, model: target.model,

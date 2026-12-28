@@ -185,10 +185,19 @@ export class History {
 
   project(
     assignment: Assignment, choice: Choice, events: JournalEvent[], containsCredential: (value: string) => boolean,
-    inspect: (runId: string) => OperationResult | undefined, read?: PublicFact, selectedText?: string,
+    inspect: (runId: string) => OperationResult | undefined, read?: PublicFact,
+    selected?: string | Extract<PublicFact, { kind: "text" }>[],
   ): AuthorizedFact[] {
-    const facts: PublicFact[] = selectedText === undefined ? this.#portable(assignment, events, inspect) :
-      [{ kind: "text", ref: "request." + assignment.turn, speaker: "owner", text: selectedText }];
+    let facts: PublicFact[];
+    if (selected === undefined) facts = this.#portable(assignment, events, inspect);
+    else if (typeof selected === "string") {
+      facts = [{ kind: "text", ref: "request." + assignment.turn, speaker: "owner", text: selected }];
+    } else {
+      if (read || assignment.bot === bot || assignment.conversation !== assignment.bot || assignment.role !== "primary") {
+        throw new Error("Invalid direct assignment");
+      }
+      facts = selected;
+    }
     if (read) facts.push(read);
     const disclosures: AuthorizedFact[] = [];
     for (const fact of facts) {
