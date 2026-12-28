@@ -20,8 +20,15 @@ export interface AskView {
 export interface AskClaim {
   status: "claimed";
   claimId: string;
+  tappedAt: number;
   assignment: Readonly<Pick<AskRequest, "botId" | "brief">>;
 }
+
+export type AskExecution = Pick<AskClaim, "tappedAt" | "assignment">;
+
+export type AskOutcome =
+  | { status: "answered"; answer: string }
+  | { status: "unused" | "rejected" | "uncertain" };
 
 const refused = Object.freeze({ status: "refused" } as const);
 
@@ -68,8 +75,30 @@ export class HomeAsks {
       const claimId = randomUUID();
       if (!this.#store.claim(row, claimId)) return view(row);
       const { botId, brief } = prepared.request;
-      return { status: "claimed", claimId, assignment: Object.freeze({ botId, brief }) };
+      return { status: "claimed", claimId, tappedAt: row.tapped!, assignment: Object.freeze({ botId, brief }) };
     });
+  }
+
+  async consume(request: AskRequest, execute: (execution: AskExecution) => Promise<AskOutcome>): Promise<AskView> {
+    const parsed = parseRequest(request);
+    if (!parsed) return refused;
+    const claim = this.claim(parsed);
+    if (claim.status !== "claimed") return claim;
+    const { assignment, tappedAt, claimId } = claim;
+    let outcome: AskOutcome;
+    try {
+      outcome = await execute({ assignment, tappedAt });
+    } catch {
+      return { status: "uncertain" };
+    }
+    if (outcome.status === "answered") return this.complete(parsed, claimId, outcome.answer);
+    if (outcome.status !== "unused" && outcome.status !== "rejected") return { status: "uncertain" };
+    const retired = this.#store.transaction(() => {
+      const row = this.#store.get(parsed.id);
+      if (row?.status !== "uncertain" || row.request !== JSON.stringify(parsed)) return false;
+      return this.#store.reject(row, claimId);
+    });
+    return retired ? refused : { status: "uncertain" };
   }
 
   complete(request: AskRequest, claimId: string, answer: string): AskView {

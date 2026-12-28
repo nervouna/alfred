@@ -148,6 +148,14 @@ export class AskStore {
     return claimed.changes === 1;
   }
 
+  reject(row: Row, claimId: string) {
+    const changed = this.#db.prepare(`
+      UPDATE home_asks_v1 SET status = 'refused', claim = NULL
+      WHERE identity = ? AND claim = ? AND status = 'uncertain'
+    `).run(row.identity, digest(claimId));
+    return changed.changes === 1;
+  }
+
   complete(row: Row, result: string) {
     const text = JSON.stringify(result);
     const changed = this.#db.prepare(`
