@@ -366,6 +366,35 @@ test("an interrupted claim stays uncertain across restart and cannot be released
   assert.deepEqual(restarted.claim(request), { status: "uncertain" });
 });
 
+test("only the live execution can retire a proved unused claim, never an interrupted one", async t => {
+  const { asks, open } = fixture(t);
+  approve(asks);
+  let attempts = 0;
+  const unused = async () => {
+    attempts++;
+    return { status: "unused" } as const;
+  };
+  assert.deepEqual(await asks.consume(request, unused), { status: "refused" });
+  assert.deepEqual(await asks.consume(request, unused), { status: "refused" });
+  assert.equal(attempts, 1);
+  const second = { ...request, id: "other" };
+  approve(asks, second);
+  const claim = asks.claim(second);
+  assert.equal(claim.status, "claimed");
+  const peer = open().asks;
+  assert.equal("reject" in peer, false);
+  assert.deepEqual(await peer.consume(second, unused), { status: "uncertain" });
+  assert.deepEqual(await asks.consume(second, unused), { status: "uncertain" });
+  assert.equal(attempts, 1);
+  const third = { ...request, id: "third" };
+  approve(peer, third);
+  assert.deepEqual(peer.claim(third), { status: "approved" });
+  assert.deepEqual(asks.complete(request, claim.claimId, "late"), { status: "refused" });
+  assert.deepEqual(peer.claim(second), { status: "uncertain" });
+  assert.equal(asks.complete(second, claim.claimId, "proved").status, "done");
+  assert.equal(peer.claim(third).status, "claimed");
+});
+
 test("unavailable storage and host failures disclose no raw input and a caller cannot roll back a claim", (t) => {
   const { db, asks, open } = fixture(t);
   const secret = "Private instructions, credentials and raw messages";

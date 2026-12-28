@@ -47,6 +47,7 @@ export interface Steering {
 
 export type Response =
   | FindCall
+  | { kind: "ask"; input: { botId: string; brief: string } }
   | { kind: "answer"; text: string }
   | { kind: "read"; input: { file_path: string } }
   | { kind: "page"; input: { url: string; prompt: string } }
@@ -69,6 +70,7 @@ export interface TurnHost {
   signal: AbortSignal;
   closing?: Promise<void>;
   directPrompt?: string;
+  asked?: true;
   search?: SelectedSearch;
   image?: SelectedImage;
   wake: boolean;
@@ -76,6 +78,7 @@ export interface TurnHost {
   reading: boolean;
   selector?: string;
   read(input: unknown, actor: "main" | "child" | "nested", callId: string): boolean;
+  ask?(input: unknown, actor: "main" | "child" | "nested", callId: string): Promise<boolean>;
   page?(input: unknown, actor: "main" | "child" | "nested", callId: string): Promise<boolean>;
   find?: { kind: FindCall["kind"]; execute: NonNullable<TurnHost["page"]> };
   selectedCurrent?(): boolean;

@@ -15,6 +15,7 @@ import type { MessageSend } from "../journal/records.ts";
 import { ModelPolicy, type Assignment, type Choice, type Proposal } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
 import { OperationStore } from "../operations/store.ts";
+import { type AskedHost, captureAsked, SelectedAsk } from "./asked.ts";
 import { type AttachmentHost, type AttachmentMessage, Evidence, selectAttachment } from "./attachment.ts";
 import { deliveryCharge } from "./charge.ts";
 import { computerOperations, type ScratchComputer } from "./computer.ts";
@@ -52,6 +53,7 @@ export interface HomeOptions {
   find?: FindHost;
   initiative?: InitiativeHost;
   direct?: DirectHost;
+  asked?: AskedHost;
 }
 
 type State = NonNullable<ReturnType<Journal["get"]>>["state"];
@@ -98,6 +100,7 @@ export class TurnHome {
     this.#options = {
       ...options, computer: { ...options.computer }, search: search && captureSearch(search), page: page && capturePage(page),
       image: image && captureImage(image),
+      asked: options.asked && captureAsked(options.asked),
       find: find && { approved: structuredClone(find.approved), current: () => find.current(), review: answer => find.review(answer) },
     };
     this.#connections.push(writer(directory));
@@ -245,6 +248,11 @@ export class TurnHome {
     if (find?.approved.clientId === clientId) return find;
   }
 
+  #askedFor(clientId: string) {
+    const { asked } = this.#options;
+    if (asked?.clientId === clientId) return asked;
+  }
+
   #allowsDictation({ clientId, files }: AttachmentMessage, choice: Choice) {
     const { note, attachment } = this.#options;
     return this.dictationEnabled && choice.disclose.includes("text") &&
@@ -263,9 +271,10 @@ export class TurnHome {
     const search = this.#searchFor(clientId);
     const page = this.#pageFor(clientId);
     const find = this.#findFor(clientId);
+    const asked = this.#askedFor(clientId);
     const image = this.#imageFor(clientId);
-    const selected = [search, page, find, image].filter(Boolean).length;
-    if ((this.#options.search || page || find) && !this.#plain(message)) return { status: "unsupported" } as const;
+    const selected = [search, page, find, image, asked].filter(Boolean).length;
+    if ((this.#options.search || page || find || asked) && !this.#plain(message)) return { status: "unsupported" } as const;
     if (selected && ((!image && !textMessage(message)) || targets?.has(clientId) || selected !== 1)) {
       return { status: "unsupported" } as const;
     }
@@ -348,6 +357,7 @@ export class TurnHome {
       if (search) this.#history.audit(admission.receipt.runId, "search", this.#device);
       if (page) this.#history.audit(admission.receipt.runId, "page", this.#device);
       if (find) this.#history.audit(admission.receipt.runId, "find", this.#device);
+      if (asked) this.#history.audit(admission.receipt.runId, "ask", this.#device);
     }
     return admission;
   }
@@ -699,7 +709,7 @@ export class TurnHome {
   retry(runId: string, id: string) {
     const { pending, model, operation } = this.inspect(runId);
     if (imageIntent(this.#run(runId).intent) || this.#history.selectedDevice(runId, "search") || this.#history.selectedDevice(runId, "page") ||
-        this.#history.selectedDevice(runId, "find")) return false;
+        this.#history.selectedDevice(runId, "find") || this.#history.selectedDevice(runId, "ask")) return false;
     if (operation && ["waiting", "approved", "uncertain"].includes(operation.outcome)) return false;
     if (pending?.text !== "refusal" || pending.decisionId !== id) return false;
     if (model?.status !== "blocked" || model.id !== id || model.reason !== "refusal") return false;
@@ -732,6 +742,27 @@ export class TurnHome {
     const find = this.#findFor(intent.clientId);
     const findDevice = this.#history.selectedDevice(runId, "find");
     const identity = this.#findIdentity(intent.clientId);
+    const asked = this.#askedFor(intent.clientId);
+    const askedDevice = this.#history.selectedDevice(runId, "ask");
+    if (asked || askedDevice !== undefined) {
+      if (!asked || askedDevice !== this.#device || !runtime.syntheticPi || runtime.responses || steering ||
+          intent.botId !== bot || intent.input !== "text" || intent.files ||
+          page || pageDevice || find || findDevice || identity || this.#searchFor(intent.clientId) || note?.current() ||
+          !choice.disclose.includes("text") || !choice.disclose.includes("tool") || this.#operations(runId).inspect(operationId(runId))) {
+        throw new Error("Ask unavailable");
+      }
+      const assignment = this.#assignment(runId);
+      return new SelectedAsk(asked, {
+        assignment, directory: join(directory, "engines"), deviceId: this.#device, signal,
+        history: this.#history, budget: this.#budget, models: this.#models, runCapMicros: this.#options.runCapMicros,
+        now: () => this.#options.policy.now().getTime(), credentialCheck: () => this.#credentialCheck(),
+        used: id => !!this.#commands.prepare("SELECT 1 FROM journal_commands WHERE runId = ?").get(id),
+        active: () => this.#active?.controller.signal === signal && !signal.aborted && this.#authorized() &&
+          this.#run(runId).state === "running" && isDeepStrictEqual(this.#run(runId).intent, intent) &&
+          this.#history.devices(runId).submit === this.#device && this.#history.selectedDevice(runId, "ask") === this.#device &&
+          isDeepStrictEqual(this.#models.inspect(assignment)?.choice, choice),
+      }, intent.text);
+    }
     if (page || pageDevice !== undefined || find || findDevice !== undefined || identity) {
       const assignment = this.#assignment(runId);
       const action = find ? "find" : "page";
@@ -781,7 +812,7 @@ export class TurnHome {
     });
   }
 
-  #host(runId: string, choice: Choice, signal: AbortSignal, read?: SelectedNote | SelectedPage | SelectedFind): TurnHost {
+  #host(runId: string, choice: Choice, signal: AbortSignal, read?: SelectedNote | SelectedPage | SelectedFind | SelectedAsk): TurnHost {
     const note = read instanceof SelectedNote ? read : undefined;
     const selected = read instanceof SelectedNote ? undefined : read;
     const { directory, runCapMicros } = this.#options;
@@ -844,8 +875,13 @@ export class TurnHome {
       credentialCheck: () => this.#credentialCheck(),
       operation: (run: string) => this.#operations(run).inspect(operationId(run)),
     };
-    const execute: TurnHost["page"] = async (input, actor, ref) => !!selected && actor === "main" &&
-      ref === "read." + requestId && active() && selected.execute(input, ref);
+    const execute: TurnHost["page"] = async (input, actor, ref) => {
+      if (!selected || actor !== "main" || !active()) return false;
+      if (selected.kind === "ask") {
+        return ref === "ask." + requestId && this.#track(selected.execute(input, ref));
+      }
+      return ref === "read." + requestId && selected.execute(input, ref);
+    };
     return {
       requestId, directory: join(directory, "engines"), destination: { provider: choice.provider, model: choice.model },
       closing: this.#active?.closing.promise,
@@ -855,8 +891,16 @@ export class TurnHome {
       read: (input, actor, ref) => actor === "main" && !!note && ref === "read." + requestId &&
         active() && note.execute(input, ref),
       page: selected?.kind === "page" ? execute : undefined,
-      find: selected && selected.kind !== "page" ? { kind: selected.kind, execute } : undefined,
-      selectedCurrent: selected && (() => active() && (selected.kind === "page" || selected.current())),
+      ask: selected?.kind === "ask" ? execute : undefined,
+      find: selected?.kind === "glob" || selected?.kind === "grep" ? { kind: selected.kind, execute } : undefined,
+      selectedCurrent: selected && (() => {
+        if (!active()) return false;
+        if (selected.kind === "ask") {
+          if (this.#history.attempts(runId).length === 2) return !!selected.result();
+          return true;
+        }
+        return selected.kind === "page" || selected.current();
+      }),
       dispatch: (target, call) => dispatch(turn, target, call),
       stream: (piece) => {
         if (read || search || image || !active()) return;
@@ -911,7 +955,9 @@ export class TurnHome {
     const claimed = events.find((event) => event.runId === runId && event.kind === "claimed");
     if (!claimed) throw new Error("Turn not claimed");
     const find = this.#history.selectedDevice(runId, "find") || this.#findIdentity(intent.clientId);
-    if (!image && !find && !this.#history.selectedDevice(runId, "page")) this.#history.request(this.#owner, claimed, intent.text);
+    if (!image && !find && !this.#history.selectedDevice(runId, "page") && !this.#history.selectedDevice(runId, "ask")) {
+      this.#history.request(this.#owner, claimed, intent.text);
+    }
     const model = this.#models.pin(assignment);
     if (model.choice && !this.#supports(model.choice)) {
       this.#block(runId, "Unsupported destination");
@@ -1001,8 +1047,11 @@ export class TurnHome {
     if (this.#journal.stop(this.#owner, runId).status !== "applied") return false;
     this.#operations(runId).stop(operationId(runId));
     if (this.#active?.runId === runId) {
+      const asking = this.#history.selectedDevice(runId, "ask") !== undefined;
+      if (asking) this.#active.closing.resolve();
       this.#active.controller.abort();
       await this.#active.work;
+      if (asking) await Promise.allSettled(this.#tasks);
     } else {
       await this.#track(this.#abort(runId));
     }

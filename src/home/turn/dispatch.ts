@@ -1,7 +1,10 @@
+import { isDeepStrictEqual } from "node:util";
+
 import type { Budget } from "../budget/index.ts";
 import type { JournalEvent } from "../journal/index.ts";
 import type { Assignment, Choice, ModelPolicy, PublicFact } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
+import type { SelectedAsk } from "./asked.ts";
 import type { SelectedFind } from "./find.ts";
 import { PrivateAnswer, type History } from "./history.ts";
 import type { SelectedImage } from "./image.ts";
@@ -13,7 +16,8 @@ import { maxMicros, responsesDestination, type Destination, type ModelCall, type
 export interface Dispatch {
   history: History;
   note?: SelectedNote;
-  selected?: SelectedPage | SelectedFind;
+  selected?: SelectedPage | SelectedFind | SelectedAsk;
+  brief?: string;
   search?: SelectedSearch;
   image?: SelectedImage;
   steering?: Steering;
@@ -55,14 +59,14 @@ export async function dispatch(turn: Dispatch, target: Destination & { vision?: 
   let facts;
   try {
     facts = history.project(assignment, choice, events, turn.credentialCheck(), turn.operation,
-      media ?? read, turn.direct ?? image?.text ?? turn.selected?.text);
+      media ?? read, turn.brief ?? turn.direct ?? image?.text ?? turn.selected?.text);
   } catch (error) {
     if (!(error instanceof PrivateAnswer)) throw error;
     const ref = error.message;
     turn.block("Omit private response " + ref + " for this turn?", "exclude." + runId + "." + ref);
     return false;
   }
-  const textOnly = !!turn.direct || choice.provider === responsesDestination.provider;
+  const textOnly = !!turn.direct || !!turn.brief || choice.provider === responsesDestination.provider;
   let blocked: string | undefined;
   const state = await models.attempt(assignment, facts, {
     provider: target.provider, model: target.model,
@@ -91,7 +95,10 @@ export async function dispatch(turn: Dispatch, target: Destination & { vision?: 
         return { kind: "transport" };
       }
       const prepared = call(request, attemptId);
-      if (turn.selected && turn.selected.kind !== "page" && !turn.selected.prepare(attemptId, read)) {
+      if (turn.selected?.kind === "ask" && !isDeepStrictEqual(turn.selected.result(), read)) {
+        return { kind: "transport" };
+      }
+      if ((turn.selected?.kind === "glob" || turn.selected?.kind === "grep") && !turn.selected.prepare(attemptId, read)) {
         return { kind: "transport" };
       }
       if ("blocked" in prepared) {
@@ -101,6 +108,10 @@ export async function dispatch(turn: Dispatch, target: Destination & { vision?: 
       const bound = prepared.boundMicros;
       if (!Number.isSafeInteger(bound) || bound <= 0 || bound > maxMicros) {
         blocked = "Request exceeds the supported bound";
+        return { kind: "transport" };
+      }
+      if (turn.selected?.kind === "ask" && !turn.selected.fits(bound)) {
+        blocked = "budget denied";
         return { kind: "transport" };
       }
       if (!history.begin(attemptId, runId, requestId, phase)) {
@@ -138,12 +149,15 @@ export async function dispatch(turn: Dispatch, target: Destination & { vision?: 
           !turn.search.reviewed(response.text))) return { kind: "transport" };
       if (image && (response.kind !== "answer" || blocked || turn.credentialCheck()(response.text) ||
           !image.reviewed(response.text))) return { kind: "transport" };
+      if (turn.selected?.kind === "ask" && read && response.kind === "answer" && !turn.selected.reviewed(response.text)) {
+        return { kind: "transport" };
+      }
       if (turn.selected && response.kind !== (read ? "answer" : turn.selected.kind)) blocked = "Unexpected tool response";
-      if (turn.selected && turn.selected.kind !== "page" && response.kind === "answer" &&
+      if ((turn.selected?.kind === "glob" || turn.selected?.kind === "grep") && response.kind === "answer" &&
           (read?.kind !== "tool" || read.outcome.state !== "success" || response.text !== read.outcome.text)) {
         blocked = "Unexpected search result";
       }
-      if (response.kind === "page" || response.kind === "glob" || response.kind === "grep") {
+      if (response.kind === "page" || response.kind === "glob" || response.kind === "grep" || response.kind === "ask") {
         if (hasTool || response.kind !== turn.selected?.kind || !turn.selected.matches(response.input)) blocked = "Tool unavailable";
       }
       if ((textOnly || turn.note || turn.dictated) && response.kind === "write") blocked = "write unavailable";

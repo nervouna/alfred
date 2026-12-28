@@ -17,6 +17,7 @@ import { bool, lit, obj, str } from "@earendil-works/pi-schema";
 
 import type { ModelRequest } from "../models/index.ts";
 import { plain, writeCall } from "../operations/policy.ts";
+import { askCall } from "./asked.ts";
 import { findCall } from "./find.ts";
 import { imageRuntimes } from "./image.ts";
 import { ImageAttempt } from "./image-attempt.ts";
@@ -48,6 +49,11 @@ const pageTool = {
 };
 
 const selectedTools = {
+  ask: {
+    name: "bot_ask",
+    description: "Ask one registered assistant a standalone question after the owner confirms the full brief.",
+    parameters: obj({ botId: str(), brief: str() }),
+  },
   page: pageTool,
   glob: {
     name: "Glob",
@@ -62,11 +68,13 @@ const selectedTools = {
 };
 
 function selectedTool(host: TurnHost) {
+  if (host.ask) return selectedTools.ask;
   if (host.page) return pageTool;
   if (host.find) return selectedTools[host.find.kind];
 }
 
 function recorded(name: string) {
+  if (name === selectedTools.ask.name) return "Answer recorded";
   return name === pageTool.name ? "Page recorded" : "Matches recorded";
 }
 
@@ -87,7 +95,7 @@ function registryFor(host: TurnHost) {
   const registry = createRegistry();
   const selected = selectedTool(host);
   if (selected) {
-    const execute = host.page ?? host.find?.execute;
+    const execute = host.ask ?? host.page ?? host.find?.execute;
     const read = defineTool<object>({
       ...selected,
       replay: "safe",
@@ -136,6 +144,7 @@ function registryFor(host: TurnHost) {
 }
 
 function message(response: Response, requestId: string) {
+  if (response.kind === "ask" && !askCall(response)) response = { kind: "refusal" };
   if (response.kind === "glob" || response.kind === "grep") {
     if (!plain(response) || !plain(response.input) || !findCall.safeParse(response).success) {
       response = { kind: "refusal" };
@@ -146,6 +155,7 @@ function message(response: Response, requestId: string) {
   if (response.kind === "answer") block = { ...fauxText(response.text), textSignature: "PRIVATE-signature" };
   else if (response.kind === "read") block = fauxToolCall(readTool.name, { ...response.input }, { id: "read." + requestId });
   else if (response.kind === "write") block = fauxToolCall(tool.name, { ...response.input }, { id: "scratch-write" });
+  else if (response.kind === "ask") block = fauxToolCall(selectedTools.ask.name, { ...response.input }, { id: "ask." + requestId });
   else block = fauxToolCall(selectedTools[response.kind].name, { ...response.input }, { id: "read." + requestId });
   return fauxAssistantMessage([
     { ...fauxThinking("PRIVATE-reasoning"), thinkingSignature: "PRIVATE-thinking" }, block,
@@ -159,6 +169,9 @@ function responseOf(final: AssistantMessage, requestId: string): Response {
   }
   const [block] = blocks;
   if (final.stopReason === "toolUse" && blocks.length === 1 && block?.type === "toolCall") {
+    if (block.name === selectedTools.ask.name && block.id === "ask." + requestId) {
+      return askCall({ kind: "ask", input: block.arguments }) ?? { kind: "refusal" };
+    }
     if (block.name === selectedTools.glob.name || block.name === selectedTools.grep.name) {
       if (block.id !== "read." + requestId) return { kind: "refusal" };
       const kind = block.name === selectedTools.glob.name ? "glob" : "grep";
@@ -370,7 +383,7 @@ async function drive(
     : await root.submit({ type: "input", requestId, content: requestId }, context);
   const deadline = performance.now() + 15_000;
   let wake = host.wake;
-  while (!host.signal.aborted && performance.now() < deadline) {
+  while (!host.signal.aborted && (host.ask || host.asked || performance.now() < deadline)) {
     const result = await submission.status(context);
     if (result.type !== "input" || result.requestId !== requestId || result.status === "unanswered") break;
     if (result.status === "done") {

@@ -36,8 +36,8 @@ export class History {
   readTurns() {
     const runs = new Set<string>();
     const markers = this.db.prepare(`
-      SELECT run FROM turn_devices WHERE action IN ('read', 'page', 'find', 'image')
-      UNION SELECT run FROM turn_calls WHERE phase = 'initial' AND json_extract(response, '$.kind') IN ('read', 'page', 'glob', 'grep')
+      SELECT run FROM turn_devices WHERE action IN ('read', 'page', 'find', 'image', 'ask')
+      UNION SELECT run FROM turn_calls WHERE phase = 'initial' AND json_extract(response, '$.kind') IN ('read', 'page', 'glob', 'grep', 'ask')
     `);
     for (const row of markers.iterate()) runs.add(String(row.run));
     if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'turn_reads'").get()) {
@@ -46,14 +46,14 @@ export class History {
     return runs;
   }
 
-  audit(run: string, action: "submit" | "answer" | "search" | "page" | "find" | "image", device: string) {
+  audit(run: string, action: "submit" | "answer" | "search" | "page" | "find" | "image" | "ask", device: string) {
     this.db.prepare(`
       INSERT INTO turn_devices VALUES (?, ?, ?)
       ON CONFLICT(run, action) DO UPDATE SET device = excluded.device
     `).run(run, action, device);
   }
 
-  selectedDevice(run: string, action: "search" | "page" | "find" | "image") {
+  selectedDevice(run: string, action: "search" | "page" | "find" | "image" | "ask") {
     return this.db.prepare("SELECT device FROM turn_devices WHERE run = ? AND action = ?").get(run, action)?.device;
   }
 
