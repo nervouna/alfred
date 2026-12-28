@@ -484,6 +484,42 @@ export class TurnHome {
     return upload;
   }
 
+  unboundTextMatches(runId: string, choice: Choice) {
+    this.#authorize();
+    const { state, intent } = this.#run(runId);
+    if (state !== "accepted" || intent.input !== "text" || intent.files || !this.#plain(intent) ||
+        !intent.text.isWellFormed() || intent.text.includes("\0") || !this.#supports(choice) ||
+        this.#savedRoute(intent.clientId) !== this.#route(intent, choice)) return false;
+    const audits = this.#core.prepare("SELECT action, device FROM turn_devices WHERE run = ?").all(runId);
+    if (audits.some(row => row.action !== "submit" || row.device !== this.#device)) return false;
+    if (this.#core.prepare("SELECT 1 FROM model_turns WHERE turn = ?").get(runId)) return false;
+    const rows = this.#core.prepare(`
+      SELECT id, card, decision, json_extract(card, '$.assignment.turn') AS turn FROM model_proposals
+      WHERE json_extract(card, '$.assignment.turn') = ? OR (scope = ? AND decision IN ('pending', 'superseded'))
+      ORDER BY sequence
+    `).all(runId, JSON.stringify([this.#owner, bot, bot, "primary"]));
+    const assignment = this.#assignment(runId);
+    let started = false;
+    for (const [index, row] of rows.entries()) {
+      const last = index === rows.length - 1;
+      if (row.turn !== runId) {
+        if (started || typeof row.turn !== "string") return false;
+        const prior = this.#run(row.turn);
+        if (row.decision === "pending") return last && prior.state === "stopped";
+        if (prior.state !== "stopped" && prior.state !== "done" && prior.state !== "failed") return false;
+        continue;
+      }
+      started = true;
+      if (!audits.length || typeof row.id !== "string") return false;
+      const saved = this.#models.proposal(assignment, row.id);
+      const expected = last ? "pending" : "superseded";
+      if (saved?.decision !== expected || saved.trial !== "untried" || saved.proposal.id !== row.id ||
+          !isDeepStrictEqual(saved.proposal.assignment, assignment) || !isDeepStrictEqual(saved.proposal.choice, choice) ||
+          JSON.stringify(saved.proposal) !== row.card) return false;
+    }
+    return true;
+  }
+
   bindDestination(runId: string, choice: Choice) {
     this.#authorize();
     if (!this.#supports(choice)) throw new Error("Unsupported destination");

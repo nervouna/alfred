@@ -1,0 +1,220 @@
+import { once } from "node:events";
+import fs from "node:fs";
+import { createServer, type ServerResponse } from "node:http";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+
+import { startApi, type ApiEvents } from "../../api/server.ts";
+import { JobHub } from "../../computers/hub.ts";
+import { EventLog } from "../../events.ts";
+import { createHandler } from "../../workbench/server.ts";
+import { openHomeWithSpend } from "../budget/settings.ts";
+import { AppFeed } from "../feed/index.ts";
+import { homeGateway } from "../gateway/index.ts";
+import { openAppRunView } from "../run-view/index.ts";
+import type { TurnHome } from "../turn/index.ts";
+import { piRuntime } from "../turn/pi.ts";
+import type { LocalRequest } from "../turn/runtime.ts";
+import { cap, choice, mirrors, policy } from "./profile.ts";
+import { check, provision, Resources, type Scratch } from "./scratch.ts";
+
+export interface PrivateHomeOptions extends Scratch {
+  answer(request: LocalRequest, signal: AbortSignal): string | Promise<string>;
+}
+
+const routes = /^\/api\/(ping|commands|settings|events|runs(?:\/[a-z0-9]{6})?)$/;
+
+async function recover(home: TurnHome, device: string) {
+  const history = home.events(0);
+  const last = history.at(-1);
+  if (!last || last.kind === "done" || last.kind === "failed" || last.kind === "stopped") return;
+  const { model, operation, devices, attempts, spend } = home.inspect(last.runId);
+  if (last.kind === "accepted" && !model) {
+    const prior = history.at(-2);
+    check(!prior || prior.kind === "done" || prior.kind === "failed" || prior.kind === "stopped");
+    check(home.authorizeApp(device) && !operation && !attempts.length && spend.runCapMicros === null);
+    check(home.unboundTextMatches(last.runId, choice));
+    check(await home.stop(last.runId));
+    return;
+  }
+  check(!operation && devices.submit === device && isDeepStrictEqual(model?.choice, choice));
+  home.bindDestination(last.runId, choice);
+  if (last.kind !== "waiting") check(await home.drive(last.runId) === "waiting");
+}
+
+export async function openPrivateHome(options: PrivateHomeOptions) {
+  const { answer, directory, mode, state, transport } = options;
+  const owner = { ...options.owner };
+  check(typeof answer === "function");
+  const { devices, sources, database, workspace, verify } = provision({ ...options, owner });
+  const resources = new Resources();
+  const rememberMirror = resources.remember.bind(resources);
+  const hub = new JobHub();
+  const streams = new Set<ServerResponse>();
+  const server = createServer();
+  let home: TurnHome | undefined;
+  let feed: AppFeed | undefined;
+  let view: Awaited<ReturnType<typeof openAppRunView>> | undefined;
+  let stopApi: (() => Promise<void>) | undefined;
+  let closing: Promise<void> | undefined;
+  let ready = false;
+  let failed = false;
+
+  function invalidate() {
+    failed = true;
+    for (const stream of streams) stream.destroy();
+  }
+
+  function close() {
+    ready = false;
+    closing ??= shutdown();
+    return closing;
+  }
+
+  async function shutdown() {
+    const closed = new Promise<void>(resolve => server.close(() => resolve()));
+    server.closeAllConnections();
+    try {
+      await Promise.all([closed, stopApi?.()]);
+    } finally {
+      try {
+        view?.refresh(rememberMirror);
+        view?.close();
+        feed?.close();
+        hub.close();
+        await home?.close();
+      } finally {
+        resources.clear();
+      }
+    }
+  }
+
+  const viewRoot = join(state, "workbench");
+  const live = join(transport, "live");
+  const command = join(live, "alfred.sock");
+  const workbench = join(live, "workbench.sock");
+
+  function refresh() {
+    try {
+      check(!failed && !closing);
+      verify();
+      if (ready) check(resources.current(command) && resources.current(workbench));
+      check(home?.authorizeApp(owner.id) && view && !view.error && view.refresh(rememberMirror));
+    } catch (error) {
+      invalidate();
+      throw error;
+    }
+  }
+
+  function current() {
+    if (!ready || failed) return false;
+    try {
+      refresh();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  const runtime = piRuntime(async (request, signal) => {
+    check(current() && request.provider === choice.provider && request.model === choice.model);
+    const cancelled = Promise.withResolvers<never>();
+    const abort = () => cancelled.reject(new Error("Interrupted"));
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      signal.throwIfAborted();
+      const text = await Promise.race([answer(request, signal), cancelled.promise]);
+      check(typeof text === "string" && text.trim() && current() && !home?.containsCredential(text));
+      return { kind: "answer", text };
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
+  });
+  const drive = runtime.drive;
+  runtime.drive = host => ready ? drive(host) : Promise.resolve({ kind: "interrupted" });
+
+  try {
+    const session = openHomeWithSpend({
+      directory, token: owner.token, runCapMicros: cap, policy, runtime,
+      computer: { id: "locked", hub, unlocked: () => false },
+    });
+    home = session.home;
+    await recover(home, owner.id);
+    const gateway = homeGateway(home, choice);
+    const changes = new EventLog(join(directory, "changes.jsonl"));
+    const cursor = new AppFeed({
+      database, mode, binding: sources, home: gateway.events, store: changes, onError: invalidate,
+    });
+    feed = cursor;
+    view = await openAppRunView(state, cursor);
+    try {
+      check(!view.error);
+      resources.remember(viewRoot);
+      check(view.refresh(rememberMirror));
+      const { stores, voices } = mirrors(changes, transport, resources, refresh);
+      for (const name of ["settings.json", "models.json", "tasks.json"]) {
+        resources.remember(join(viewRoot, name));
+      }
+      check(view.bindStores(stores));
+      const events: ApiEvents = {
+        lastId() { refresh(); return cursor.lastId(); },
+        readSince(after, limit) { refresh(); return cursor.readSince(after, limit); },
+        subscribe(listener) {
+          refresh();
+          return cursor.subscribe(event => {
+            if (current()) listener(event);
+          });
+        },
+      };
+
+      const stage = fs.mkdtempSync(join(transport, "."));
+      resources.remember(stage);
+      stopApi = await startApi({
+        socket: join(stage, "alfred.sock"), events, settings: voices,
+        handler: {
+          ...gateway.handler,
+          authorizeApp: id => id === owner.id && current(),
+          async answerQuestion() { return false; },
+        },
+        async admit(message) {
+          try {
+            return await gateway.admit(message);
+          } catch (error) {
+            invalidate();
+            throw error;
+          }
+        },
+        uploads: { maxBytes: 4096, publish: () => ({ status: 403, body: { error: "No uploads" } }) },
+      });
+      const handle = createHandler({
+        workspace, devices, streams, apiSocket: command, appDeviceId: owner.id, readHomeSpend: session.readHomeSpend,
+      });
+      server.on("request", (req, res) => {
+        if (!routes.test(req.url?.split("?")[0] ?? "")) {
+          res.writeHead(404, { Connection: "close" }).end();
+          return;
+        }
+        if (!current()) {
+          res.writeHead(503, { Connection: "close" }).end();
+          return;
+        }
+        void handle(req, res);
+      });
+      server.listen(join(stage, "workbench.sock"));
+      await once(server, "listening");
+      fs.chmodSync(join(stage, "workbench.sock"), 0o600);
+      refresh();
+      fs.renameSync(stage, live);
+      resources.remember(live);
+      resources.remember(command);
+      resources.remember(workbench);
+      ready = true;
+      return { command, workbench, close };
+    } finally {
+      if (!ready) view.refresh(rememberMirror);
+    }
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}

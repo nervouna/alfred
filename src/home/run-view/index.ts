@@ -143,7 +143,7 @@ function destination(root: string) {
     }
   }
 
-  return (next: Snapshot, mirrors: Mirror[], previous?: Snapshot) => {
+  function publish(next: Snapshot, mirrors: Mirror[], previous?: Snapshot) {
     verify(mirrors, previous);
     if (next.text === previous?.text) return;
     const name = "." + randomUUID() + ".tmp";
@@ -165,7 +165,15 @@ function destination(root: string) {
         fs.closeSync(fd);
       }
     }
-  };
+  }
+
+  function remember(record: (path: string, stat: fs.Stats) => void) {
+    check(published);
+    record(file, published);
+    for (const [name, { stat }] of siblings) record(join(directory, name), stat);
+  }
+
+  return { publish, remember };
 }
 
 export function openRunView(stateDirectory: string, events: ApiEvents) {
@@ -180,7 +188,7 @@ export async function openAppRunView(stateDirectory: string, feed: AppFeed) {
 }
 
 function openView(stateDirectory: string, events: ApiEvents, app?: AppSource) {
-  const publish = destination(stateDirectory);
+  const { publish, remember } = destination(stateDirectory);
   let previous: Snapshot | undefined;
   let error: Error | undefined;
   let scheduled: NodeJS.Immediate | undefined;
@@ -193,7 +201,7 @@ function openView(stateDirectory: string, events: ApiEvents, app?: AppSource) {
     return refresh();
   }
 
-  function refresh() {
+  function refresh(record?: (path: string, stat: fs.Stats) => void) {
     if (closed || refreshing) return false;
     clearImmediate(scheduled);
     scheduled = undefined;
@@ -202,6 +210,7 @@ function openView(stateDirectory: string, events: ApiEvents, app?: AppSource) {
       const { next, mirrors } = snapshot(events, previous, app);
       if (closed) return false;
       publish(next, mirrors, previous);
+      if (record) remember(record);
       previous = next;
       error = undefined;
       return true;
