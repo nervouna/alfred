@@ -16,7 +16,7 @@ import type { DirectHost } from "../turn/direct.ts";
 import type { TurnHome } from "../turn/index.ts";
 import { piRuntime } from "../turn/pi.ts";
 import type { LocalRequest } from "../turn/runtime.ts";
-import { cap, choice, mirrors, policy } from "./profile.ts";
+import { cap, choice, mirrors, policy, recordedSpeech } from "./profile.ts";
 import { check, provision, Resources, type Scratch } from "./scratch.ts";
 
 export interface PrivateHomeOptions extends Scratch {
@@ -24,6 +24,7 @@ export interface PrivateHomeOptions extends Scratch {
 }
 
 const routes = /^\/api\/(ping|commands|settings|events|runs(?:\/[a-z0-9]{6})?)$/;
+const speechRoute = /^\/api\/speech\/[a-zA-Z0-9_-]+$/;
 
 async function interruptible<T>(signal: AbortSignal, invoke: () => T | Promise<T>) {
   const cancelled = Promise.withResolvers<never>();
@@ -64,7 +65,10 @@ async function recover(home: TurnHome, device: string) {
 export async function openPrivateHome(options: PrivateHomeOptions) {
   const { answer, directory, mode, state, transport } = options;
   check(typeof answer === "function");
-  const { owner, direct, devices, sources, database, workspace, verify, profile } = provision(options);
+  const { owner, direct, speech, devices, sources, database, workspace, verify, profile } = provision(options);
+  const pairedSpeech: true | undefined = speech ? true : undefined;
+  const closingSpeech = new AbortController();
+  let playback: ReturnType<typeof recordedSpeech> | undefined;
   const resources = new Resources();
   const rememberMirror = resources.remember.bind(resources);
   const hub = new JobHub();
@@ -90,10 +94,11 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
   }
 
   async function shutdown() {
+    closingSpeech.abort();
     const closed = new Promise<void>(resolve => server.close(() => resolve()));
     server.closeAllConnections();
     try {
-      await Promise.all([closed, stopApi?.()]);
+      await Promise.all([closed, stopApi?.(), playback?.drain()]);
     } finally {
       try {
         view?.refresh(rememberMirror);
@@ -162,7 +167,7 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
 
   try {
     const session = openHomeWithSpend({
-      directory, token: owner.token, runCapMicros: cap, policy, runtime, direct: selected,
+      directory, token: owner.token, runCapMicros: cap, policy, runtime, direct: selected, dictation: pairedSpeech,
       computer: { id: "locked", hub, unlocked: () => false },
     });
     home = session.home;
@@ -197,8 +202,15 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
 
       const stage = fs.mkdtempSync(join(transport, "."));
       resources.remember(stage);
+      if (speech) {
+        playback = recordedSpeech(home, events, stores.settings, changes, transport, resources, {
+          observe: speech.observe,
+          record: request => interruptible(closingSpeech.signal, () => speech.record(request)),
+        });
+      }
       stopApi = await startApi({
         socket: join(stage, "alfred.sock"), events, settings: voices,
+        pairedSpeech, speech: playback?.speech,
         handler: {
           ...gateway.handler,
           authorizeApp: id => id === owner.id && current(),
@@ -216,10 +228,11 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
         uploads: { maxBytes: 4096, publish: () => ({ status: 403, body: { error: "No uploads" } }) },
       });
       const handle = createHandler({
-        workspace, devices, streams, apiSocket: command, appDeviceId: owner.id, readHomeSpend: session.readHomeSpend,
+        workspace, devices, streams, apiSocket: command, appDeviceId: owner.id, pairedSpeech, readHomeSpend: session.readHomeSpend,
       });
       server.on("request", (req, res) => {
-        if (!routes.test(req.url?.split("?")[0] ?? "")) {
+        const path = req.url?.split("?")[0] ?? "";
+        if (!routes.test(path) && !(pairedSpeech && speechRoute.test(path))) {
           res.writeHead(404, { Connection: "close" }).end();
           return;
         }

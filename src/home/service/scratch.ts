@@ -21,6 +21,10 @@ export interface Scratch {
   binding: string;
   owner: { id: string; token: string };
   direct?: DirectHost;
+  speech?: {
+    record(request: { bin: string; args: string[]; timeoutMs: number }): boolean | Promise<boolean>;
+    observe?(id: string): void | Promise<void>;
+  };
 }
 
 export function check(valid: unknown): asserts valid {
@@ -107,8 +111,15 @@ function bindDirect(host: DirectHost, directory: string, owner: Scratch["owner"]
 }
 
 export function provision(options: Scratch) {
-  const { directory, state, transport, mode, binding, direct } = options;
+  const { directory, state, transport, mode, binding, direct, speech } = options;
   const owner = { ...options.owner };
+  const record = speech?.record;
+  const observe = speech?.observe;
+  if (speech !== undefined) {
+    check(direct === undefined && typeof record === "function");
+    check(observe === undefined || typeof observe === "function");
+    check(Object.keys(speech).every(key => key === "record" || key === "observe"));
+  }
   check(mode === "create" || mode === "resume");
   check(typeof binding === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(binding));
   const workspace = join(directory, "workspace");
@@ -162,6 +173,7 @@ export function provision(options: Scratch) {
   function source() {
     const stamp = files.map(name => privatePath(join(directory, name), false));
     if (profile) stamp.push(profile.scope, privatePath(join(directory, "bots.json"), false));
+    if (speech) stamp.push("synthetic-speech");
     return JSON.stringify([binding, directory, roots[0], tokenSha256, privatePath(engines, true), ...stamp]);
   }
   const sources = { owner: phone.id, home: source(), store: "voice" };
@@ -177,14 +189,15 @@ export function provision(options: Scratch) {
     check(source() === sources.home);
     const current = devices.authenticate(owner.token);
     check(current && current.id === owner.id && !current.role && !current.push);
-    if (profile) {
+    if (speech) check(options.speech === speech && speech.record === record && speech.observe === observe);
+    if (profile || speech) {
       check(options.direct === direct && options.owner.id === owner.id && options.owner.token === owner.token);
       check(devices.list().filter(device => device.id === owner.id).length === 1);
-      profile.verify();
+      profile?.verify();
     }
   }
   verify();
-  return { owner, direct, devices, sources, database, workspace, verify, profile };
+  return { owner, direct, speech, devices, sources, database, workspace, verify, profile };
 }
 
 export class Resources {
@@ -205,6 +218,20 @@ export class Resources {
     if (!stat || !saved || identity(stat) !== identity(saved)) return false;
     if (fs.realpathSync.native(path) !== path || stat.mode !== saved.mode) return false;
     return saved.isDirectory() || (stat.ctimeMs === saved.ctimeMs && stat.size === saved.size);
+  }
+
+  checkCache(path: string) {
+    check(this.current(path));
+    const files = new Set(fs.readdirSync(path).map(name => join(path, name)));
+    for (const file of files) check(this.current(file));
+    for (const file of this.#paths.keys()) {
+      if (dirname(file) === path && !files.has(file)) this.#paths.delete(file);
+    }
+  }
+
+  discard(file: string) {
+    if (this.current(file)) fs.unlinkSync(file);
+    this.#paths.delete(file);
   }
 
   clear() {
