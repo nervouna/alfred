@@ -80,8 +80,8 @@ export function fixture(t: TestContext) {
     if ("failPublish" in changes) assert.deepEqual(fs.readdirSync(state), []);
   }
 
-  async function start(mode: "create" | "resume") {
-    const { child, state, transport, message, next, exited } = await launch(mode);
+  async function start(mode: "create" | "resume", changes = {}) {
+    const { child, state, transport, message, next, exited } = await launch(mode, changes);
     assert.ok(!message.refused, "Could not start private home at " + message.frames?.join(", "));
     const { workbench, command } = message;
     assert.equal(workbench, join(transport, "live", "workbench.sock"));
@@ -107,6 +107,12 @@ export function fixture(t: TestContext) {
     return {
       ...client(workbench, command, owner), state, transport, workbench, command, close, stop,
       kill, next, release: () => child.send("release"),
+      releaseDirect: () => child.send("release-direct"),
+      async change(action: "withdraw" | "replace") {
+        const changed = next();
+        child.send(action);
+        assert.equal(await changed, action);
+      },
     };
   }
   return { directory, workspace, owner, other, trigger, computer, devices, attempts, scratch, start, refused };

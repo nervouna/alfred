@@ -3,9 +3,15 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 
+import { BotSchema, DEFAULT_BOT_ID } from "../../api/schema.ts";
+import { BotStore } from "../../bots/store.ts";
 import { STATE_DIR, WORKSPACE_DIR } from "../../store.ts";
 import { DeviceStore } from "../../workbench/devices.ts";
+import type { DirectDecision, DirectHost } from "../turn/direct.ts";
+import { destinations } from "../turn/runtime.ts";
+import { safe } from "../turn/search.ts";
 
 export interface Scratch {
   directory: string;
@@ -14,6 +20,7 @@ export interface Scratch {
   mode: "create" | "resume";
   binding: string;
   owner: { id: string; token: string };
+  direct?: DirectHost;
 }
 
 export function check(valid: unknown): asserts valid {
@@ -51,7 +58,57 @@ const files = ["writer.sqlite", "commands.sqlite", "core.sqlite", "changes.jsonl
 const allowed = ["devices", "workspace", ...files, "engines", "feed.sqlite"];
 const environment = new Set(["HOME", "TMPDIR", "ALFRED_STATE_DIR", "ALFRED_WORKSPACE", "ALFRED_WORKBENCH_STATE"]);
 
-export function provision({ directory, state, transport, mode, binding, owner }: Scratch) {
+function bindDirect(host: DirectHost, directory: string, owner: Scratch["owner"]) {
+  const file = join(directory, "bots.json");
+  privatePath(file, false);
+  const source = new Resources();
+  source.remember(file);
+  const { botId, tier, store, current, script } = host;
+  check(store instanceof BotStore && typeof current === "function" && typeof script === "function");
+  const bot = BotSchema.parse(store.get(botId));
+  check(bot.id === botId && bot.model === tier && !bot.tools.length && Math.floor(bot.runBudgetUsd * 1_000_000) > 0);
+  check([bot.name, bot.description, bot.instructions].every(safe) && !JSON.stringify(bot).includes(owner.token));
+  check(isDeepStrictEqual(JSON.parse(fs.readFileSync(file, "utf8")), { bots: [bot] }));
+  const target = [destinations[0], destinations[1]].find(item =>
+    isDeepStrictEqual(host.choice, { ...item, disclose: ["text"] }));
+  check(target);
+  const choice = { ...target, disclose: ["text"] } as const;
+  const scope = createHash("sha256").update(JSON.stringify([bot, tier, choice])).digest("hex");
+
+  function verify() {
+    check(source.current(file) && host.botId === botId && host.tier === tier && host.store === store);
+    check(host.current === current && host.script === script && isDeepStrictEqual(host.choice, choice));
+    check(isDeepStrictEqual(store.list(), [bot]) && isDeepStrictEqual(store.get(botId), bot));
+  }
+
+  function verifyCommands() {
+    const reader = new DatabaseSync(join(directory, "commands.sqlite"), { readOnly: true });
+    try {
+      reader.exec("PRAGMA trusted_schema = OFF");
+      const records = reader.prepare("SELECT * FROM journal_commands WHERE conversationId <> ?");
+      for (const row of records.iterate(DEFAULT_BOT_ID)) {
+        check(row.principal === "owner" && row.conversationId === botId && typeof row.intent === "string");
+        const command = JSON.parse(row.intent);
+        check(command.botId === botId && command.clientId === row.clientId && command.input === "text" && !command.files);
+        const decision: DirectDecision = {
+          command, origin: "paired-app", principal: "owner", deviceId: owner.id,
+          actor: "main", attended: true, role: "primary", scope: "direct-text", bot, choice,
+        };
+        check(isDeepStrictEqual(current.call(host, command.clientId), decision));
+      }
+    } finally {
+      reader.close();
+    }
+    verify();
+  }
+
+  verify();
+  return { scope, verify, verifyCommands };
+}
+
+export function provision(options: Scratch) {
+  const { directory, state, transport, mode, binding, direct } = options;
+  const owner = { ...options.owner };
   check(mode === "create" || mode === "resume");
   check(typeof binding === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(binding));
   const workspace = join(directory, "workspace");
@@ -83,13 +140,14 @@ export function provision({ directory, state, transport, mode, binding, owner }:
   const entries = fs.readdirSync(directory);
   const database = join(directory, "feed.sqlite");
   const engines = join(directory, "engines");
+  const profile = direct === undefined ? undefined : bindDirect(direct, directory, owner);
   if (mode === "create") {
-    check(entries.length === 2);
+    check(entries.length === (profile ? 3 : 2));
     for (const name of files) fs.closeSync(fs.openSync(join(directory, name), "wx", 0o600));
     fs.mkdirSync(engines, { mode: 0o700 });
   } else {
     for (const name of entries) {
-      if (allowed.includes(name)) continue;
+      if (allowed.includes(name) || (profile && name === "bots.json")) continue;
       check(/^(writer|commands|core|feed)\.sqlite-journal$/.test(name));
       privatePath(join(directory, name), false);
     }
@@ -103,10 +161,14 @@ export function provision({ directory, state, transport, mode, binding, owner }:
 
   function source() {
     const stamp = files.map(name => privatePath(join(directory, name), false));
+    if (profile) stamp.push(profile.scope, privatePath(join(directory, "bots.json"), false));
     return JSON.stringify([binding, directory, roots[0], tokenSha256, privatePath(engines, true), ...stamp]);
   }
   const sources = { owner: phone.id, home: source(), store: "voice" };
-  if (mode === "resume") verifyBinding(database, sources);
+  if (mode === "resume") {
+    verifyBinding(database, sources);
+    profile?.verifyCommands();
+  }
   function verify() {
     paths.forEach((path, i) => check(privatePath(path, true) === roots[i]));
     privatePath(workspace, true);
@@ -115,8 +177,14 @@ export function provision({ directory, state, transport, mode, binding, owner }:
     check(source() === sources.home);
     const current = devices.authenticate(owner.token);
     check(current && current.id === owner.id && !current.role && !current.push);
+    if (profile) {
+      check(options.direct === direct && options.owner.id === owner.id && options.owner.token === owner.token);
+      check(devices.list().filter(device => device.id === owner.id).length === 1);
+      profile.verify();
+    }
   }
-  return { devices, sources, database, workspace, verify };
+  verify();
+  return { owner, direct, devices, sources, database, workspace, verify, profile };
 }
 
 export class Resources {
