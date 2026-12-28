@@ -69,6 +69,7 @@ export function directChat(host: DirectHost, core: Core) {
   if (!(store instanceof BotStore) || !BotSchema.shape.id.safeParse(botId).success) throw new Error("Expected a distinct bot");
   const choice = structuredClone(host.choice);
   const db = history.db;
+  const listeners = new Set<() => void>();
   db.exec(`CREATE TABLE IF NOT EXISTS direct_turns (
     run TEXT PRIMARY KEY, scope TEXT NOT NULL, binding TEXT NOT NULL, tier TEXT NOT NULL
   ) STRICT`);
@@ -177,6 +178,36 @@ export function directChat(host: DirectHost, core: Core) {
     return attemptId ? budget.inspect(principal, attemptId) : undefined;
   }
 
+  function request(runId: string) {
+    authorize();
+    const { intent, state } = run(runId);
+    const command = message.parse(intent);
+    const scope = saved(runId)?.scope;
+    if (command.botId !== botId || typeof scope !== "string" || !matches(runId, scope, command)) {
+      throw new Error("Invalid direct binding");
+    }
+    if (state === "done") {
+      const last = events().findLast(event => event.runId === runId);
+      const attempt = attemptFor(runId);
+      if (last?.kind !== "done" || history.result(runId + ".0")?.text !== last.text ||
+          attempt?.status !== "settled" || attempt.runId !== runId || attempt.model !== choice.model) {
+        throw new Error("Invalid direct receipt");
+      }
+    }
+    return command;
+  }
+
+  function bot(id: string) {
+    authorize();
+    if (id === botId) return structuredClone(store.get(id));
+  }
+
+  function subscribe(listener: () => void) {
+    authorize();
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  }
+
   function inspect(runId: string) {
     authorize();
     const { receipt, intent, state } = run(runId);
@@ -216,6 +247,9 @@ export function directChat(host: DirectHost, core: Core) {
         journal.claim(principal, runId).status !== "applied") {
       journal.stop(principal, runId);
       return run(runId).state;
+    }
+    for (const listener of listeners) {
+      try { listener(); } catch { listeners.delete(listener); }
     }
     const { scope, prompt, runCapMicros } = approved;
     function currentTurn() {
@@ -297,6 +331,7 @@ export function directChat(host: DirectHost, core: Core) {
   }
 
   async function close() {
+    listeners.clear();
     active?.closing.resolve();
     active?.controller.abort();
     await active?.work;
@@ -304,7 +339,7 @@ export function directChat(host: DirectHost, core: Core) {
 
   const interrupted = recover();
   const chat = Object.freeze({
-    submit, inspect, drive, stop,
+    submit, inspect, drive, stop, botId, bot, request, subscribe,
     get interrupted() {
       authorize();
       return interrupted && { ...interrupted };

@@ -402,6 +402,22 @@ export class TurnHome {
     return this.#journal.readAfter(this.#owner, bot, after, Number.MAX_SAFE_INTEGER);
   }
 
+  pairedEvents(after: number) {
+    const direct = this.direct;
+    if (!direct) throw new Error("Direct chat unavailable");
+    const events = this.events(after);
+    const selected = this.#journal.readAfter(this.#owner, direct.botId, after, Number.MAX_SAFE_INTEGER);
+    const ordered = events.concat(selected).sort((a, b) => a.id - b.id);
+    const counts = this.#commands.prepare(`
+      SELECT (SELECT count(*) FROM journal_events) AS facts, (SELECT count(*) FROM journal_commands) AS requests
+    `).get()!;
+    if (counts.facts !== after + ordered.length || ordered.some((event, index) => event.id !== after + index + 1) ||
+        (after === 0 && ordered.filter(event => event.kind === "accepted").length !== counts.requests)) {
+      throw new Error("Incomplete paired history");
+    }
+    return ordered;
+  }
+
   #saveRoute(clientId: string, route: string) {
     this.#commands.exec(`CREATE TABLE IF NOT EXISTS gateway_routes (
       clientId TEXT PRIMARY KEY, version INTEGER NOT NULL, route TEXT NOT NULL

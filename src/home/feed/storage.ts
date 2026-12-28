@@ -172,7 +172,7 @@ export class FeedIndex {
   }
 
   #record(source: Source, event: Event) {
-    if (source === "home" && event.type === "run.updated") {
+    if (source === "home" && event.type === "run.updated" && !event.data.botId) {
       this.#run = event.data.status === "running" ? event.data.id : undefined;
     }
     if (!this.#view || source === "store") return;

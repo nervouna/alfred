@@ -10,8 +10,10 @@ import { destinations } from "../turn/runtime.ts";
 import { Deliveries } from "./events.ts";
 import { runnerChannel } from "./runner.ts";
 
-export function homeGateway(home: TurnHome, approved: Choice, targets?: ReadonlyMap<string, SteeringTarget>) {
-  return gateway(home, approved, targets, false).api;
+export function homeGateway(
+  home: TurnHome, approved: Choice, targets?: ReadonlyMap<string, SteeringTarget>, options?: { direct: true },
+) {
+  return gateway(home, approved, targets, false, options?.direct).api;
 }
 
 export async function openRunnerGateway(options: HomeOptions, approved: Choice, targets?: ReadonlyMap<string, SteeringTarget>) {
@@ -42,7 +44,9 @@ function runnerWait(facts: JournalEvent[]) {
   return wait;
 }
 
-function gateway(home: TurnHome, approved: Choice, targets: ReadonlyMap<string, SteeringTarget> | undefined, automatic: boolean) {
+function gateway(
+  home: TurnHome, approved: Choice, targets: ReadonlyMap<string, SteeringTarget> | undefined, automatic: boolean, paired = false,
+) {
   const choice = ChoiceSchema.parse(approved);
   if (!destinations.some((item) => item.provider === choice.provider && item.model === choice.model)) {
     throw new Error("Unsupported destination");
@@ -52,9 +56,16 @@ function gateway(home: TurnHome, approved: Choice, targets: ReadonlyMap<string, 
   const active = latest && !["done", "failed", "stopped"].includes(latest.kind) ? latest : undefined;
   if (active) home.bindDestination(active.runId, choice);
   let work: ReturnType<TurnHome["drive"]> | undefined;
-  let stopping = false;
+  let stopping: string | undefined;
+  let stoppingDirect: string | undefined;
   let signal: { position: number; live: () => boolean } | undefined;
-  const events = new Deliveries(home, () => stopping);
+  const direct = paired ? home.direct : undefined;
+  const events = new Deliveries(home, id => id === stopping || id === stoppingDirect, paired);
+
+  function driveDirect(runId: string) {
+    if (!direct) throw new Error("Direct chat unavailable");
+    void direct.drive(runId).finally(() => events.refresh()).catch(() => log.error("Direct turn delivery unavailable"));
+  }
 
   function returned(live?: () => boolean) {
     signal = undefined;
@@ -107,9 +118,17 @@ function gateway(home: TurnHome, approved: Choice, targets: ReadonlyMap<string, 
   function admit(command: Extract<Command, { type: "message.send" }>) {
     const { clientId, text, files } = command;
     if ((files && !home.attachmentsEnabled) || (command.input === "voice" && !home.dictationEnabled) ||
-        command.botId || text.trimStart().startsWith("/") ||
+        text.trimStart().startsWith("/") ||
         !text.isWellFormed() || text.includes("\0") || looksLikeSecret(text) || looksLikeSecret(clientId) || /\bBearer\s+\S+/i.test(text) ||
         home.containsCredential(clientId + "\n" + text)) return "unsupported";
+    const { botId, input = "text" } = command;
+    if (botId) {
+      if (!direct || input !== "text" || files || targets?.has(clientId)) return "unsupported";
+      const result = direct.submit({ ...command, input, botId });
+      if (result.status === "accepted") driveDirect(result.receipt.runId);
+      events.refresh();
+      return result.status;
+    }
     if (stopping && !received(clientId)) return "conflict";
     const result = home.submit(command, choice, targets);
     if (result.status === "conflict" || result.status === "unsupported") return result.status;
@@ -126,12 +145,22 @@ function gateway(home: TurnHome, approved: Choice, targets: ReadonlyMap<string, 
     authorizeApp: (id) => home.authorizeApp(id),
     async submit() { throw new Error("Durable admission required"); },
     async stopRun(runId) {
+      if (direct && home.pairedEvents(0).some(fact => fact.conversationId === direct.botId && fact.runId === runId)) {
+        if (stoppingDirect) return false;
+        stoppingDirect = runId;
+        try {
+          return await direct.stop(runId);
+        } finally {
+          stoppingDirect = undefined;
+          events.refresh();
+        }
+      }
       if (stopping) return false;
-      stopping = true;
+      stopping = runId;
       try {
         return await home.stop(runId);
       } finally {
-        stopping = false;
+        stopping = undefined;
         events.refresh();
       }
     },
@@ -159,6 +188,13 @@ function gateway(home: TurnHome, approved: Choice, targets: ReadonlyMap<string, 
       if (!automatic || !runnerWait(facts)) resume();
     } else if (active.kind !== "waiting" || decided) drive(active.runId);
   }
-  const api = { handler, events, admit, resume, received: home.attachmentsEnabled ? received : undefined };
+  if (direct) {
+    const last = home.pairedEvents(0).findLast(fact => fact.conversationId === direct.botId);
+    if (last?.kind === "accepted") driveDirect(last.runId);
+  }
+  const api = {
+    handler, events, admit, resume, received: home.attachmentsEnabled ? received : undefined,
+    ...(direct && { bots: { get: direct.bot } }),
+  };
   return { api, returned };
 }
