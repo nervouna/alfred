@@ -90,13 +90,16 @@ function report({ provider, model, messages }: LocalRequest) {
   process.send?.({ provider, model, turns });
 }
 
-function control(message: string | { reads: number } | { attempt: number; success: boolean }) {
+type RecordingResult = { attempt: number; success: boolean };
+
+function control(message: string | { reads: number } | RecordingResult | RecordingResult[]) {
   if (typeof message !== "string") {
     if ("reads" in message) {
       waiting = message.reads;
       observed();
     } else {
-      pending[message.attempt - 1]!.resolve(message.success);
+      const results = Array.isArray(message) ? message : [message];
+      for (const { attempt, success } of results) pending[attempt - 1]!.resolve(success);
     }
     return;
   }

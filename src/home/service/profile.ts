@@ -95,7 +95,7 @@ function committedReply(home: TurnHome, events: ApiEvents, id: string) {
 
 interface Playback {
   verify(): void;
-  output?: { file: string; stat: fs.Stats };
+  output?: string;
 }
 
 export function recordedSpeech(
@@ -121,8 +121,9 @@ export function recordedSpeech(
         const ok = await witness.record({ bin, args: args.slice(), timeoutMs });
         playback.verify();
         if (ok !== true) return { exitCode: 7, stdout: "", stderr: "" };
-        fs.writeFileSync(part, Buffer.from([0, attempt, 255]), { mode: 0o600, flag: "wx" });
-        playback.output = { file: part.slice(0, -suffix.length), stat: fs.lstatSync(part) };
+        const file = part.slice(0, -suffix.length);
+        resources.stageRecording(part, file, Buffer.from([0, attempt, 255]));
+        playback.output = file;
         return { exitCode: 0, stdout: "{}", stderr: "" };
       } catch {
         return { exitCode: 7, stdout: "", stderr: "" };
@@ -152,9 +153,8 @@ export function recordedSpeech(
       }
       const reply = await result;
       if (playback.output) {
-        const { file, stat } = playback.output;
-        resources.remember(file, stat);
-        published = file;
+        resources.checkCacheFile(playback.output);
+        published = playback.output;
         check(reply.status === 200);
       }
       playback.verify();

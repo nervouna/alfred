@@ -1349,6 +1349,67 @@ test("paired dictation and playback retain the exact intake, voice, cursor and c
   assert.deepEqual(fs.readdirSync(b.transport), []);
 });
 
+for (const order of ["forward", "reverse", "failed partner", "stalled first"] as const) {
+  test("two committed replies publish independent recordings: " + order, async t => {
+    const f = fixture(t);
+    const host = await f.start("create", { ...recording, replies: [markdown] });
+    const { id } = await dictatedReply(f, host);
+    const sent = host.next();
+    assert.equal((await host.api("commands", follow)).status, 202);
+    await sent;
+    host.release();
+    const events = await host.until(8);
+    const next = "out-" + admitted(events.slice(4), follow).id;
+    const settled = ledger(f.directory);
+    const calls = [recorded(host, id)];
+    const shared = Promise.all([playback(host, id, 1), playback(host, id, 1)]);
+    assert.deepEqual(await host.witness(2), { reads: [id, id], calls });
+    const failed = order === "failed partner";
+    const partner = failed ? host.api("speech/" + next) : playback(host, next, 2);
+    const other = recorded(host, next, SPEECH_VOICE, "Synthetic answer.");
+    calls.push(other);
+    const reads = [id, id, next];
+    assert.deepEqual(await host.witness(3), { reads, calls });
+    const one = { attempt: 1, success: true };
+    const two = { attempt: 2, success: !failed };
+    if (order === "stalled first") {
+      host.finish(2);
+      await partner;
+      await playback(host, next, 2);
+      reads.push(next);
+      host.finish(1);
+    } else if (order === "reverse") {
+      host.finishTogether(two, one);
+    } else {
+      host.finishTogether(one, two);
+    }
+    const [, result] = await Promise.all([shared, partner]);
+    const cache = join(host.transport, "speech");
+    if (failed) {
+      assert.deepEqual(result, { status: 503, body: { error: "Speech synthesis failed (exit 7)." } });
+      assert.equal(fs.readdirSync(cache).length, 1);
+      const retry = playback(host, next, 3);
+      reads.push(next);
+      calls.push(other);
+      assert.deepEqual(await host.witness(reads.length), { reads, calls });
+      host.finish(3);
+      await retry;
+    }
+    await playback(host, id, 1);
+    await playback(host, next, failed ? 3 : 2);
+    reads.push(id, next);
+    assert.deepEqual(await host.witness(reads.length), { reads, calls });
+    const files = fs.readdirSync(cache);
+    assert.equal(files.length, 2);
+    for (const name of files) assert.match(name, /^[a-f0-9]{64}\.mp3$/);
+    assert.deepEqual(await host.replay(), events);
+    await host.close();
+    assert.deepEqual(fs.readdirSync(host.transport), []);
+    assert.deepEqual(fs.readdirSync(host.state), []);
+    assert.deepEqual(ledger(f.directory), settled);
+  });
+}
+
 test("a voice switch and a recording failure publish no bytes until an explicit retry", async t => {
   const f = fixture(t);
   const host = await f.start("create", { ...recording, replies: [markdown] });

@@ -201,6 +201,7 @@ export function provision(options: Scratch) {
 }
 
 export class Resources {
+  readonly #publishing = new Map<string, fs.Stats>();
   readonly #paths = new Map<string, fs.Stats>();
 
   remember(path: string, source?: fs.Stats) {
@@ -220,10 +221,32 @@ export class Resources {
     return saved.isDirectory() || (stat.ctimeMs === saved.ctimeMs && stat.size === saved.size);
   }
 
+  stageRecording(part: string, file: string, bytes: Buffer) {
+    const fd = fs.openSync(part, "wx", 0o600);
+    let stat: fs.Stats;
+    try {
+      fs.writeFileSync(fd, bytes);
+      stat = fs.fstatSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    this.remember(part, stat);
+    this.#publishing.set(file, stat);
+  }
+
+  checkCacheFile(file: string) {
+    const source = this.#publishing.get(file);
+    if (source) {
+      this.#publishing.delete(file);
+      this.remember(file, source);
+    }
+    check(this.current(file));
+  }
+
   checkCache(path: string) {
     check(this.current(path));
     const files = new Set(fs.readdirSync(path).map(name => join(path, name)));
-    for (const file of files) check(this.current(file));
+    for (const file of files) this.checkCacheFile(file);
     for (const file of this.#paths.keys()) {
       if (dirname(file) === path && !files.has(file)) this.#paths.delete(file);
     }

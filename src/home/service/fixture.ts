@@ -114,6 +114,9 @@ export function fixture(t: TestContext) {
         child.send({ reads });
         return await observed;
       },
+      finishTogether(...results: { attempt: number; success: boolean }[]) {
+        child.send(results);
+      },
       finish(attempt: number, success = true) {
         child.send({ attempt, success });
       },
