@@ -51,6 +51,28 @@ export function prepareMemory(runId: string, input: unknown, selection: Selectio
   }
 }
 
+function parseReply(text: string): unknown {
+  let members = 0;
+  const output: unknown = JSON.parse(text, (_, value: unknown) => {
+    if (value && typeof value === "object" && !Array.isArray(value)) members += Object.keys(value).length;
+    return value;
+  });
+  const tokens = /"(?:[^"\\]|\\.)*"|:|-?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?/g;
+  for (const [token, whole, fraction = "", exponent = "0"] of text.matchAll(tokens)) {
+    if (token === ":") members--;
+    if (!whole) continue;
+    const digits = (whole + fraction).replace(/^0+/, "");
+    if (!digits) continue;
+    const value = Math.abs(Number(token));
+    check(Number.isInteger(value));
+    const exact = BigInt(value).toString();
+    check(digits.length - fraction.length + Number(exponent) === exact.length);
+    check(digits.padEnd(exact.length, "0") === exact.padEnd(digits.length, "0"));
+  }
+  check(members === 0);
+  return output;
+}
+
 export async function simulateMemory(options: MemorySimulation) {
   try {
     const { runId, signal, policy, budget } = options;
@@ -58,7 +80,9 @@ export async function simulateMemory(options: MemorySimulation) {
     const { assignment, facts } = disclosure(runId, reading);
     const approval = structuredClone(options.approved());
     if (!approval || approval.length !== facts.length) return blocked;
-    const current = () => {
+    let attemptId: string | undefined;
+    const current = (id?: string) => {
+      attemptId ??= id;
       const now = options.now();
       const approved = options.approved();
       const selection = options.currentSelection();
@@ -70,8 +94,9 @@ export async function simulateMemory(options: MemorySimulation) {
       purpose: "memory", assignment, facts: approval, systemPrompt: reading.systemPrompt, schema: reading.schema, current,
       content: request => isDeepStrictEqual(request.facts, facts) ? reading.prompt : undefined,
     });
-    if (!current() || signal.aborted || answer === undefined) return blocked;
-    const output: unknown = JSON.parse(answer);
+    if (!current() || signal.aborted || answer === undefined || !attemptId) return blocked;
+    if (budget.inspect(assignment.principal, attemptId)?.status !== "settled") return blocked;
+    const output = parseReply(answer);
     if (!validator.check(output)) return blocked;
     const result = reading.review({ readingId: reading.id, output });
     if (result.rejected && !result.drafts.length) return { status: "unusable", rejected: result.rejected } as const;

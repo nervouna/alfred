@@ -33,7 +33,7 @@ interface StructuredInput {
   systemPrompt: string;
   schema: object;
   content(request: ModelRequest): string | undefined;
-  current?(): boolean;
+  current?(attemptId?: string): boolean;
 }
 
 function isolated() {
@@ -95,6 +95,35 @@ export async function meteredResponse(simulation: Simulation, input: StructuredI
     let single = false;
     let messages = 0;
     let completed: CompletedMessage | undefined;
+    let added: { index: number; id: string } | undefined;
+    let consistent = true;
+
+    function trackItem(event: object, done: boolean) {
+      const item = "item" in event ? event.item : undefined;
+      if (!item || typeof item !== "object" || !("type" in item)) {
+        if (purpose === "memory") consistent = false;
+        return;
+      }
+      if (item.type !== "message") return;
+      if (done) messages++;
+      if (purpose !== "memory") return;
+
+      const index = "output_index" in event ? event.output_index : undefined;
+      const id = "id" in item ? item.id : undefined;
+      if (done) {
+        completed = { item, index };
+        if (added && (added.index !== index || added.id !== id)) consistent = false;
+        return;
+      }
+      if (added || completed || typeof index !== "number" || !Number.isInteger(index) || index < 0
+        || typeof id !== "string" || !id || !("role" in item) || item.role !== "assistant"
+        || !("status" in item) || item.status !== "in_progress") {
+        consistent = false;
+        return;
+      }
+      added = { index, id };
+    }
+
     const { outcome, usage } = await readProviderResult(signal, async options => {
       if (!isolated()) throw new Error("Configured provider");
       return stream(model, transcript, {
@@ -110,7 +139,7 @@ export async function meteredResponse(simulation: Simulation, input: StructuredI
           const body = { ...payload, text: { format } };
           encoded = JSON.stringify(body);
           if (Buffer.byteLength(encoded) > maxInputTokens) throw new Error("Oversized request");
-          if (purpose === "memory" && !current()) throw new Error("Stale request");
+          if (purpose === "memory" && !current(attempt.attemptId)) throw new Error("Stale request");
           if (dispatched || signal.aborted || !isolated() || !budget.dispatch(attempt)) throw new Error("Dispatch denied");
           dispatched = true;
           if (signal.aborted || !isolated()) throw new Error("Dispatch interrupted");
@@ -119,13 +148,8 @@ export async function meteredResponse(simulation: Simulation, input: StructuredI
         async onProviderStreamEvent(event, target) {
           if (event && typeof event === "object" && "type" in event) {
             const { type } = event;
-            if (type === "response.output_item.done" && "item" in event) {
-              const { item } = event;
-              if (item && typeof item === "object" && "type" in item && item.type === "message") {
-                messages++;
-                if (purpose === "memory") completed = { item, index: "output_index" in event ? event.output_index : undefined };
-              }
-            }
+            const done = type === "response.output_item.done";
+            if (done || (purpose === "memory" && type === "response.output_item.added")) trackItem(event, done);
             if (type === "response.completed" || type === "response.incomplete" || type === "response.failed") terminals++;
             if (type === "response.completed") single = singleResult(event, completed);
           }
@@ -160,7 +184,7 @@ export async function meteredResponse(simulation: Simulation, input: StructuredI
     }
     const status = budget.settle(attempt, sent ? charge(usage, terminals, limits) : 0);
     if (purpose !== "ideas" && messages !== 1) return { kind: "transport" } as const;
-    if (!sent || status !== "settled" || !single || outcome.kind !== "answer") return { kind: "transport" } as const;
+    if (!sent || status !== "settled" || !consistent || !single || outcome.kind !== "answer") return { kind: "transport" } as const;
     return outcome;
   }
 

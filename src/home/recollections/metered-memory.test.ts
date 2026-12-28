@@ -387,3 +387,143 @@ test("missing, duplicate or inconsistent terminal receipts retain uncertain expo
     assert.equal(options.budget.reserve({ ...held, runId: "next", attemptId: "another" }), false);
   }
 });
+
+async function recordedReply(t: TestContext, text: string) {
+  const { data, run, requests, report } = setup(t);
+  const item = message(text);
+  const result = await run(stream(done(item), terminal({ output: [item] })));
+  assert.equal(requests.length, 1);
+  assert.equal(report().runMicros, 20n);
+  assert.deepEqual(report().pending, []);
+  return { data, result };
+}
+
+test("duplicate memory reply members are blocked regardless of spelling or position", async t => {
+  const first = JSON.stringify(update);
+  const second = JSON.stringify({ ...update, memory: 2 });
+  for (const text of [
+    `{"memories":[{"memory":2,${first.slice(1)}]}`,
+    String.raw`{"memories":[{"memor\u0079" : 2, ${first.slice(1)}]}`,
+    String.raw`{"memories":[${first}, {"b\u006fdy":"Other", ${second.slice(1)}]}`,
+    `{"memories":[${first}],"memories":[${second}]}`,
+    String.raw`{"mem\u006fries" : [${first}], "memories" : [${second}]}`,
+  ]) {
+    const { result } = await recordedReply(t, text);
+    assert.deepEqual(result, blocked);
+  }
+});
+
+test("inexact memory numbers block the whole reply even when another draft is valid", async t => {
+  const text = JSON.stringify({ memories: [create, update] });
+  for (const number of ["1.00000000000000001", "0.99999999999999999", "199999999999999999e-17", "1e-400", "9007199254740993"]) {
+    const { result } = await recordedReply(t, text.replace('"memory":1', `"memory":${number}`));
+    assert.deepEqual(result, blocked);
+  }
+});
+
+test("escaped strings and exact decimal targets preserve independent numbered drafts", async t => {
+  const first = { ...update, body: 'Keep / {"memory": 2, "memories": [{"memory": 1.5}]} and "quotes".' };
+  const second = { ...update, memory: 2 };
+  const text = JSON.stringify({ memories: [first, second] }, null, 2)
+    .replace('"memories"', String.raw`"mem\u006fries"`)
+    .replace('"memory": 1', String.raw`"memor\u0079"  :  0.0100E+2`)
+    .replace('"memory": 2', '"memory": 200e-2')
+    .replace("Keep /", String.raw`K\u0065ep \/`);
+  const { data, result } = await recordedReply(t, text);
+  assert.ok(result.status === "ready");
+  assert.equal(result.rejected, 0);
+  const [older, newer] = data.input.files;
+  assert.ok(older && newer);
+  assert.deepEqual(result.drafts, [
+    { proposal: first, target: { sourceId: "newer", file: "z.md", version: sha256(newer.bytes) } },
+    { proposal: second, target: { sourceId: "older", file: "a.md", version: sha256(older.bytes) } },
+  ]);
+});
+
+test("a restart after settlement or during the final selection check preserves the receipt but blocks publication and retry", async t => {
+  for (const stage of ["settle", "selection"]) {
+    const entry = setup(t);
+    const { options, requests, report } = entry;
+    const { budget, currentSelection } = options;
+    const settle = budget.settle.bind(budget);
+    let settled = false;
+    t.mock.method(budget, "settle", (...args: Parameters<Budget["settle"]>) => {
+      const status = settle(...args);
+      settled = status === "settled";
+      if (settled && stage === "settle") entry.restart();
+      return status;
+    });
+    options.currentSelection = () => {
+      if (settled && stage === "selection") entry.restart();
+      return currentSelection();
+    };
+    assert.deepEqual(await entry.run(), blocked);
+    assert.notEqual(options.budget, budget);
+    assert.equal(requests.length, 1);
+    assert.equal(report().runMicros, 20n);
+    assert.deepEqual(report().pending, []);
+    const retry = { requests: [] as Request[], response: stream(done(), terminal()) };
+    assert.deepEqual(await simulateMemory({ ...options, fixture: retry }), blocked);
+    assert.equal(retry.requests.length, 0);
+    assert.equal(report().runMicros, 20n);
+    assert.deepEqual(report().pending, []);
+  }
+});
+
+function addedMessage(index = 0) {
+  return {
+    type: "response.output_item.added", output_index: index,
+    item: { ...message(), status: "in_progress", content: [] },
+  };
+}
+
+test("a matching in-progress memory message is optional, including after reasoning", async t => {
+  const reasoning = { type: "reasoning", id: "reasoning", summary: [] };
+  for (const events of [[], [addedMessage(1)]]) {
+    const { run, requests, report } = setup(t);
+    const result = await run(stream(
+      { type: "response.output_item.added", output_index: 0, item: reasoning },
+      { type: "response.output_item.done", output_index: 0, item: reasoning },
+      ...events, done(message(), 1), terminal({ output: [reasoning, message()] }),
+    ));
+    assert.ok(result.status === "ready");
+    assert.equal(result.drafts.length, 1);
+    assert.equal(requests.length, 1);
+    assert.equal(report().runMicros, 20n);
+    assert.deepEqual(report().pending, []);
+  }
+});
+
+test("contradictory, repeated or late memory message additions block drafts without losing usage", async t => {
+  const added = addedMessage();
+  for (const response of [
+    stream({ ...added, item: { ...added.item, role: "user" } }, done(), terminal()),
+    stream({ ...added, item: { ...added.item, id: "other" } }, done(), terminal()),
+    stream({ ...added, item: { ...added.item, id: undefined } }, done(), terminal()),
+    stream(addedMessage(1), done(), terminal()),
+    stream(added, added, done(), terminal()),
+    stream(done(), added, terminal()),
+  ]) {
+    const { run, requests, report } = setup(t);
+    assert.deepEqual(await run(response), blocked);
+    assert.equal(requests.length, 1);
+    assert.equal(report().runMicros, 20n);
+    assert.deepEqual(report().pending, []);
+  }
+});
+
+test("a completed status on a memory message addition blocks drafts without losing usage", async t => {
+  const { run, requests, report } = setup(t);
+  const added = addedMessage();
+  assert.deepEqual(await run(stream({ ...added, item: { ...added.item, status: "completed" } }, done(), terminal())), blocked);
+  assert.equal(requests.length, 1);
+  assert.equal(report().runMicros, 20n);
+  assert.deepEqual(report().pending, []);
+});
+
+test("a memory output item addition without an item blocks drafts", async t => {
+  const { run, requests } = setup(t);
+  const added = { type: "response.output_item.added", output_index: 0 };
+  assert.deepEqual(await run(stream(added, done(), terminal())), blocked);
+  assert.equal(requests.length, 1);
+});
