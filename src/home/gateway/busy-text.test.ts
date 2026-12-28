@@ -9,13 +9,13 @@ import { after, test, type TestContext } from "node:test";
 import { setTimeout } from "node:timers/promises";
 
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
-import { getCurrentTools } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, getCurrentTools } from "@earendil-works/pi-ai";
 import { GenerationTask } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 
 import { EventSchema, type Event } from "../../api/schema.ts";
 import type { BusyTextTarget } from "../turn/index.ts";
-import type { LocalRequest, Response, WindowReport } from "../turn/runtime.ts";
+import type { InputWindow, LocalRequest, LocalScript, Response, WindowReport } from "../turn/runtime.ts";
 
 const root = mkdtempSync(join(realpathSync(tmpdir()), "busy-"));
 const state = mkdtempSync(join(realpathSync(tmpdir()), "summary-"));
@@ -36,6 +36,7 @@ const { Journal } = await import("../journal/index.ts");
 const { readJournalHistory } = await import("../journal/inspect.ts");
 const { openRunView } = await import("../run-view/index.ts");
 const { alpha, beta, messages, policy } = await import("../turn/fixtures.ts");
+const { History } = await import("../turn/history.ts");
 const { TurnHome } = await import("../turn/index.ts");
 const { piRuntime } = await import("../turn/pi.ts");
 const { homeGateway } = await import("./index.ts");
@@ -203,7 +204,18 @@ function fixture(t: TestContext, limit?: "run" | "day" | "month" | "window") {
       await storage.close(context);
     }
   }
-  return { directory, journal, facts, stored, calls, one, two, devices, owner, other, open, inputs, generation, file, targets, options, reports };
+  function current(window: InputWindow, respond: LocalScript) {
+    const runtime = piRuntime((input, signal) => {
+      calls.push(input);
+      return respond(input, signal);
+    }, undefined, window);
+    const home = new TurnHome({ ...options, runtime });
+    sessions.push(() => home.close());
+    return { home, ...homeGateway(home, choice, undefined, { busyText: "current" }) };
+  }
+  return {
+    directory, journal, facts, stored, calls, one, two, devices, owner, other, open, inputs, generation, file, targets, options, reports, current,
+  };
 }
 
 function dialogue(call: LocalRequest) {
@@ -219,6 +231,211 @@ function dialogue(call: LocalRequest) {
 function replies(events: Event[]) {
   return events.filter(e => e.type === "message.created").filter(e => e.data.direction === "out").map(e => e.data.text);
 }
+
+const later = { ...third, text: "再问一次🫖" };
+
+function bytes(input: readonly unknown[]) {
+  return Buffer.byteLength(JSON.stringify(input));
+}
+
+function question(text: string) {
+  return { role: "user", content: text, timestamp: 0 };
+}
+
+function reply(text: string) {
+  return fauxAssistantMessage(text, { timestamp: 0 });
+}
+
+async function queuedWindow(t: TestContext) {
+  const f = fixture(t);
+  const window: InputWindow = {
+    ...choice, maxInputBytes: 32_000, settledTurns: [], observe: report => f.reports.push(report),
+  };
+  const g = f.current(window, () => f.calls.length === 1 ? f.one.promise : f.two.promise);
+  assert.equal(await g.admit(first), "accepted");
+  await until(() => f.calls.length === 1);
+  const { runId } = g.home.busyTarget()!;
+  assert.equal(await g.admit(second), "accepted");
+  const refs = ["request.", "first.", "follow.", "answer."].map(prefix => prefix + runId);
+  const system = f.calls[0]!.messages[0];
+  const exchange = [question(first.text), reply("First reply"), question(second.text), reply("Second reply")];
+  async function finish() {
+    f.one.resolve(answer("First reply"));
+    f.two.resolve(answer("Second reply"));
+    assert.equal(await g.home.drive(runId), "done");
+    assert.equal(f.calls.length, 2);
+    assert.deepEqual(f.calls[0]!.messages, [system, exchange[0]]);
+    assert.deepEqual(f.calls[1]!.messages, [system, ...exchange.slice(0, 3)]);
+    assert.deepEqual(g.home.inspect(runId).attempts.map(a => [a?.purpose, a?.status]), [
+      ["initial", "settled"], ["followUp", "settled"],
+    ]);
+  }
+  return { ...f, g, window, runId, refs, system, exchange, finish };
+}
+
+for (const limit of ["unselected", "full", "below full", "minimum", "below minimum"]) {
+  test("a settled follow-up after cold reopen at the " + limit + " window", async t => {
+    const f = await queuedWindow(t);
+    await f.finish();
+    const { g, window, runId, refs, system, exchange } = f;
+    const original = g.events.readSince(0);
+    const journal = f.facts();
+    const attempts = g.home.inspect(runId).attempts;
+    const receipts = [first, second].map(command => f.stored.lookup("owner", command));
+    await g.home.close();
+    renameSync(join(f.directory, "engines"), join(f.directory, "retired"));
+    const full = [system, ...exchange, question(later.text)];
+    const essential = [system, question(later.text)];
+    assert.ok(bytes(essential) > JSON.stringify(essential).length);
+    if (limit !== "unselected") window.settledTurns = [runId];
+    window.maxInputBytes = bytes(full) - 1;
+    if (limit === "full") window.maxInputBytes = bytes(full);
+    if (limit === "minimum") window.maxInputBytes = bytes(essential);
+    if (limit === "below minimum") window.maxInputBytes = bytes(essential) - 1;
+    const keep = limit === "full" || limit === "unselected";
+    const expected = keep ? full : essential;
+    const fit = bytes(expected) <= window.maxInputBytes;
+    const held = Promise.withResolvers<Response>();
+    const next = f.current(window, () => held.promise);
+    assert.equal(await next.admit(first), "duplicate");
+    assert.equal(await next.admit(second), "duplicate");
+    assert.deepEqual(next.events.readSince(0), original);
+    assert.deepEqual(f.facts(), journal);
+    assert.equal(f.calls.length, 2);
+    assert.equal(await next.admit(later), "accepted");
+    const id = f.facts().at(-1)!.runId;
+    await until(() => f.calls.length === 3 || f.facts().at(-1)?.kind === "waiting");
+    const current = next.home.busyTarget();
+    assert.equal(current?.runId, fit ? id : undefined);
+    for (const command of [second, first]) assert.equal(await next.admit(command), "duplicate");
+    assert.deepEqual(next.home.busyTarget(), current);
+    held.resolve(answer("Third reply"));
+    assert.equal(await next.home.drive(id), fit ? "done" : "waiting");
+    assert.deepEqual(f.reports.slice(2), [{
+      status: fit ? "ready" : "blocked", maxInputBytes: window.maxInputBytes, inputBytes: bytes(expected),
+      retained: [...(keep ? refs : []), "request." + id], omitted: keep ? [] : refs,
+    }]);
+    const { spend, attempts: laterAttempts, pending, operation } = next.home.inspect(id);
+    assert.deepEqual(laterAttempts.map(a => a?.status), fit ? ["settled"] : []);
+    assert.deepEqual(spend.pending, []);
+    assert.equal(operation, undefined);
+    assert.equal(f.calls.length, fit ? 3 : 2);
+    if (fit) {
+      assert.deepEqual(f.calls[2]!.messages, expected);
+      assert.equal(spend.runMicros, BigInt(laterAttempts[0]!.actualMicros!));
+    } else {
+      assert.equal(pending?.text, "Essential context exceeds the input byte limit");
+      assert.equal(spend.runMicros, 0n);
+    }
+    assert.deepEqual(f.facts().slice(0, journal.length), journal);
+    assert.deepEqual(next.events.readSince(0).slice(0, original.length), original);
+    assert.deepEqual(next.home.inspect(runId).attempts, attempts);
+    assert.deepEqual([first, second].map(command => f.stored.lookup("owner", command)), receipts);
+    t.diagnostic(`limit=${window.maxInputBytes} bytes=${bytes(expected)} attempts=${laterAttempts.length} micros=${spend.runMicros}`);
+  });
+}
+
+test("an older follow-up leaves before a newer pair and remains in Core for the next request", async t => {
+  const f = await queuedWindow(t);
+  await f.finish();
+  const { window, runId, refs, system, exchange } = f;
+  await f.g.home.close();
+  const next = f.current(window, () => answer("Another reply"));
+  assert.equal(await next.admit(third), "accepted");
+  const newer = f.facts().at(-1)!.runId;
+  assert.equal(await next.home.drive(newer), "done");
+  const recent = [question(third.text), reply("Another reply")];
+  const reduced = [system, ...recent, question(later.text)];
+  window.settledTurns = [newer, runId];
+  window.maxInputBytes = bytes(reduced);
+  assert.equal(await next.admit({ ...later, clientId: "fourth" }), "accepted");
+  const fourth = f.facts().at(-1)!.runId;
+  assert.equal(await next.home.drive(fourth), "done");
+  assert.deepEqual(f.calls[3]!.messages, reduced);
+  assert.deepEqual(f.reports[3], {
+    status: "ready", inputBytes: bytes(reduced), maxInputBytes: bytes(reduced), omitted: refs,
+    retained: ["request." + newer, "answer." + newer, "request." + fourth],
+  });
+  window.settledTurns = [];
+  window.maxInputBytes = 32_000;
+  assert.equal(await next.admit({ ...third, clientId: "fifth" }), "accepted");
+  assert.equal(await next.home.drive(f.facts().at(-1)!.runId), "done");
+  assert.equal(f.calls.length, 5);
+  assert.deepEqual(f.calls[4]!.messages, [
+    system, ...exchange, ...recent, question(later.text), reply("Another reply"), question(third.text),
+  ]);
+});
+
+test("selecting a live run cannot discard its first reply or its unanswered follow-up after stop", async t => {
+  const f = await queuedWindow(t);
+  const { g, window, runId, refs, exchange, system } = f;
+  window.settledTurns = [runId];
+  window.maxInputBytes = 400;
+  f.one.resolve(answer("First reply"));
+  f.two.resolve(answer("Unexpected reply"));
+  assert.equal(await g.home.drive(runId), "waiting");
+  const retained = refs.slice(0, 3);
+  const input = [system, ...exchange.slice(0, 3)];
+  assert.deepEqual(f.reports[1], {
+    status: "blocked", maxInputBytes: 400, inputBytes: bytes(input), retained, omitted: [],
+  });
+  assert.equal(g.home.inspect(runId).attempts.length, 1);
+  assert.equal(await g.handler.stopRun(runId), true);
+  assert.equal(await g.admit(later), "accepted");
+  const id = f.facts().at(-1)!.runId;
+  assert.equal(await g.home.drive(id), "waiting");
+  assert.deepEqual(f.reports[2], {
+    status: "blocked", maxInputBytes: 400, inputBytes: bytes([...input, question(later.text)]),
+    retained: [...retained, "request." + id], omitted: [],
+  });
+  assert.deepEqual(g.home.inspect(id).attempts, []);
+  assert.deepEqual(replies(g.events.readSince(0)), ["First reply"]);
+  assert.equal(f.calls.length, 1);
+});
+
+test("a mismatched or undisclosed follow-up cannot be removed to fit a window", async t => {
+  const f = await queuedWindow(t);
+  await f.finish();
+  const { g, window, runId, refs } = f;
+  window.settledTurns = [runId, "another"];
+  window.maxInputBytes = 1;
+  const original = History.prototype.project;
+  let change = "";
+  let retained: string[] = [];
+  t.mock.method(History.prototype, "project", function (this: InstanceType<typeof History>, ...args: Parameters<typeof original>) {
+    const facts = original.apply(this, args);
+    const follow = facts[2]!;
+    assert.equal(follow.fact.ref, refs[2]);
+    if (change === "run") follow.fact.ref = "follow.another";
+    if (change === "role" && follow.fact.kind === "text") follow.fact.speaker = "assistant";
+    if (change === "order") {
+      const terminal = facts.splice(3, 1)[0]!;
+      facts.splice(1, 0, terminal);
+    }
+    if (change === "disclosure") follow.fact = { kind: "project", ref: follow.fact.ref, text: second.text };
+    retained = facts.map(item => item.fact.ref);
+    return facts;
+  });
+  for (change of ["run", "role", "order", "disclosure"]) {
+    const before = f.reports.length;
+    assert.equal(await g.admit({ ...later, clientId: change }), "accepted");
+    const id = f.facts().at(-1)!.runId;
+    assert.equal(await g.home.drive(id), "waiting");
+    const { attempts, pending } = g.home.inspect(id);
+    assert.deepEqual(attempts, []);
+    if (change === "disclosure") {
+      assert.equal(pending?.text, "unauthorized");
+      assert.equal(f.reports.length, before);
+    } else {
+      assert.equal(pending?.text, "Essential context exceeds the input byte limit");
+      assert.equal(f.reports.length, before + 1);
+      assert.deepEqual(f.reports[before]?.retained, retained);
+      assert.deepEqual(f.reports[before]?.omitted, []);
+    }
+    assert.equal(await g.handler.stopRun(id), true);
+  }
+  assert.equal(f.calls.length, 2);
+});
 
 test("the paired queue survives a lost receipt, publishes two answers and projects the public exchange once", async t => {
   const f = fixture(t);

@@ -228,37 +228,51 @@ function project(request: ModelRequest, textOnly: boolean, host: TurnHost) {
   });
 }
 
-function optionalExchanges(request: ModelRequest, settledTurns: readonly string[]) {
+function optionalExchanges({ facts }: ModelRequest, settledTurns: readonly string[], busy?: BusyText) {
   const settled = new Map<string, string>();
-  for (const id of settledTurns) settled.set("request." + id, "answer." + id);
-  const pairs: string[][] = [];
-  for (const [index, owner] of request.facts.entries()) {
-    if (owner.kind !== "text" || owner.speaker !== "owner") continue;
-    const answer = request.facts[index + 1];
-    if (answer?.kind !== "text" || answer.speaker !== "assistant") continue;
-    if (settled.get(owner.ref) === answer.ref) pairs.push([owner.ref, answer.ref]);
+  for (const id of settledTurns) {
+    if (id !== busy?.start.runId) settled.set("request." + id, id);
   }
-  return pairs;
+  const refs = new Set(facts.map(fact => fact.ref));
+  const exchanges: string[][] = [];
+  for (const [index, owner] of facts.entries()) {
+    if (owner.kind !== "text" || owner.speaker !== "owner") continue;
+    const id = settled.get(owner.ref);
+    if (!id) continue;
+    const first = facts[index + 1];
+    if (first?.kind !== "text" || first.speaker !== "assistant") continue;
+    if (first.ref === "answer." + id) {
+      if (!refs.has("first." + id) && !refs.has("follow." + id)) exchanges.push([owner.ref, first.ref]);
+      continue;
+    }
+    if (!busy || first.ref !== "first." + id) continue;
+    const follow = facts[index + 2];
+    const answer = facts[index + 3];
+    if (follow?.kind !== "text" || follow.speaker !== "owner" || follow.ref !== "follow." + id) continue;
+    if (answer?.kind !== "text" || answer.speaker !== "assistant" || answer.ref !== "answer." + id) continue;
+    exchanges.push([owner.ref, first.ref, follow.ref, answer.ref]);
+  }
+  return exchanges;
 }
 
-function localContext(request: ModelRequest, host: TurnHost, window?: InputWindow) {
+function localContext(request: ModelRequest, host: PiHost, window?: InputWindow) {
   if (!window) return project(request, false, host);
   const { provider, model, maxInputBytes, settledTurns } = window;
   if (provider !== request.provider || model !== request.model || !Number.isSafeInteger(maxInputBytes) || maxInputBytes < 1) {
     return { blocked: "window" } as const;
   }
-  const pairs = optionalExchanges(request, settledTurns);
+  const exchanges = optionalExchanges(request, settledTurns, host.busy);
   function measure(count: number) {
-    const omitted = new Set(pairs.slice(0, count).flat());
+    const omitted = new Set(exchanges.slice(0, count).flat());
     const facts = request.facts.filter(fact => !omitted.has(fact.ref));
     const transcript = project({ ...request, facts }, false, host);
     const inputBytes = Buffer.byteLength(JSON.stringify(transcript.messages));
     return { transcript, inputBytes, omitted, facts };
   }
   let candidate = measure(0);
-  if (candidate.inputBytes > maxInputBytes && pairs.length) {
+  if (candidate.inputBytes > maxInputBytes && exchanges.length) {
     let low = 1;
-    let high = pairs.length;
+    let high = exchanges.length;
     while (low < high) {
       const middle = Math.floor((low + high) / 2);
       if (measure(middle).inputBytes > maxInputBytes) low = middle + 1;
