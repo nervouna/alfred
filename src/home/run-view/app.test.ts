@@ -5,11 +5,15 @@ import { once } from "node:events";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 
 import type { Event, Run, Settings, Task } from "../../api/schema.ts";
+import type { BudgetCharge } from "../budget/index.ts";
+import type { PairedAskHost } from "../turn/asked.ts";
 import type { DirectDecision, DirectHost } from "../turn/direct.ts";
+import type { LocalRequest, Response as ModelResponse } from "../turn/runtime.ts";
 
 const temp = fs.realpathSync(tmpdir());
 const root = fs.mkdtempSync(join(temp, "run-"));
@@ -21,7 +25,9 @@ process.env.ALFRED_STATE_DIR = state;
 process.env.ALFRED_WORKSPACE = workspace;
 process.env.ALFRED_WORKBENCH_STATE = join(directory, "devices");
 
+const { askCard, wrappedAnswer } = await import("../../agent/ask-format.ts");
 const { BotStore } = await import("../../bots/store.ts");
+const { JobHub } = await import("../../computers/hub.ts");
 const { ComputerAccess } = await import("../../computers/access.ts");
 const { EventLog } = await import("../../events.ts");
 const { envSettings } = await import("../../agent/config.ts");
@@ -30,7 +36,10 @@ const { SPEECH_VOICES } = await import("../../speech.ts");
 const { DeviceStore } = await import("../../workbench/devices.ts");
 const { notificationFor } = await import("../../workbench/push.ts");
 const { AppFeed } = await import("../feed/index.ts");
-const { alpha, beta, messages } = await import("../turn/fixtures.ts");
+const { homeGateway } = await import("../gateway/index.ts");
+const { alpha, beta, messages, policy } = await import("../turn/fixtures.ts");
+const { TurnHome } = await import("../turn/index.ts");
+const { piRuntime } = await import("../turn/pi.ts");
 const { models, open } = await import("./app-fixture.ts");
 const { openAppRunView, openRunView } = await import("./index.ts");
 
@@ -131,13 +140,13 @@ async function waitFor(session: ReturnType<typeof open>, count: number) {
   assert.equal(session.feed.lastId(), count);
 }
 
-async function post(app: Client, body: object) {
+async function post(app: Client, body: object, status = 202) {
   const response = await fetch(app.url + "commands", {
     method: "POST", body: JSON.stringify(body), signal: timeout(),
     headers: { Authorization: "Bearer " + app.token, "Content-Type": "application/json" },
   });
   await response.body?.cancel();
-  assert.equal(response.status, 202);
+  assert.equal(response.status, status);
 }
 
 async function prepare(t: TestContext) {
@@ -694,4 +703,542 @@ test("a missing direct receipt leaves the primary confirmation and a quiet task 
   assert.deepEqual(f.calls, [walk.text]);
   assert.equal(first.calls.length, 2);
   assert.deepEqual(second.calls, []);
+});
+
+const brief = "Take [this](https://park.example) path?\n*Literally* " + "尾".repeat(200);
+const answer = { kind: "answer", text: "PRIVATE-child: east." } as const;
+const summary = "Go east.";
+const askProfile = { askedBotId: walk.botId };
+
+function evidence<T>(name: string, read: (db: DatabaseSync) => T) {
+  const db = new DatabaseSync(join(directory, name + ".sqlite"));
+  try { return read(db); } finally { db.close(); }
+}
+
+function receipts() {
+  return evidence("core", db => {
+    const rows = db.prepare("SELECT * FROM home_asks_v1").all();
+    assert.equal(rows.length, 1);
+    const charges = db.prepare("SELECT * FROM budget_attempts ORDER BY rowid").all() as unknown as BudgetCharge[];
+    return { row: rows[0]!, charges };
+  });
+}
+
+function askFixture(t: TestContext, runBudgetUsd = 0.01) {
+  fs.mkdirSync(directory, { mode: 0o700 });
+  fs.mkdirSync(workspace, { mode: 0o700 });
+  const devices = new DeviceStore(join(directory, "devices"));
+  const phone = devices.createDevice("phone");
+  const other = devices.createDevice("other");
+  const computer = devices.createDevice("scratch", "computer");
+  const trigger = devices.createDevice("trigger", "trigger");
+  const clock = { at: Date.parse("2026-01-02T12:00:00Z") };
+  const bots = new BotStore({ file: join(directory, "bots.json"), events: new EventLog(join(directory, "bots.jsonl")) });
+  const bot = bots.create({
+    id: walk.botId, name: "Guide", description: "Local guide", instructions: "PRIVATE-role", model: "haiku",
+    runBudgetUsd, tools: [],
+  });
+  const choice = { ...beta, disclose: ["text"] } as const;
+  const entered = Promise.withResolvers<AbortSignal>();
+  const release = Promise.withResolvers<ModelResponse>();
+  const calls: LocalRequest[] = [];
+  let revision = 1;
+  let session: ReturnType<typeof open> | undefined;
+  let view: Awaited<ReturnType<typeof openAppRunView>> | undefined;
+  const host: PairedAskHost = {
+    clientId: primary.clientId, text: primary.text, store: bots, botId: bot.id, tier: bot.model, choice,
+    current() {
+      const parent = session?.home.events(0).find(event => event.clientId === primary.clientId);
+      if (!parent) return;
+      return {
+        assignment: { principal: "owner", bot: "alfred", conversation: "alfred", role: "primary", turn: parent.runId },
+        actor: "main", kind: "chat", origin: "paired-app", attended: true, deviceId: phone.id,
+        revision, bot, choice, discloseRole: true,
+      };
+    },
+    script(request, signal) {
+      calls.push(request);
+      entered.resolve(signal);
+      return release.promise;
+    },
+  };
+  function script(request: LocalRequest): ModelResponse {
+    calls.push(request);
+    if (messages(request).at(-1)?.role === "toolResult") return { kind: "answer", text: summary };
+    if (messages(request).at(-1)?.content === "Hello") return { kind: "answer", text: "Hi." };
+    return { kind: "ask", input: { botId: bot.id, brief } };
+  }
+  async function close() {
+    view?.close();
+    await session?.close();
+  }
+  t.after(async () => {
+    release.resolve(answer);
+    try {
+      await close();
+    } finally {
+      fs.rmSync(state, { recursive: true, force: true });
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+  async function start(mode: "create" | "resume") {
+    if (mode === "resume") {
+      await close();
+      fs.renameSync(state, join(directory, "initial"));
+    }
+    fs.mkdirSync(state, { mode: 0o700 });
+    session = open({ directory, phone, computer: computer.id, clock, ask: { host, script } }, mode);
+    const selection: { askedBotId: string } = { ...askProfile };
+    view = await openAppRunView(state, session.feed, selection);
+    selection.askedBotId = "other";
+    assert.equal(view.error, undefined);
+    const { url } = await session.serve(view);
+    return { ...session, view, app: { url, token: phone.token } };
+  }
+  async function begin() {
+    const first = await start("create");
+    const { app, feed } = first;
+    await post(app, primary);
+    await waitFor(first, 3);
+    const before = feed.readSince(0);
+    const main = admitted(before, primary);
+    const question = before[2];
+    const card = askCard(bot, undefined, brief);
+    assert.ok(question?.type === "question.asked");
+    assert.deepEqual(question.data, { id: question.data.id, runId: main.id, questions: [card] });
+    const tap = { type: "question.answer", questionId: question.data.id, answers: { [card.question]: "确认" } };
+    const stop = { type: "run.stop", runId: main.id };
+    assert.deepEqual(await get(app, "runs"), { runs: [main] });
+    await replay(app, before);
+    assert.equal(calls.length, 1);
+    return { first, main, before, card, tap, stop };
+  }
+  return {
+    begin, start, close, calls, entered, release, host, bot, phone, computer, other, trigger,
+    revoke: () => { revision++; },
+  };
+}
+
+async function verifyAsk(
+  current: Awaited<ReturnType<ReturnType<typeof askFixture>["start"]>>, main: Run,
+  outcome: "done" | "failed" | "stopped" | "none",
+) {
+  const { app, feed, home } = current;
+  const events = feed.readSince(0);
+  const { row, charges } = receipts();
+  const terminal = events.at(-1)!;
+  const parent = charges.filter(charge => charge.runId === main.id);
+  const amount = parent.reduce((sum, charge) => sum + charge.actualMicros!, 0);
+  const done = outcome === "done";
+  const header: Run = {
+    ...main, status: done ? "done" : "stopped", endedAt: terminal.at, costUsd: amount / 1_000_000, model: alpha.model,
+  };
+  assert.equal(parent.length, done ? 2 : 1);
+  assert.ok(parent.every(charge => charge.status === "settled" && charge.actualMicros! > 0));
+  assert.equal(terminal.type, "run.updated");
+  assert.deepEqual(terminal.data, header);
+  const runs = [header];
+  const children = events.filter(event => event.type === "run.updated" && event.data.kind === "ask");
+  assert.equal(children.length, outcome === "none" ? 0 : 1);
+  assert.equal(charges.length, parent.length + children.length);
+  const child = charges.find(charge => charge.runId !== main.id);
+  if (outcome !== "none") {
+    const approval = events.find(event => event.type === "question.answered");
+    assert.ok(approval && child && child.runId === row.id && child.model === beta.model);
+    assert.equal(child.status, outcome === "stopped" ? "unresolved" : "settled");
+    if (child.status === "settled") assert.ok(child.actualMicros! > 0);
+    const run: Run = {
+      id: child.runId, botId: walk.botId, kind: "ask", parentRunId: main.id, askedBy: "alfred", title: "ask",
+      status: outcome, model: beta.model, startedAt: approval.at, endedAt: terminal.at, files: [],
+      costUsd: (child.actualMicros ?? 0) / 1_000_000,
+      ...(outcome === "stopped" && { error: "Unresolved model charge" }),
+    };
+    const event = events.at(done ? -3 : -2)!;
+    assert.deepEqual(event, { type: "run.updated", id: event.id, at: terminal.at, data: run });
+    assert.ok(main.startedAt <= approval.at && approval.at <= terminal.at);
+    assert.equal(notificationFor(event), undefined);
+    runs.push(run);
+  }
+  if (done) {
+    const reply = events.at(-2)!;
+    assert.ok(reply.type === "message.created" && reply.data.runId === main.id && reply.data.text === summary);
+    assert.equal(reply.at, terminal.at);
+  }
+  const { spend } = home.inspect(main.id);
+  assert.equal(spend.runMicros, BigInt(amount));
+  assert.equal(spend.dayMicros, BigInt(amount + (child?.actualMicros ?? child?.maxMicros ?? 0)));
+  assert.equal(spend.monthMicros, spend.dayMicros);
+  assert.equal(spend.pending.length, outcome === "stopped" ? 1 : 0);
+  if (outcome === "stopped") {
+    assert.deepEqual(await get(app, "settings", 503), { error: "The spend is not available." });
+  } else {
+    const settings = await get(app, "settings") as { spentTodayUsd: number; spentMonthUsd: number };
+    assert.equal(settings.spentTodayUsd, Number(spend.dayMicros) / 1_000_000);
+    assert.equal(settings.spentMonthUsd, settings.spentTodayUsd);
+  }
+  assert.deepEqual(await get(app, "runs"), { runs: runs.toSorted((a, b) => b.startedAt.localeCompare(a.startedAt)) });
+  for (const run of runs) assert.deepEqual(await get(app, "runs/" + run.id), { run, steps: [] });
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE-|bot_answer|provider|message.delta/);
+  assert.doesNotMatch(fs.readFileSync(file, "utf8"), /PRIVATE-|Literally|deviceId|attemptId|bot_answer|Go east/);
+  for (let i = 0; i <= events.length; i++) await replay(app, events, i);
+  return { events, row, charges };
+}
+
+function askCursors(events: ReturnType<typeof homeGateway>["events"]) {
+  return Array.from({ length: events.lastId() + 1 }, (_, cursor) => events.readSince(cursor));
+}
+
+async function reopenAskGateway(f: ReturnType<typeof askFixture>, history: boolean) {
+  const hub = new JobHub();
+  const home = new TurnHome({
+    directory, token: f.phone.token, policy, runCapMicros: 20_000,
+    runtime: piRuntime(request => {
+      f.calls.push(request);
+      return assert.fail();
+    }),
+    computer: { id: f.computer.id, hub, unlocked: () => false },
+  });
+  try {
+    const gateway = homeGateway(home, { ...alpha, disclose: ["text", "tool"] }, undefined,
+      history ? { pairedAsk: f.host, askHistory: true } : { pairedAsk: f.host });
+    return askCursors(gateway.events);
+  } finally {
+    hub.close();
+    await home.close();
+  }
+}
+
+test("a paid ask cannot reopen with a shorter legacy cursor history", { timeout: 60_000 }, async t => {
+  const f = askFixture(t);
+  const { first, main, tap } = await f.begin();
+  f.release.resolve(answer);
+  await post(first.app, tap);
+  await waitFor(first, 7);
+  const saved = await verifyAsk(first, main, "done");
+  const cursors = askCursors(first.gateway.events);
+  assert.equal(cursors.length, 8);
+  await f.close();
+  assert.deepEqual(await reopenAskGateway(f, true), cursors);
+  await assert.rejects(reopenAskGateway(f, false), /Incompatible ask history/);
+  const second = await f.start("resume");
+  assert.deepEqual(askCursors(second.gateway.events), cursors);
+  assert.deepEqual(await verifyAsk(second, main, "done"), saved);
+  assert.deepEqual(f.calls.map(call => call.model), [alpha.model, beta.model, alpha.model]);
+  await f.close();
+  evidence("core", db => {
+    assert.equal(db.prepare("DELETE FROM ask_cards").run().changes, 1);
+  });
+  for (const history of [true, false]) {
+    await assert.rejects(reopenAskGateway(f, history), history ? /Inconsistent paired ask history/ : /Incompatible ask history/);
+    assert.deepEqual(receipts(), { row: saved.row, charges: saved.charges });
+    assert.deepEqual(f.calls.map(call => call.model), [alpha.model, beta.model, alpha.model]);
+  }
+});
+
+test("a persisted ask interrupted before its journal wait stops without publishing a card", { timeout: 60_000 }, async t => {
+  const f = askFixture(t);
+  const first = await f.start("create");
+  const { Journal } = await import("../journal/index.ts");
+  const wait = Journal.prototype.wait;
+  const databases = ["commands", "core"];
+  let prefix: Event[] = [];
+  const snapshot = t.mock.method(Journal.prototype, "wait", function (this: InstanceType<typeof Journal>, ...args: Parameters<typeof wait>) {
+    prefix = first.feed.readSince(0);
+    for (const name of databases) {
+      evidence(name, db => db.prepare("VACUUM INTO ?").run(join(directory, name + ".saved")));
+    }
+    fs.copyFileSync(join(directory, "feed.sqlite"), join(directory, "feed.saved"));
+    return wait.apply(this, args);
+  });
+  await post(first.app, primary);
+  await waitFor(first, 3);
+  snapshot.mock.restore();
+  assert.equal(snapshot.mock.callCount(), 1);
+  assert.equal(prefix.length, 2);
+  const main = admitted(prefix, primary);
+  const question = first.feed.readSince(2)[0];
+  assert.ok(question?.type === "question.asked" && question.data.runId === main.id);
+  const card = askCard(f.bot, undefined, brief);
+  assert.deepEqual(question.data.questions, [card]);
+  await f.close();
+  function restore() {
+    for (const name of databases) {
+      const path = join(directory, name + ".sqlite");
+      for (const suffix of ["-journal", "-wal", "-shm"]) assert.equal(fs.existsSync(path + suffix), false);
+      fs.copyFileSync(join(directory, name + ".saved"), path + ".restore");
+      fs.renameSync(path + ".restore", path);
+    }
+  }
+  restore();
+  fs.renameSync(join(directory, "feed.saved"), join(directory, "feed.sqlite"));
+  assert.equal(evidence("feed", db => db.prepare("SELECT length FROM feed_state WHERE id = 1").get()?.length), 2);
+  const { row, charges } = receipts();
+  assert.equal(row.status, "waiting");
+  assert.equal(row.questionId, question.data.id);
+  assert.equal(row.runId, main.id);
+  assert.equal(charges.length, 1);
+  assert.equal(charges[0]!.runId, main.id);
+  assert.equal(charges[0]!.status, "settled");
+  const second = await f.start("resume");
+  const saved = await verifyAsk(second, main, "none");
+  assert.deepEqual(second.home.events(0).map(event => event.kind), ["accepted", "claimed", "stopped"]);
+  assert.equal(saved.events.length, 3);
+  assert.deepEqual(saved.events.slice(0, 2), prefix);
+  assert.deepEqual({ ...saved.row }, { ...row, status: "cancelled" });
+  assert.deepEqual(saved.charges, charges);
+  assert.equal(second.gateway.events.question(question.data.id), undefined);
+  const cursors = askCursors(second.gateway.events);
+  await post(second.app, primary, 200);
+  await post(second.app, { type: "question.answer", questionId: question.data.id, answers: { [card.question]: "确认" } }, 404);
+  assert.deepEqual(askCursors(second.gateway.events), cursors);
+  assert.deepEqual(second.feed.readSince(0), saved.events);
+  await f.close();
+  assert.deepEqual(await reopenAskGateway(f, true), cursors);
+  assert.deepEqual(receipts(), { row: saved.row, charges });
+  evidence("core", db => {
+    assert.equal(db.prepare("UPDATE ask_cards SET terminal = NULL WHERE terminal IS NOT NULL").run().changes, 1);
+  });
+  await assert.rejects(reopenAskGateway(f, true));
+  assert.deepEqual(receipts(), { row: saved.row, charges });
+  assert.deepEqual(f.calls.map(call => call.model), [alpha.model]);
+  for (const boundary of ["before", "after"]) {
+    await t.test("recovery interrupted " + boundary + " journal stop", async t => {
+      restore();
+      const stop = Journal.prototype.stop;
+      const fault = t.mock.method(Journal.prototype, "stop", function (
+        this: InstanceType<typeof Journal>, ...args: Parameters<typeof stop>
+      ) {
+        assert.deepEqual(args, ["owner", main.id]);
+        if (boundary === "after") assert.equal(stop.apply(this, args).status, "applied");
+        throw new Error("Interrupted recovery");
+      });
+      try {
+        await assert.rejects(reopenAskGateway(f, true), /Interrupted recovery/);
+      } finally {
+        fault.mock.restore();
+      }
+      assert.equal(fault.mock.callCount(), 1);
+      const interrupted = receipts();
+      assert.deepEqual({ ...interrupted.row }, { ...row, status: "cancelled" });
+      assert.deepEqual(interrupted.charges, charges);
+      const kinds = evidence("commands", db => db.prepare(
+        "SELECT json_extract(body, '$.kind') AS kind FROM journal_events ORDER BY id",
+      ).all().map(event => event.kind));
+      assert.deepEqual(kinds, boundary === "after" ? ["accepted", "claimed", "stopped"] : ["accepted", "claimed"]);
+      const recovered = await reopenAskGateway(f, true);
+      const events = recovered[0]!;
+      assert.equal(events.length, 3);
+      const at = events[2]!.at;
+      assert.deepEqual(events, [...prefix, {
+        id: 3, at, type: "run.updated",
+        data: { ...main, status: "stopped", endedAt: at, model: alpha.model, costUsd: charges[0]!.actualMicros! / 1_000_000 },
+      }]);
+      assert.deepEqual(recovered, Array.from({ length: 4 }, (_, cursor) => events.slice(cursor)));
+      assert.deepEqual(receipts(), interrupted);
+      assert.deepEqual(await reopenAskGateway(f, true), recovered);
+      assert.deepEqual(receipts(), interrupted);
+      assert.deepEqual(f.calls.map(call => call.model), [alpha.model]);
+    });
+  }
+});
+
+test("paired ask history preserves terminal headers, literal card and immutable public cursors", { timeout: 60_000 }, async t => {
+  const f = askFixture(t);
+  const { first, main, before, tap } = await f.begin();
+  const { app, feed } = first;
+  for (const device of [f.other, f.computer, f.trigger]) {
+    await get(app, "runs", 403, device.token);
+    await post({ ...app, token: device.token }, tap, 403);
+  }
+  await post(app, { ...primary, clientId: "typed", text: "确认" }, 409);
+  await post(app, { ...tap, questionId: "stale" }, 404);
+  const copy = first.gateway.events.readSince(0)[2];
+  assert.ok(copy?.type === "question.asked");
+  copy.data.questions[0]!.question = "Changed";
+  assert.deepEqual(feed.readSince(0), before);
+  const notices: unknown[] = [];
+  feed.subscribe(event => notices.push(event));
+  await post(app, tap);
+  await f.entered.promise;
+  const child = receipts().row;
+  assert.equal(child.status, "uncertain");
+  assert.deepEqual(await get(app, "runs"), { runs: [main] });
+  await post(app, { type: "run.stop", runId: child.id }, 404);
+  await post(app, tap, 404);
+  assert.deepEqual(feed.readSince(3).map(event => event.type), ["question.answered"]);
+  assert.ok(first.store.append("document.removed", { id: "r4f7ma" }));
+  f.release.resolve(answer);
+  await waitFor(first, 8);
+  const saved = await verifyAsk(first, main, "done");
+  assert.deepEqual(notices, saved.events.slice(3));
+  assert.deepEqual(saved.events[3]!.data, { runId: main.id, id: tap.questionId, answers: tap.answers });
+  assert.equal(saved.row.status, "done");
+  assert.deepEqual(f.calls.map(call => call.model), [alpha.model, beta.model, alpha.model]);
+  const wrapped = wrappedAnswer({ kind: "done", botId: f.bot.id, botName: f.bot.name, runId: String(child.id), answer: answer.text });
+  assert.deepEqual(messages(f.calls[2]!).at(-1)?.content, [{ type: "text", text: wrapped }]);
+  f.host.store.update(f.bot.id, { name: "Renamed", instructions: "New PRIVATE-role" });
+  const second = await f.start("resume");
+  await post(second.app, primary, 200);
+  await post(second.app, tap, 404);
+  assert.deepEqual(await verifyAsk(second, main, "done"), saved);
+  assert.equal(f.calls.length, 3);
+  await post(second.app, { ...primary, clientId: "plain", text: "Hello" });
+  await waitFor(second, 12);
+  assert.deepEqual(second.feed.readSince(0, 8), saved.events);
+  assert.equal(second.feed.readSince(8).filter(event => event.type === "run.updated" && event.data.kind === "ask").length, 0);
+  assert.equal(f.calls.length, 4);
+});
+
+for (const action of ["decline", "restart", "stale", "budget", "reject", "stop", "close"] as const) {
+  test("paired ask history records only admitted work on " + action, { timeout: 45_000 }, async t => {
+    const f = askFixture(t, action === "budget" ? 0.00001 : undefined);
+    const { first, main, before, tap, card, stop } = await f.begin();
+    const { app, feed } = first;
+    const interrupted = action === "stop" || action === "close";
+    let outcome: "stopped" | "failed" | "none" = "none";
+    if (action === "decline") {
+      await post(app, { ...tap, answers: { [card.question]: "不要" } });
+    } else if (action === "stale" || action === "reject" || action === "budget") {
+      if (action === "stale") feed.subscribe(event => { if (event.type === "question.answered") f.revoke(); });
+      if (action === "reject") {
+        outcome = "failed";
+        f.release.resolve({ kind: "ask", input: { botId: "other", brief: "Nested" } });
+      }
+      const work = first.home.drive(main.id);
+      await post(app, tap);
+      assert.equal(await work, "waiting");
+      assert.deepEqual(feed.readSince(3).map(event => event.type), ["question.answered", "run.updated"]);
+      await post(app, stop);
+    } else if (interrupted) {
+      outcome = "stopped";
+      await post(app, tap);
+      const signal = await f.entered.promise;
+      if (action === "close") await f.close();
+      else await post(app, stop);
+      assert.equal(signal.aborted, true);
+      f.release.resolve(answer);
+    }
+    const saved = action === "restart" || action === "close" ? undefined : await verifyAsk(first, main, outcome);
+    const second = await f.start("resume");
+    if (action === "close" && second.home.inspect(main.id).state === "waiting") await post(second.app, stop);
+    const replayed = await verifyAsk(second, main, outcome);
+    if (saved) assert.deepEqual(replayed, saved);
+    assert.deepEqual(replayed.events.slice(0, 3), before);
+    if (action === "restart") {
+      assert.deepEqual(replayed.events[3]?.data, { runId: main.id, id: tap.questionId, answers: {}, cancelled: true });
+    }
+    await post(second.app, primary, 200);
+    await post(second.app, tap, 404);
+    assert.equal(f.calls.length, outcome === "none" ? 1 : 2);
+    assert.deepEqual(receipts().charges, replayed.charges);
+  });
+}
+
+test("ask history requires matching profiles even before a card is shown", async t => {
+  const f = askFixture(t);
+  const first = await f.start("create");
+  const scratch = () => {
+    const path = fs.mkdtempSync(join(temp, "other-"));
+    t.after(() => fs.rmSync(path, { recursive: true, force: true }));
+    return path;
+  };
+  for (const profile of [undefined, selected, { askedBotId: "other" }, { ...askProfile, ...selected }, { ...askProfile, costUsd: 0 }]) {
+    await assert.rejects(openAppRunView(scratch(), first.feed, profile));
+  }
+  const binding = { owner: "owner", home: "host", store: "history" };
+  const store = new EventLog(join(directory, "alternate.jsonl"));
+  const database = join(directory, "alternate.sqlite");
+  const options = { binding, store, database, onError: assert.fail };
+  assert.throws(() => new AppFeed({
+    ...options, home: first.gateway.events, mode: "create", binding: { ...binding, owner: "other" },
+  }));
+  new AppFeed({ ...options, home: first.gateway.events, mode: "create" }).close();
+  await f.close();
+  const hub = new JobHub();
+  const home = new TurnHome({
+    directory, token: f.phone.token, policy, runtime: piRuntime(() => assert.fail()), runCapMicros: 20_000,
+    computer: { id: f.computer.id, hub, unlocked: () => false },
+  });
+  try {
+    assert.throws(() => homeGateway(home, alpha, undefined, { askHistory: true }));
+    const legacy = homeGateway(home, alpha, undefined, { pairedAsk: f.host });
+    assert.throws(() => new AppFeed({ ...options, home: legacy.events, mode: "resume" }));
+    const feed = new AppFeed({ ...options, database: join(directory, "legacy.sqlite"), home: legacy.events, mode: "create" });
+    try {
+      await assert.rejects(openAppRunView(scratch(), feed, askProfile));
+    } finally {
+      feed.close();
+    }
+  } finally {
+    hub.close();
+    await home.close();
+  }
+  const next = await f.start("resume");
+  assert.throws(() => new AppFeed({
+    ...options, database: join(directory, "legacy.sqlite"), home: next.gateway.events, mode: "resume",
+  }));
+  assert.deepEqual(f.calls, []);
+});
+
+test("ask history refuses altered authority, substituted models, duplicate calls and invalid time", { timeout: 45_000 }, async t => {
+  const f = askFixture(t);
+  const { first, tap, main } = await f.begin();
+  f.release.resolve(answer);
+  await post(first.app, tap);
+  await waitFor(first, 7);
+  const { row } = await verifyAsk(first, main, "done");
+  await f.close();
+  const hub = new JobHub();
+  t.after(() => hub.close());
+  async function read(host = f.host, token = f.phone.token) {
+    const home = new TurnHome({
+      directory, token, policy, runtime: piRuntime(() => assert.fail()), runCapMicros: 20_000,
+      computer: { id: f.computer.id, hub, unlocked: () => false },
+    });
+    try {
+      const gateway = homeGateway(home, { ...alpha, disclose: ["text", "tool"] }, undefined, {
+        pairedAsk: host, askHistory: true,
+      });
+      return gateway.events.readSince(0);
+    } finally {
+      await home.close();
+    }
+  }
+  assert.equal((await read()).length, 7);
+  await assert.rejects(read(f.host, f.other.token));
+  await assert.rejects(read({ ...f.host, botId: "other" }));
+  await assert.rejects(read({ ...f.host, choice: { ...alpha, disclose: ["text"] } }));
+  const cases = [
+    "UPDATE ask_cards SET child = parent",
+    "DELETE FROM ask_cards",
+    "UPDATE ask_cards SET reservation = NULL",
+    "UPDATE gateway_charges SET charge = json_set(charge, '$.micros', 0)",
+    "UPDATE home_asks_v1 SET question = json_set(question, '$.questions[0].question', 'Write?')",
+    "UPDATE home_asks_v1 SET request = json_set(request, '$.botId', 'other')",
+    "UPDATE home_asks_v1 SET id = runId",
+    "UPDATE turn_devices SET device = 'other' WHERE action = 'ask'",
+    "UPDATE turn_calls SET response = NULL WHERE run = '" + row.id + "'",
+    "UPDATE turn_calls SET response = '{}' WHERE run = '" + main.id + "' AND phase = 'initial'",
+    "UPDATE budget_attempts SET runId = '" + main.id + "' WHERE runId = '" + row.id + "'",
+    "UPDATE budget_attempts SET model = 'other' WHERE runId = '" + row.id + "'",
+    "UPDATE budget_attempts SET actualMicros = actualMicros + 1 WHERE runId = '" + row.id + "'",
+    "DELETE FROM budget_attempts WHERE runId = '" + row.id + "'",
+    "INSERT INTO turn_calls VALUES ('different', '" + row.id + "', 'other', 'initial', NULL)",
+    "UPDATE model_proposals SET card = json_set(card, '$.assignment.bot', 'other') WHERE json_extract(card, '$.assignment.turn') = '" + row.id + "'",
+    "UPDATE journal_events SET at = '2000-01-01T00:00:00.000Z' WHERE json_extract(body, '$.kind') = 'resumed'",
+    "UPDATE journal_events SET at = '2000-01-01T00:00:00.000Z' WHERE eventKey = 'terminal'",
+  ];
+  for (const sql of cases) {
+    const name = sql.includes("journal_events") ? "commands" : "core";
+    const path = join(directory, name + ".sqlite");
+    evidence(name, db => {
+      db.prepare("VACUUM INTO ?").run(path + ".saved");
+      assert.equal(db.prepare(sql).run().changes, 1);
+      if (sql.includes("home_asks_v1")) db.exec("UPDATE home_asks_meta SET changed = 0");
+    });
+    await assert.rejects(read(), sql);
+    fs.renameSync(path + ".saved", path);
+  }
+  assert.equal((await read()).length, 7);
+  assert.equal(f.calls.length, 3);
 });

@@ -17,6 +17,7 @@ export interface FeedOptions {
 
 export class AppFeed implements ApiEvents {
   readonly #index: FeedIndex;
+  readonly #askedBotId?: string;
   readonly #report: FeedOptions["onError"];
   readonly #listeners = new Set<EventListener>();
   readonly #detach: (() => void)[] = [];
@@ -31,8 +32,11 @@ export class AppFeed implements ApiEvents {
       throw new Error("An app feed requires home deliveries, a dedicated store log and an error handler");
     }
     this.#report = onError;
+    const profile = Deliveries.askProfile(home);
+    if (profile && profile.owner !== binding.owner) throw new Error("Mismatched ask owner");
+    this.#askedBotId = profile?.botId;
     const results = initiative === undefined ? undefined : Initiative.deliveries(initiative, binding.owner, binding.bot, store);
-    this.#index = new FeedIndex(database, mode, binding, { home, store, initiative: results });
+    this.#index = new FeedIndex(database, mode, binding, { home, store, initiative: results }, profile?.generation);
     this.#sent = this.#index.length;
     this.#queued = this.#sent;
     try {
@@ -43,6 +47,10 @@ export class AppFeed implements ApiEvents {
       this.close();
       throw error;
     }
+  }
+
+  static askedBotId(feed: AppFeed) {
+    return feed.#askedBotId;
   }
 
   #checkOpen() {

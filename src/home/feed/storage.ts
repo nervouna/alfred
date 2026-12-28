@@ -131,9 +131,10 @@ export class FeedIndex {
   #view?: InitiativeView;
   #run?: string;
 
-  constructor(path: string, mode: "create" | "resume", binding: Binding, readers: Readers) {
+  constructor(path: string, mode: "create" | "resume", binding: Binding, readers: Readers, askGeneration?: string) {
     this.#readers = readers;
-    const key = identity(binding, readers.initiative);
+    const original = identity(binding, readers.initiative);
+    const key = askGeneration ? hash(original, "ask", askGeneration) : original;
     this.#view = readers.initiative?.snapshot();
     const target = targets(readers, this.#view);
     if (mode === "create") tail(this.#positions, target);
