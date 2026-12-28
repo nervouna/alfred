@@ -22,6 +22,7 @@ export interface Scratch {
   mode: "create" | "resume";
   binding: string;
   owner: { id: string; token: string };
+  busyText?: true;
   direct?: DirectHost;
   listing?: () => {
     principal: "owner";
@@ -178,7 +179,8 @@ function bindCatalogs(options: Scratch, botId: string) {
 }
 
 export function provision(options: Scratch) {
-  const { directory, state, transport, mode, binding, direct, speech, listing } = options;
+  const { directory, state, transport, mode, binding, direct, speech, listing, busyText } = options;
+  if (busyText !== undefined) check(busyText === true && direct === undefined && speech === undefined);
   if (listing !== undefined) check(direct !== undefined && typeof listing === "function");
   const owner = { ...options.owner };
   const record = speech?.record;
@@ -262,6 +264,7 @@ export function provision(options: Scratch) {
       stamp.push(listed.scope, JSON.stringify(phone), privatePath(file, false), String(fs.lstatSync(file, { bigint: true }).ctimeNs));
     }
     if (speech) stamp.push("synthetic-speech");
+    if (busyText) stamp.push("synthetic-busy-text");
     if (catalogs) {
       catalogs.verifySources();
       stamp.push("read-synthetic-catalogs", catalogs.scope);
@@ -284,7 +287,11 @@ export function provision(options: Scratch) {
     const current = devices.authenticate(owner.token);
     check(current && current.id === owner.id && !current.role && !current.push);
     if (speech) check(options.speech === speech && speech.record === record && speech.observe === observe);
-    if (profile || speech) {
+    if (busyText) {
+      check(options.busyText === busyText && options.binding === binding && options.speech === undefined);
+      check(options.listing === undefined && options.catalogs === undefined);
+    }
+    if (profile || speech || busyText) {
       check(options.direct === direct && options.owner.id === owner.id && options.owner.token === owner.token);
       check(devices.list().filter(device => device.id === owner.id).length === 1);
       profile?.verify();
@@ -297,7 +304,7 @@ export function provision(options: Scratch) {
     check(source() === sources.home);
   }
   verify();
-  return { owner, direct, speech, devices, sources, database, workspace, verify, verifyResponse, profile, listedBot: listed?.bot, catalogs };
+  return { owner, direct, speech, busyText, devices, sources, database, workspace, verify, verifyResponse, profile, listedBot: listed?.bot, catalogs };
 }
 
 export class Resources {

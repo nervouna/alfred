@@ -643,3 +643,82 @@ for (const damage of ["route", "receipt", "charge", "selection"] as const) {
     assert.ok(!f.facts().some(item => item.kind === "done"));
   });
 }
+
+test("current-target admission binds synchronously and never falls back to idle after a stop", async t => {
+  const f = fixture(t);
+  const home = new TurnHome(f.options);
+  try {
+    const g = homeGateway(home, choice, undefined, { busyText: "current" });
+    const original = g.admit(first);
+    const early = g.admit(second);
+    assert.deepEqual(await Promise.all([original, early]), ["accepted", "conflict"]);
+    await until(() => f.calls.length === 1);
+    const target = home.busyTarget();
+    assert.ok(target);
+    const queued = g.admit(second);
+    assert.equal(home.busyTarget(), undefined);
+    const retry = g.admit(second);
+    const competing = g.admit(third);
+    const stop = g.handler.stopRun(target.runId);
+    const late = g.admit({ ...third, clientId: "late" });
+    assert.deepEqual(await Promise.all([queued, retry, competing, stop, late]), ["conflict", "conflict", "conflict", true, "conflict"]);
+    assert.equal(await g.admit(first), "duplicate");
+    assert.deepEqual(f.facts().map(event => event.kind), ["accepted", "claimed", "stopped"]);
+    assert.equal(f.calls.length, 1);
+  } finally {
+    f.one.resolve(answer("Late first answer"));
+    await home.close();
+  }
+});
+
+test("concurrent admissions join only the matching receipt and recheck its original route", async t => {
+  const f = fixture(t);
+  const home = new TurnHome(f.options);
+  try {
+    const g = homeGateway(home, choice, undefined, { busyText: "current" });
+    assert.equal(await g.admit(first), "accepted");
+    await until(() => f.calls.length === 1);
+    const attempts = [
+      g.admit(second), g.admit({ ...second, input: "text" }), g.admit({ ...second, text: "Changed" }),
+      g.admit(third), g.admit(first),
+    ];
+    assert.deepEqual(await Promise.all(attempts), ["accepted", "duplicate", "conflict", "conflict", "duplicate"]);
+    assert.equal(f.calls.length, 1);
+    alter(f.directory, "commands", "DELETE FROM gateway_routes WHERE clientId='again'");
+    assert.equal(await g.admit(second), "conflict");
+    assert.equal(await g.admit(first), "conflict");
+    assert.deepEqual(f.facts().map(event => event.kind), ["accepted", "claimed", "steered"]);
+  } finally {
+    f.one.resolve(answer("Late first answer"));
+    await home.close();
+  }
+});
+
+test("two attempts for the same client ID both fail when the queue cannot save its receipt", async t => {
+  const f = fixture(t);
+  const home = new TurnHome(f.options);
+  try {
+    const g = homeGateway(home, choice, undefined, { busyText: "current" });
+    assert.equal(await g.admit(first), "accepted");
+    await until(() => f.calls.length === 1);
+    const target = home.busyTarget();
+    assert.ok(target);
+    f.journal.exec("BEGIN IMMEDIATE");
+    try {
+      const pending = g.admit(second);
+      const retry = g.admit(second);
+      assert.deepEqual(await Promise.all([pending, retry]), ["conflict", "conflict"]);
+      assert.deepEqual((await f.inputs(target.runId)).map(item => item.status), ["placed", "queued"]);
+    } finally {
+      f.journal.exec("ROLLBACK");
+    }
+    f.one.resolve(answer("Late answer"));
+    assert.equal(await home.drive(target.runId), "waiting");
+    assert.equal(await g.admit(second), "conflict");
+    assert.equal(f.stored.lookup("owner", second), undefined);
+    assert.deepEqual(f.facts().map(event => event.kind), ["accepted", "claimed", "waiting"]);
+    assert.equal(f.calls.length, 1);
+  } finally {
+    await home.close();
+  }
+});

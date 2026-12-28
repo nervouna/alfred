@@ -100,7 +100,7 @@ export class TurnHome {
   #pairedAsk?: { host: PairedAskHost; refresh(): void };
   #askHistory?: AskHistory;
   #pendingAsk?: { runId: string; id: string; apply?: AskTap; resolve(approved: boolean): void };
-  #busy?: { choice: Choice; restoredThrough: number; refresh(): void; live?: TextSession };
+  #busy?: { choice: Choice; current: boolean; restoredThrough: number; refresh(): void; live?: TextSession };
   #closing?: Promise<void>;
   #credited?: string;
   #active?: { runId: string; controller: AbortController; closing: PromiseWithResolvers<void>; work: Promise<State> };
@@ -404,7 +404,7 @@ export class TurnHome {
       !/\bBearer\s+\S+/i.test(text) && !this.containsCredential(clientId + "\n" + text);
   }
 
-  bindBusyText(choice: Choice | undefined, refresh: () => void) {
+  bindBusyText(choice: Choice | undefined, refresh: () => void, current = false) {
     this.#authorize();
     if (this.#busy) throw new Error("Busy text already bound");
     if (!choice) {
@@ -419,17 +419,22 @@ export class TurnHome {
         dictation || image || search || page || find || initiative || this.#pairedAsk || this.#active ||
         !this.#supports(choice) || !isDeepStrictEqual(choice.disclose, ["text"])) throw new Error("Incompatible busy text profile");
     const history = this.events(0);
-    this.#busy = { choice, refresh, restoredThrough: history.at(-1)?.id ?? 0 };
+    const last = history.at(-1);
+    this.#busy = { choice, current, refresh, restoredThrough: last?.id ?? 0 };
     for (const event of history) {
       if (event.kind === "accepted") this.#checkText(event.runId);
       if (event.kind === "replied" || (event.kind === "done" && event.answer)) {
         this.#textReceipt(event.runId, event.text, event.answer!);
       }
     }
+    if (current && last?.kind === "accepted" && !this.#models.inspect(this.#assignment(last.runId))) {
+      this.#authorize();
+      if (this.#journal.stop(this.#owner, last.runId).status !== "applied") throw new Error("Text recovery failed");
+    }
   }
 
   #checkText(runId: string) {
-    const choice = this.#busy!.choice;
+    const { choice, current } = this.#busy!;
     const run = this.#run(runId);
     const { intent, steering } = run;
     this.#destination(intent, choice);
@@ -444,6 +449,14 @@ export class TurnHome {
     }
     const assignment = this.#assignment(runId);
     const model = this.#models.inspect(assignment);
+    if (!model && current && (run.state === "accepted" || run.state === "stopped")) {
+      const claimed = this.events(0).some(event => event.runId === runId && event.kind === "claimed");
+      const proposal = this.#core.prepare("SELECT 1 FROM model_proposals WHERE json_extract(card, '$.assignment.turn') = ?").get(runId);
+      if (claimed || proposal || this.#history.attempts(runId).length || this.#budget.report(this.#owner, runId).runCapMicros !== null) {
+        throw new Error("Incomplete text selection");
+      }
+      return run;
+    }
     if (!model && run.state === "accepted") return run;
     const row = this.#core.prepare("SELECT proposal FROM model_turns WHERE turn = ? AND scope = ?")
       .get(runId, JSON.stringify([this.#owner, bot, bot, "primary"]));
@@ -492,12 +505,48 @@ export class TurnHome {
     return target;
   }
 
-  async submitBusy(command: MessageSend, observed: BusyTextTarget): Promise<"accepted" | "duplicate" | "conflict" | "unsupported"> {
-    this.#authorize();
+  #textMessage(command: MessageSend) {
     const parsed = MessageSendSchema.safeParse(command);
     if (!parsed.success || parsed.data.botId || parsed.data.files || parsed.data.input === "voice" ||
-        !this.#plain(parsed.data) || !parsed.data.text.isWellFormed() || parsed.data.text.includes("\0")) return "unsupported";
-    const { text, clientId } = parsed.data;
+        !this.#plain(parsed.data) || !parsed.data.text.isWellFormed() || parsed.data.text.includes("\0")) return;
+    return parsed.data;
+  }
+
+  #textRetry(message: MessageSend): "duplicate" | "conflict" | undefined {
+    const prior = this.#journal.lookup(this.#owner, message);
+    if (!prior || prior.status === "conflict") return prior?.status;
+    try {
+      this.#checkText(prior.receipt.runId);
+      return "duplicate";
+    } catch {
+      return "conflict";
+    }
+  }
+
+  admitCurrentText(command: MessageSend) {
+    this.#authorize();
+    const busy = this.#busy;
+    const message = this.#textMessage(command);
+    if (!busy?.current || !message) return "unsupported" as const;
+    const prior = this.#textRetry(message);
+    if (prior) return prior;
+    const pending = busy.live?.admission;
+    if (pending) {
+      return pending.then(() => {
+        this.#authorize();
+        return this.#textRetry(message) ?? "conflict" as const;
+      }, () => "conflict" as const);
+    }
+    const target = this.busyTarget();
+    if (target) return this.submitBusy(message, target);
+    if (this.#active) return "conflict" as const;
+  }
+
+  async submitBusy(command: MessageSend, observed: BusyTextTarget): Promise<"accepted" | "duplicate" | "conflict" | "unsupported"> {
+    this.#authorize();
+    const message = this.#textMessage(command);
+    if (!message) return "unsupported";
+    const { text, clientId } = message;
     const busy = this.#busy;
     if (!busy || !observed || !RunStopSchema.shape.runId.safeParse(observed.runId).success) return "conflict";
     const { runId, position } = observed;
@@ -664,7 +713,8 @@ export class TurnHome {
     if (intent.files && (!upload || !isDeepStrictEqual(intent.files, [upload.file]))) throw new Error("Attachment unavailable");
     const find = this.#findFor(intent.clientId);
     if (find && choice !== undefined && !isDeepStrictEqual(route.choice, choice)) throw new Error("Destination changed");
-    if (saved !== this.#route(intent, find ? route.choice : choice ?? route.choice, upload, target, route.identity)) {
+    const identity = this.#busy ? undefined : route.identity;
+    if (saved !== this.#route(intent, find ? route.choice : choice ?? route.choice, upload, target, identity)) {
       throw new Error("Destination changed");
     }
     return upload;

@@ -18,23 +18,27 @@ interface Profiles {
 }
 
 type Gateway = ReturnType<typeof gateway>["api"];
+type TextGateway = Omit<Gateway, "admit"> & { admit: NonNullable<ApiOptions["admit"]> };
 
+export function homeGateway(home: TurnHome, approved: Choice, targets: undefined, options: { busyText: "current" }): TextGateway;
 export function homeGateway(
   home: TurnHome, approved: Choice, targets: ReadonlyMap<string, BusyTextTarget>, options: { busyText: true },
-): Omit<Gateway, "admit"> & { admit: NonNullable<ApiOptions["admit"]> };
+): TextGateway;
 export function homeGateway(home: TurnHome, approved: Choice, targets?: ReadonlyMap<string, SteeringTarget>, options?: Profiles): Gateway;
 export function homeGateway(
-  home: TurnHome, approved: Choice, targets?: ReadonlyMap<string, SteeringTarget>, options?: Profiles & { busyText?: true },
+  home: TurnHome, approved: Choice, targets?: ReadonlyMap<string, SteeringTarget>, options?: Profiles & { busyText?: true | "current" },
 ) {
   const busy = options?.busyText;
-  if (busy && (busy !== true || !targets || options.direct || options.pairedAsk || options.askHistory)) {
-    throw new Error("Incompatible busy text gateway");
+  if (options && busy !== undefined) {
+    const valid = busy === "current" ? targets === undefined : busy === true && !!targets;
+    if (!valid || options.direct || options.pairedAsk || options.askHistory) throw new Error("Incompatible busy text gateway");
   }
   const { api } = gateway(home, approved, targets, false, options?.direct, options?.pairedAsk, options?.askHistory, busy);
   if (!busy) return api;
   return {
     ...api,
     admit(command: Extract<Command, { type: "message.send" }>) {
+      if (busy === "current") return home.admitCurrentText(command) ?? api.admit(command);
       if (!targets?.has(command.clientId)) return api.admit(command);
       const target = targets.get(command.clientId);
       if (!target || !("attemptId" in target)) return "conflict" as const;
@@ -73,14 +77,14 @@ function runnerWait(facts: JournalEvent[]) {
 
 function gateway(
   home: TurnHome, approved: Choice, targets: ReadonlyMap<string, SteeringTarget> | undefined, automatic: boolean, paired = false,
-  pairedAsk?: PairedAskHost, askHistory = false, busy = false,
+  pairedAsk?: PairedAskHost, askHistory = false, busy?: true | "current",
 ) {
   const choice = ChoiceSchema.parse(approved);
   if (!destinations.some((item) => item.provider === choice.provider && item.model === choice.model)) {
     throw new Error("Unsupported destination");
   }
   if (askHistory && (askHistory !== true || paired || !pairedAsk)) throw new Error("Incompatible ask history");
-  home.bindBusyText(busy ? choice : undefined, () => events.refresh());
+  home.bindBusyText(busy ? choice : undefined, () => events.refresh(), busy === "current");
   const answerAsk = home.bindPairedAsk(pairedAsk, () => events.refresh(), id => handler.stopRun(id), askHistory ? choice : undefined);
   const facts = home.events(0);
   const latest = facts.at(-1);

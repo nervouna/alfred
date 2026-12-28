@@ -41,18 +41,19 @@ async function interruptible<T>(signal: AbortSignal, invoke: () => T | Promise<T
   }
 }
 
-async function recover(home: TurnHome, device: string) {
+async function recover(home: TurnHome, device: string, busyText?: true) {
   const direct = home.direct;
   if (direct) {
     const facts = home.pairedEvents(0);
     const last = facts.findLast(fact => fact.conversationId === direct.botId);
     if (last?.kind === "accepted") check(await direct.stop(last.runId));
   }
+  const gateway = busyText && homeGateway(home, choice, undefined, { busyText: "current" });
   const history = home.events(0);
   const last = history.at(-1);
-  if (!last || last.kind === "done" || last.kind === "failed" || last.kind === "stopped") return;
+  if (!last || last.kind === "done" || last.kind === "failed" || last.kind === "stopped") return gateway;
   const { model, operation, devices, attempts, spend } = home.inspect(last.runId);
-  if (last.kind === "accepted" && !model) {
+  if (!gateway && last.kind === "accepted" && !model) {
     const prior = history.at(-2);
     check(!prior || prior.kind === "done" || prior.kind === "failed" || prior.kind === "stopped");
     check(home.authorizeApp(device) && !operation && !attempts.length && spend.runCapMicros === null);
@@ -61,14 +62,17 @@ async function recover(home: TurnHome, device: string) {
     return;
   }
   check(!operation && devices.submit === device && isDeepStrictEqual(model?.choice, choice));
-  home.bindDestination(last.runId, choice);
+  if (!gateway) home.bindDestination(last.runId, choice);
   if (last.kind !== "waiting") check(await home.drive(last.runId) === "waiting");
+  return gateway;
 }
 
 export async function openPrivateHome(options: PrivateHomeOptions) {
   const { answer, directory, mode, state, transport } = options;
   check(typeof answer === "function");
-  const { owner, direct, speech, devices, sources, database, workspace, verify, verifyResponse, profile, listedBot, catalogs } = provision(options);
+  const {
+    owner, direct, speech, busyText, devices, sources, database, workspace, verify, verifyResponse, profile, listedBot, catalogs,
+  } = provision(options);
   const listing = listedBot && JSON.stringify({ bots: [listedBot] });
   const pairedSpeech: true | undefined = speech ? true : undefined;
   const closingSpeech = new AbortController();
@@ -199,9 +203,9 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
     });
     home = session.home;
     verifyBot();
-    await recover(home, owner.id);
+    const textGateway = await recover(home, owner.id, busyText);
     verify();
-    const gateway = homeGateway(home, choice, undefined, selected && { direct: true });
+    const gateway = textGateway ?? homeGateway(home, choice, undefined, selected && { direct: true });
     const changes = new EventLog(join(directory, "changes.jsonl"));
     const cursor = new AppFeed({
       database, mode, binding: sources, home: gateway.events, store: changes, onError: invalidate,
