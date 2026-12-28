@@ -31,9 +31,11 @@ final class DraftReopenUITests: XCTestCase {
         }
         XCTAssertGreaterThanOrEqual(latest, 7, "the seeded run's parts did not show: is the stack running with --seed-draft?\n\(app.debugDescription)")
 
-        element("chat.header.back", in: app).tap()
+        let back = try XCTUnwrap(backButtonCenter(in: app), "no enabled, hittable back button in the chat")
+        back.tap()
         let row = element("chats.row.alfred", in: app)
         XCTAssertTrue(row.waitForExistence(timeout: patience), "the list did not come back")
+        XCTAssertNil(backButtonCenter(in: app), "the chat's back button is still available on the list")
         row.tap()
         XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience), "the chat did not open again")
         // The list opens at its end, so the parts before are off the screen: the newest part it shows is the check.
@@ -41,6 +43,22 @@ final class DraftReopenUITests: XCTestCase {
         XCTAssertFalse(shown.isEmpty, "no part of the draft showed when the chat opened again\n\(app.debugDescription)")
         let newest = shown.max() ?? -1
         XCTAssertGreaterThanOrEqual(newest, latest, "part \(latest) was shown before the chat closed, and only \(newest) when it opened again\n\(app.debugDescription)")
+    }
+
+    @MainActor
+    private func backButtonCenter(in app: XCUIApplication) -> XCUICoordinate? {
+        let back = element("chat.header.back", in: app)
+        guard back.exists, back.isEnabled, back.isHittable else { return nil }
+
+        let frame = back.frame
+        let bar = element("chat.header.bar", in: app).frame
+        XCTAssertEqual(frame.width, 44, accuracy: 1)
+        XCTAssertEqual(frame.height, 44, accuracy: 1)
+        XCTAssertTrue(app.frame.contains(frame), "the back button is off screen: \(frame)")
+        XCTAssertTrue(bar.insetBy(dx: -1, dy: -1).contains(frame), "the back button is outside the header: \(frame) in \(bar)")
+        XCTAssertLessThan(frame.midX, bar.midX)
+        XCTAssertEqual(frame.midY, bar.midY, accuracy: 1)
+        return back.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
     }
 
     /// The indexes of the draft's parts on screen (`message.draft` is the first, `message.draft.<n>` the others), read
