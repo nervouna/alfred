@@ -15,6 +15,7 @@ export interface Dispatch {
   selected?: SelectedPage | SelectedFind;
   search?: SelectedSearch;
   steering?: Steering;
+  dictated: boolean;
   models: ModelPolicy;
   budget: Budget;
   assignment: Assignment;
@@ -106,7 +107,7 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
       let micros: number | null = 0;
       let response: ModelResponse;
       try {
-        if ((source || turn.search) && !turn.active()) return { kind: "transport" };
+        if ((source || turn.search || turn.dictated) && !turn.active()) return { kind: "transport" };
         micros = null;
         const receipt = await prepared.invoke();
         response = receipt.response;
@@ -130,7 +131,7 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
       if (response.kind === "page" || response.kind === "glob" || response.kind === "grep") {
         if (hasTool || response.kind !== turn.selected?.kind || !turn.selected.matches(response.input)) blocked = "Tool unavailable";
       }
-      if ((textOnly || turn.note) && response.kind === "write") blocked = "write unavailable";
+      if ((textOnly || turn.note || turn.dictated) && response.kind === "write") blocked = "write unavailable";
       if (response.kind === "read" && (textOnly || hasTool || !turn.note?.matches(response.input))) blocked = "read unavailable";
       if (hasTool && response.kind === "write") blocked = "second write refused";
       if (blocked) return { kind: "transport" };
