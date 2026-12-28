@@ -18,6 +18,7 @@ import { AppFeed } from "../feed/index.ts";
 import { homeGateway } from "../gateway/index.ts";
 import type { Occurrence } from "../initiative/index.ts";
 import type { ModelRequest } from "../models/index.ts";
+import type { DirectHost } from "../turn/direct.ts";
 import { alpha, policy } from "../turn/fixtures.ts";
 import { piRuntime } from "../turn/pi.ts";
 import type { openAppRunView } from "./index.ts";
@@ -32,9 +33,10 @@ interface Options {
   phone: { id: string; token: string };
   computer: string;
   clock: { at: number };
+  paired?: { direct: DirectHost; confirm: boolean };
 }
 
-export function open({ directory, phone, computer, clock }: Options, mode: "create" | "resume") {
+export function open({ directory, phone, computer, clock, paired }: Options, mode: "create" | "resume") {
   const now = () => new Date(clock.at);
   const calls: string[] = [];
   const started = Promise.withResolvers<void>();
@@ -55,18 +57,20 @@ export function open({ directory, phone, computer, clock }: Options, mode: "crea
     calls.push("chat");
     if (mode === "resume") throw new Error("Missing receipt");
     started.resolve();
+    if (paired?.confirm) return { kind: "write", input: { computer, path: "notes/route.md", content: "PRIVATE-note" } };
     await release.promise;
     return { kind: "answer", text: "Chat complete." };
   });
   const { home, readHomeSpend } = openHomeWithSpend({
     directory, token: phone.token, policy: { ...policy, now }, runtime, runCapMicros: 20_000,
-    computer: { id: computer, hub, unlocked: () => false },
+    direct: paired?.direct,
+    computer: { id: computer, hub, unlocked: () => paired?.confirm === true },
     initiative: {
       tasks, taskEvents: store, adapter, grant: id => grants.get(id),
       choice: id => grants.has(id) ? { ...model, disclose: ["project"] } : undefined,
     },
   });
-  const gateway = homeGateway(home, alpha);
+  const gateway = homeGateway(home, alpha, undefined, paired && { direct: true });
   const initiative = home.initiative!;
   const errors: Error[] = [];
   const feed = new AppFeed({
@@ -85,10 +89,11 @@ export function open({ directory, phone, computer, clock }: Options, mode: "crea
   }
 
   const socket = join(directory, "api.sock");
-  const server = createServer(createHandler({
+  const handle = createHandler({
     workspace: join(directory, "workspace"), devices: new DeviceStore(join(directory, "devices")),
     apiSocket: socket, appDeviceId: phone.id, readHomeSpend,
-  }));
+  });
+  const server = createServer();
   let closeApi: (() => Promise<void>) | undefined;
   let opening: ReturnType<typeof start> | undefined;
   let closing: Promise<void> | undefined;
@@ -108,6 +113,13 @@ export function open({ directory, phone, computer, clock }: Options, mode: "crea
     assert.throws(() => view.bindStores(stores));
     closeApi = await startApi({ socket, ...gateway, events: feed, pageSize: 1 });
     assert.ok(!closing);
+    server.on("request", (req, res) => {
+      if (paired && (view.error || !view.refresh())) {
+        res.writeHead(503, { "Content-Type": "application/json" }).end("{}");
+        return;
+      }
+      void handle(req, res);
+    });
     server.listen(0, "127.0.0.1");
     await once(server, "listening", { signal: AbortSignal.timeout(5000) });
     const address = server.address();
