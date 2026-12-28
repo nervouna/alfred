@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 
 import {
-  EventSchema, IdeaListSchema, TaskListSchema, type Event, type Idea, type IdeaList, type Task, type TaskList,
+  BotListSchema, EventSchema, IdeaListSchema, TaskListSchema, type BotList, type Event, type Idea, type IdeaList, type Task, type TaskList,
 } from "../../api/schema.ts";
 import { nextOccurrence } from "../../tasks/schedule.ts";
 import { safe } from "../turn/search.ts";
@@ -10,6 +10,7 @@ export interface Catalogs {
   tasks: TaskList;
   ideas: IdeaList;
   history: Event[];
+  bots?: BotList;
 }
 
 function check(valid: unknown): asserts valid {
@@ -28,7 +29,10 @@ function pause(created: Task, task: Task) {
   check(isDeepStrictEqual(task, { ...original, status: "paused", updatedAt: task.updatedAt }));
 }
 
-export function selectCatalogs(selection: Catalogs, botId: string): Catalogs {
+export function selectCatalogs(selection: Catalogs, botId: string | undefined): Catalogs {
+  const bots = BotListSchema.optional().parse(selection.bots);
+  if (botId === undefined) check(bots?.bots.length === 0);
+  else check(!bots);
   const tasks = TaskListSchema.parse(selection.tasks);
   const ideas = IdeaListSchema.parse(selection.ideas);
   const history = EventSchema.array().parse(selection.history);
@@ -66,5 +70,5 @@ export function selectCatalogs(selection: Catalogs, botId: string): Catalogs {
       check(idea.runId === last.runId && Date.parse(idea.createdAt) <= Date.parse(last.endedAt));
     }
   }
-  return { tasks, ideas, history };
+  return { tasks, ideas, history, ...(bots && { bots }) };
 }

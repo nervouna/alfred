@@ -1214,6 +1214,10 @@ test("a listed profile cannot publish a credential or keep a mirror after failed
 
 function startup(f: ReturnType<typeof fixture>, populated = true) {
   const options = listed(f);
+  return { ...options, catalogApproval: catalogSelection(f, populated, options.paired.botId) };
+}
+
+function catalogSelection(f: ReturnType<typeof fixture>, populated: boolean, botId?: string) {
   const file = join(f.directory, "changes.jsonl");
   const taskFile = join(f.directory, "tasks.json");
   const ideaFile = join(f.directory, "ideas.json");
@@ -1228,7 +1232,7 @@ function startup(f: ReturnType<typeof fixture>, populated = true) {
   const ideaStore = new IdeaStore({ file: ideaFile, events, now });
   if (populated) {
     const task = taskStore.create({
-      botId: options.paired.botId, title: "Crossings", brief: "Review the crossings.",
+      botId, title: "Crossings", brief: "Review the crossings.",
       schedule: { kind: "weekly", days: [2, 5], time: "09:15", until: "2026-04-01" },
     }, "manual");
     taskStore.update(task.id, { status: "paused" });
@@ -1254,28 +1258,29 @@ function startup(f: ReturnType<typeof fixture>, populated = true) {
   const reopened = new IdeaStore({ events, file: ideaFile });
   assert.deepEqual(ideas.ideas, reopened.list());
   assert.deepEqual(ideas.lastGeneration, reopened.lastGeneration());
-  const catalogApproval = {
+  return {
     principal: "owner", scope: "read-synthetic-catalogs", binding: f.binding, deviceId: f.owner.id,
     tasks, ideas, history: events.readSince(0),
   };
-  return { ...options, catalogApproval };
+}
+
+async function readCatalog(host: Host, name: "tasks" | "ideas" | "bots", expected: object) {
+  const response = await host.open("/api/" + name);
+  let text = "";
+  response.setEncoding("utf8");
+  for await (const chunk of response) text += chunk;
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers["content-type"], "application/json; charset=utf-8");
+  assert.equal(text, JSON.stringify(expected));
+  const schema = { tasks: TaskListSchema, ideas: IdeaListSchema, bots: BotListSchema }[name];
+  assert.deepEqual(schema.parse(JSON.parse(text)), expected);
 }
 
 async function connected(host: Host, options: ReturnType<typeof startup>) {
   const approval = options.catalogApproval;
-  async function read(name: "tasks" | "ideas") {
-    const response = await host.open("/api/" + name);
-    let text = "";
-    response.setEncoding("utf8");
-    for await (const chunk of response) text += chunk;
-    assert.equal(response.statusCode, 200);
-    assert.equal(response.headers["content-type"], "application/json; charset=utf-8");
-    assert.equal(text, JSON.stringify(approval[name]));
-    const schema = name === "tasks" ? TaskListSchema : IdeaListSchema;
-    assert.deepEqual(schema.parse(JSON.parse(text)), approval[name]);
-  }
   const [bot, settings] = await Promise.all([
-    directory(host, options.approval.bot), host.api("settings"), read("tasks"), read("ideas"),
+    directory(host, options.approval.bot), host.api("settings"),
+    readCatalog(host, "tasks", approval.tasks), readCatalog(host, "ideas", approval.ideas),
   ]);
   assert.equal(settings.status, 200);
   const detail = SettingsDetailSchema.parse(settings.body);
@@ -1283,11 +1288,11 @@ async function connected(host: Host, options: ReturnType<typeof startup>) {
   return { bot, detail };
 }
 
-async function deniedCatalogs(f: ReturnType<typeof fixture>, host: Host, options: ReturnType<typeof startup>) {
+async function deniedCatalogs(f: ReturnType<typeof fixture>, host: Host, options: Pick<ReturnType<typeof startup>, "catalogApproval">) {
   const { tasks, ideas } = options.catalogApproval;
   const taskId = tasks.tasks[0]?.id ?? "a2m3qa";
   const ideaId = ideas.ideas[0]?.id ?? "b3n4qa";
-  for (const name of ["tasks", "ideas"]) {
+  for (const name of ["tasks", "ideas", "bots"]) {
     for (const device of [f.other, f.trigger, f.computer]) {
       const response = await host.api(name, undefined, device.token, { "Alfred-Device-Id": f.owner.id });
       assert.equal(response.status, 403);
@@ -1380,26 +1385,28 @@ for (const kind of ["empty", "populated"]) {
   });
 }
 
-test("a later listed mirror read cannot transfer ownership of a replaced settings file", async t => {
-  const f = fixture(t);
-  const options = startup(f);
-  const a = await f.start("create", { ...options, fault: { name: "ideas", action: "swap-settings" } });
-  assert.equal((await a.api("commands", update)).status, 200);
-  assert.equal((await a.api("settings")).body.settings.speechVoice, update.speechVoice);
-  const root = join(a.state, "workbench");
-  const file = join(root, "settings.json");
-  const before = fs.lstatSync(file);
-  const contents = fs.readFileSync(file);
-  const response = await a.api("ideas");
-  const replacement = fs.lstatSync(file);
-  assert.notEqual(replacement.ino, before.ino);
-  await a.close();
-  assert.deepEqual(fs.readdirSync(root), ["settings.json"]);
-  assert.equal(fs.lstatSync(file).ino, replacement.ino);
-  assert.deepEqual(fs.readFileSync(file), contents);
-  assert.deepEqual(response, { status: 503, body: "" });
-  assert.deepEqual(f.attempts, []);
-});
+for (const kind of ["listed", "primary"]) {
+  test("a later " + kind + " mirror read cannot transfer ownership of a replaced settings file", async t => {
+    const f = fixture(t);
+    const options = kind === "primary" ? primaryStartup(f) : startup(f);
+    const a = await f.start("create", { ...options, fault: { name: "ideas", action: "swap-settings" } });
+    assert.equal((await a.api("commands", update)).status, 200);
+    assert.equal((await a.api("settings")).body.settings.speechVoice, update.speechVoice);
+    const root = join(a.state, "workbench");
+    const file = join(root, "settings.json");
+    const before = fs.lstatSync(file);
+    const contents = fs.readFileSync(file);
+    const response = await a.api("ideas");
+    const replacement = fs.lstatSync(file);
+    assert.notEqual(replacement.ino, before.ino);
+    await a.close();
+    assert.deepEqual(fs.readdirSync(root), ["settings.json"]);
+    assert.equal(fs.lstatSync(file).ino, replacement.ino);
+    assert.deepEqual(fs.readFileSync(file), contents);
+    assert.deepEqual(response, { status: 503, body: "" });
+    assert.deepEqual(f.attempts, []);
+  });
+}
 
 for (const [name, action, after] of [
   ["tasks", "move", "ideas.json"], ["ideas", "move", "changes.jsonl"],
@@ -2230,6 +2237,257 @@ test("a reset can read a warm voice while a stale recording for another voice re
 const busyText = { busyText: true };
 const nextTurn = { ...follow, clientId: "another", text: "What did we say?" };
 
+function primaryStartup(f: ReturnType<typeof fixture>, populated = true) {
+  const selection = catalogSelection(f, populated);
+  const file = join(f.directory, "bots.json");
+  const events = new EventLog(join(f.directory, "changes.jsonl"));
+  const bots = { bots: new BotStore({ file, events }).list() };
+  writeJson(file, bots);
+  const catalogApproval = { ...selection, scope: "read-synthetic-primary-catalogs", bots };
+  return { ...busyText, catalogApproval, replies: ["Synthetic answer.", "Another answer."] };
+}
+
+for (const kind of ["empty", "populated"]) {
+  test("a primary follow-up keeps one assignment across " + kind + " startup reads and restart", async t => {
+    const f = fixture(t);
+    const options = primaryStartup(f, kind === "populated");
+    const { tasks, ideas, bots, history } = options.catalogApproval;
+    const offset = history.length;
+    assert.equal(offset, kind === "populated" ? 4 : 0);
+    assert.deepEqual(bots, { bots: [] });
+    assert.deepEqual(tasks.tasks.map(task => [task.status, task.botId]), offset ? [["paused", undefined]] : []);
+    assert.deepEqual(ideas.ideas.map(idea => idea.state), offset ? ["open", "open"] : []);
+    async function read(host: Host, events: Event[], spent: number, voice = SPEECH_VOICE) {
+      const before = ledger(f.directory);
+      const [response] = await Promise.all([
+        host.api("settings"), readCatalog(host, "tasks", tasks), readCatalog(host, "ideas", ideas),
+        readCatalog(host, "bots", bots), cursors(host, events),
+      ]);
+      assert.equal(response.status, 200);
+      const detail = SettingsDetailSchema.parse(response.body);
+      assert.equal(detail.settings.speechVoice, voice);
+      assert.equal(detail.settings.ideasAt, null);
+      assert.equal(detail.spentTodayUsd, spent);
+      assert.equal(detail.spentMonthUsd, spent);
+      assert.deepEqual(ledger(f.directory), before);
+      return detail;
+    }
+    const a = await f.start("create", options);
+    await read(a, history, 0);
+    await deniedCatalogs(f, a, options);
+    assert.equal((await a.api("commands", walk)).status, 503);
+    assert.equal((await a.api("commands", { ...greeting, tools: ["Read"] })).status, 400);
+    assert.equal((await a.api("commands", { ...greeting, files: [{ path: "inbox/map" }] })).status, 400);
+    assert.equal((await a.api("commands", dictated)).status, 400);
+    assert.equal((await a.api("runner/stream")).status, 404);
+    assert.deepEqual(f.attempts, []);
+    const run = await startText(a, offset);
+    const active = await a.until(offset + 2);
+    assert.deepEqual(active.slice(0, offset), history);
+    await read(a, active, 0);
+    await a.discard(follow, a.until(offset + 3));
+    await retries(a);
+    assert.deepEqual(f.attempts, [first]);
+    const partial = await releaseFirst(a, run.id, offset);
+    assert.deepEqual(partial.slice(0, active.length), active);
+    assert.deepEqual(f.attempts, [first, second]);
+    const pending = ledger(f.directory);
+    assert.deepEqual(pending.attempts.map(row => row.status), ["settled", "dispatched"]);
+    const initial = Number(pending.attempts[0]!.actualMicros) / 1_000_000;
+    await read(a, partial, initial);
+    assert.equal((await a.api("commands", update)).status, 200);
+    const changed = await a.until(offset + 5);
+    assert.deepEqual(changed.slice(0, -1), partial);
+    assert.equal(changed.at(-1)?.type, "settings.updated");
+    await read(a, changed, initial, update.speechVoice);
+    await retries(a);
+    a.release();
+    const complete = await a.until(offset + 7);
+    assert.deepEqual(complete.slice(0, -2), changed);
+    const reply = complete.at(-2);
+    const end = complete.at(-1);
+    assert.ok(reply?.type === "message.created" && end?.type === "run.updated");
+    assert.deepEqual(reply.data, {
+      id: "out-" + run.id, runId: run.id, direction: "out", channel: "app", text: "Another answer.", files: [], at: reply.at,
+    });
+    const settled = ledger(f.directory);
+    assert.equal(settled.approvals.length, 1);
+    assert.deepEqual(settled.attempts.map(row => [row.runId, row.purpose, row.status]), [
+      [run.id, "initial", "settled"], [run.id, "followUp", "settled"],
+    ]);
+    const total = settled.attempts.reduce((sum, row) => sum + Number(row.actualMicros), 0) / 1_000_000;
+    assert.ok(total > initial && initial > 0);
+    assert.deepEqual(end.data, { ...run, status: "done", endedAt: reply.at, model: first.model, costUsd: total });
+    const final = await read(a, complete, total, update.speechVoice);
+    await a.close();
+    assert.deepEqual(fs.readdirSync(a.state), []);
+    const b = await f.start("resume", options);
+    assert.notEqual(b.transport, a.transport);
+    await retries(b);
+    assert.deepEqual(await read(b, complete, total, update.speechVoice), final);
+    reopenedLedger(f.directory, settled);
+    assert.deepEqual(f.attempts, [first, second]);
+    assert.deepEqual(receipts(f.directory), [["alfred", greeting.clientId, run.id]]);
+    assert.deepEqual(new EventLog(join(f.directory, "changes.jsonl")).readSince(0).map(event => event.type),
+      [...history.map(event => event.type), "settings.updated"]);
+    assert.deepEqual(fs.readdirSync(f.workspace), []);
+    await b.close();
+    assert.deepEqual(fs.readdirSync(b.state), []);
+  });
+}
+
+test("primary reads require the matching grant, empty bot store and exact home even across interrupted startup", async t => {
+  const f = fixture(t);
+  const options = primaryStartup(f);
+  const { catalogApproval } = options;
+  const { history, tasks, ideas } = catalogApproval;
+  const other = listed(fixture(t));
+  for (const change of [
+    { principal: "peer" }, { scope: "read-synthetic-catalogs" }, { binding: randomUUID() }, { deviceId: f.other.id },
+    { bots: undefined }, { bots: { bots: [other.approval.bot] } }, { history: history.slice(1) },
+    { tasks: { ...tasks, tasks: [] } }, { ideas: { ...ideas, ideas: ideas.ideas.toReversed() } },
+  ]) await f.refused("create", { ...options, catalogApproval: { ...catalogApproval, ...change } });
+  await f.refused("create", { catalogApproval });
+  await f.refused("create", { ...options, ...other });
+  await f.refused("create", { ...options, ...recording });
+  const file = join(f.directory, "bots.json");
+  fs.renameSync(file, join(f.scratch("moved-"), "bots.json"));
+  await f.refused("create", options);
+  for (const bots of [{}, { bots: [], role: "peer" }, { bots: [other.approval.bot] }]) {
+    writeJson(file, bots);
+    await f.refused("create", { ...options, catalogApproval: { ...catalogApproval, bots } });
+  }
+  assert.equal(fs.existsSync(join(f.directory, "writer.sqlite")), false);
+  writeJson(file, catalogApproval.bots);
+  await f.refused("create", { ...options, failPublish: true });
+  const a = await f.start("resume", options);
+  await cursors(a, history);
+  await a.close();
+  const before = ledger(f.directory);
+  await f.refused("resume", busyText);
+  await f.refused("resume", { ...options, owner: f.other, catalogApproval: { ...catalogApproval, deviceId: f.other.id } });
+  writeJson(file, catalogApproval.bots);
+  await f.refused("resume", options);
+  assert.deepEqual(ledger(f.directory), before);
+  assert.deepEqual(f.attempts, []);
+});
+
+test("primary startup refuses matching but active, foreign or private records and unselected history", async t => {
+  const f = fixture(t);
+  const options = primaryStartup(f);
+  const { catalogApproval } = options;
+  const { tasks, history } = catalogApproval;
+  const [created] = history;
+  assert.ok(created?.type === "task.updated");
+  const log = join(f.directory, "changes.jsonl");
+  const active = {
+    ...catalogApproval, tasks: { ...tasks, tasks: [created.data] },
+    history: [created, ...history.slice(2)].map((event, index) => ({ ...event, id: index + 1 })),
+  };
+  const changes = [{ botId: walk.botId }, { title: f.owner.id }, { brief: f.other.token }];
+  const modified = changes.map(change => ({
+    ...catalogApproval,
+    tasks: { ...tasks, tasks: tasks.tasks.map(task => ({ ...task, ...change })) },
+    history: history.map(event => event.type === "task.updated" ? { ...event, data: { ...event.data, ...change } } : event),
+  }));
+  for (const selected of [active, { ...catalogApproval, history: [] }, ...modified]) {
+    writeJson(join(f.directory, "tasks.json"), selected.tasks);
+    fs.writeFileSync(log, selected.history.map(event => JSON.stringify(event) + "\n").join(""));
+    await f.refused("create", { ...options, catalogApproval: selected });
+  }
+  assert.deepEqual(f.attempts, []);
+});
+
+for (const [name, action] of [
+  ["bots", "withdraw"], ["tasks", "device"], ["ideas", "source"], ["bots", "mirror"],
+  ["ideas", "withdraw-after-approval"],
+] as const) {
+  test("stop primary publication and close the event stream on " + action + " during a " + name + " read", async t => {
+    const f = fixture(t);
+    const options = primaryStartup(f, false);
+    const a = await f.start("create", { ...options, fault: { name, action } });
+    const stream = await a.open("/api/events");
+    const closed = new Promise<void>(resolve => stream.once("close", resolve));
+    stream.resume();
+    assert.deepEqual(await a.api(name), { status: 503, body: "" });
+    await closed;
+    for (const path of ["settings", "events", "bots", "tasks", "ideas"]) assert.equal((await a.api(path)).status, 503);
+    assert.equal((await a.api("commands", greeting)).status, 503);
+    await a.close();
+    if (action === "mirror") {
+      assert.deepEqual(fs.readdirSync(join(a.state, "workbench")), ["bots.json"]);
+      assert.equal(fs.readFileSync(join(a.state, "workbench", "bots.json"), "utf8"), JSON.stringify(options.catalogApproval.bots));
+    } else assert.deepEqual(fs.readdirSync(a.state), []);
+    if (action === "source" || action === "device") await f.refused("resume", options);
+    assert.deepEqual(f.attempts, []);
+  });
+}
+
+for (const [name, action, after] of [
+  ["tasks", "move", "ideas.json"], ["ideas", "move", "bots.json"], ["bots", "move", "changes.jsonl"],
+  ["tasks", "withdraw-late", "ideas.json"], ["bots", "different-bots"], ["ideas", "malformed"],
+] as const) {
+  test("close the live stream on " + action + " before publishing primary " + name, async t => {
+    const f = fixture(t);
+    const options = primaryStartup(f);
+    const moved = join(f.scratch("moved-"), name + ".json");
+    const source = join(f.directory, name + ".json");
+    const before = fs.readFileSync(source);
+    const contents = action === "different-bots" ? JSON.stringify({ bots: [listed(fixture(t)).approval.bot] }) : "{";
+    const a = await f.start("create", { ...options, fault: { name, action, after, moved, contents } });
+    const stream = await a.open("/api/events");
+    assert.equal(stream.statusCode, 200);
+    const closed = new Promise<void>(resolve => stream.once("close", resolve));
+    stream.resume();
+    const response = await a.api(name);
+    if (action === "move") {
+      assert.deepEqual(fs.readFileSync(moved), before);
+      assert.equal(fs.existsSync(source), false);
+    }
+    assert.deepEqual(response, { status: 503, body: "" });
+    const deadline = AbortSignal.timeout(5_000);
+    await Promise.race([closed, once(deadline, "abort")]);
+    assert.ok(!deadline.aborted && stream.destroyed);
+    await a.close();
+    if (action === "different-bots" || action === "malformed") {
+      assert.equal(fs.readFileSync(join(a.state, "workbench", name + ".json"), "utf8"), contents);
+    } else assert.deepEqual(fs.readdirSync(a.state), []);
+    assert.deepEqual(f.attempts, []);
+  });
+}
+
+test("shutdown releases stalled startup reads and a held primary response", { timeout: 30_000 }, async t => {
+  const f = fixture(t);
+  const options = primaryStartup(f, false);
+  const a = await f.start("create", options);
+  await startText(a);
+  const stream = await a.open("/api/events");
+  assert.equal(stream.statusCode, 200);
+  const cancelled = once(stream, "close");
+  stream.destroy();
+  await cancelled;
+  assert.ok(stream.destroyed);
+  const slow = connect(a.workbench);
+  try {
+    await once(slow, "connect");
+    const errors: NodeJS.ErrnoException[] = [];
+    slow.on("error", error => errors.push(error));
+    const closed = new Promise<boolean>(resolve => slow.once("close", resolve));
+    slow.resume();
+    slow.write("GET /api/bots HTTP/1.1\r\nHost: localhost\r\n");
+    await a.close();
+    const hadError = await closed;
+    assert.deepEqual(errors.map(error => error.code), hadError ? ["ECONNRESET"] : []);
+    assert.ok(slow.destroyed);
+    assert.equal(slow.bytesRead, 0);
+    assert.deepEqual(fs.readdirSync(a.state), []);
+    assert.deepEqual(fs.readdirSync(a.transport), []);
+    assert.deepEqual(f.attempts, [first]);
+  } finally {
+    slow.destroy();
+  }
+});
+
 async function retries(host: Host, extra = follow) {
   assert.deepEqual(await Promise.all([
     host.api("commands", greeting),
@@ -2241,20 +2499,20 @@ async function retries(host: Host, extra = follow) {
   }
 }
 
-async function startText(host: Host) {
+async function startText(host: Host, offset = 0) {
   const sent = host.next();
   await host.discard(greeting, sent);
   assert.deepEqual(await sent, first);
-  return admitted(await host.until(2), greeting);
+  return admitted((await host.until(offset + 2)).slice(offset), greeting);
 }
 
-async function releaseFirst(host: Host, runId: string) {
+async function releaseFirst(host: Host, runId: string, offset = 0) {
   const sent = host.next();
   host.release();
   assert.deepEqual(await sent, second);
-  const partial = await host.until(4);
-  const extra = partial[2];
-  const reply = partial[3];
+  const partial = await host.until(offset + 4);
+  const extra = partial[offset + 2];
+  const reply = partial[offset + 3];
   assert.ok(extra?.type === "message.created" && reply?.type === "message.created");
   assert.deepEqual(extra.data, {
     id: "steer-" + runId, runId, direction: "in", channel: "app", clientId: follow.clientId,

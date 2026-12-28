@@ -57,11 +57,11 @@ export function appSource(feed: AppFeed, options?: AppProfile) {
     check(!stores && tasks instanceof TaskStore && settings instanceof SettingsStore);
     const bot = BotSchema.optional().parse(listedBot);
     if (bot) check(bot.id === directBotId && !bot.tools.length);
-    if (catalogs !== undefined) check(bot);
+    if (catalogs !== undefined) check(bot || (!paired && catalogs.bots));
     const startupSettings = SettingsSchema.parse(settings.get());
     stores = {
       tasks, settings, models: SettingsModelsSchema.parse(models), startupCursor, startupSettings, listedBot: bot,
-      catalogs: catalogs && bot && selectCatalogs(catalogs, bot.id),
+      catalogs: catalogs && selectCatalogs(catalogs, bot?.id),
     };
   }
 
@@ -162,7 +162,8 @@ class AppHistory {
       { name: "settings.json", text: JSON.stringify(current, null, 2), version: this.#settingsVersion },
       { name: "models.json", text: JSON.stringify(models, null, 2), version: 0 },
     ];
-    if (listedBot) mirrors.push({ name: "bots.json", text: JSON.stringify({ bots: [listedBot] }), version: 0 });
+    const bots = listedBot ? { bots: [listedBot] } : catalogs?.bots;
+    if (bots) mirrors.push({ name: "bots.json", text: JSON.stringify(bots), version: 0 });
     if (catalogs) {
       check(this.#catalogVersion === catalogs.history.length);
       mirrors.push({ name: "ideas.json", text: JSON.stringify(catalogs.ideas, null, 2), version: 0 });
