@@ -25,9 +25,18 @@ export interface PrivateHomeOptions extends Scratch {
 const routes = /^\/api\/(ping|commands|settings|events|runs(?:\/[a-z0-9]{6})?)$/;
 
 async function recover(home: TurnHome, device: string) {
-  const last = home.events(0).at(-1);
+  const history = home.events(0);
+  const last = history.at(-1);
   if (!last || last.kind === "done" || last.kind === "failed" || last.kind === "stopped") return;
-  const { model, operation, devices } = home.inspect(last.runId);
+  const { model, operation, devices, attempts, spend } = home.inspect(last.runId);
+  if (last.kind === "accepted" && !model) {
+    const prior = history.at(-2);
+    check(!prior || prior.kind === "done" || prior.kind === "failed" || prior.kind === "stopped");
+    check(home.authorizeApp(device) && !operation && !attempts.length && spend.runCapMicros === null);
+    check(home.unboundTextMatches(last.runId, choice));
+    check(await home.stop(last.runId));
+    return;
+  }
   check(!operation && devices.submit === device && isDeepStrictEqual(model?.choice, choice));
   home.bindDestination(last.runId, choice);
   if (last.kind !== "waiting") check(await home.drive(last.runId) === "waiting");
@@ -167,7 +176,14 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
           authorizeApp: id => id === owner.id && current(),
           async answerQuestion() { return false; },
         },
-        admit: gateway.admit,
+        async admit(message) {
+          try {
+            return await gateway.admit(message);
+          } catch (error) {
+            invalidate();
+            throw error;
+          }
+        },
         uploads: { maxBytes: 4096, publish: () => ({ status: 403, body: { error: "No uploads" } }) },
       });
       const handle = createHandler({

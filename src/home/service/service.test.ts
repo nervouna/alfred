@@ -292,6 +292,262 @@ test("a lost model response does not retain a writer or an event connection on c
   await resumed.close();
 });
 
+const admissionWrites = {
+  "before submitter audit": "INSERT ON turn_devices",
+  "after submitter audit": "INSERT ON model_proposals",
+  "before approval": "UPDATE OF decision ON model_proposals",
+};
+
+async function interruptAdmission(f: ReturnType<typeof fixture>, point: keyof typeof admissionWrites) {
+  const host = await f.start("create");
+  const core = new DatabaseSync(join(f.directory, "core.sqlite"));
+  const commands = new DatabaseSync(join(f.directory, "commands.sqlite"), { readOnly: true });
+  try {
+    core.exec(`CREATE TRIGGER interrupt BEFORE ${admissionWrites[point]}
+      BEGIN SELECT RAISE(ABORT, 'Interrupted admission'); END`);
+    assert.equal((await host.api("commands", greeting)).status, 500);
+    await host.kill();
+    core.exec("DROP TRIGGER interrupt");
+    const events = commands.prepare("SELECT runId, at, eventKey FROM journal_events ORDER BY id").all();
+    assert.deepEqual(events.map(event => event.eventKey), ["accepted"]);
+    const { runId, at } = events[0]!;
+    assert.ok(typeof runId === "string" && typeof at === "string");
+    const audit = core.prepare("SELECT device FROM turn_devices WHERE run = ? AND action = 'submit'").get(runId);
+    assert.equal(audit?.device, point === "before submitter audit" ? undefined : f.owner.id);
+    assert.equal(core.prepare("SELECT 1 FROM model_turns").get(), undefined);
+    const { approvals, attempts } = ledger(f.directory);
+    assert.deepEqual(approvals.map(row => row.decision), point === "before approval" ? ["pending"] : []);
+    assert.deepEqual(attempts, []);
+    assert.deepEqual(f.attempts, []);
+    return { runId, at, approvals };
+  } finally {
+    commands.close();
+    core.close();
+  }
+}
+
+for (const point of ["before submitter audit", "after submitter audit", "before approval"] as const) {
+  test("default admission interrupted " + point + " stops once without a model or charge", async t => {
+    const f = fixture(t);
+    const { runId, at, approvals } = await interruptAdmission(f, point);
+    const host = await f.start("resume");
+    const events = await host.replay();
+    assert.equal(events.length, 2);
+    const [message, terminal] = events;
+    assert.ok(message?.type === "message.created" && terminal?.type === "run.updated");
+    assert.deepEqual(message.data, {
+      id: "in-" + runId, runId, direction: "in", channel: "app", clientId: greeting.clientId,
+      text: greeting.text, files: [], at,
+    });
+    assert.deepEqual(terminal.data, {
+      id: runId, kind: "task", title: greeting.text, startedAt: at, endedAt: terminal.at,
+      status: "stopped", costUsd: 0, files: [],
+    });
+    await compare(host, events);
+    assert.deepEqual(await host.api("commands", greeting), duplicate);
+    assert.equal((await host.api("commands", { ...greeting, text: "Changed" })).status, 409);
+    assert.equal((await host.api("settings")).body.spentTodayUsd, 0);
+    await host.close();
+    const fresh = await f.start("resume");
+    await compare(fresh, events);
+    assert.deepEqual(await fresh.api("commands", greeting), duplicate);
+    assert.deepEqual(ledger(f.directory).approvals, approvals);
+    assert.deepEqual(ledger(f.directory).attempts, []);
+    assert.deepEqual(f.attempts, []);
+    const next = fresh.next();
+    assert.equal((await fresh.api("commands", follow)).status, 202);
+    assert.deepEqual(await next, { ...first, turns: [first.turns[0], { role: "user", content: [follow.text] }] });
+    fresh.release();
+    const done = await fresh.until(6);
+    assert.deepEqual(done.slice(0, 2), events);
+    assert.partialDeepStrictEqual(done[5], { type: "run.updated", data: { status: "done" } });
+    assert.deepEqual(await fresh.api("commands", greeting), duplicate);
+    assert.equal(f.attempts.length, 1);
+    assert.equal(ledger(f.directory).attempts.length, 1);
+    await fresh.close();
+  });
+}
+
+test("default admission requires the original canonical text route before an absent audit", async t => {
+  const f = fixture(t);
+  await interruptAdmission(f, "before submitter audit");
+  const commands = new DatabaseSync(join(f.directory, "commands.sqlite"));
+  try {
+    const saved = commands.prepare("SELECT route FROM gateway_routes").get()?.route;
+    assert.ok(typeof saved === "string");
+    const route = JSON.parse(saved);
+    for (const change of [
+      { device: f.other.id }, { choice: { ...route.choice, disclose: ["text", "tool"] } },
+      { digest: "0".repeat(64) }, { identity: "a".repeat(64) },
+    ]) {
+      commands.prepare("UPDATE gateway_routes SET route = ?").run(JSON.stringify({ ...route, ...change }));
+      await f.refused("resume");
+    }
+    commands.exec("DELETE FROM gateway_routes");
+    await f.refused("resume");
+    assert.equal(commands.prepare("SELECT count(*) AS total FROM journal_events").get()?.total, 1);
+    assert.deepEqual(ledger(f.directory).approvals, []);
+    assert.deepEqual(f.attempts, []);
+  } finally {
+    commands.close();
+  }
+});
+
+test("default admission cannot overlook an inconsistent submitter, attempt or model proposal", async t => {
+  const f = fixture(t);
+  const { runId } = await interruptAdmission(f, "before approval");
+  const core = new DatabaseSync(join(f.directory, "core.sqlite"));
+  const commands = new DatabaseSync(join(f.directory, "commands.sqlite"), { readOnly: true });
+  async function refused() {
+    const before = ledger(f.directory);
+    await f.refused("resume");
+    assert.deepEqual(ledger(f.directory).approvals, before.approvals);
+    assert.deepEqual(ledger(f.directory).attempts, before.attempts);
+    assert.equal(commands.prepare("SELECT count(*) AS total FROM journal_events").get()?.total, 1);
+    assert.deepEqual(f.attempts, []);
+  }
+  try {
+    core.exec("UPDATE model_proposals SET decision = 'reject'");
+    await refused();
+    core.exec("UPDATE model_proposals SET decision = 'pending', trial = 'passed'");
+    await refused();
+    core.exec("UPDATE model_proposals SET trial = 'untried', card = json_set(card, '$.choice.model', 'maple-2')");
+    await refused();
+    core.exec("UPDATE model_proposals SET card = json_set(card, '$.choice.model', 'cedar-1')");
+    core.exec("DELETE FROM turn_devices");
+    await refused();
+    core.exec("DELETE FROM model_proposals");
+    core.prepare("INSERT INTO turn_devices VALUES (?, 'submit', ?)").run(runId, f.other.id);
+    await refused();
+    core.prepare("UPDATE turn_devices SET device = ?").run(f.owner.id);
+    core.prepare("INSERT INTO turn_calls(id, run, request, phase) VALUES (?, ?, ?, 'initial')")
+      .run(randomUUID(), runId, runId + ".0");
+    await refused();
+    core.exec("DELETE FROM turn_calls");
+    core.prepare(`INSERT INTO budget_attempts VALUES
+      (?, 'owner', ?, 'cedar-1', 'initial', 1, 20000, '2026-01-02', '2026-01', 'released', NULL, NULL)`)
+      .run(randomUUID(), runId);
+    await refused();
+  } finally {
+    commands.close();
+    core.close();
+  }
+});
+
+for (const claimed of [false, true]) {
+  test("a bound default admission still waits after interruption " + (claimed ? "after" : "before") + " claim", async t => {
+    const f = fixture(t);
+    const { runId, at } = await interruptAdmission(f, "before approval");
+    const core = new DatabaseSync(join(f.directory, "core.sqlite"));
+    const commands = new DatabaseSync(join(f.directory, "commands.sqlite"));
+    try {
+      core.exec("UPDATE model_proposals SET decision = 'accept'");
+      core.prepare(`INSERT INTO model_turns SELECT scope, ?, id, '{"status":"ready"}' FROM model_proposals`).run(runId);
+      if (claimed) {
+        commands.prepare(`INSERT INTO journal_events(runId, eventKey, at, body) VALUES (?, 'claimed', ?, '{"kind":"claimed"}')`)
+          .run(runId, at);
+      }
+    } finally {
+      commands.close();
+      core.close();
+    }
+    const before = ledger(f.directory);
+    const host = await f.start("resume");
+    const [run] = await compare(host, await host.until(3));
+    assert.equal(run?.title, "Pending: Interrupted turn");
+    assert.equal(run?.id, runId);
+    assert.deepEqual(await host.api("commands", greeting), duplicate);
+    assert.deepEqual(ledger(f.directory).approvals, before.approvals);
+    assert.deepEqual(ledger(f.directory).attempts, []);
+    assert.deepEqual(f.attempts, []);
+    await host.close();
+  });
+}
+
+for (const table of ["turn_devices", "model_proposals", "model_turns"]) {
+  test("a default admission failure writing " + table + " fences both sockets until reopen", async t => {
+    const f = fixture(t);
+    const host = await f.start("create");
+    const core = new DatabaseSync(join(f.directory, "core.sqlite"));
+    try {
+      core.exec(`CREATE TRIGGER interrupt BEFORE INSERT ON ${table}
+        BEGIN SELECT RAISE(ABORT, 'Interrupted admission'); END`);
+      assert.equal((await host.api("commands", greeting)).status, 500);
+      core.exec("DROP TRIGGER interrupt");
+    } finally {
+      core.close();
+    }
+    const before = ledger(f.directory);
+    assert.deepEqual(before.approvals.map(row => row.decision), table === "model_turns" ? ["pending"] : []);
+    assert.deepEqual(before.attempts, []);
+    assert.equal((await host.api("commands", greeting)).status, 503);
+    const device = { "Alfred-Device-Id": f.owner.id };
+    assert.equal((await host.api("/commands", greeting, "", device)).status, 403);
+    assert.equal((await host.api("commands", follow)).status, 503);
+    assert.equal((await host.api("settings")).status, 503);
+    assert.deepEqual(ledger(f.directory), before);
+    await host.close();
+    const resumed = await f.start("resume");
+    const [run] = await compare(resumed, await resumed.until(2));
+    assert.ok(run?.status === "stopped" && run.costUsd === 0 && !run.model);
+    assert.deepEqual(await resumed.api("commands", greeting), duplicate);
+    assert.deepEqual(ledger(f.directory).approvals, before.approvals);
+    assert.deepEqual(ledger(f.directory).attempts, []);
+    assert.deepEqual(f.attempts, []);
+    await resumed.close();
+  });
+}
+
+test("a default admission with repeated failed bindings requires an intact sequence of untried proposals", async t => {
+  const f = fixture(t);
+  const { runId } = await interruptAdmission(f, "before approval");
+  const core = new DatabaseSync(join(f.directory, "core.sqlite"));
+  const commands = new DatabaseSync(join(f.directory, "commands.sqlite"), { readOnly: true });
+  try {
+    for (const id of [randomUUID(), randomUUID()]) {
+      core.exec("UPDATE model_proposals SET decision = 'superseded' WHERE decision = 'pending'");
+      core.prepare(`INSERT INTO model_proposals(id, scope, card)
+        SELECT ?, scope, json_set(card, '$.id', ?) FROM model_proposals WHERE sequence = 1`).run(id, id);
+    }
+    const proposals = core.prepare("SELECT * FROM model_proposals ORDER BY sequence");
+    const original = proposals.all();
+    assert.deepEqual(original.map(row => row.decision), ["superseded", "superseded", "pending"]);
+    for (const change of [
+      "decision = 'pending' WHERE sequence = 1",
+      "decision = 'superseded' WHERE sequence = 3",
+      "decision = 'reject' WHERE sequence = 2",
+      "trial = 'running' WHERE sequence = 1",
+      "card = json_set(card, '$.choice.model', 'maple-2') WHERE sequence = 2",
+      "card = json_set(card, '$.assignment.turn', 'elsewhere') WHERE sequence = 1",
+    ]) {
+      core.exec("UPDATE model_proposals SET " + change);
+      const damaged = proposals.all();
+      await f.refused("resume");
+      assert.deepEqual(proposals.all(), damaged);
+      assert.equal(commands.prepare("SELECT count(*) AS total FROM journal_events").get()?.total, 1);
+      for (const row of original) {
+        core.prepare("UPDATE model_proposals SET decision = ?, trial = ?, card = ? WHERE sequence = ?")
+          .run(row.decision!, row.trial!, row.card!, row.sequence!);
+      }
+    }
+    const resumed = await f.start("resume");
+    const events = await resumed.until(2);
+    const [run] = await compare(resumed, events);
+    assert.ok(run?.id === runId && run.status === "stopped" && run.costUsd === 0 && !run.model);
+    assert.deepEqual(await resumed.api("commands", greeting), duplicate);
+    await resumed.close();
+    const fresh = await f.start("resume");
+    await compare(fresh, events);
+    assert.deepEqual(proposals.all(), original);
+    assert.deepEqual(ledger(f.directory).attempts, []);
+    assert.deepEqual(f.attempts, []);
+    await fresh.close();
+  } finally {
+    commands.close();
+    core.close();
+  }
+});
+
 test("an interrupted default reopen preserves a byte-identical replacement settings mirror", { timeout: 30_000 }, async t => {
   const f = fixture(t);
   const a = await f.start("create");
