@@ -1,4 +1,5 @@
 import {
+  BotSchema,
   SettingsModelsSchema, SettingsSchema, TaskSchema, type Event, type Run, type Settings, type SettingsModels, type Task,
 } from "../../api/schema.ts";
 import { SettingsStore } from "../../settings/store.ts";
@@ -26,8 +27,9 @@ function check(valid: unknown): asserts valid {
   if (!valid) throw new Error("Inconsistent app run view");
 }
 
-export function appSource(feed: AppFeed) {
+export function appSource(feed: AppFeed, options?: { directBotId: string }) {
   check(feed instanceof AppFeed);
+  const directBotId = options === undefined ? undefined : BotSchema.shape.id.parse(options.directBotId);
   const { lastId, readSince, subscribe } = AppFeed.prototype;
   const startupCursor = lastId.call(feed);
   const events = {
@@ -43,22 +45,24 @@ export function appSource(feed: AppFeed) {
     stores = { tasks, settings, models: SettingsModelsSchema.parse(models), startupCursor, startupSettings };
   }
 
-  return { events, bindStores, history: () => new AppHistory(stores) };
+  return { events, bindStores, directBotId, history: () => new AppHistory(stores, directBotId !== undefined) };
 }
 
 class AppHistory {
   readonly #stores?: BoundStores;
+  readonly #paired: boolean;
   readonly #tasks = new Map<string, Task>();
   #settings?: Settings;
   #taskVersion = 0;
   #settingsVersion = 0;
   #delivery?: Run;
 
-  constructor(stores?: BoundStores) {
+  constructor(stores: BoundStores | undefined, paired: boolean) {
     this.#stores = stores;
+    this.#paired = paired;
   }
 
-  accept(event: Event, current: string | undefined, records: Map<string, Run>) {
+  accept(event: Event, admitted: ReadonlySet<string>, records: Map<string, Run>) {
     const delivery = this.#delivery;
     this.#delivery = undefined;
     if (delivery && event.type === "message.created" && event.data.runId === delivery.id) {
@@ -91,8 +95,12 @@ class AppHistory {
         return true;
       case "run.updated": {
         const run = event.data;
-        if (run.id === current) return false;
+        if (admitted.has(run.id)) return false;
         check(!records.has(run.id) && run.kind === "task" && run.status === "done");
+        if (this.#paired) {
+          check(!run.botId && run.title === (run.taskId ? "task" : "wake"));
+          check(Date.parse(run.startedAt) <= Date.parse(event.at));
+        }
         check(run.endedAt === event.at && run.model && run.costUsd >= 0);
         check(!run.error && !run.documentId && !run.parentRunId && !run.files.length);
         if (run.taskId) {

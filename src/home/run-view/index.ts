@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { EventSchema, type Run } from "../../api/schema.ts";
+import { EventSchema, type Event, type Question, type Run } from "../../api/schema.ts";
 import type { ApiEvents } from "../../api/server.ts";
 import type { AppFeed } from "../feed/index.ts";
 import type { appSource, Mirror, Stores } from "./app.ts";
@@ -14,6 +14,18 @@ interface Snapshot {
   cursor: number;
   digest: string;
   text: string;
+}
+
+interface Chat {
+  id: string;
+  startedAt: string;
+  lastAt: string;
+  title: string;
+  steered: boolean;
+  card?: Question;
+  decision?: "confirmed" | "declined" | "cancelled";
+  waiting?: boolean;
+  pending?: boolean;
 }
 
 function check(valid: unknown): asserts valid {
@@ -36,6 +48,53 @@ function* history(events: ApiEvents, end: number) {
   check(events.readSince(end, 1).length === 0 && events.lastId() === end);
 }
 
+function question(chat: Chat, event: Extract<Event, { type: "question.asked" | "question.answered" }>) {
+  check(!event.data.botId && event.data.id === "write-" + chat.id && !chat.decision);
+  if (event.type === "question.asked") {
+    check(!chat.card && event.data.questions.length === 1);
+    const card = event.data.questions[0]!;
+    check(!card.multiSelect && card.options.length === 2 && card.options[0]!.label !== card.options[1]!.label);
+    chat.card = card;
+    return;
+  }
+  const card = chat.card;
+  check(card);
+  const { answers, cancelled } = event.data;
+  if (cancelled) {
+    chat.decision = "cancelled";
+  } else {
+    check(Object.keys(answers).length === 1 && Object.hasOwn(answers, card.question));
+    const selected = answers[card.question];
+    check(selected === card.options[0]!.label || selected === card.options[1]!.label);
+    chat.decision = selected === card.options[0]!.label ? "confirmed" : "declined";
+  }
+  chat.card = undefined;
+}
+
+function pairedHeader(chat: Chat, run: Run, claimed: boolean, replied: boolean) {
+  check(!chat.card);
+  if (run.status === "running") {
+    check(run.model === undefined && run.error === undefined);
+    if (!claimed) {
+      check(run.title === chat.title);
+    } else if (!run.botId && run.title.startsWith("Waiting for computer ")) {
+      check(chat.decision === "confirmed" && !chat.waiting && !chat.pending);
+      chat.waiting = true;
+    } else {
+      check(!chat.pending && /^Pending: \S/.test(run.title));
+      if (run.botId) check(run.title === "Pending: Review required");
+      chat.pending = true;
+    }
+    return;
+  }
+  check(run.title === chat.title && (run.status === "done") === replied);
+  if (!claimed) check(run.costUsd === 0 && run.error === undefined);
+  if (run.costUsd > 0 || replied) check(run.model?.trim());
+  if (run.status === "failed") check(!run.botId && run.error?.trim());
+  if (run.status === "stopped") check(run.error === undefined || run.error === "Unresolved model charge");
+  if (replied) check(run.error === undefined && !(run.botId && chat.pending));
+}
+
 function snapshot(events: ApiEvents, previous?: Snapshot, app?: AppSource) {
   const cursor = events.lastId();
   check(Number.isSafeInteger(cursor) && cursor >= (previous?.cursor ?? 0));
@@ -43,44 +102,75 @@ function snapshot(events: ApiEvents, previous?: Snapshot, app?: AppSource) {
   const records = new Map<string, Run>();
   const clients = new Set<string>();
   const combined = app?.history();
-  let current: { id: string; startedAt: string; steered: boolean } | undefined;
+  const paired = app?.directBotId !== undefined;
+  const admitted = new Set<string>();
+  const chats = new Map<string | undefined, Chat>();
+  let reply: { id: string; at: string } | undefined;
   for (const event of history(events, cursor)) {
     hash.update(JSON.stringify(event));
     if (event.id === previous?.cursor) check(hash.copy().digest("hex") === previous.digest);
-    if (combined?.accept(event, current?.id, records)) continue;
+    if (reply) {
+      check(event.type === "run.updated" && event.data.status === "done" && event.data.id === reply.id && event.at === reply.at);
+    }
+    if (combined?.accept(event, admitted, records)) continue;
+    check(event.type === "run.updated" || event.type === "message.created" ||
+      event.type === "question.asked" || event.type === "question.answered");
+    const { botId } = event.data;
+    check(!botId || botId === app?.directBotId);
+    const current = chats.get(botId);
+    if (paired && current) {
+      check(Date.parse(event.at) >= Date.parse(current.lastAt));
+      current.lastAt = event.at;
+    }
     if (event.type === "message.created" && event.data.direction === "in") {
       const { runId, clientId, id, channel, files, input } = event.data;
       check(runId && clientId && !clients.has(clientId) && channel === "app" && event.data.at === event.at);
+      if (paired) check(!event.data.taskId && event.data.error === undefined);
+      if (botId) check(!current && !files.length && !input && event.data.text.trim());
       clients.add(clientId);
       if (!current) {
-        check(id === "in-" + runId && !records.has(runId));
-        current = { id: runId, startedAt: event.at, steered: false };
+        check(id === "in-" + runId && !records.has(runId) && !admitted.has(runId));
+        admitted.add(runId);
+        chats.set(botId, { id: runId, startedAt: event.at, lastAt: event.at, title: event.data.text, steered: false });
       } else {
         check(runId === current.id && records.has(runId) && !current.steered);
         check(id === "steer-" + runId && !files.length && input !== "voice" && event.data.text.trim());
+        if (paired) check(current.decision === "confirmed" && current.waiting && !current.pending);
         current.steered = true;
       }
       continue;
     }
     check(current);
     if (event.type !== "run.updated") {
-      check(event.type === "message.created" || event.type === "question.asked" || event.type === "question.answered");
       check(event.data.runId === current.id && records.has(current.id));
+      if (!paired) continue;
+      if (event.type === "message.created") {
+        const message = event.data;
+        check(!current.card && message.id === "out-" + current.id && message.at === event.at);
+        check(message.channel === "app" && !message.clientId && !message.taskId && !message.files.length);
+        check(!message.input && message.error === undefined && message.text.trim());
+        reply = { id: current.id, at: event.at };
+      } else {
+        question(current, event);
+      }
       continue;
     }
     const run = event.data;
     check(run.id === current.id && run.startedAt === current.startedAt && run.kind === "task");
-    check(!run.botId && !run.taskId && !run.documentId && !run.parentRunId && !run.quietNote && !run.files.length);
+    check(!run.taskId && !run.documentId && !run.parentRunId && !run.quietNote && !run.files.length);
     check(run.costUsd >= 0);
+    if (paired) pairedHeader(current, run, records.has(run.id), !!reply);
+    reply = undefined;
     if (run.status === "running") {
       check(!run.endedAt && !run.error && run.costUsd === 0);
     } else {
       check(run.status === "done" || run.status === "failed" || run.status === "stopped");
       check(run.endedAt === event.at && (records.has(run.id) || run.status === "stopped"));
-      current = undefined;
+      chats.delete(botId);
     }
     records.set(run.id, run);
   }
+  check(!reply);
   let text = "";
   for (const record of records.values()) text += JSON.stringify(record) + "\n";
   const next = { cursor, digest: hash.digest("hex"), text };
@@ -180,9 +270,9 @@ export function openRunView(stateDirectory: string, events: ApiEvents) {
   return openView(stateDirectory, events).view;
 }
 
-export async function openAppRunView(stateDirectory: string, feed: AppFeed) {
+export async function openAppRunView(stateDirectory: string, feed: AppFeed, options?: { directBotId: string }) {
   const { appSource } = await import("./app.ts");
-  const source = appSource(feed);
+  const source = appSource(feed, options);
   const { view, bindStores } = openView(stateDirectory, source.events, source);
   return Object.assign(view, { bindStores });
 }

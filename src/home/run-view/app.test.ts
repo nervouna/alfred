@@ -9,6 +9,7 @@ import { after, test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 
 import type { Event, Run, Settings, Task } from "../../api/schema.ts";
+import type { DirectDecision, DirectHost } from "../turn/direct.ts";
 
 const temp = fs.realpathSync(tmpdir());
 const root = fs.mkdtempSync(join(temp, "run-"));
@@ -20,12 +21,16 @@ process.env.ALFRED_STATE_DIR = state;
 process.env.ALFRED_WORKSPACE = workspace;
 process.env.ALFRED_WORKBENCH_STATE = join(directory, "devices");
 
+const { BotStore } = await import("../../bots/store.ts");
+const { ComputerAccess } = await import("../../computers/access.ts");
+const { EventLog } = await import("../../events.ts");
 const { envSettings } = await import("../../agent/config.ts");
 const { SettingsStore } = await import("../../settings/store.ts");
 const { SPEECH_VOICES } = await import("../../speech.ts");
 const { DeviceStore } = await import("../../workbench/devices.ts");
 const { notificationFor } = await import("../../workbench/push.ts");
 const { AppFeed } = await import("../feed/index.ts");
+const { alpha, beta, messages } = await import("../turn/fixtures.ts");
 const { models, open } = await import("./app-fixture.ts");
 const { openAppRunView, openRunView } = await import("./index.ts");
 
@@ -430,4 +435,263 @@ test("the list caps count distinct runs and a lost receipt stays unavailable", {
   assert.equal(view.error, undefined);
   assert.equal(fs.readFileSync(file, "utf8"), final);
   assert.equal(session.calls.length, 102);
+});
+
+const primary = { type: "message.send", clientId: "primary", text: "Main question" } as const;
+const walk = { type: "message.send", clientId: "walk", botId: "guide", text: "Which path?" } as const;
+const later = { ...walk, clientId: "pause", text: "One more" };
+const selected = { directBotId: walk.botId };
+
+function pair(t: TestContext, confirm = false) {
+  fs.mkdirSync(directory, { mode: 0o700 });
+  fs.mkdirSync(workspace, { mode: 0o700 });
+  const devices = new DeviceStore(join(directory, "devices"));
+  const phone = devices.createDevice("phone");
+  const other = devices.createDevice("other");
+  const computer = devices.createDevice("scratch", "computer").id;
+  if (confirm) {
+    const access = new ComputerAccess({ events: new EventLog(join(directory, "grants.jsonl")) });
+    assert.ok(access.record({ botId: "alfred", computerId: computer, computerName: "scratch", profile: "operate" }));
+  }
+  const clock = { at: Date.parse("2026-01-02T12:00:00Z") };
+  const events = new EventLog(join(directory, "bots.jsonl"));
+  const store = new BotStore({ events, file: join(directory, "bots.json"), now: () => new Date(clock.at) });
+  const bot = store.create({
+    id: walk.botId, name: "Guide", description: "Local guide", instructions: "PRIVATE-route",
+    model: "haiku", runBudgetUsd: 0.002, tools: [],
+  });
+  const choice = { ...beta, disclose: ["text"] } as const;
+  const decisions = new Map<string, DirectDecision>();
+  for (const command of [walk, later]) {
+    decisions.set(command.clientId, {
+      command: { ...command, input: "text" }, bot, choice, principal: "owner", origin: "paired-app",
+      deviceId: phone.id, role: "primary", actor: "main", attended: true, scope: "direct-text",
+    });
+  }
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const aborted = Promise.withResolvers<void>();
+  const calls: unknown[] = [];
+  const direct: DirectHost = {
+    store, botId: bot.id, tier: bot.model, choice, current: id => decisions.get(id),
+    async script(request, signal) {
+      const text = messages(request).at(-1)?.content;
+      calls.push(text);
+      if (!confirm && text === walk.text) return { kind: "answer", text: "Go east." };
+      signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+      entered.resolve();
+      await release.promise;
+      if (confirm) throw new Error("PRIVATE-missing");
+      return { kind: "answer", text: "PRIVATE-late" };
+    },
+  };
+  let session: ReturnType<typeof open> | undefined;
+  let view: Awaited<ReturnType<typeof openAppRunView>> | undefined;
+  async function close() {
+    release.resolve();
+    view?.close();
+    await session?.close();
+  }
+  t.after(async () => {
+    try {
+      await close();
+    } finally {
+      fs.rmSync(state, { recursive: true, force: true });
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  async function start(mode: "create" | "resume") {
+    if (mode === "resume") {
+      await close();
+      fs.renameSync(state, join(directory, "original"));
+    }
+    fs.mkdirSync(state, { mode: 0o700 });
+    const current = open({ directory, phone, computer, clock, paired: { direct, confirm } }, mode);
+    session = current;
+    const reader = await openAppRunView(state, current.feed, selected);
+    view = reader;
+    assert.equal(reader.error, undefined);
+    const { url, settings } = await current.serve(reader);
+    const app = { url, token: phone.token };
+    async function check(count: number, ...runs: Run[]) {
+      await waitFor(current, count);
+      assert.equal(reader.error, undefined);
+      const ordered = runs.toSorted((a, b) => b.startedAt.localeCompare(a.startedAt));
+      assert.deepEqual(await get(app, "runs"), { runs: ordered });
+      for (const run of runs) assert.deepEqual(await get(app, "runs/" + run.id), { run, steps: [] });
+      const text = fs.readFileSync(file, "utf8");
+      assert.doesNotMatch(text, /PRIVATE-|clientId|question\.|attemptId|deviceId|operationId|Go east|Chat complete|steps/);
+      assert.ok(!text.includes(phone.id) && !text.includes(computer));
+      const history = current.feed.readSince(0);
+      await replay(app, history);
+      return history;
+    }
+    async function retry(body: object, status = 200) {
+      const result = await fetch(app.url + "commands", {
+        method: "POST", body: JSON.stringify(body), signal: timeout(),
+        headers: { Authorization: "Bearer " + phone.token, "Content-Type": "application/json" },
+      });
+      assert.equal(result.status, status);
+      const response = await result.json();
+      if (status === 200) assert.deepEqual(response, { accepted: false, duplicate: true });
+    }
+    return { ...current, app, settings, view: reader, check, retry };
+  }
+  return { start, clock, other, calls, entered, release, aborted };
+}
+
+function admitted(events: Event[], command: typeof primary | typeof walk | typeof later): Run {
+  const [inbound, running] = events;
+  assert.ok(inbound?.type === "message.created" && running?.type === "run.updated");
+  const id = inbound.data.runId;
+  assert.ok(id);
+  const speaker = "botId" in command ? { botId: command.botId } : {};
+  assert.deepEqual(inbound.data, {
+    ...speaker, id: "in-" + id, runId: id, at: inbound.at, clientId: command.clientId, channel: "app",
+    direction: "in", text: command.text, files: [],
+  });
+  assert.deepEqual(running.data, {
+    ...speaker, id, startedAt: inbound.at, status: "running", title: command.text, files: [], kind: "task", costUsd: 0,
+  });
+  return running.data;
+}
+
+test("paired run details survive a lost reply, a targeted stop and all twelve cursor positions", { timeout: 60_000 }, async t => {
+  const f = pair(t);
+  const first = await f.start("create");
+  const { app, feed, home, view, check } = first;
+  await post(app, primary);
+  await first.started.promise;
+  const main = admitted(feed.readSince(0), primary);
+  await check(2, main);
+  f.clock.at += 100;
+  await post(app, walk);
+  await waitFor(first, 6);
+  const guide = admitted(feed.readSince(2), walk);
+  const settled = home.direct!.inspect(guide.id).attempt!;
+  assert.equal(settled.status, "settled");
+  const done: Run = {
+    ...guide, status: "done", endedAt: feed.readSince(5)[0]!.at, model: beta.model, costUsd: settled.actualMicros! / 1_000_000,
+  };
+  await check(6, main, done);
+  await first.retry(walk);
+  await first.retry({ ...primary, clientId: walk.clientId }, 409);
+  const change = first.store.append("document.removed", { id: "r4f7ma" });
+  assert.ok(change);
+  const changed = await check(7, main, done);
+  assert.deepEqual(changed[6], { ...change, id: 7 });
+  f.clock.at += 100;
+  await post(app, later);
+  await f.entered.promise;
+  const active = admitted(feed.readSince(7), later);
+  const both = await check(9, main, done, active);
+  assert.equal(home.inspect(main.id).spend.pending.length, 2);
+  for (const path of ["runs", "runs/" + active.id]) await get(app, path, 403, f.other.token);
+  const stopping = post(app, { type: "run.stop", runId: active.id });
+  await f.aborted.promise;
+  assert.deepEqual(await check(9, main, done, active), both);
+  f.release.resolve();
+  await stopping;
+  const charge = home.direct!.inspect(active.id).charge!;
+  const stopped: Run = {
+    ...active, status: "stopped", endedAt: feed.readSince(9)[0]!.at, model: beta.model, costUsd: charge.micros / 1_000_000,
+    ...(charge.unresolved && { error: "Unresolved model charge" }),
+  };
+  await check(10, main, done, stopped);
+  assert.equal(home.inspect(main.id).state, "running");
+  const prior = fs.readFileSync(file, "utf8");
+  const foreign = join(workbench, "foreign");
+  fs.writeFileSync(foreign, "untouched");
+  first.release.resolve();
+  await waitFor(first, 12);
+  assert.ok(view.error);
+  const original = feed.readSince(0);
+  for (const path of ["runs", "runs/" + main.id]) await get(app, path, 503);
+  assert.equal(fs.readFileSync(file, "utf8"), prior);
+  assert.equal(fs.readFileSync(foreign, "utf8"), "untouched");
+  fs.unlinkSync(foreign);
+  assert.ok(view.refresh());
+  const { attempts, spend } = home.inspect(main.id);
+  const complete: Run = {
+    ...main, status: "done", endedAt: original[11]!.at, model: alpha.model, costUsd: attempts[0]!.actualMicros! / 1_000_000,
+  };
+  const history = await check(12, complete, done, stopped);
+  assert.deepEqual(history, original);
+  assert.deepEqual(history.map(event => event.type), [
+    "message.created", "run.updated", "message.created", "run.updated", "message.created", "run.updated",
+    "document.removed", "message.created", "run.updated", "run.updated", "message.created", "run.updated",
+  ]);
+  assert.deepEqual(history.flatMap(event => event.type === "message.created" && event.data.direction === "out"
+    ? [[event.data.runId, event.data.botId, event.data.text]] : []), [
+    [guide.id, walk.botId, "Go east."], [main.id, undefined, "Chat complete."],
+  ]);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  await assert.rejects(openAppRunView(state, feed, selected));
+  const second = await f.start("resume");
+  for (const command of [primary, walk, later]) await second.retry(command);
+  assert.deepEqual(await second.check(12, complete, done, stopped), original);
+  for (let cursor = 0; cursor <= original.length; cursor++) await replay(second.app, original, cursor);
+  assert.deepEqual(second.home.inspect(main.id).spend, spend);
+  assert.deepEqual(second.home.direct!.inspect(active.id).charge, charge);
+  assert.deepEqual(first.calls, ["chat"]);
+  assert.deepEqual(second.calls, []);
+  assert.deepEqual(f.calls, [walk.text, later.text]);
+});
+
+test("a missing direct receipt leaves the primary confirmation and a quiet task intact", { timeout: 60_000 }, async t => {
+  const f = pair(t, true);
+  const first = await f.start("create");
+  const { app, feed, tasks, home, gateway } = first;
+  await post(app, primary);
+  await waitFor(first, 3);
+  const main = admitted(feed.readSince(0), primary);
+  const card = feed.readSince(2)[0];
+  assert.ok(card?.type === "question.asked" && card.data.runId === main.id);
+  await post(app, walk);
+  await f.entered.promise;
+  const guide = admitted(feed.readSince(3), walk);
+  await first.check(5, main, guide);
+  const at = new Date(f.clock.at + 1000).toISOString();
+  tasks.create({ title: "Route", brief: "Check route.", schedule: { kind: "once", at } }, "manual");
+  f.clock.at = Date.parse(at);
+  const { task } = tasks.takeDue()[0]!;
+  first.mirrorTasks();
+  const quiet = first.approve("task", task.id);
+  assert.equal(await first.initiative.run(quiet), "quiet");
+  const background: Run = {
+    id: quiet, taskId: task.id, kind: "task", title: "task", status: "done", startedAt: at, endedAt: at,
+    model: "haiku", costUsd: 0.00002, quietNote: "No change.", files: [],
+  };
+  await first.check(8, main, guide, background);
+  f.release.resolve();
+  await first.check(9, main, { ...guide, title: "Pending: Review required" }, background);
+  await post(app, { type: "run.stop", runId: guide.id });
+  const missing = home.direct!.inspect(guide.id).attempt!;
+  assert.equal(missing.status, "unresolved");
+  const stopped: Run = {
+    ...guide, status: "stopped", endedAt: feed.readSince(9)[0]!.at, model: beta.model,
+    costUsd: missing.maxMicros / 1_000_000, error: "Unresolved model charge",
+  };
+  const before = await first.check(10, main, stopped, background);
+  assert.deepEqual(gateway.events.question(card.data.id)?.card, card.data.questions[0]);
+  await compare(app, before, task, first.settings.get(), null);
+  const second = await f.start("resume");
+  await second.retry(walk);
+  assert.deepEqual(await second.check(10, main, stopped, background), before);
+  await compare(second.app, before, task, second.settings.get(), null);
+  for (let cursor = 0; cursor <= before.length; cursor++) await replay(second.app, before, cursor);
+  assert.deepEqual(second.gateway.events.question(card.data.id)?.card, card.data.questions[0]);
+  assert.deepEqual(second.home.direct!.inspect(guide.id).attempt, missing);
+  await post(second.app, { type: "run.stop", runId: main.id });
+  const tail = second.feed.readSince(10);
+  assert.deepEqual(tail.map(event => event.type), ["question.answered", "run.updated"]);
+  assert.deepEqual(tail[0]!.data, { id: card.data.id, runId: main.id, cancelled: true, answers: {} });
+  const charge = second.home.inspect(main.id).attempts[0]!;
+  await second.check(12, {
+    ...main, status: "stopped", endedAt: tail[1]!.at, model: alpha.model, costUsd: charge.actualMicros! / 1_000_000,
+  }, stopped, background);
+  assert.deepEqual(f.calls, [walk.text]);
+  assert.equal(first.calls.length, 2);
+  assert.deepEqual(second.calls, []);
 });
