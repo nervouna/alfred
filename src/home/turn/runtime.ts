@@ -1,6 +1,7 @@
 import type { ModelRequest } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
 import type { FindCall } from "./find.ts";
+import type { SelectedImage } from "./image.ts";
 import type { SelectedSearch } from "./search.ts";
 
 export const responsesDestination = { provider: "synthetic-responses", model: "gpt-6-luna" } as const;
@@ -68,6 +69,7 @@ export interface TurnHost {
   signal: AbortSignal;
   closing?: Promise<void>;
   search?: SelectedSearch;
+  image?: SelectedImage;
   wake: boolean;
   steering?: Steering;
   reading: boolean;
@@ -76,7 +78,7 @@ export interface TurnHost {
   page?(input: unknown, actor: "main" | "child" | "nested", callId: string): Promise<boolean>;
   find?: { kind: FindCall["kind"]; execute: NonNullable<TurnHost["page"]> };
   selectedCurrent?(): boolean;
-  dispatch(destination: Destination, call: ModelCall): Promise<boolean>;
+  dispatch(destination: Destination & { vision?: boolean }, call: ModelCall): Promise<boolean>;
   stream(piece: string): void;
   write(input: unknown, actor: "main" | "child" | "nested"): Promise<OperationResult>;
 }

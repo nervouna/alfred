@@ -21,6 +21,10 @@ import { computerOperations, type ScratchComputer } from "./computer.ts";
 import { dispatch } from "./dispatch.ts";
 import { admitFind, type FindHost, SelectedFind } from "./find.ts";
 import { History } from "./history.ts";
+import {
+  captureImage, imageChoice, imageEvidence, ImageEvidence, imageIntent, imageRuntimes, selectImage,
+  type ImageHost, type SelectedImage,
+} from "./image.ts";
 import { capturePage, pageChoice, SelectedPage, type PageHost } from "./page.ts";
 import { type NoteHost, SelectedNote } from "./read.ts";
 import { captureSearch, searchChoice, selectSearch, textMessage, type SearchHost, type SelectedSearch } from "./search.ts";
@@ -41,6 +45,7 @@ export interface HomeOptions {
   dictation?: boolean;
   note?: NoteHost;
   attachment?: AttachmentHost;
+  image?: ImageHost;
   search?: SearchHost;
   page?: PageHost;
   find?: FindHost;
@@ -86,9 +91,10 @@ export class TurnHome {
   #active?: { runId: string; controller: AbortController; closing: PromiseWithResolvers<void>; work: Promise<State> };
 
   constructor(options: HomeOptions) {
-    const { directory, search, page, find } = options;
+    const { directory, search, page, find, image } = options;
     this.#options = {
       ...options, computer: { ...options.computer }, search: search && captureSearch(search), page: page && capturePage(page),
+      image: image && captureImage(image),
       find: find && { approved: structuredClone(find.approved), current: () => find.current(), review: answer => find.review(answer) },
     };
     this.#connections.push(writer(directory));
@@ -188,6 +194,7 @@ export class TurnHome {
   }
 
   get attachmentsEnabled() {
+    if (this.#options.image && imageRuntimes.has(this.#options.runtime)) return !this.#options.attachment && !this.#options.note;
     return !!this.#options.attachment && !!this.#options.runtime.syntheticPi && !this.#options.note;
   }
 
@@ -204,6 +211,11 @@ export class TurnHome {
   #searchFor(clientId: string) {
     const { search } = this.#options;
     if (search?.approved.clientId === clientId) return search;
+  }
+
+  #imageFor(clientId: string) {
+    const { image } = this.#options;
+    if (image?.approved.clientId === clientId) return image;
   }
 
   #pageFor(clientId: string) {
@@ -234,14 +246,23 @@ export class TurnHome {
     const search = this.#searchFor(clientId);
     const page = this.#pageFor(clientId);
     const find = this.#findFor(clientId);
-    const selected = [search, page, find].filter(Boolean).length;
+    const image = this.#imageFor(clientId);
+    const selected = [search, page, find, image].filter(Boolean).length;
     if ((this.#options.search || page || find) && !this.#plain(message)) return { status: "unsupported" } as const;
-    if (selected && (!textMessage(message) || targets?.has(clientId) || selected !== 1)) {
+    if (selected && ((!image && !textMessage(message)) || targets?.has(clientId) || selected !== 1)) {
       return { status: "unsupported" } as const;
     }
     if (files && (!choice || !this.attachmentsEnabled)) return { status: "unsupported" } as const;
     const prior = this.#journal.lookup(this.#owner, message);
     if (prior?.status === "conflict") return prior;
+    const raster = image && imageEvidence(image, message, choice);
+    if (image || imageIntent(message)) {
+      if (!raster || !imageRuntimes.has(this.#options.runtime) || !this.#options.runtime.responses || input === "voice" ||
+          !isDeepStrictEqual(raw.files, files) || !this.#plain(message) || this.containsCredential(JSON.stringify(raster))) {
+        if (prior) return { status: "conflict" } as const;
+        return { status: "unsupported" } as const;
+      }
+    }
     const target = targets?.get(clientId);
     if (targets?.has(clientId) && !target) return { status: "conflict" } as const;
     if (prior) {
@@ -255,12 +276,17 @@ export class TurnHome {
       if (input === "voice" && (!choice || !this.#matchesDictation(message, choice))) return { status: "conflict" } as const;
       if (target && (prior.kind !== "steered" || receipt.runId !== target.runId ||
           this.#run(receipt.runId).steering?.after !== target.position)) return { status: "conflict" } as const;
+      if (raster && (this.#savedRoute(clientId) !== this.#route(message, imageChoice, raster) ||
+          this.#history.devices(receipt.runId).submit !== this.#device)) return { status: "conflict" } as const;
       if (files) this.request(receipt.runId);
       if (prior.kind === "steered" && this.#history.devices(receipt.runId).submit !== this.#device) {
         return { status: "conflict" } as const;
       }
       return { status: "duplicate", receipt } as const;
     }
+    const saved = this.#savedRoute(clientId);
+    if (saved && (raster || JSON.parse(saved).image !== undefined) &&
+        (!raster || saved !== this.#route(message, imageChoice, raster))) return { status: "conflict" } as const;
     if (target) return this.#steer(message, choice, target);
     const last = this.events(0).at(-1);
     if (last) {
@@ -268,7 +294,9 @@ export class TurnHome {
       const uncertain = this.#operations(last.runId).inspect(operationId(last.runId))?.outcome === "uncertain";
       if (!terminal || uncertain) return { status: "conflict" } as const;
     }
-    if (find) {
+    if (raster) {
+      this.#saveRoute(clientId, this.#route(message, imageChoice, raster));
+    } else if (find) {
       const { directory, runtime } = this.#options;
       const { provider, model, disclose } = find.approved;
       const destination = { provider, model, disclose };
@@ -297,8 +325,9 @@ export class TurnHome {
     }
     const admission = this.#journal.admit(this.#owner, message);
     if (admission.status === "accepted") {
-      if (files) this.#credited = admission.receipt.runId;
+      if (files && !raster) this.#credited = admission.receipt.runId;
       this.#history.audit(admission.receipt.runId, "submit", this.#device);
+      if (image) this.#history.audit(admission.receipt.runId, "image", this.#device);
       if (search) this.#history.audit(admission.receipt.runId, "search", this.#device);
       if (page) this.#history.audit(admission.receipt.runId, "page", this.#device);
       if (find) this.#history.audit(admission.receipt.runId, "find", this.#device);
@@ -362,21 +391,24 @@ export class TurnHome {
     ) STRICT`);
     const saved = this.#commands.prepare(`
       INSERT INTO gateway_routes (clientId, version, route) VALUES (?, 1, ?)
-      ON CONFLICT(clientId) DO UPDATE SET route = excluded.route WHERE version = 1
+      ON CONFLICT(clientId) DO UPDATE SET route = excluded.route WHERE version = 1 AND
+        (route = excluded.route OR (json_type(route, '$.image') IS NULL AND json_type(excluded.route, '$.image') IS NULL))
     `).run(clientId, route);
     if (saved.changes !== 1) throw new Error("Destination not recorded");
   }
 
-  #route({ clientId, text, input: origin }: RoutedMessage, choice: Choice, upload?: Evidence, target?: SteeringTarget, identity?: string) {
+  #route({ clientId, text, input: origin }: RoutedMessage, choice: Choice, evidence?: Evidence | ImageEvidence, target?: SteeringTarget, identity?: string) {
+    const image = evidence && "raster" in evidence ? evidence : undefined;
+    const upload = evidence && "file" in evidence ? evidence : undefined;
     const search = this.#searchFor(clientId)?.approved;
     const page = this.#pageFor(clientId)?.approved;
     const find = this.#findFor(clientId)?.approved;
-    const input = upload || search || page || find ? JSON.stringify({ clientId, text, upload, search, page, find, identity }) : text;
+    const input = upload || search || page || find || image ? JSON.stringify({ clientId, text, upload, search, page, find, identity, image }) : text;
     const hash = createHash("sha256");
     if (origin === "voice") hash.update(JSON.stringify([origin, clientId, choice, this.#device, this.#options.computer.id]) + "\0");
     const digest = hash.update(input).digest("hex");
     return JSON.stringify({
-      principal: this.#owner, bot, device: this.#device, computer: this.#options.computer.id, choice, digest, upload, target, identity,
+      principal: this.#owner, bot, device: this.#device, computer: this.#options.computer.id, choice, digest, upload, target, identity, image,
     });
   }
 
@@ -392,6 +424,7 @@ export class TurnHome {
   }
 
   #savedRoute(clientId: string) {
+    if (!this.#commands.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'gateway_routes'").get()) return;
     const row = this.#commands.prepare("SELECT version, route FROM gateway_routes WHERE clientId = ?").get(clientId);
     if (row?.version === 1 && typeof row.route === "string") return row.route;
   }
@@ -414,6 +447,16 @@ export class TurnHome {
     const saved = this.#savedRoute(intent.clientId);
     if (!saved) throw new Error("Destination unavailable");
     const route = JSON.parse(saved);
+    if (imageIntent(intent) || route.image !== undefined) {
+      const evidence = ImageEvidence.safeParse(route.image).data;
+      const host = this.#imageFor(intent.clientId);
+      if (!evidence || target || !isDeepStrictEqual(intent.files, [evidence.source.file]) ||
+          saved !== this.#route(intent, imageChoice, evidence) ||
+          (choice && (!host || !isDeepStrictEqual(imageEvidence(host, intent, choice), evidence)))) {
+        throw new Error("Image destination changed");
+      }
+      return;
+    }
     const upload = intent.files ? Evidence.safeParse(route.upload).data : undefined;
     if (intent.files && (!upload || !isDeepStrictEqual(intent.files, [upload.file]))) throw new Error("Attachment unavailable");
     const find = this.#findFor(intent.clientId);
@@ -549,6 +592,10 @@ export class TurnHome {
     const runId = proposal.assignment.turn;
     if (!isDeepStrictEqual(proposal.assignment, this.#assignment(runId))) return false;
     const { state, pending, intent } = this.#run(runId);
+    if (imageIntent(intent)) {
+      if (!isDeepStrictEqual(proposal.choice, imageChoice) || !imageRuntimes.has(this.#options.runtime)) return false;
+      this.#destination(intent, proposal.choice);
+    }
     if (intent.input === "voice" && !this.#matchesDictation(intent, proposal.choice)) return false;
     if (state !== "accepted" && pending?.text !== "missing-selection") return false;
     return this.#models.ownerDecision(proposal, "accept");
@@ -577,7 +624,7 @@ export class TurnHome {
 
   retry(runId: string, id: string) {
     const { pending, model, operation } = this.inspect(runId);
-    if (this.#history.selectedDevice(runId, "search") || this.#history.selectedDevice(runId, "page") ||
+    if (imageIntent(this.#run(runId).intent) || this.#history.selectedDevice(runId, "search") || this.#history.selectedDevice(runId, "page") ||
         this.#history.selectedDevice(runId, "find")) return false;
     if (operation && ["waiting", "approved", "uncertain"].includes(operation.outcome)) return false;
     if (pending?.text !== "refusal" || pending.decisionId !== id) return false;
@@ -605,7 +652,7 @@ export class TurnHome {
   #read(runId: string, choice: Choice, signal: AbortSignal) {
     const { directory, note, runtime, attachment } = this.#options;
     const { intent, steering } = this.#run(runId);
-    if (intent.input === "voice") return;
+    if (intent.input === "voice" || imageIntent(intent)) return;
     const page = this.#pageFor(intent.clientId);
     const pageDevice = this.#history.selectedDevice(runId, "page");
     const find = this.#findFor(intent.clientId);
@@ -684,6 +731,22 @@ export class TurnHome {
       this.#authorized() && this.#run(runId).state === "running" && (!read || read.authorized());
     const source = this.#searchFor(intent.clientId);
     const searchDevice = this.#history.selectedDevice(runId, "search");
+    let image: SelectedImage | undefined;
+    const imageDevice = this.#history.selectedDevice(runId, "image");
+    if (!signal.aborted && (imageIntent(intent) || imageDevice !== undefined)) {
+      const host = this.#imageFor(intent.clientId);
+      if (!host || imageDevice !== this.#device || !imageRuntimes.has(this.#options.runtime) || !this.#options.runtime.responses ||
+          !this.attachmentsEnabled || source || searchDevice || read || steering || retries.length || facts.inspect(id) ||
+          this.#pageFor(intent.clientId) || this.#findFor(intent.clientId) || this.#history.attempts(runId).length) {
+        throw new Error("Image unavailable");
+      }
+      image = selectImage(host, assignment, intent, this.#device, choice, () => this.#options.policy.now().getTime(), () => {
+        if (!current() || this.containsCredential(JSON.stringify(host.approved))) return false;
+        this.#destination(intent, choice);
+        return this.#history.devices(runId).submit === this.#device && this.#history.selectedDevice(runId, "image") === this.#device &&
+          isDeepStrictEqual(this.#models.inspect(assignment)?.choice, choice) && isDeepStrictEqual(this.#run(runId).intent, intent);
+      });
+    }
     let search: SelectedSearch | undefined;
     if (!signal.aborted && (source || searchDevice !== undefined)) {
       if (!source || searchDevice !== this.#device || !this.#options.runtime.responses || read || steering ||
@@ -698,11 +761,11 @@ export class TurnHome {
       });
     }
     const dictated = intent.input === "voice";
-    const active = () => current() && (!search || search.authorized()) &&
+    const active = () => current() && (!search || search.authorized()) && (!image || image.authorized()) &&
       (!dictated || this.#currentDictation(runId, intent, choice));
     const block = (reason: string, decision?: string) => this.#block(runId, reason, decision);
     const turn = {
-      history: this.#history, models: this.#models, budget: this.#budget, note, search, selected,
+      history: this.#history, models: this.#models, budget: this.#budget, note, search, selected, image,
       assignment, choice, requestId, runCapMicros, active, block, steering, dictated, events: () => this.events(0),
       credentialCheck: () => this.#credentialCheck(),
       operation: (run: string) => this.#operations(run).inspect(operationId(run)),
@@ -712,7 +775,7 @@ export class TurnHome {
     return {
       requestId, directory: join(directory, "engines"), destination: { provider: choice.provider, model: choice.model },
       closing: this.#active?.closing.promise,
-      signal, steering, search, wake: facts.inspect(id)?.outcome !== "waiting" && !!this.#history.devices(runId).answer,
+      signal, steering, search, image, wake: facts.inspect(id)?.outcome !== "waiting" && !!this.#history.devices(runId).answer,
       reading: !!note || (signal.aborted && this.#history.readTurns().has(runId)),
       selector: note?.selector,
       read: (input, actor, ref) => actor === "main" && !!note && ref === "read." + requestId &&
@@ -722,14 +785,14 @@ export class TurnHome {
       selectedCurrent: selected && (() => active() && (selected.kind === "page" || selected.current())),
       dispatch: (target, call) => dispatch(turn, target, call),
       stream: (piece) => {
-        if (read || search || !active()) return;
+        if (read || search || image || !active()) return;
         for (const listener of this.#listeners) {
           try { listener(runId, piece); } catch { this.#listeners.delete(listener); }
         }
       },
       write: async (input, actor) => {
         const refused = { operationId: id, outcome: "refused", bytes: 0 } as const;
-        if (dictated || read || search || actor !== "main" || !active()) return refused;
+        if (dictated || read || search || image || actor !== "main" || !active()) return refused;
         const call = this.#history.call(runId);
         if (!call || !isDeepStrictEqual(call.input, input)) return refused;
         const retained = facts.inspect(id);
@@ -763,6 +826,8 @@ export class TurnHome {
     const id = operationId(runId);
     const { state, pending, intent, steering } = this.#run(runId);
     if (state === "done" || state === "failed" || state === "stopped") return state;
+    const image = imageIntent(intent);
+    if (image && !this.#models.inspect(assignment)?.choice) throw new Error("Image destination not pinned");
     if (intent.input === "voice") {
       const pinned = this.#models.inspect(assignment)?.choice;
       if (!pinned || steering || !this.#currentDictation(runId, intent, pinned)) throw new Error("Dictation unavailable");
@@ -772,7 +837,7 @@ export class TurnHome {
     const claimed = events.find((event) => event.runId === runId && event.kind === "claimed");
     if (!claimed) throw new Error("Turn not claimed");
     const find = this.#history.selectedDevice(runId, "find") || this.#findIdentity(intent.clientId);
-    if (!find && !this.#history.selectedDevice(runId, "page")) this.#history.request(this.#owner, claimed, intent.text);
+    if (!image && !find && !this.#history.selectedDevice(runId, "page")) this.#history.request(this.#owner, claimed, intent.text);
     const model = this.#models.pin(assignment);
     if (model.choice && !this.#supports(model.choice)) {
       this.#block(runId, "Unsupported destination");
@@ -825,6 +890,7 @@ export class TurnHome {
     const receipt = this.#history.result(host.requestId);
     if (!signal.aborted && this.#authorized() && result.kind === "answer" && result.text === receipt?.text &&
         (!read || read.reviewed(result.text)) && (!host.search || host.search.authorized()) &&
+        (!image || host.image?.authorized()) &&
         (intent.input !== "voice" || this.#currentDictation(runId, intent, model.choice))) {
       this.#journal.settle(this.#owner, runId, "done", result.text);
     } else {

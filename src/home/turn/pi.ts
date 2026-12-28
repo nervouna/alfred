@@ -18,6 +18,8 @@ import { bool, lit, obj, str } from "@earendil-works/pi-schema";
 import type { ModelRequest } from "../models/index.ts";
 import { plain, writeCall } from "../operations/policy.ts";
 import { findCall } from "./find.ts";
+import { imageRuntimes } from "./image.ts";
+import { ImageAttempt } from "./image-attempt.ts";
 import { responsesProvider, type ResponsesFixture } from "./responses.ts";
 import { SearchAttempt } from "./search.ts";
 import type { InputWindow, LocalScript, Response, Runtime, RuntimeResult, TurnHost } from "./runtime.ts";
@@ -311,10 +313,27 @@ function modelsFor(host: TurnHost, source: Source, pending: Set<Promise<void>>, 
     }
     async function run() {
       if (host.steering) await verifySteering(session(), host, host.steering);
-      const allowed = await host.dispatch({ provider: target.provider, model: target.id }, (request, attemptId) => {
+      const destination = { provider: target.provider, model: target.id, vision: target.input.includes("image") };
+      const allowed = await host.dispatch(destination, (request, attemptId) => {
         const selected = selectedTool(host);
         if (selected && !selectedCheckpoint(host.requestId, selected.name, piContext, request)) {
           throw new Error("Selection checkpoint unavailable");
+        }
+        if (host.image || request.imageRef) {
+          const messages = piContext.messages.filter(message => message.role !== "system");
+          const [input] = messages;
+          const [question] = request.facts;
+          if (!provider.textOnly || !host.image || host.search || !destination.vision || request.imageRef !== host.image.ref ||
+              messages.length !== 1 || input?.role !== "user" || input.content !== host.requestId ||
+              request.facts.length !== 1 || question?.kind !== "text" || question.speaker !== "owner" ||
+              question.text !== host.image.text) throw new Error("Image projection unavailable");
+          const image = new ImageAttempt(host.image, attemptId);
+          const transcript = normalizeContext({
+            tools: [], messages: [{ role: "user", timestamp: 0, content: [
+              { type: "text", text: question.text }, { type: "image", mimeType: "image/png", data: image.data },
+            ] }],
+          });
+          return provider.prepare(transcript, host.signal, complete, undefined, image);
         }
         if (provider.textOnly) {
           const search = host.search && new SearchAttempt(host.search, attemptId);
@@ -424,5 +443,8 @@ export function piRuntime(script: LocalScript, parked?: () => Promise<void>, win
 }
 
 export function piResponsesRuntime(fixture: ResponsesFixture): Runtime {
-  return { ...runtime({ responses: responsesProvider(fixture) }), responses: true };
+  const responses = responsesProvider(fixture);
+  const result = { ...runtime({ responses }), responses: true } as const;
+  if (responses.vision) imageRuntimes.add(result);
+  return result;
 }

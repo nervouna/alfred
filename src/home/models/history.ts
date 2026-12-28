@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 
 const ref = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,255}$/);
@@ -37,6 +38,7 @@ export type AuthorizedFact = z.infer<typeof Disclosure>;
 export interface ModelRequest {
   provider: string;
   model: string;
+  imageRef?: string;
   maxOutputTokens?: number;
   facts: Exclude<PublicFact, { kind: "media" }>[];
 }
@@ -50,7 +52,8 @@ export type Outcome =
 export interface Adapter {
   provider: string;
   model: string;
-  capabilities: readonly ("text" | "tool")[];
+  capabilities: readonly ("text" | "tool" | "image")[];
+  image?: { text: string; ref: string };
   invoke(request: ModelRequest, attemptId: string): Promise<Outcome>;
 }
 
@@ -73,6 +76,19 @@ export function projectHistory(
 
   const audience = JSON.stringify(target.data);
   const request: ModelRequest = { provider, model, facts: [] };
+  if (adapter.image) {
+    const { principal, role, bot, conversation, turn } = target.data;
+    const { text, ref } = adapter.image;
+    const recipient = { assignment: target.data, provider, model };
+    const expected = [
+      { ...recipient, fact: { kind: "text", ref: "request." + turn, speaker: "owner", text } },
+      { ...recipient, fact: { kind: "media", ref } },
+    ];
+    if (principal !== "owner" || role !== "primary" || bot !== "alfred" || conversation !== bot ||
+        ref !== "image." + turn || !isDeepStrictEqual(disclose, ["text", "media"]) || !isDeepStrictEqual(facts, expected)) {
+      return { status: "blocked", reason: "unauthorized" };
+    }
+  }
   const gaps: z.infer<typeof Gap>[] = [];
   const seen = new Set<string>();
   for (const source of facts) {
@@ -88,6 +104,8 @@ export function projectHistory(
     seen.add(fact.ref);
     if (fact.kind === "tool" && fact.outcome.state === "uncertain") {
       gaps.push({ ref: fact.ref, reason: "uncertain" });
+    } else if (fact.kind === "media" && adapter.image && adapter.capabilities.includes("image")) {
+      request.imageRef = fact.ref;
     } else if (fact.kind === "media" || !adapter.capabilities.includes(fact.kind === "tool" ? "tool" : "text")) {
       gaps.push({ ref: fact.ref, reason: "unsupported" });
     } else {
