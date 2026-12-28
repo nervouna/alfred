@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import { startApi, type ApiEvents } from "../../api/server.ts";
+import { BOTS_FILE } from "../../bots/store.ts";
 import { JobHub } from "../../computers/hub.ts";
 import { EventLog } from "../../events.ts";
 import { createHandler } from "../../workbench/server.ts";
@@ -65,7 +66,8 @@ async function recover(home: TurnHome, device: string) {
 export async function openPrivateHome(options: PrivateHomeOptions) {
   const { answer, directory, mode, state, transport } = options;
   check(typeof answer === "function");
-  const { owner, direct, speech, devices, sources, database, workspace, verify, profile } = provision(options);
+  const { owner, direct, speech, devices, sources, database, workspace, verify, profile, listedBot } = provision(options);
+  const listing = listedBot && JSON.stringify({ bots: [listedBot] });
   const pairedSpeech: true | undefined = speech ? true : undefined;
   const closingSpeech = new AbortController();
   let playback: ReturnType<typeof recordedSpeech> | undefined;
@@ -117,11 +119,19 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
   const command = join(live, "alfred.sock");
   const workbench = join(live, "workbench.sock");
 
+  function verifyBot() {
+    if (!listedBot || !listing) return;
+    check(home && isDeepStrictEqual(home.direct?.bot(listedBot.id), listedBot));
+    check(!home.containsCredential(listing) && !listing.includes(owner.id) && !listing.includes(options.binding));
+  }
+
   function refresh() {
     try {
       check(!failed && !closing);
       verify();
       profile?.verifyCommands();
+      verifyBot();
+      if (listing) check(resources.current(BOTS_FILE));
       if (ready) check(resources.current(command) && resources.current(workbench));
       check(home?.authorizeApp(owner.id) && view && !view.error && view.refresh(rememberMirror));
     } catch (error) {
@@ -171,6 +181,7 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
       computer: { id: "locked", hub, unlocked: () => false },
     });
     home = session.home;
+    verifyBot();
     await recover(home, owner.id);
     verify();
     const gateway = homeGateway(home, choice, undefined, selected && { direct: true });
@@ -188,7 +199,13 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
       for (const name of ["settings.json", "models.json", "tasks.json"]) {
         resources.remember(join(viewRoot, name));
       }
-      check(view.bindStores(stores));
+      if (listing) {
+        verify();
+        verifyBot();
+        check(BOTS_FILE === join(viewRoot, "bots.json"));
+        resources.create(BOTS_FILE, listing);
+      }
+      check(view.bindStores({ ...stores, listedBot }));
       const events: ApiEvents = {
         lastId() { refresh(); return cursor.lastId(); },
         readSince(after, limit) { refresh(); return cursor.readSince(after, limit); },
@@ -229,10 +246,11 @@ export async function openPrivateHome(options: PrivateHomeOptions) {
       });
       const handle = createHandler({
         workspace, devices, streams, apiSocket: command, appDeviceId: owner.id, pairedSpeech, readHomeSpend: session.readHomeSpend,
+        verifyBotList: listing ? body => body === listing && current() : undefined,
       });
       server.on("request", (req, res) => {
         const path = req.url?.split("?")[0] ?? "";
-        if (!routes.test(path) && !(pairedSpeech && speechRoute.test(path))) {
+        if (!routes.test(path) && !(listing && path === "/api/bots") && !(pairedSpeech && speechRoute.test(path))) {
           res.writeHead(404, { Connection: "close" }).end();
           return;
         }

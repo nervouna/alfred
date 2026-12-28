@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
-import type { Event, Run } from "../../api/schema.ts";
+import { BotListSchema, type Bot, type Event, type Run } from "../../api/schema.ts";
 import { BotStore } from "../../bots/store.ts";
 import { EventLog } from "../../events.ts";
 import { SPEECH_VOICE, SPEECH_VOICES } from "../../speech.ts";
@@ -848,6 +848,7 @@ test("a targeted stop does not wait for the direct script or affect the primary 
 test("a stored profile cannot enable direct chat or change an existing private home", async t => {
   const f = fixture(t);
   const a = await f.start("create");
+  assert.equal((await a.api("bots")).status, 404);
   assert.equal((await a.api("commands", walk)).status, 503);
   await a.close();
   const before = ledger(f.directory);
@@ -1015,6 +1016,193 @@ for (const change of ["withdraw", "replace", "device", "stall"] as const) {
     assert.deepEqual(f.attempts, [guide]);
   });
 }
+
+function listed(f: ReturnType<typeof fixture>) {
+  const file = join(f.directory, "bots.json");
+  let stamp = "2026-01-01T00:00:00.000Z";
+  const events = new EventLog(join(f.scratch("setup-"), "events.jsonl"));
+  const store = new BotStore({ file, events, now: () => new Date(stamp) });
+  store.create({
+    id: walk.botId, name: "Guide", description: "Local guide", instructions: "Check the trail.",
+    model: "haiku", tools: [], runBudgetUsd: 0.002,
+  });
+  stamp = "2026-01-02T00:00:00.000Z";
+  const bot = store.update(walk.botId, { instructions: "Use only marked trails.\nReport each crossing." });
+  const choice = { provider: guide.provider, model: guide.model, disclose: ["text"] } as const;
+  const decision: DirectDecision = {
+    command: { ...walk, input: "text" }, bot, choice, principal: "owner", origin: "paired-app",
+    deviceId: f.owner.id, actor: "main", role: "primary", attended: true, scope: "direct-text",
+  };
+  const paired = { botId: bot.id, tier: bot.model, choice, decisions: [decision] };
+  const approval = {
+    principal: "owner", scope: "show-synthetic-bot", binding: f.binding, deviceId: f.owner.id, bot, choice,
+  };
+  return { paired, approval };
+}
+
+async function directory(host: Host, bot: Bot) {
+  const response = await host.open("/api/bots");
+  let text = "";
+  response.setEncoding("utf8");
+  for await (const chunk of response) text += chunk;
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers["content-type"], "application/json; charset=utf-8");
+  assert.equal(text, JSON.stringify({ bots: [bot] }));
+  return BotListSchema.parse(JSON.parse(text)).bots[0]!;
+}
+
+test("a listed guide is discoverable before the first message and matches one run after a lost acknowledgement", async t => {
+  const f = fixture(t);
+  const options = listed(f);
+  const { bot } = options.approval;
+  const a = await f.start("create", options);
+  assert.equal((await a.api("ping")).status, 204);
+  await compare(a, []);
+  const before = ledger(f.directory);
+  const selected = await directory(a, bot);
+  for (const device of [f.other, f.trigger, f.computer]) {
+    const denied = await a.api("bots", undefined, device.token, { "Alfred-Device-Id": f.owner.id });
+    assert.equal(denied.status, 403);
+    assert.ok(!JSON.stringify(denied).includes(bot.name));
+  }
+  assert.equal((await a.api("bots", undefined, "unknown")).status, 401);
+  assert.equal((await a.api("bots", {})).status, 405);
+  for (const path of ["bots/guide", "files/bots.json", "tasks", "speech/out", "push"]) {
+    assert.equal((await a.api(path)).status, 404);
+  }
+  assert.equal((await a.api("commands", later)).status, 400);
+  assert.equal((await a.api("commands", { ...walk, botId: "other" })).status, 404);
+  assert.equal((await a.api("commands", { ...walk, input: "voice" })).status, 400);
+  await f.refused("resume", options);
+  await f.refused("resume", { paired: options.paired });
+  await directory(a, bot);
+  assert.deepEqual(await a.replay(), []);
+  assert.deepEqual(ledger(f.directory), before);
+  assert.deepEqual(f.attempts, []);
+  const command = { ...walk, botId: selected.id };
+  const call = a.next();
+  await a.discard(command, call);
+  const expected = {
+    ...guide, turns: [
+      { role: "system", content: [[selected.name, selected.description, selected.instructions].join("\n")] },
+      { role: "user", content: [walk.text] },
+    ],
+  };
+  assert.deepEqual(await call, expected);
+  const running = admitted(await a.until(2), command);
+  await directory(a, bot);
+  a.releaseDirect();
+  const events = await a.until(4);
+  const [run] = await compare(a, events);
+  assert.ok(run?.id === running.id && run.botId === selected.id && run.model === guide.model && run.status === "done");
+  assert.ok(run.costUsd > 0 && run.costUsd <= selected.runBudgetUsd);
+  assert.deepEqual(await a.api("commands", command), duplicate);
+  const primary = a.next();
+  assert.equal((await a.api("commands", greeting)).status, 202);
+  assert.deepEqual(await primary, first);
+  a.release();
+  const done = await a.until(8);
+  assert.deepEqual(done.slice(0, 4), events);
+  assert.doesNotMatch(JSON.stringify(done), /marked trails|each crossing|show-synthetic-bot|Local guide/);
+  await cursors(a, done);
+  const settled = ledger(f.directory);
+  await a.close();
+  assert.deepEqual(fs.readdirSync(a.state), []);
+  assert.deepEqual(fs.readdirSync(a.transport), []);
+  await f.refused("resume", { paired: options.paired });
+  const b = await f.start("resume", options);
+  assert.notEqual(b.transport, a.transport);
+  assert.notEqual(b.state, a.state);
+  await directory(b, bot);
+  assert.deepEqual(await b.api("commands", command), duplicate);
+  await cursors(b, done);
+  await directory(b, bot);
+  assert.deepEqual(ledger(f.directory).attempts, settled.attempts);
+  assert.deepEqual(ledger(f.directory).approvals, settled.approvals);
+  assert.deepEqual(f.attempts, [expected, first]);
+  assert.deepEqual(fs.readdirSync(f.workspace), []);
+  await b.close();
+  assert.deepEqual(fs.readdirSync(b.state), []);
+});
+
+test("a listing binds one complete snapshot, model, owner, device and home independently of command decisions", async t => {
+  const f = fixture(t);
+  const { paired, approval } = listed(f);
+  const { bot } = approval;
+  for (const change of [
+    { principal: "peer" }, { scope: "direct-text" }, { deviceId: f.other.id }, { binding: randomUUID() },
+    { choice: { ...paired.choice, model: first.model, provider: first.provider } },
+    { bot: { ...bot, id: "other" } }, { bot: { ...bot, updatedAt: bot.createdAt } },
+    { bot: { ...bot, instructions: "Check the trail." } }, { bot: { ...bot, tools: ["WebFetch"] } },
+  ]) await f.refused("create", { paired, approval: { ...approval, ...change } });
+  await f.refused("create", { paired, approval: null });
+  await f.refused("create", { paired, listing: true });
+  await f.refused("create", { paired, approval, recording: true });
+  await f.refused("create", { approval });
+  assert.deepEqual(fs.readdirSync(f.directory).sort(), ["bots.json", "devices", "workspace"]);
+  const plain = await f.start("create", { paired });
+  assert.equal((await plain.api("bots")).status, 404);
+  await plain.close();
+  await f.refused("resume", { paired, approval });
+  assert.deepEqual(f.attempts, []);
+});
+
+for (const change of ["unlist", "revoke", "source", "view", "replace source", "replace view"] as const) {
+  test("a listed directory closes without taking ownership of a replacement after " + change, async t => {
+    const f = fixture(t);
+    const options = listed(f);
+    const a = await f.start("create", options);
+    const source = join(f.directory, "bots.json");
+    const view = join(a.state, "workbench", "bots.json");
+    const path = change.endsWith("source") ? source : view;
+    await directory(a, options.approval.bot);
+    assert.equal(fs.lstatSync(view).mode & 0o777, 0o600);
+    assert.notEqual(fs.lstatSync(view).ino, fs.lstatSync(source).ino);
+    const original = fs.readFileSync(path);
+    const replacement = change.startsWith("replace");
+    if (change === "unlist") await a.change("unlist");
+    else if (change === "revoke") f.devices.revokeDevice(f.owner.id);
+    else {
+      fs.renameSync(path, join(f.scratch("moved-"), "bots.json"));
+      if (replacement) fs.writeFileSync(path, original, { flag: "wx", mode: 0o600 });
+    }
+    assert.deepEqual(await a.api("bots"), { status: 503, body: "" });
+    assert.equal((await a.api("commands", walk)).status, 503);
+    await a.close();
+    if (replacement) assert.deepEqual(fs.readFileSync(path), original);
+    if (change !== "replace view") assert.deepEqual(fs.readdirSync(a.state), []);
+    else assert.deepEqual(fs.readdirSync(join(a.state, "workbench")), ["bots.json"]);
+    if (change.endsWith("source") || change === "revoke") await f.refused("resume", options);
+    assert.deepEqual(f.attempts, []);
+  });
+}
+
+for (const faultyRead of ["revoke", "replace", "failure"]) {
+  test("a listed directory verifies the workbench result before publishing it after " + faultyRead, async t => {
+    const f = fixture(t);
+    const a = await f.start("create", { ...listed(f), faultyRead });
+    assert.deepEqual(await a.api("bots"), { status: 503, body: "" });
+    await a.close();
+    assert.deepEqual(fs.readdirSync(a.state), []);
+    assert.deepEqual(f.attempts, []);
+  });
+}
+
+test("a listed profile cannot publish a credential or keep a mirror after failed startup", async t => {
+  const f = fixture(t);
+  const options = listed(f);
+  await f.refused("create", { ...options, failPublish: true });
+  const a = await f.start("resume", options);
+  await directory(a, options.approval.bot);
+  await a.close();
+  const other = fixture(t);
+  const { paired, approval } = listed(other);
+  const bot = { ...approval.bot, instructions: other.computer.token };
+  fs.writeFileSync(join(other.directory, "bots.json"), JSON.stringify({ bots: [bot] }));
+  await other.refused("create", {
+    paired: { ...paired, decisions: [] }, approval: { ...approval, bot },
+  });
+});
 
 const recording = { recording: true };
 const dictated = { ...greeting, text: "  春天的 cafe\u0301 ☕\n还开着吗？  ", input: "voice" };

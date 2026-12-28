@@ -120,12 +120,12 @@ export function fixture(t: TestContext) {
       finish(attempt: number, success = true) {
         child.send({ attempt, success });
       },
-      async change(action: "withdraw" | "replace") {
+      async change(action: "withdraw" | "replace" | "unlist") {
         const changed = next();
         child.send(action);
         assert.equal(await changed, action);
       },
     };
   }
-  return { directory, workspace, owner, other, trigger, computer, devices, attempts, scratch, start, refused };
+  return { directory, workspace, owner, other, trigger, computer, binding, devices, attempts, scratch, start, refused };
 }
