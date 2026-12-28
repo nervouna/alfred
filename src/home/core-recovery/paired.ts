@@ -17,11 +17,11 @@ export const pairedSelection = z.strictObject({
   files: z.strictObject({ "commands.sqlite": frozenMember, "core.sqlite": frozenMember }),
 });
 
-const schema = {
+export const pairedSchema = Object.freeze({
   commands: "6b464bca6de0eee88692e8d27c92251a8b45f7633538c741cd987f4d2438e8fe",
   core: "f4d2704ec1e604200e6f58f5cad64bd3364d0aa22a140815084cc2513afdcb3d",
   beforeFirstDelivery: "1d2068b0da310e02ad237f123c131e9ea4fbacdcca340f0c04e259be0a3cbe2b",
-};
+});
 const day = "2026-01-02";
 export const piTextUnits = Object.freeze({ systemWithWriteTool: 442, emptyUser: 42, emptyAssistant: 285 });
 const outputLimit = 1024;
@@ -45,7 +45,7 @@ export function appendedUnits(envelope: number, content: string) {
   return 1 + envelope + escaped;
 }
 
-function checkSchema(db: DatabaseSync, expected: string) {
+export function checkSchema(db: DatabaseSync, expected: string) {
   const objects = db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name LIMIT 40").all();
   check(digest(JSON.stringify(objects)) === expected);
   check(db.prepare("PRAGMA application_id").get()?.application_id === 0);
@@ -67,7 +67,7 @@ export function ordered(db: DatabaseSync, table: keyof typeof columns, count: nu
 }
 
 export function readTextHistory(db: DatabaseSync, principal: string) {
-  checkSchema(db, schema.commands);
+  checkSchema(db, pairedSchema.commands);
   const { commands, events } = readJournalHistory(db, principal);
   check(events.length === 3 * commands.length);
   const admissions = ordered(db, "journal_commands", commands.length);
@@ -124,7 +124,7 @@ export function readRequest(
   return record;
 }
 
-export function textRows(db: DatabaseSync, expected: string, principal: string, count: number, primary: number, completed: number) {
+export function textEvidence(db: DatabaseSync, expected: string, principal: string, count: number, primary: number, completed: number) {
   checkSchema(db, expected);
   check(db.prepare("PRAGMA integrity_check(1)").get()?.integrity_check === "ok");
   checkVersions(db);
@@ -139,19 +139,41 @@ export function textRows(db: DatabaseSync, expected: string, principal: string, 
   const devices = ordered(db, "turn_devices", count);
   const proposals = ordered(db, "model_proposals", count);
   const models = ordered(db, "model_turns", count);
-  const calls = ordered(db, "turn_calls", count);
-  const charges = ordered(db, "budget_attempts", count);
   const deliveries = completed ? ordered(db, "gateway_charges", completed) : [];
 
-  function attempt(position: number, device: string, receipt: Receipt, choice: { model: string }, last: JournalEvent) {
+  function selection(position: number, device: string, receipt: Receipt, choice: { model: string }, expiresAt: number) {
     const { conversationId: bot, runId } = receipt;
     const audit = devices[position]!;
     check(audit.run === runId && audit.action === "submit" && audit.device === device);
     const assignment = { principal, bot, conversation: bot, role: "primary" as const, turn: runId };
     const model = models[position]!;
     const { card: proposal, decision, state: modelState } = readSelection(proposals[position]!, model, assignment);
-    check(isDeepStrictEqual(proposal.choice, choice) && proposal.expiresAt === Date.parse(day + "T12:10:00Z"));
+    check(isDeepStrictEqual(proposal.choice, choice) && proposal.expiresAt === expiresAt);
     check(JSON.stringify(modelState) === model.state);
+    return { proposal, decision, modelState };
+  }
+
+  function delivery(position: number, last: JournalEvent, model: string, micros: number, unresolved: boolean) {
+    const frozen = deliveries[position]!;
+    const terminalCharge = { model, micros, unresolved };
+    const { conversationId, runId, id, at, kind } = last;
+    check(frozen.version === 1 && frozen.runId === runId && frozen.charge === JSON.stringify(terminalCharge));
+    check(frozen.identity === JSON.stringify([principal, conversationId, runId, id, at, kind]));
+    return terminalCharge;
+  }
+
+  return { project, requests, scope, selection, delivery };
+}
+
+export function textRows(db: DatabaseSync, expected: string, principal: string, count: number, primary: number, completed: number) {
+  const rows = textEvidence(db, expected, principal, count, primary, completed);
+  const calls = ordered(db, "turn_calls", count);
+  const charges = ordered(db, "budget_attempts", count);
+
+  function attempt(position: number, device: string, receipt: Receipt, choice: { model: string }, last: JournalEvent) {
+    const { runId } = receipt;
+    const expiresAt = Date.parse(day + "T12:10:00Z");
+    const { proposal, decision, modelState } = rows.selection(position, device, receipt, choice, expiresAt);
     const charge = Charge.parse(charges[position]);
     check(charge.ownerId === principal && charge.runId === runId && charge.model === choice.model);
     check(charge.purpose === "initial" && charge.day === day && charge.month === day.slice(0, 7));
@@ -171,23 +193,14 @@ export function textRows(db: DatabaseSync, expected: string, principal: string, 
     return { proposal, decision, modelState, call, charge };
   }
 
-  function delivery(position: number, last: JournalEvent, model: string, micros: number, unresolved: boolean) {
-    const frozen = deliveries[position]!;
-    const terminalCharge = { model, micros, unresolved };
-    const { conversationId, runId, id, at, kind } = last;
-    check(frozen.version === 1 && frozen.runId === runId && frozen.charge === JSON.stringify(terminalCharge));
-    check(frozen.identity === JSON.stringify([principal, conversationId, runId, id, at, kind]));
-    return terminalCharge;
-  }
-
-  return { project, requests, scope, attempt, delivery };
+  return { ...rows, attempt };
 }
 
 function readCore(db: DatabaseSync, history: History) {
   const { principal, device, events, records } = history;
   const count = records.length;
   const completed = records.at(-1)?.last.kind === "waiting" ? count - 1 : count;
-  const expected = completed ? schema.core : schema.beforeFirstDelivery;
+  const expected = completed ? pairedSchema.core : pairedSchema.beforeFirstDelivery;
   const rows = textRows(db, expected, principal, count, count, completed);
   let settledMicros = 0;
   let outstandingMicros = 0;

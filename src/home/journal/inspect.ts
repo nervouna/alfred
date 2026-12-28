@@ -85,7 +85,7 @@ function readCommands(db: DatabaseSync, principal: string) {
   return commands;
 }
 
-export function readJournalHistory(db: DatabaseSync, principal: string) {
+function readHistory(db: DatabaseSync, principal: string) {
   check(db.prepare("PRAGMA integrity_check(1)").get()?.integrity_check === "ok");
   const sequence = single(db, "SELECT CAST(name AS BLOB) AS name, seq FROM sqlite_sequence");
   check(text(sequence.name) === "journal_events");
@@ -104,7 +104,6 @@ export function readJournalHistory(db: DatabaseSync, principal: string) {
     check(command);
     const record = { ...command, id: row.id, at: text(row.at), eventKey: text(row.eventKey), body: text(row.body) };
     const event = decodeEvent(record);
-    check(event.kind !== "replied" && !(event.kind === "steered" && event.queue));
     const prior = runs.get(runId);
     check(prior ? allowed(prior, event) : event.kind === "accepted");
     if ("text" in event) check(event.text.isWellFormed());
@@ -125,6 +124,21 @@ export function readJournalHistory(db: DatabaseSync, principal: string) {
     ...run, open: run.state === "accepted" || run.state === "running" || run.state === "waiting",
   }));
   return { principal, commands, events };
+}
+
+export function readJournalHistory(db: DatabaseSync, principal: string) {
+  const history = readHistory(db, principal);
+  for (const event of history.events) {
+    check(event.kind !== "replied" && !(event.kind === "steered" && event.queue));
+  }
+  return history;
+}
+
+export function readBusyTextHistory(db: DatabaseSync, principal: string) {
+  const history = readHistory(db, principal);
+  const [first, next] = history.commands;
+  check(first?.steering?.queue && history.commands.length <= 2 && !next?.steering);
+  return history;
 }
 
 export function inspectJournal(directory: string, manifest: unknown) {
