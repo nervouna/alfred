@@ -2,6 +2,7 @@ import type { AssistantMessage, AssistantMessageEvent, TranscriptContext } from 
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 
 import { readProviderResult, type ProviderResult } from "../providers/index.ts";
+import type { ImageAttempt } from "./image-attempt.ts";
 import { responsesDestination, type ModelCall } from "./runtime.ts";
 import type { SearchAttempt } from "./search.ts";
 
@@ -39,11 +40,13 @@ export function responsesProvider(fixture: ResponsesFixture) {
   function prepare(
     transcript: TranscriptContext, signal: AbortSignal,
     complete: (event: Extract<AssistantMessageEvent, { type: "done" }>) => void,
-    search?: SearchAttempt,
+    search?: SearchAttempt, image?: ImageAttempt,
   ): ReturnType<ModelCall> {
     requireCleanEnvironment();
+    if (image && (search || !model.input.includes("image") || !image.fits())) return { blocked: "context" };
+    const selection = image ?? search;
     const bytes = Buffer.byteLength(JSON.stringify(transcript.messages));
-    const boundMicros = bytes <= maxInputBytes ? requestMicros : NaN;
+    const boundMicros = image || bytes <= maxInputBytes ? requestMicros : NaN;
     async function invoke() {
       let reply: AssistantMessage | undefined;
       let sent = false;
@@ -52,8 +55,9 @@ export function responsesProvider(fixture: ResponsesFixture) {
         requireCleanEnvironment();
         const stream = provider.streamSimple(model, transcript, {
           ...options, apiKey: "synthetic", maxTokens: maxOutputTokens,
-          onPayload: search ? payload => search.payload(payload) : undefined,
+          onPayload: selection ? payload => selection.payload(payload) : undefined,
           async onProviderStreamEvent(value, target) {
+            image?.observe(value);
             if (value && typeof value === "object" && "type" in value) {
               const { type } = value;
               if (type === "response.completed" || type === "response.incomplete" || type === "response.failed") terminals++;
@@ -67,15 +71,15 @@ export function responsesProvider(fixture: ResponsesFixture) {
             if (sent || request.url !== baseUrl + "/responses" || request.method !== "POST") {
               throw new Error("Unexpected Responses request");
             }
-            if (search) {
-              search.check(await request.clone().json());
+            if (selection) {
+              selection.check(await request.clone().json());
               requireCleanEnvironment();
             }
             options.signal.throwIfAborted();
             sent = true;
             const response = await fixture(request);
             options.signal.throwIfAborted();
-            search?.received(response);
+            selection?.received(response);
             return response;
           },
         });
@@ -84,7 +88,7 @@ export function responsesProvider(fixture: ResponsesFixture) {
       }, search);
       const { outcome, usage } = result;
       let micros = charge(usage, terminals);
-      if (search) micros = sent ? search.charge(result) : 0;
+      if (selection) micros = sent ? selection.charge(result) : 0;
       if (outcome.kind === "answer" && reply && micros !== null) {
         const { api, provider, model, timestamp, usage } = reply;
         complete({
@@ -103,6 +107,6 @@ export function responsesProvider(fixture: ResponsesFixture) {
   return {
     id: model.provider, name: "Synthetic Responses", getModels: () => [model],
     auth: { apiKey: { name: "Fixture", resolve: async () => ({ auth: {} }) } },
-    prepare,
+    prepare, vision: model.input.includes("image"),
   };
 }

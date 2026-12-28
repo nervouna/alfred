@@ -4,6 +4,7 @@ import type { Assignment, Choice, ModelPolicy } from "../models/index.ts";
 import type { OperationResult } from "../operations/index.ts";
 import type { SelectedFind } from "./find.ts";
 import { PrivateAnswer, type History } from "./history.ts";
+import type { SelectedImage } from "./image.ts";
 import type { SelectedPage } from "./page.ts";
 import type { SelectedNote } from "./read.ts";
 import type { SelectedSearch } from "./search.ts";
@@ -14,6 +15,7 @@ export interface Dispatch {
   note?: SelectedNote;
   selected?: SelectedPage | SelectedFind;
   search?: SelectedSearch;
+  image?: SelectedImage;
   steering?: Steering;
   dictated: boolean;
   models: ModelPolicy;
@@ -29,7 +31,7 @@ export interface Dispatch {
   block(reason: string, decisionId?: string): void;
 }
 
-export async function dispatch(turn: Dispatch, target: Destination, call: ModelCall) {
+export async function dispatch(turn: Dispatch, target: Destination & { vision?: boolean }, call: ModelCall) {
   const { history, models, budget, assignment, choice, requestId, runCapMicros } = turn;
   const { principal: ownerId, turn: runId } = assignment;
   if (!turn.active()) return false;
@@ -43,9 +45,16 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
     return false;
   }
   const phase = hasTool ? "result" : "initial";
+  const image = turn.image;
+  if (image && (source || hasTool || turn.search || turn.steering || turn.dictated || history.attempts(runId).length)) {
+    turn.block("Image unavailable");
+    return false;
+  }
+  const media = image && { kind: "media" as const, ref: image.ref };
   let facts;
   try {
-    facts = history.project(assignment, choice, events, turn.credentialCheck(), turn.operation, read, turn.selected?.text);
+    facts = history.project(assignment, choice, events, turn.credentialCheck(), turn.operation,
+      media ?? read, image?.text ?? turn.selected?.text);
   } catch (error) {
     if (!(error instanceof PrivateAnswer)) throw error;
     const ref = error.message;
@@ -55,10 +64,13 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
   const textOnly = choice.provider === responsesDestination.provider;
   let blocked: string | undefined;
   const state = await models.attempt(assignment, facts, {
-    ...target,
+    provider: target.provider, model: target.model,
     capabilities: textOnly ? ["text"] : ["text", "tool"],
+    ...(image && target.vision && textOnly && { capabilities: ["text", "image"] as const }),
+    image: image && { text: image.text, ref: image.ref },
     async invoke(request, attemptId) {
       if (!turn.active()) return { kind: "transport" };
+      if (image && request.imageRef !== image.ref) return { kind: "transport" };
       if (turn.steering) {
         const owner = request.facts.at(-1);
         const result = request.facts.at(-2);
@@ -123,6 +135,8 @@ export async function dispatch(turn: Dispatch, target: Destination, call: ModelC
       }
       if (turn.search && (response.kind !== "answer" || blocked || turn.credentialCheck()(response.text) ||
           !turn.search.reviewed(response.text))) return { kind: "transport" };
+      if (image && (response.kind !== "answer" || blocked || turn.credentialCheck()(response.text) ||
+          !image.reviewed(response.text))) return { kind: "transport" };
       if (turn.selected && response.kind !== (read ? "answer" : turn.selected.kind)) blocked = "Unexpected tool response";
       if (turn.selected && turn.selected.kind !== "page" && response.kind === "answer" &&
           (read?.kind !== "tool" || read.outcome.state !== "success" || response.text !== read.outcome.text)) {
