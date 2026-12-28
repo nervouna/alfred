@@ -66,7 +66,7 @@ function spendFor(charges: z.infer<typeof Charge>[]) {
   return { settledMicros, outstandingMicros, unresolved: outstandingMicros > 0 };
 }
 
-const Answer = z.strictObject({ kind: z.literal("answer"), text: z.string().min(1) });
+export const Answer = z.strictObject({ kind: z.literal("answer"), text: z.string().min(1) });
 
 export function readCalls(db: DatabaseSync, command: Command, operation?: Operation) {
   const model = selection(db, command);

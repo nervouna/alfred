@@ -1,0 +1,628 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { after, test, type TestContext } from "node:test";
+
+import { inspectJournal, readJournalHistory } from "../journal/inspect.ts";
+import { comparePairedHomes } from "../rollback/index.ts";
+import type { BusyTextTarget } from "../turn/index.ts";
+import type { LocalRequest, Response } from "../turn/runtime.ts";
+import { inspectDualHome } from "./dual.ts";
+import { inspectHome } from "./index.ts";
+import { inspectPairedHome } from "./paired.ts";
+
+const root = fs.mkdtempSync(join(fs.realpathSync.native(tmpdir()), "offline-text-"));
+process.env.ALFRED_STATE_DIR = join(root, "state");
+process.env.ALFRED_WORKSPACE = join(root, "workspace");
+fs.mkdirSync(process.env.ALFRED_STATE_DIR);
+fs.mkdirSync(process.env.ALFRED_WORKSPACE);
+after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+const { JobHub } = await import("../../computers/hub.ts");
+const { DeviceStore } = await import("../../workbench/devices.ts");
+const { homeGateway } = await import("../gateway/index.ts");
+const { messages, policy } = await import("../turn/fixtures.ts");
+const { TurnHome } = await import("../turn/index.ts");
+const { piRuntime } = await import("../turn/pi.ts");
+
+const commands = "commands.sqlite";
+const core = "core.sqlite";
+const invalid = { name: "Error", message: "Invalid frozen busy text home" };
+const first = { type: "message.send", clientId: "original", text: "  A \"quote\" and 🌲\n" } as const;
+const follow = { ...first, clientId: "follow", text: "  再问一次？\nCafé\\notes  " };
+const later = { ...first, clientId: "next", text: "Can we continue?" };
+const firstReply = "第一行\n\"second\" 💬";
+const secondReply = "Yes, exactly once.";
+const unpublished = "PRIVATE-unpublished second reply";
+const choice = { provider: "cedar", model: "cedar-1", disclose: ["text"] } as const;
+const answer = (text: string) => ({ kind: "answer", text } as const);
+
+function digest(value: string | Buffer) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function pin(directory: string) {
+  function member(name: string) {
+    const bytes = fs.readFileSync(join(directory, name));
+    return { length: bytes.length, sha256: digest(bytes) };
+  }
+  return { [commands]: member(commands), [core]: member(core) };
+}
+
+function capture(t: TestContext, source: string, device: string, change?: (directory: string) => void) {
+  const directory = fs.mkdtempSync(join(root, "closed-"));
+  t.after(() => fs.chmodSync(directory, 0o700));
+  for (const name of [commands, core]) fs.copyFileSync(join(source, name), join(directory, name));
+  change?.(directory);
+  for (const name of fs.readdirSync(directory)) fs.chmodSync(join(directory, name), 0o400);
+  fs.chmodSync(directory, 0o500);
+  const manifest = {
+    version: 1, profile: "paired-busy-text", principal: "owner", device, primary: choice,
+    clock: policy.now().toISOString(), limits: { ...policy.limits(), runCapMicros: 20_000 }, files: pin(directory),
+  };
+  return { directory, manifest };
+}
+
+type Scenario = "complete" | "between" | "stop" | "interrupt" | "early" | "blocked" | "paid-stop" | "stop-after-wait";
+
+async function writer(t: TestContext, scenario: Scenario) {
+  const directory = fs.mkdtempSync(join(root, "writer-"));
+  const devices = new DeviceStore(join(directory, "devices"));
+  const owner = devices.createDevice("phone");
+  const hub = new JobHub();
+  const jobs = t.mock.method(hub, "run");
+  const targets = new Map<string, BusyTextTarget>();
+  const calls: LocalRequest[] = [];
+  const started = Promise.withResolvers<void>();
+  const resumed = Promise.withResolvers<void>();
+  const one = Promise.withResolvers<Response>();
+  const two = Promise.withResolvers<Response>();
+  const runtime = piRuntime(input => {
+    calls.push(input);
+    if (calls.length === 1) {
+      started.resolve();
+      return one.promise;
+    }
+    if (calls.length === 2 && scenario !== "between") {
+      resumed.resolve();
+      return two.promise;
+    }
+    return answer("One more reply.");
+  });
+  const recorded = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  if (scenario === "paid-stop") {
+    const drive = runtime.drive;
+    runtime.drive = async host => {
+      const result = await drive(host);
+      if (calls.length === 2) {
+        recorded.resolve();
+        await release.promise;
+      }
+      return result;
+    };
+  }
+  const options = {
+    directory, token: owner.token, runtime, policy, runCapMicros: 20_000,
+    computer: { id: "locked", hub, unlocked: () => false },
+  };
+  let home = new TurnHome(options);
+  t.after(async () => {
+    release.resolve();
+    await home.close();
+    hub.close();
+    assert.equal(jobs.mock.callCount(), 0);
+  });
+  let gateway = homeGateway(home, choice, targets, { busyText: true });
+  assert.ok(gateway.handler.authorizeApp?.(owner.id));
+  assert.equal(await gateway.admit(first), "accepted");
+  await started.promise;
+  const target = home.busyTarget();
+  assert.ok(target);
+  const { runId } = target;
+  targets.set(follow.clientId, target);
+  assert.equal(await gateway.admit(follow), "accepted");
+  assert.equal(await gateway.admit({ ...follow, input: "text" }), "duplicate");
+  assert.equal(calls.length, 1);
+  const stop = () => gateway.handler.stopRun(runId);
+  if (scenario === "early") {
+    assert.ok(await stop());
+  } else if (scenario === "between") {
+    const stopped = Promise.withResolvers<boolean>();
+    const detach = gateway.events.subscribe(event => {
+      if (event.type === "message.created" && event.data.direction === "out") stopped.resolve(stop());
+    });
+    one.resolve(answer(firstReply));
+    assert.ok(await stopped.promise);
+    detach();
+    assert.equal(calls.length, 1);
+  } else {
+    one.resolve(answer(firstReply));
+    await resumed.promise;
+    assert.equal(calls.length, 2);
+    assert.equal(home.inspect(runId).attempts[1]?.status, "dispatched");
+    if (scenario === "complete") {
+      two.resolve(answer(secondReply));
+      assert.equal(await home.drive(runId), "done");
+    } else if (scenario === "paid-stop") {
+      two.resolve(answer(unpublished));
+      await recorded.promise;
+      assert.deepEqual(home.inspect(runId).attempts.map(item => item?.status), ["settled", "settled"]);
+      assert.equal(home.events(0).at(-1)?.kind, "replied");
+      const db = new DatabaseSync(join(directory, core), { readOnly: true });
+      try {
+        const receipt = db.prepare("SELECT response FROM turn_calls WHERE run=? AND phase='followUp'").get(runId);
+        assert.equal(receipt?.response, JSON.stringify(answer(unpublished)));
+      } finally {
+        db.close();
+      }
+      const stopping = stop();
+      release.resolve();
+      assert.ok(await stopping);
+    } else if (scenario === "stop" || scenario === "blocked") {
+      assert.ok(await stop());
+    } else {
+      await home.close();
+      home = new TurnHome(options);
+      gateway = homeGateway(home, choice, targets, { busyText: true });
+      assert.equal(await home.drive(runId), "waiting");
+      assert.equal(await gateway.admit(later), "conflict");
+      if (scenario === "stop-after-wait") {
+        const before = home.inspect(runId);
+        assert.ok(await stop());
+        assert.deepEqual(home.inspect(runId).attempts, before.attempts);
+        assert.deepEqual(home.events(0).slice(-2).map(event => event.kind), ["waiting", "stopped"]);
+      }
+    }
+  }
+  one.resolve(answer("Late first result"));
+  two.resolve(answer("Late second result"));
+  const prior = gateway.events.readSince(0);
+  assert.equal(await gateway.admit(follow), "duplicate");
+  assert.deepEqual(gateway.events.readSince(0), prior);
+  const summary = home.inspect(runId);
+  const attempts = [...summary.attempts];
+  const continues = scenario === "complete" || scenario === "between" || scenario === "paid-stop";
+  if (continues || scenario === "blocked") {
+    assert.equal(await gateway.admit(later), "accepted");
+    const next = home.events(0).at(-1)!.runId;
+    assert.notEqual(runId, next);
+    if (scenario === "blocked") {
+      assert.equal(summary.attempts[1]?.status, "unresolved");
+      assert.equal(await home.drive(next), "waiting");
+      assert.equal(home.inspect(next).pending?.text, "Unknown charge");
+      assert.deepEqual(home.inspect(next).attempts, []);
+    } else {
+      assert.equal(await home.drive(next), "done");
+    }
+    attempts.push(...home.inspect(next).attempts);
+  }
+  const events = home.events(0);
+  const deliveries = gateway.events.readSince(0);
+  const dialogue = calls.map(call => messages(call).filter(part => part.role !== "system").map(part => {
+    const content = typeof part.content === "string" ? part.content : part.content.map(item => item.text).join("");
+    return [part.role, content];
+  }));
+  const exchange = [["user", first.text], ["assistant", firstReply], ["user", follow.text]];
+  const expected = [exchange.slice(0, 1)];
+  if (scenario !== "between" && scenario !== "early") expected.push(exchange);
+  if (continues) {
+    const history = [...exchange];
+    if (scenario === "complete") history.push(["assistant", secondReply]);
+    expected.push([...history, ["user", later.text]]);
+  }
+  assert.deepEqual(dialogue, expected);
+  if (scenario === "paid-stop") {
+    assert.equal(summary.state, "stopped");
+    assert.ok(!JSON.stringify([events, deliveries, calls[2]!.messages]).includes(unpublished));
+  }
+  assert.equal(attempts.length, calls.length);
+  const bounds = calls.map(call => 1024 + Math.ceil(JSON.stringify(call.messages).length / 4));
+  assert.deepEqual(attempts.map(item => item?.maxMicros), bounds);
+  await home.close();
+  const snapshot = (change?: (directory: string) => void) => capture(t, directory, owner.id, change);
+  return { owner, directory, snapshot, target, attempts, events, deliveries, summary, bounds };
+}
+
+function coldRead({ directory, manifest }: ReturnType<typeof capture>, result: unknown) {
+  const isolated = fs.mkdtempSync(join(root, "reader-"));
+  for (const file of [
+    "src/agent/secret.ts", "src/api/schema.ts", "src/home/continuity/records.ts", "src/home/models/history.ts",
+    "src/home/core-recovery/calls.ts", "src/home/core-recovery/selection.ts", "src/home/core-recovery/paired.ts",
+    "src/home/core-recovery/busy-text.ts", "src/home/journal/inspect.ts", "src/home/journal/database.ts",
+    "src/home/journal/records.ts", "node_modules/zod",
+  ]) {
+    fs.cpSync(new URL("../../../" + file, import.meta.url), join(isolated, file), { recursive: true });
+  }
+  const script = `
+    import assert from "node:assert/strict";
+    import { readFileSync, writeFileSync } from "node:fs";
+    import { Server, Socket } from "node:net";
+    for (const name of ["@anthropic-ai/claude-agent-sdk", "@earendil-works/pi-ai", "@earendil-works/pi-durable"]) {
+      assert.throws(() => import.meta.resolve(name), { code: "ERR_MODULE_NOT_FOUND" });
+    }
+    const { directory, manifest, expected } = JSON.parse(readFileSync(0, "utf8"));
+    assert.equal(process.permission.has("child"), false);
+    assert.equal(process.permission.has("worker"), false);
+    assert.equal(process.permission.has("fs.write", directory), false);
+    assert.throws(() => writeFileSync("denied", ""), { code: "ERR_ACCESS_DENIED" });
+    globalThis.fetch = Socket.prototype.connect = Server.prototype.listen = globalThis.setInterval = globalThis.setTimeout = assert.fail;
+    const { inspectBusyTextHome } = await import("./src/home/core-recovery/busy-text.ts");
+    for (let i = 0; i < 2; i++) assert.deepEqual(inspectBusyTextHome(directory, manifest), expected);
+    manifest.profile = "paired-text";
+    assert.throws(() => inspectBusyTextHome(directory, manifest), { message: "Invalid frozen busy text home" });
+  `;
+  const child = spawnSync(process.execPath, [
+    "--permission", "--allow-fs-read=.", "--allow-fs-read=" + directory, "--input-type=module", "-e", script,
+  ], {
+    cwd: isolated, timeout: 30_000, encoding: "utf8", env: { HOME: isolated },
+    input: JSON.stringify({ directory, manifest, expected: result }),
+  });
+  assert.equal(child.status, 0, child.stderr);
+  assert.equal(child.stdout, "");
+  assert.doesNotMatch(child.stderr, /PRIVATE-/);
+}
+
+for (const scenario of ["complete", "between", "stop", "interrupt", "early", "paid-stop", "stop-after-wait"] as const) {
+  test("the closed paired queue preserves only committed replies and original charges, " + scenario, { timeout: 30_000 }, async t => {
+    const f = await writer(t, scenario);
+    const snapshot = f.snapshot();
+    const { directory, manifest } = snapshot;
+    assert.deepEqual(pin(f.directory), manifest.files);
+    const { model, pending, state } = f.summary;
+    const reason = model?.status === "blocked" ? model.reason : model?.status;
+    t.diagnostic([state, reason, pending?.text, f.attempts.at(-1)?.reason, ...f.bounds].join(" "));
+    const { inspectBusyTextHome } = await import("./busy-text.ts");
+    const result = inspectBusyTextHome(directory, manifest);
+    const { runId } = f.target;
+    assert.equal(result.principal, "owner");
+    assert.equal(result.device, f.owner.id);
+    assert.deepEqual(result.events, f.events);
+    assert.deepEqual(result.deliveries, f.deliveries);
+    const turn = result.turns[0]!;
+    const next = scenario === "complete" || scenario === "between" || scenario === "paid-stop";
+    assert.equal(result.turns.length, next ? 2 : 1);
+    assert.equal(turn.state, f.summary.state);
+    assert.deepEqual(turn.request.entry, { kind: "request", text: first.text });
+    assert.equal(turn.request.source.at, f.events[1]!.at);
+    assert.deepEqual(turn.proposal.assignment, {
+      principal: "owner", bot: "alfred", conversation: "alfred", role: "primary", turn: runId,
+    });
+    assert.equal(turn.decision, "accept");
+    assert.deepEqual(turn.proposal.choice, choice);
+    assert.deepEqual({ choice, ...turn.modelState }, f.summary.model);
+    assert.deepEqual(turn.inputs, [first, follow].map((input, index) => ({
+      receipt: { conversationId: "alfred", clientId: input.clientId, runId },
+      intent: { ...input, botId: "alfred", input: "text" },
+      route: {
+        principal: "owner", bot: "alfred", device: f.owner.id, computer: "locked", choice, digest: digest(input.text),
+        ...(index && { target: f.target }), busyText: true,
+      },
+    })));
+    if (next) {
+      assert.equal(result.turns[1]?.inputs.length, 1);
+      assert.deepEqual(result.turns[1]?.inputs[0]?.intent, { ...later, botId: "alfred", input: "text" });
+      assert.equal(result.turns[1]?.state, "done");
+      assert.notEqual(result.turns[1]?.proposal.id, turn.proposal.id);
+      assert.equal(result.turns[1]?.proposal.assignment.turn, f.events.at(-1)?.runId);
+      assert.equal(result.turns[1]?.decision, "accept");
+      const terminal = result.events.at(-1);
+      assert.ok(terminal?.kind === "done" && !terminal.answer);
+    }
+    const calls = result.turns.flatMap(item => item.calls);
+    if (scenario === "paid-stop") {
+      assert.equal(turn.calls[1]?.charge.status, "settled");
+      assert.equal(turn.calls[1]?.response, null);
+      assert.ok(!JSON.stringify(result).includes(unpublished));
+    }
+    if (scenario === "stop-after-wait") {
+      assert.equal(turn.calls[1]?.charge.status, "unresolved");
+      assert.deepEqual(result.events.slice(-2).map(event => event.kind), ["waiting", "stopped"]);
+      assert.equal(turn.terminalCharge?.unresolved, true);
+    }
+    assert.deepEqual(calls.map(call => call.charge), f.attempts);
+    assert.deepEqual(calls.map(call => call.charge.maxMicros), f.bounds);
+    assert.equal(new Set(calls.map(call => call.id)).size, calls.length);
+    assert.equal(calls[0]?.id, f.target.attemptId);
+    assert.equal(calls[0]?.phase, "initial");
+    const text = [first.text, follow.text];
+    if (scenario !== "early") text.push(firstReply);
+    if (scenario === "complete") text.push(secondReply);
+    if (next) text.push(later.text, "One more reply.");
+    const delivered = result.deliveries.filter(event => event.type === "message.created");
+    assert.deepEqual(delivered.map(event => event.data.text), text);
+    assert.equal(new Set(delivered.map(event => event.data.id)).size, text.length);
+    const replies = delivered.filter(event => event.data.direction === "out").map(event => answer(event.data.text));
+    assert.deepEqual(calls.flatMap(call => call.response ? [call.response] : []), replies);
+    const unresolved = calls.filter(call => call.charge.status === "unresolved");
+    assert.equal(unresolved.length, next ? 0 : 1);
+    const settledMicros = f.attempts.reduce((total, item) => total + (item?.actualMicros ?? 0), 0);
+    const outstandingMicros = next ? 0 : f.attempts.at(-1)!.maxMicros;
+    assert.deepEqual(result.spend, { settledMicros, outstandingMicros, unresolved: !next });
+    if (scenario === "interrupt") {
+      assert.equal(turn.terminalCharge, null);
+      assert.equal(turn.state, "waiting");
+    } else {
+      assert.deepEqual(turn.terminalCharge, {
+        model: choice.model, micros: Number(f.summary.spend.runMicros), unresolved: !next,
+      });
+    }
+    assert.ok(!JSON.stringify(result).includes(f.owner.token));
+    assert.doesNotMatch(JSON.stringify(result), /PRIVATE-|thinking|signature|credential|session|apiKey/i);
+    coldRead(snapshot, result);
+    assert.deepEqual(inspectBusyTextHome(directory, manifest), result);
+    assert.deepEqual(pin(directory), manifest.files);
+    assert.deepEqual(pin(f.directory), manifest.files);
+    assert.deepEqual(fs.readdirSync(directory).sort(), [commands, core]);
+    assert.equal(fs.statSync(directory).mode & 0o777, 0o500);
+    for (const name of [commands, core]) assert.equal(fs.statSync(join(directory, name)).mode & 0o777, 0o400);
+  });
+}
+
+test("a killed second dispatch keeps the original answer and the exact outstanding attempt across restart", { timeout: 30_000 }, async t => {
+  const directory = fs.mkdtempSync(join(root, "lost-"));
+  const owner = new DeviceStore(join(directory, "devices")).createDevice("phone");
+  const script = `
+    import assert from "node:assert/strict";
+    import { readFileSync, writeSync } from "node:fs";
+    import { JobHub } from "./src/computers/hub.ts";
+    import { homeGateway } from "./src/home/gateway/index.ts";
+    import { policy } from "./src/home/turn/fixtures.ts";
+    import { TurnHome } from "./src/home/turn/index.ts";
+    import { piRuntime } from "./src/home/turn/pi.ts";
+    const { directory, token, choice, first, follow, firstReply } = JSON.parse(readFileSync(0, "utf8"));
+    const started = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    const targets = new Map();
+    const runtime = piRuntime(() => {
+      if (!targets.size) {
+        started.resolve();
+        return pending.promise;
+      }
+      const target = targets.get(follow.clientId);
+      const { attempts } = home.inspect(target.runId);
+      assert.deepEqual(attempts.map(item => item.status), ["settled", "dispatched"]);
+      const deliveries = gateway.events.readSince(0);
+      writeSync(1, JSON.stringify({ target, attempts, deliveries }));
+      process.kill(process.pid, "SIGKILL");
+    });
+    const home = new TurnHome({
+      directory, token, policy, runtime, runCapMicros: 20_000,
+      computer: { id: "locked", hub: new JobHub(), unlocked: () => false },
+    });
+    const gateway = homeGateway(home, choice, targets, { busyText: true });
+    assert.equal(await gateway.admit(first), "accepted");
+    await started.promise;
+    targets.set(follow.clientId, home.busyTarget());
+    assert.equal(await gateway.admit(follow), "accepted");
+    pending.resolve({ kind: "answer", text: firstReply });
+    await home.drive(targets.get(follow.clientId).runId);
+    assert.fail("The writer returned before the second dispatch");
+  `;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    cwd: new URL("../../../", import.meta.url), timeout: 20_000, encoding: "utf8",
+    env: { HOME: directory, ALFRED_WORKSPACE: process.env.ALFRED_WORKSPACE, ALFRED_STATE_DIR: process.env.ALFRED_STATE_DIR },
+    input: JSON.stringify({ directory, token: owner.token, choice, first, follow, firstReply }),
+  });
+  assert.equal(child.signal, "SIGKILL", child.stderr);
+  const { target, attempts, deliveries } = JSON.parse(child.stdout);
+  const { runId } = target;
+  const hub = new JobHub();
+  const calls: LocalRequest[] = [];
+  const runtime = piRuntime(request => {
+    calls.push(request);
+    return answer("Unexpected replay");
+  });
+  const home = new TurnHome({
+    directory, token: owner.token, runtime, policy, runCapMicros: 20_000,
+    computer: { id: "locked", hub, unlocked: () => false },
+  });
+  t.after(async () => {
+    await home.close();
+    hub.close();
+  });
+  const gateway = homeGateway(home, choice, new Map(), { busyText: true });
+  assert.equal(await home.drive(runId), "waiting");
+  assert.equal(await gateway.admit(follow), "duplicate");
+  const summary = home.inspect(runId);
+  const publicEvents = gateway.events.readSince(0);
+  const events = home.events(0);
+  await home.close();
+  assert.deepEqual(calls, []);
+  assert.deepEqual(publicEvents.slice(0, -1), deliveries);
+  assert.deepEqual(events.map(event => event.kind), ["accepted", "claimed", "steered", "replied", "waiting"]);
+  assert.equal(summary.pending?.text, "Interrupted text assignment");
+  assert.deepEqual(summary.model, { choice, status: "running", id: attempts[1].attemptId });
+  assert.deepEqual(summary.attempts, [
+    attempts[0], { ...attempts[1], status: "unresolved", reason: "dispatched at restart" },
+  ]);
+  t.diagnostic([summary.state, summary.model?.status, summary.pending?.text, summary.attempts[1]?.reason].join(" "));
+  const snapshot = capture(t, directory, owner.id);
+  const { inspectBusyTextHome } = await import("./busy-text.ts");
+  const result = inspectBusyTextHome(snapshot.directory, snapshot.manifest);
+  assert.deepEqual(result.events, events);
+  assert.deepEqual(result.deliveries, publicEvents);
+  const turn = result.turns[0]!;
+  assert.deepEqual(turn.calls.map(call => call.charge), summary.attempts);
+  assert.deepEqual(turn.calls.map(call => call.response), [answer(firstReply), null]);
+  assert.equal(turn.terminalCharge, null);
+  assert.deepEqual(result.spend, {
+    settledMicros: attempts[0].actualMicros, outstandingMicros: attempts[1].maxMicros, unresolved: true,
+  });
+  coldRead(snapshot, result);
+  assert.deepEqual(pin(directory), snapshot.manifest.files);
+  assert.deepEqual(pin(snapshot.directory), snapshot.manifest.files);
+  for (const [file, sql] of [
+    [commands, "UPDATE journal_events SET body=json_set(body,'$.text','Interrupted turn') WHERE id=5"],
+    [core, "UPDATE budget_attempts SET reason='missing' WHERE rowid=2"],
+    [core, "UPDATE budget_attempts SET reason='held at restart' WHERE rowid=2"],
+    [core, "UPDATE model_turns SET state=json_set(state,'$.id',(SELECT id FROM turn_calls WHERE rowid=1))"],
+    [core, "UPDATE turn_calls SET response=(SELECT response FROM turn_calls WHERE rowid=1) WHERE rowid=2"],
+  ] as const) {
+    const altered = capture(t, directory, owner.id, dir => alter(dir, file, sql));
+    assert.throws(() => inspectBusyTextHome(altered.directory, altered.manifest), invalid, sql);
+  }
+});
+
+function alter(directory: string, name: string, sql: string) {
+  const db = new DatabaseSync(join(directory, name));
+  try {
+    db.exec(sql);
+  } finally {
+    db.close();
+  }
+}
+
+test("fresh hashes cannot replace a route, ordered command, decision, answer or individual receipt", { timeout: 30_000 }, async t => {
+  const f = await writer(t, "complete");
+  const other = await writer(t, "complete");
+  const { inspectBusyTextHome } = await import("./busy-text.ts");
+  const { directory, manifest } = f.snapshot();
+  const { device, files } = manifest;
+  assert.deepEqual(f.attempts.map(item => item?.actualMicros), other.attempts.map(item => item?.actualMicros));
+  const foreign = other.attempts[1]!.attemptId;
+  assert.notEqual(foreign, f.attempts[1]!.attemptId);
+  const old = { version: 1, profile: "paired-text", principal: "owner", device, files };
+  assert.throws(() => inspectPairedHome(directory, old), { message: "Invalid frozen paired home" });
+  assert.throws(() => inspectDualHome(directory, manifest), { message: "Invalid frozen two-chat home" });
+  assert.throws(() => inspectHome(directory, manifest), { message: "Invalid frozen assignment" });
+  assert.throws(() => inspectJournal(directory, manifest), { message: "Invalid frozen journal" });
+  const before = { directory, homeId: randomUUID(), manifest: old };
+  assert.throws(() => comparePairedHomes(before, { ...before, directory: f.snapshot().directory }),
+    { message: "Invalid paired home comparison" });
+  const db = new DatabaseSync(join(directory, commands), { readOnly: true });
+  try {
+    assert.throws(() => readJournalHistory(db, "owner"));
+  } finally {
+    db.close();
+  }
+  function reject(snapshot: ReturnType<typeof capture>, reason: string) {
+    assert.throws(() => inspectBusyTextHome(snapshot.directory, snapshot.manifest), invalid, reason);
+  }
+  reject(f.snapshot(dir => fs.copyFileSync(join(other.directory, core), join(dir, core))), "mixed pair");
+  for (const wrong of [
+    old, { ...manifest, version: 2 }, { ...manifest, principal: "other" }, { ...manifest, device: other.owner.id },
+    { ...manifest, token: "PRIVATE-phone" }, { ...manifest, profile: "paired-two-chat-text" },
+    { ...manifest, primary: { ...choice, disclose: ["text", "tool"] } }, { ...manifest, primary: undefined },
+    { ...manifest, clock: "2026-01-02T12:00:00.000Z" }, { ...manifest, limits: { ...manifest.limits, dayMicros: 1 } },
+    { ...manifest, files: { ...files, [commands]: { ...files[commands], sha256: "0".repeat(64) } } },
+    { ...manifest, files: { ...files, [core]: { ...files[core], length: 1 } } },
+  ]) assert.throws(() => inspectBusyTextHome(directory, wrong), invalid);
+  for (const file of ["commands.sqlite-journal", "core.sqlite-wal", "devices.json", "writer.sqlite"]) {
+    reject(f.snapshot(dir => fs.writeFileSync(join(dir, file), "PRIVATE")), file);
+  }
+  for (const sql of [
+    "UPDATE journal_meta SET version=2",
+    "UPDATE journal_commands SET principal='other'",
+    "UPDATE journal_commands SET intent=json_set(intent,'$.input','voice')",
+    "UPDATE gateway_routes SET route=json_remove(route,'$.busyText') WHERE rowid=1",
+    "UPDATE gateway_routes SET route=json_set(route,'$.device','other') WHERE rowid=2",
+    "UPDATE gateway_routes SET route=json_set(route,'$.target.position',1) WHERE rowid=2",
+    "UPDATE gateway_routes SET route=json_set(route,'$.target.runId','abcdef') WHERE rowid=2",
+    "UPDATE gateway_routes SET route=json_set(route,'$.target.clientId','other') WHERE rowid=2",
+    "UPDATE gateway_routes SET route=json_set(route,'$.digest','other') WHERE rowid=2",
+    "UPDATE gateway_routes SET rowid=4 WHERE rowid=2",
+    "DELETE FROM gateway_routes WHERE rowid=2",
+    "UPDATE journal_events SET body=json_set(body,'$.after',1) WHERE id=3",
+    "UPDATE journal_events SET body=json_set(body,'$.text','different') WHERE id=3",
+    "UPDATE journal_events SET body=json_set(body,'$.text','different') WHERE id=4",
+    "UPDATE journal_events SET body=json_set(body,'$.answer.client','original') WHERE id=5",
+    "UPDATE journal_events SET body=json_remove(body,'$.answer') WHERE id=5",
+    "UPDATE journal_events SET body=json_set(body,'$.answer',json_object('client','next','attemptId','" +
+      f.attempts[2]!.attemptId + "')) WHERE id=8",
+    "UPDATE journal_events SET body='{\"kind\":\"stopped\"}' WHERE id=5",
+    "UPDATE journal_events SET at='2000-01-01T00:00:00.000Z' WHERE id=3",
+    "UPDATE journal_events SET id=9 WHERE id=3; UPDATE journal_events SET id=3 WHERE id=4; UPDATE journal_events SET id=4 WHERE id=9",
+    "DELETE FROM journal_events WHERE id=8; UPDATE sqlite_sequence SET seq=7",
+  ]) reject(f.snapshot(dir => alter(dir, commands, sql)), sql);
+  for (const sql of [
+    "CREATE TABLE extra(data TEXT) STRICT",
+    "UPDATE turn_devices SET device='other' WHERE rowid=1",
+    "UPDATE continuity_events SET record=json_set(record,'$.entry.text','different') WHERE position=1",
+    "UPDATE model_proposals SET decision='reject' WHERE sequence=1",
+    "UPDATE model_proposals SET decision='pending' WHERE sequence=2",
+    "UPDATE model_turns SET proposal=(SELECT id FROM model_proposals WHERE sequence=1) WHERE rowid=2",
+    "UPDATE model_proposals SET card=json_set(card,'$.expiresAt',1)",
+    "UPDATE model_proposals SET card=json_set(card,'$.choice.model','maple-2')",
+    "UPDATE turn_calls SET response=NULL WHERE rowid=1",
+    "UPDATE turn_calls SET response=NULL WHERE rowid=2",
+    "UPDATE turn_calls SET request='other.0' WHERE rowid=2",
+    "UPDATE turn_calls SET phase='result' WHERE rowid=2",
+    "UPDATE turn_calls SET id='" + foreign + "' WHERE rowid=2; UPDATE budget_attempts SET attemptId='" + foreign + "' WHERE rowid=2",
+    "DELETE FROM budget_attempts WHERE rowid=2",
+    "UPDATE budget_attempts SET status='settled',actualMicros=0 WHERE rowid=2",
+    "UPDATE budget_attempts SET actualMicros=actualMicros+1 WHERE rowid=1; UPDATE budget_attempts SET actualMicros=actualMicros-1 WHERE rowid=2",
+    "UPDATE budget_attempts SET maxMicros=maxMicros-1 WHERE rowid=2",
+    "UPDATE budget_attempts SET maxMicros=maxMicros+1 WHERE rowid=3",
+    "UPDATE budget_attempts SET day='2026-01-03' WHERE rowid=1",
+    "UPDATE budget_attempts SET runCapMicros=19999 WHERE rowid=2",
+    "UPDATE gateway_charges SET charge=json_set(charge,'$.micros',0) WHERE rowid=1",
+    "UPDATE gateway_charges SET identity=json_set(identity,'$[5]','stopped') WHERE rowid=1",
+    "DELETE FROM gateway_charges WHERE rowid=1",
+  ]) reject(f.snapshot(dir => alter(dir, core, sql)), sql);
+  const between = await writer(t, "between");
+  const shorter = between.attempts.at(-1)!;
+  assert.ok(shorter.actualMicros && shorter.maxMicros < f.bounds[2]!);
+  const undercounted = f.snapshot(dir => alter(dir, core,
+    "UPDATE budget_attempts SET maxMicros=" + shorter.maxMicros + ",actualMicros=" + shorter.actualMicros + " WHERE rowid=3;" +
+    "UPDATE gateway_charges SET charge=json_set(charge,'$.micros'," + shorter.actualMicros + ") WHERE rowid=2"));
+  reject(undercounted, "the next call is priced as if the second reply were absent");
+  const blocked = await writer(t, "blocked");
+  reject(blocked.snapshot(), "a stopped follow-up still holds an unresolved charge on the next assignment");
+  const stopped = await writer(t, "paid-stop");
+  for (const sql of [
+    "UPDATE turn_calls SET response=NULL WHERE rowid=2",
+    "UPDATE turn_calls SET response=json_set(response,'$.text','different length') WHERE rowid=2",
+    "UPDATE turn_calls SET response=json_set(response,'$.thinking','private') WHERE rowid=2",
+    "UPDATE budget_attempts SET actualMicros=actualMicros+1 WHERE rowid=2",
+    "UPDATE gateway_charges SET charge=json_set(charge,'$.unresolved',json('true')) WHERE rowid=1",
+    "UPDATE budget_attempts SET maxMicros=" + f.bounds[2] + " WHERE rowid=3",
+  ]) reject(stopped.snapshot(dir => alter(dir, core, sql)), sql);
+  const ended = await writer(t, "stop-after-wait");
+  for (const sql of [
+    "UPDATE journal_events SET body=json_set(body,'$.text','Interrupted text assignment') WHERE id=5",
+    "UPDATE journal_events SET eventKey='waiting:other',body=json_set(body,'$.decisionId','other') WHERE id=5",
+    "DELETE FROM journal_events WHERE id=6; UPDATE sqlite_sequence SET seq=5",
+  ]) reject(ended.snapshot(dir => alter(dir, commands, sql)), sql);
+  const interrupted = await writer(t, "interrupt");
+  for (const sql of [
+    "UPDATE model_turns SET state='{\"status\":\"ready\"}'",
+    "UPDATE budget_attempts SET status='settled',reason=NULL,actualMicros=0 WHERE rowid=2",
+    "UPDATE turn_calls SET response='{\"kind\":\"answer\",\"text\":\"late\"}' WHERE rowid=2",
+    "DELETE FROM turn_calls WHERE rowid=2; DELETE FROM budget_attempts WHERE rowid=2",
+  ]) reject(interrupted.snapshot(dir => alter(dir, core, sql)), sql);
+  const prepare = DatabaseSync.prototype.prepare;
+  let changed = false;
+  const mutate = t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    if (!changed && sql.includes("budget_attempts")) {
+      changed = true;
+      manifest.device = other.owner.id;
+    }
+    return prepare.call(this, sql);
+  });
+  assert.throws(() => inspectBusyTextHome(directory, manifest), invalid);
+  assert.ok(changed);
+  mutate.mock.restore();
+  manifest.device = device;
+  let replaced = false;
+  t.mock.method(DatabaseSync.prototype, "prepare", function (this: DatabaseSync, sql: string) {
+    if (!replaced && sql.includes("budget_attempts")) {
+      replaced = true;
+      const path = join(directory, commands);
+      const prior = join(root, "previous.sqlite");
+      fs.chmodSync(directory, 0o700);
+      fs.renameSync(path, prior);
+      fs.copyFileSync(prior, path);
+      fs.chmodSync(path, 0o400);
+      fs.chmodSync(directory, 0o500);
+    }
+    return prepare.call(this, sql);
+  });
+  assert.throws(() => inspectBusyTextHome(directory, manifest), invalid);
+  assert.ok(replaced);
+  assert.deepEqual(pin(directory), files);
+});
