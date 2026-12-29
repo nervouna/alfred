@@ -31,7 +31,9 @@ final class DraftReopenUITests: XCTestCase {
         }
         XCTAssertGreaterThanOrEqual(latest, 7, "the seeded run's parts did not show: is the stack running with --seed-draft?\n\(app.debugDescription)")
 
-        let back = try XCTUnwrap(backButtonCenter(in: app), "no enabled, hittable back button in the chat")
+        let back = try XCTUnwrap(backButtonCenter(in: app, waitForStability: true), "the back button did not settle")
+        let beforeTap = try shownParts(in: app)
+        latest = max(latest, try XCTUnwrap(beforeTap.max(), "the draft vanished before leaving the chat"))
         back.tap()
         let row = element("chats.row.alfred", in: app)
         XCTAssertTrue(row.waitForExistence(timeout: patience), "the list did not come back")
@@ -46,11 +48,17 @@ final class DraftReopenUITests: XCTestCase {
     }
 
     @MainActor
-    private func backButtonCenter(in app: XCUIApplication) -> XCUICoordinate? {
+    private func backButtonCenter(in app: XCUIApplication, waitForStability: Bool = false) -> XCUICoordinate? {
         let back = element("chat.header.back", in: app)
-        guard back.exists, back.isEnabled, back.isHittable else { return nil }
+        let frame: CGRect
+        if waitForStability {
+            guard let settled = settledFrame(of: back) else { return nil }
+            frame = settled
+        } else {
+            guard back.exists, back.isEnabled, back.isHittable else { return nil }
+            frame = back.frame
+        }
 
-        let frame = back.frame
         let bar = element("chat.header.bar", in: app).frame
         XCTAssertEqual(frame.width, 44, accuracy: 1)
         XCTAssertEqual(frame.height, 44, accuracy: 1)
@@ -59,6 +67,25 @@ final class DraftReopenUITests: XCTestCase {
         XCTAssertLessThan(frame.midX, bar.midX)
         XCTAssertEqual(frame.midY, bar.midY, accuracy: 1)
         return back.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+    }
+
+    @MainActor
+    private func settledFrame(of back: XCUIElement) -> CGRect? {
+        let deadline = Date().addingTimeInterval(patience)
+        var previous: CGRect?
+        repeat {
+            if let snapshot = try? back.snapshot(), snapshot.isEnabled, !snapshot.frame.isEmpty, back.isHittable {
+                if snapshot.frame == previous { return snapshot.frame }
+                previous = snapshot.frame
+            } else {
+                previous = nil
+            }
+            usleep(150_000)
+        } while Date() < deadline
+        XCTAssertTrue(back.exists, "the back button is missing")
+        XCTAssertTrue(back.isEnabled, "the back button is disabled")
+        XCTAssertTrue(back.isHittable, "the back button is not hittable")
+        return nil
     }
 
     /// The indexes of the draft's parts on screen (`message.draft` is the first, `message.draft.<n>` the others), read
