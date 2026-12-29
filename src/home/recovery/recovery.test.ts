@@ -170,10 +170,55 @@ test("a late byte read failure withholds the entire summary and leaves the store
     }
     return open(name, flags, mode);
   });
+  const control = checkRecovery(directory, input.pinned, input.receipts);
+  assert.equal(control.messages.length, 2);
+  assert.equal(reads, 2);
   assert.throws(() => checkRecovery(directory, input.pinned, input.receipts), invalid);
   fault.mock.restore();
   assert.equal(reads, 4);
   assert.deepEqual(stored(directory), before);
+});
+
+test("recovery reads the complete artifact store twice regardless of the number of distinct blobs", async t => {
+  for (const count of [0, 16, 128]) {
+    const source = project();
+    for (let index = 0; index < count; index++) {
+      source.selection.files.push({ id: "extra-" + index, path: "inbox/extra-" + index + ".txt" });
+    }
+    const input = await capture(source);
+    const directory = restore(t, input);
+    const reads = t.mock.method(fs, "readFileSync");
+    const summary = checkRecovery(directory, input.pinned, input.receipts);
+    reads.mock.restore();
+    const passes = reads.mock.calls.filter(({ result }) => Buffer.isBuffer(result) && result.equals(input.artifacts.bytes));
+    assert.equal(passes.length, 2);
+    assert.equal(summary.messages.length, 2);
+  }
+});
+
+test("replacing the artifact store and its supplied digest after the first read cannot publish a summary", async t => {
+  const input = await capture(project());
+  const replacement = await capture(project(), "changed draft");
+  const directory = restore(t, input);
+  const target = join(directory, "artifacts");
+  const other = join(restore(t, replacement), "artifacts");
+  const original = fs.statSync(target);
+  const pinned = { ...input.pinned };
+  const close = fs.closeSync;
+  const swap = t.mock.method(fs, "closeSync", (fd: number) => {
+    const file = fs.fstatSync(fd);
+    close(fd);
+    if (file.dev !== original.dev || file.ino !== original.ino) return;
+    fs.renameSync(other, target);
+    pinned.artifactsSha256 = replacement.pinned.artifactsSha256;
+  });
+  const published: ReturnType<typeof checkRecovery>[] = [];
+  assert.throws(() => published.push(checkRecovery(directory, pinned, input.receipts)), invalid);
+  swap.mock.restore();
+  assert.deepEqual(published, []);
+  assert.notEqual(pinned.artifactsSha256, input.pinned.artifactsSha256);
+  assert.equal(digest(fs.readFileSync(target)), replacement.pinned.artifactsSha256);
+  assert.deepEqual(fs.readdirSync(directory).sort(), ["artifacts", "history.sqlite"]);
 });
 
 test("even separately valid captures must bind both directions of every attachment", async t => {

@@ -387,15 +387,13 @@ function checkLinks(archive: History, manifest: ArtifactManifest, receipts: Rece
 export function checkRecovery(directory: string, pinned: RecoverySelection, serializedFacts: Uint8Array) {
   try {
     const facts = readFacts(serializedFacts, pinned.receiptsSha256);
-    const { manifest, read } = openArtifacts(join(directory, "artifacts"), pinned.artifactsSha256);
+    const path = join(directory, "artifacts");
+    const { artifactsSha256 } = pinned;
+    const { manifest } = openArtifacts(path, artifactsSha256);
     requireMatch(manifest.sourceId === pinned.sourceId && manifest.snapshotId === pinned.history.snapshotId);
     const archive = readHistory(directory, pinned.history);
     const receipts = reconcileLegacy(archive, facts);
     const messages = checkLinks(archive, manifest, receipts, facts);
-    const digests = new Set(manifest.documents.map(entry => entry.current.sha256));
-    for (const { blob } of manifest.revisions) digests.add(blob.sha256);
-    for (const { blob } of manifest.files) digests.add(blob.sha256);
-    for (const sha256 of digests) requireMatch(digest(read(sha256)) === sha256);
 
     const tasks = archive.tasks.map(({ id, botId = DEFAULT_BOT_ID, status }) => ({ id, botId, status }));
     const documents = manifest.documents.map(({ document, current }) => ({
@@ -407,6 +405,7 @@ export function checkRecovery(directory: string, pinned: RecoverySelection, seri
       const { botId = DEFAULT_BOT_ID, runId } = events[0]!.data;
       return { botId, runId, eventIds: events.map(event => event.id), status };
     });
+    openArtifacts(path, artifactsSha256);
     return { messages, tasks, documents, annotations, decisions, receipts };
   } catch {
     throw new Error("Invalid recovery inputs");
