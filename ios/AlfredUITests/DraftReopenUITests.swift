@@ -31,7 +31,12 @@ final class DraftReopenUITests: XCTestCase {
         }
         XCTAssertGreaterThanOrEqual(latest, 7, "the seeded run's parts did not show: is the stack running with --seed-draft?\n\(app.debugDescription)")
 
-        let back = element("chat.header.back", in: app)
+        let backID = "chat.header.back"
+        let backButtons = app.buttons.matching(NSPredicate(format: "identifier == %@", backID))
+        XCTAssertEqual(backButtons.count, 1, "expected exactly one chat back button")
+        let back = backButtons.element
+        XCTAssertEqual(back.identifier, backID)
+        XCTAssertEqual(back.label, "返回")
         let center = try backButtonCenter(of: back, in: app)
         let beforeTap = try shownParts(in: app)
         latest = max(latest, try XCTUnwrap(beforeTap.max(), "the draft vanished before leaving the chat"))
@@ -39,7 +44,7 @@ final class DraftReopenUITests: XCTestCase {
         center.tap()
         let row = element("chats.row.alfred", in: app)
         XCTAssertTrue(row.waitForExistence(timeout: patience), "the list did not come back")
-        XCTAssertFalse(back.exists, "the chat's back button is still on the list")
+        XCTAssertFalse(element(backID, in: app).exists, "the chat's back button is still on the list")
         XCTAssertTrue(element("composer", in: app).waitForNonExistence(timeout: patience), "the composer stayed on the list")
         row.tap()
         XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience), "the chat did not open again")
