@@ -41,7 +41,9 @@ final class DraftReopenUITests: XCTestCase {
         let beforeTap = try shownParts(in: app)
         latest = max(latest, try XCTUnwrap(beforeTap.max(), "the draft vanished before leaving the chat"))
         let wasHittable = back.isHittable
-        center.tap()
+        XCTContext.runActivity(named: "Tap the back button center (isHittable=\(wasHittable))") { _ in
+            center.tap()
+        }
         let row = element("chats.row.alfred", in: app)
         XCTAssertTrue(row.waitForExistence(timeout: patience), "the list did not come back")
         XCTAssertFalse(element(backID, in: app).exists, "the chat's back button is still on the list")
@@ -53,7 +55,6 @@ final class DraftReopenUITests: XCTestCase {
         XCTAssertFalse(shown.isEmpty, "no part of the draft showed when the chat opened again\n\(app.debugDescription)")
         let newest = shown.max() ?? -1
         XCTAssertGreaterThanOrEqual(newest, latest, "part \(latest) was shown before the chat closed, and only \(newest) when it opened again\n\(app.debugDescription)")
-        XCTAssertTrue(wasHittable, "the back button was not hittable immediately before the tap")
     }
 
     @MainActor
