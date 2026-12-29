@@ -107,12 +107,31 @@ interface UndoLink {
   revision: string;
   owner: string;
   primary?: string;
-  needsPrimary?: boolean;
   annotatedVersion?: string;
 }
 
-function checkHistories(selection: ArtifactSelection, order: Map<string, number>, revisions: Map<string, HistoricalRevision>) {
+function primaryUndos(selection: ArtifactSelection) {
   const runs = new Map<string, UndoLink>();
+  for (const { document, versions } of selection.documents) {
+    for (const [index, item] of versions.entries()) {
+      if (item.reason !== "undone") continue;
+      const run = item.undoes!;
+      const previous = versions[index + 1];
+      if (previous?.reason !== "revised" || previous.runId !== run) continue;
+      requireValid(!runs.has(run));
+      runs.set(run, {
+        undo: item.version,
+        revision: previous.version,
+        owner: document.botId ?? DEFAULT_BOT_ID,
+        primary: document.id,
+      });
+    }
+  }
+  return runs;
+}
+
+function checkHistories(selection: ArtifactSelection, order: Map<string, number>, revisions: Map<string, HistoricalRevision>) {
+  const runs = primaryUndos(selection);
   const commits = new Map<string, string>();
   const blobs = new Map<string, BlobRef>();
   for (const { version, path, blob } of revisions.values()) {
@@ -134,36 +153,40 @@ function checkHistories(selection: ArtifactSelection, order: Map<string, number>
     for (const [index, item] of history.entries()) {
       if (item.reason !== "undone") continue;
       const run = item.undoes!;
-      const target = targets.get(run) ?? history.length - 1;
-      requireValid(target > index);
-      const earlier = history[target]!;
-      const link: UndoLink = runs.get(run) ?? { undo: item.version, revision: earlier.version, owner };
-      requireValid(link.undo === item.version && link.revision === earlier.version && link.owner === owner);
-      if (earlier.reason === "revised") {
-        requireValid(target === index + 1 && link.primary === undefined);
-        link.primary = document.id;
-      } else if (earlier.reason === "delivered") {
-        requireValid(earlier.runId !== undefined && earlier.runId !== run);
-        link.needsPrimary = true;
+      const target = targets.get(run);
+      let link = runs.get(run);
+      if (target === undefined) {
+        requireValid(link?.primary !== undefined);
+        requireValid(initial.runId !== undefined && initial.runId !== run);
+        requireValid(order.get(initial.version)! <= order.get(link.revision)!);
+      } else {
+        requireValid(target > index);
+        const earlier = history[target]!;
+        if (earlier.reason === "revised") requireValid(target === index + 1 && link?.primary === document.id);
+        link ??= { undo: item.version, revision: earlier.version, owner };
+        requireValid(link.revision === earlier.version);
       }
+      requireValid(link.undo === item.version && link.owner === owner);
       runs.set(run, link);
-      for (const version of [item.version, earlier.version]) {
+      for (const version of [link.undo, link.revision]) {
         requireValid(!commits.has(version) || commits.get(version) === run);
         commits.set(version, run);
       }
 
       const undo = revisions.get(document.id + item.version)!;
-      const revised = revisions.get(document.id + earlier.version)!;
-      requireValid(undo.path === revised.path);
-      if (earlier.reason === "delivered" && undo.blob) requireValid(!isDeepStrictEqual(revised.blob, undo.blob));
-      const parent = selection.parents[order.get(earlier.version)!]!.parent;
+      const anchor = target === undefined ? initial : history[target]!;
+      requireValid(undo.path === revisions.get(document.id + anchor.version)!.path);
+      if (target === undefined && undo.blob) {
+        const previous = revisions.get(document.id + history[index + 1]!.version)!;
+        if (previous.path === undo.path) requireValid(!isDeepStrictEqual(previous.blob, undo.blob));
+        const revised = blobs.get(link.revision + undo.path);
+        if (revised) requireValid(!isDeepStrictEqual(revised, undo.blob));
+      }
+      const parent = selection.parents[order.get(link.revision)!]!.parent;
       requireValid(parent !== null);
       const original = blobs.get(parent + undo.path);
       if (original) requireValid(isDeepStrictEqual(original, undo.blob));
     }
-  }
-  for (const link of runs.values()) {
-    if (link.needsPrimary) requireValid(link.primary !== undefined);
   }
   const annotations = new Set<string>();
   for (const annotation of selection.annotations) {

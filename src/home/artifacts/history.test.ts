@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 
 import { documentCommands } from "../../documents/commands.ts";
 import { deliverDocument } from "../../documents/register.ts";
@@ -41,7 +41,7 @@ async function refuse(
   assert.equal(fs.existsSync(destination), false);
 }
 
-test("a later run can first deliver a tracked collateral file at the primary revision before undo", async (t) => {
+async function lateDelivery(t: TestContext, intervening?: "unrelated" | "interim") {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "late-delivery-")));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const source = path.join(dir, "source");
@@ -73,28 +73,37 @@ test("a later run can first deliver a tracked collateral file at the primary rev
   store.recordVersion({ paths: revision.files, version: revision.version, reason: "changed", runId });
   store.finishRevision(runId, "done");
   assert.equal(store.byPath(notes), undefined);
+  const commits = [revision.version, root];
+  async function editFile(name: string, text: string, id: string) {
+    fs.writeFileSync(local(name), text);
+    const edit = await versions.commit("Edit " + name);
+    assert.ok(edit);
+    assert.deepEqual(edit.files, [name]);
+    store.recordVersion({ paths: edit.files, version: edit.version, reason: "changed", runId: id });
+    commits.unshift(edit.version);
+  }
+  if (intervening === "unrelated") await editFile("bots/editor/other.md", "Unrelated\n", "q9s2aw");
+  if (intervening === "interim") await editFile(notes, "Notes\r\n", "q9s2aw");
   const secondary = await deliver(notes, delivery);
-  assert.equal(secondary.version, revision.version);
+  assert.equal(secondary.version, commits[0]);
+  if (intervening === "interim") await editFile(notes, "Revised notes\r\n", "c3r7vz");
   const commands = documentCommands({ reviseDocument: () => assert.fail() }, { store, versions });
   assert.ok(commands.undo);
   const result = await commands.undo({ type: "document.undo", documentId: primary.documentId, runId });
   assert.ok(result.ok);
   const head = result.body.document.version;
+  commits.unshift(head);
   const stored = readDocumentFile(file);
-  assert.deepEqual(stored.documents[0]!.versions.map((v) => [v.version, v.reason, v.runId, v.undoes]), [
-    [head, "undone", undefined, runId], [revision.version, "delivered", delivery, undefined],
-  ]);
   const input: ArtifactSelection = {
     ...stored, snapshotId: "late", sourceId: "project", files: [], attachments: [],
-    parents: [{ version: head, parent: revision.version }, { version: revision.version, parent: root }, { version: root, parent: null }],
-    revisions: [
-      { documentId: secondary.documentId, version: head, path: notes },
-      { ...secondary, path: notes },
-      { documentId: primary.documentId, version: head, path: essay },
-      { documentId: primary.documentId, version: revision.version, path: essay },
-      { ...primary, path: essay },
-    ],
+    parents: commits.map((version, i) => ({ version, parent: commits[i + 1] ?? null })),
+    revisions: [],
   };
+  for (const { document, versions: history } of stored.documents) {
+    for (const { version } of history) {
+      input.revisions.push({ documentId: document.id, version, path: document.path });
+    }
+  }
   const reader: SealedReader = {
     identity: async () => input.sourceId,
     parent: async (version) => (await versions.parent(version)) ?? null,
@@ -105,6 +114,15 @@ test("a later run can first deliver a tracked collateral file at the primary rev
     current: async (name) => fs.readFileSync(local(name)),
   };
   const snapshot = () => [file, path.join(gitDir, "index"), local(notes), local(essay)].map((name) => fs.readFileSync(name));
+  return { dir, source, versions, stored, head, revision, root, secondary, input, reader, snapshot };
+}
+
+test("a later run can first deliver a tracked collateral file at the primary revision before undo", async (t) => {
+  const { dir, source, versions, stored, head, revision, root, secondary, input, reader, snapshot } = await lateDelivery(t);
+  assert.equal(secondary.version, revision.version);
+  assert.deepEqual(stored.documents[0]!.versions.map((v) => [v.version, v.reason, v.runId, v.undoes]), [
+    [head, "undone", undefined, runId], [revision.version, "delivered", delivery, undefined],
+  ]);
   const original = snapshot();
   const before = structuredClone(input);
   const { bytes, sha256 } = await captureArtifacts(input, reader);
@@ -165,6 +183,72 @@ test("a later run can first deliver a tracked collateral file at the primary rev
     revisions: before.revisions.map((entry, i) => ({ ...entry, blob: reference(expected[i]!) })),
   });
 });
+
+for (const intervening of ["unrelated", "interim"] as const) {
+  test(`a collateral file first delivered after an ${intervening} edit keeps the primary undo in either document order`, async (t) => {
+    const { dir, source, versions, head, revision, root, secondary, input, reader, snapshot } = await lateDelivery(t, intervening);
+    assert.notEqual(secondary.version, revision.version);
+    assert.equal(await versions.parent(secondary.version), revision.version);
+    assert.deepEqual(await versions.changedFiles(head), [essay, notes]);
+    const original = snapshot();
+    const restored = [];
+    for (const primaryFirst of [false, true]) {
+      const selected = structuredClone(input);
+      if (primaryFirst) selected.documents.reverse();
+      const before = structuredClone(selected);
+      const { bytes, sha256 } = await captureArtifacts(selected, reader);
+      const destination = path.join(dir, primaryFirst ? "primary" : "collateral");
+      const reject = (change: (value: ArtifactSelection) => void) => refuse(selected, reader, bytes, destination, change);
+      const index = primaryFirst ? 1 : 0;
+      await reject(({ documents }) => { documents[index]!.versions[0]!.undoes = delivery; });
+      await reject(({ documents, revisions }) => {
+        documents[index]!.versions.at(-1)!.version = root;
+        revisions.find((item) => item.version === secondary.version)!.version = root;
+      });
+      await reject(({ documents, parents, revisions }) => {
+        parents.unshift({ version: later, parent: head });
+        documents[index]!.document.version = later;
+        documents[index]!.versions[0]!.version = later;
+        revisions[0]!.version = later;
+      });
+      await reject(({ revisions }) => { revisions[0]!.path = "bots/editor/other.md"; });
+      await reject(({ documents, revisions }) => {
+        const doc = documents[index]!.document;
+        doc.botId = "writer";
+        doc.path = "bots/writer/notes.md";
+        for (const item of revisions) {
+          if (item.documentId === doc.id) item.path = doc.path;
+        }
+      });
+      await reject((value) => {
+        value.documents[1 - index]!.versions[1]!.reason = "changed";
+        value.annotations = [];
+      });
+      restoreArtifacts(bytes, sha256, destination);
+      assert.deepEqual(selected, before);
+      restored.push({ destination, sha256, before });
+    }
+    assert.deepEqual(snapshot(), original);
+    assert.equal(await versions.head(), head);
+    fs.rmSync(source, { recursive: true });
+    const expected = ["Notes\r\n", "Revised notes\r\n"];
+    if (intervening === "interim") expected.push("Notes\r\n");
+    expected.push("Essay\n", "Revised essay\n", "Essay\n");
+    for (const { destination, sha256, before } of restored) {
+      const { manifest, read } = openArtifacts(destination, sha256);
+      function reference(text: string) {
+        const data = Buffer.from(text);
+        assert.deepEqual(read(digest(data)), data);
+        return { sha256: digest(data), size: data.length };
+      }
+      assert.deepEqual(manifest, {
+        ...before, format: 1,
+        documents: before.documents.map((entry) => ({ ...entry, current: reference(entry.document.path === notes ? "Notes\r\n" : "Essay\n") })),
+        revisions: before.revisions.map((entry, i) => ({ ...entry, blob: reference(expected[i]!) })),
+      });
+    }
+  });
+}
 
 const later = "a".repeat(40);
 const undo = "b".repeat(40);
