@@ -31,9 +31,23 @@ final class DraftReopenUITests: XCTestCase {
         }
         XCTAssertGreaterThanOrEqual(latest, 7, "the seeded run's parts did not show: is the stack running with --seed-draft?\n\(app.debugDescription)")
 
-        element("chat.header.back", in: app).tap()
+        let backID = "chat.header.back"
+        let backButtons = app.buttons.matching(NSPredicate(format: "identifier == %@", backID))
+        XCTAssertEqual(backButtons.count, 1, "expected exactly one chat back button")
+        let back = backButtons.element
+        XCTAssertEqual(back.identifier, backID)
+        XCTAssertEqual(back.label, "返回")
+        let center = try backButtonCenter(of: back, in: app)
+        let beforeTap = try shownParts(in: app)
+        latest = max(latest, try XCTUnwrap(beforeTap.max(), "the draft vanished before leaving the chat"))
+        let wasHittable = back.isHittable
+        XCTContext.runActivity(named: "Tap the back button center (isHittable=\(wasHittable))") { _ in
+            center.tap()
+        }
         let row = element("chats.row.alfred", in: app)
         XCTAssertTrue(row.waitForExistence(timeout: patience), "the list did not come back")
+        XCTAssertFalse(element(backID, in: app).exists, "the chat's back button is still on the list")
+        XCTAssertTrue(element("composer", in: app).waitForNonExistence(timeout: patience), "the composer stayed on the list")
         row.tap()
         XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience), "the chat did not open again")
         // The list opens at its end, so the parts before are off the screen: the newest part it shows is the check.
@@ -41,6 +55,41 @@ final class DraftReopenUITests: XCTestCase {
         XCTAssertFalse(shown.isEmpty, "no part of the draft showed when the chat opened again\n\(app.debugDescription)")
         let newest = shown.max() ?? -1
         XCTAssertGreaterThanOrEqual(newest, latest, "part \(latest) was shown before the chat closed, and only \(newest) when it opened again\n\(app.debugDescription)")
+    }
+
+    @MainActor
+    private func backButtonCenter(of back: XCUIElement, in app: XCUIApplication) throws -> XCUICoordinate {
+        let frame = try XCTUnwrap(settledFrame(of: back), "the back button did not settle")
+        let bar = element("chat.header.bar", in: app).frame
+        XCTAssertEqual(frame.width, 44, accuracy: 1)
+        XCTAssertEqual(frame.height, 44, accuracy: 1)
+        XCTAssertTrue(app.frame.contains(frame), "the back button is off screen: \(frame)")
+        XCTAssertTrue(bar.insetBy(dx: -1, dy: -1).contains(frame), "the back button is outside the header: \(frame) in \(bar)")
+        XCTAssertLessThan(frame.midX, bar.midX)
+        XCTAssertEqual(frame.midY, bar.midY, accuracy: 1)
+        let center = back.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let point = center.screenPoint
+        XCTAssertEqual(point.x, frame.midX, accuracy: 1)
+        XCTAssertEqual(point.y, frame.midY, accuracy: 1)
+        return center
+    }
+
+    @MainActor
+    private func settledFrame(of back: XCUIElement) -> CGRect? {
+        let deadline = Date().addingTimeInterval(patience)
+        var previous: CGRect?
+        repeat {
+            if let snapshot = try? back.snapshot(), snapshot.isEnabled, !snapshot.frame.isEmpty {
+                if snapshot.frame == previous { return snapshot.frame }
+                previous = snapshot.frame
+            } else {
+                previous = nil
+            }
+            usleep(150_000)
+        } while Date() < deadline
+        XCTAssertTrue(back.exists, "the back button is missing")
+        XCTAssertTrue(back.isEnabled, "the back button is disabled")
+        return nil
     }
 
     /// The indexes of the draft's parts on screen (`message.draft` is the first, `message.draft.<n>` the others), read
