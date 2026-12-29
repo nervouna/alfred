@@ -31,13 +31,16 @@ final class DraftReopenUITests: XCTestCase {
         }
         XCTAssertGreaterThanOrEqual(latest, 7, "the seeded run's parts did not show: is the stack running with --seed-draft?\n\(app.debugDescription)")
 
-        let back = try XCTUnwrap(backButtonCenter(in: app, waitForStability: true), "the back button did not settle")
+        let back = element("chat.header.back", in: app)
+        let center = try backButtonCenter(of: back, in: app)
         let beforeTap = try shownParts(in: app)
         latest = max(latest, try XCTUnwrap(beforeTap.max(), "the draft vanished before leaving the chat"))
-        back.tap()
+        let wasHittable = back.isHittable
+        center.tap()
         let row = element("chats.row.alfred", in: app)
         XCTAssertTrue(row.waitForExistence(timeout: patience), "the list did not come back")
-        XCTAssertNil(backButtonCenter(in: app), "the chat's back button is still available on the list")
+        XCTAssertFalse(back.exists, "the chat's back button is still on the list")
+        XCTAssertTrue(element("composer", in: app).waitForNonExistence(timeout: patience), "the composer stayed on the list")
         row.tap()
         XCTAssertTrue(element("composer", in: app).waitForExistence(timeout: patience), "the chat did not open again")
         // The list opens at its end, so the parts before are off the screen: the newest part it shows is the check.
@@ -45,20 +48,12 @@ final class DraftReopenUITests: XCTestCase {
         XCTAssertFalse(shown.isEmpty, "no part of the draft showed when the chat opened again\n\(app.debugDescription)")
         let newest = shown.max() ?? -1
         XCTAssertGreaterThanOrEqual(newest, latest, "part \(latest) was shown before the chat closed, and only \(newest) when it opened again\n\(app.debugDescription)")
+        XCTAssertTrue(wasHittable, "the back button was not hittable immediately before the tap")
     }
 
     @MainActor
-    private func backButtonCenter(in app: XCUIApplication, waitForStability: Bool = false) -> XCUICoordinate? {
-        let back = element("chat.header.back", in: app)
-        let frame: CGRect
-        if waitForStability {
-            guard let settled = settledFrame(of: back) else { return nil }
-            frame = settled
-        } else {
-            guard back.exists, back.isEnabled, back.isHittable else { return nil }
-            frame = back.frame
-        }
-
+    private func backButtonCenter(of back: XCUIElement, in app: XCUIApplication) throws -> XCUICoordinate {
+        let frame = try XCTUnwrap(settledFrame(of: back), "the back button did not settle")
         let bar = element("chat.header.bar", in: app).frame
         XCTAssertEqual(frame.width, 44, accuracy: 1)
         XCTAssertEqual(frame.height, 44, accuracy: 1)
@@ -66,7 +61,11 @@ final class DraftReopenUITests: XCTestCase {
         XCTAssertTrue(bar.insetBy(dx: -1, dy: -1).contains(frame), "the back button is outside the header: \(frame) in \(bar)")
         XCTAssertLessThan(frame.midX, bar.midX)
         XCTAssertEqual(frame.midY, bar.midY, accuracy: 1)
-        return back.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let center = back.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let point = center.screenPoint
+        XCTAssertEqual(point.x, frame.midX, accuracy: 1)
+        XCTAssertEqual(point.y, frame.midY, accuracy: 1)
+        return center
     }
 
     @MainActor
@@ -74,7 +73,7 @@ final class DraftReopenUITests: XCTestCase {
         let deadline = Date().addingTimeInterval(patience)
         var previous: CGRect?
         repeat {
-            if let snapshot = try? back.snapshot(), snapshot.isEnabled, !snapshot.frame.isEmpty, back.isHittable {
+            if let snapshot = try? back.snapshot(), snapshot.isEnabled, !snapshot.frame.isEmpty {
                 if snapshot.frame == previous { return snapshot.frame }
                 previous = snapshot.frame
             } else {
@@ -84,7 +83,6 @@ final class DraftReopenUITests: XCTestCase {
         } while Date() < deadline
         XCTAssertTrue(back.exists, "the back button is missing")
         XCTAssertTrue(back.isEnabled, "the back button is disabled")
-        XCTAssertTrue(back.isHittable, "the back button is not hittable")
         return nil
     }
 
