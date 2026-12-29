@@ -350,3 +350,54 @@ test("a different budget account taking an ID during approval cannot strand a me
   assert.equal((await media({ ...admitted, operationId: "replacement" }).execute()).count, 4);
   assert.deepEqual(calls.map(call => call.operationId), ["replacement"]);
 });
+
+test("a malformed envelope, mismatched identity or invalid amount never establishes an overage", async (t) => {
+  const invalid = [
+    (r: ImageDispatch) => ({ ...reply(r), micros: 41, operationId: "foreign" }),
+    (r: ImageDispatch) => ({ ...reply(r), micros: 41, intentId: "0".repeat(64) }),
+    (r: ImageDispatch) => ({ ...reply(r), micros: 41, extra: [] }),
+    ({ operationId, intentId }: ImageDispatch) => ({ operationId, intentId, micros: 41, other: [] }),
+    (r: ImageDispatch) => ({ ...reply(r), micros: 41.5 }),
+    (r: ImageDispatch) => ({ ...reply(r), micros: Number.MAX_SAFE_INTEGER + 1 }),
+    (r: ImageDispatch) => ({ ...reply(r), micros: 32, images: [Uint8Array.of(0, 1, 2, 3)] }),
+  ];
+  for (const malformed of invalid) {
+    const { open, workspace } = setup(t);
+    const { media, budget, db } = open();
+    const admitted = { ...batch("proof"), maxMicros: 32 };
+    const generate = async (request: ImageDispatch) => malformed(request) as ReturnType<typeof reply>;
+    const { execute } = media(admitted, { generate });
+    assert.deepEqual(await execute(), uncertain);
+    const charge = budget.inspect(account, "proof")!;
+    assert.deepEqual([charge.status, charge.reason, charge.actualMicros], ["unresolved", "missing", null]);
+    assert.equal(db.prepare("SELECT micros FROM media_operations WHERE operationId = 'proof'").get()?.micros, null);
+    assert.equal(budget.report(account, primary.runId).runMicros, 32n);
+    assert.deepEqual(fs.readdirSync(workspace), []);
+  }
+});
+
+test("a substituted audio field or revoked or stopped response leaves only the original hold", async (t) => {
+  for (const mode of ["substitute", "revoke", "stop"]) {
+    const { open, facts, workspace } = setup(t);
+    const { media, budget, db } = open();
+    const controller = new AbortController();
+    const admitted = { ...clip("proof", "audio"), maxMicros: 32 };
+    const { execute } = media(admitted, {
+      save: async ({ operationId, intentId }) => {
+        if (mode === "revoke") facts.run = { ...primary, actor: "child" };
+        if (mode === "stop") controller.abort();
+        const result = { operationId, intentId, micros: 41, contentType: "audio/mpeg", bytes: 3, file: "audio/2026-12-20/proof.mp3" };
+        if (mode === "substitute") {
+          Reflect.deleteProperty(result, "file");
+          Object.assign(result, { other: "private" });
+        }
+        return result;
+      },
+    });
+    assert.deepEqual(await execute(controller.signal), uncertain);
+    assert.equal(budget.inspect(account, "proof")?.actualMicros, null);
+    assert.equal(db.prepare("SELECT micros FROM media_operations WHERE operationId = 'proof'").get()?.micros, null);
+    assert.equal(budget.report(account, primary.runId).runMicros, 32n);
+    assert.deepEqual(fs.readdirSync(workspace), []);
+  }
+});

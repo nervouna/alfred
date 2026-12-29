@@ -42,8 +42,10 @@ export function vacant({ workspace, folder, paths, grant }: Admitted) {
     !checkToolInput(workspace, grant.call.name, { output }, scope));
 }
 
-function usage(expected: Key, value: unknown, fields: number) {
-  if (!plain(value) || Object.keys(value).length !== fields) return;
+function usage(expected: Key, value: unknown, output: readonly string[]) {
+  const fields = ["operationId", "intentId", "micros", ...output];
+  if (!plain(value) || Object.keys(value).length !== fields.length) return;
+  if (!fields.every(field => Object.hasOwn(value, field))) return;
   if (value.operationId !== expected.operationId || value.intentId !== expected.intentId) return;
   const { micros } = value;
   if (typeof micros === "number" && Number.isSafeInteger(micros) && micros >= 0) return micros;
@@ -66,7 +68,7 @@ function images(value: unknown, n: number) {
 }
 
 async function generateBatch(
-  root: string, request: ImageDispatch, generate: NonNullable<Adapters["generate"]>, signal: AbortSignal,
+  root: string, request: ImageDispatch, maxMicros: number, generate: NonNullable<Adapters["generate"]>, signal: AbortSignal,
   dispatch: () => boolean, current: () => boolean,
 ): Promise<Receipt | undefined> {
   const { input } = request;
@@ -76,8 +78,12 @@ async function generateBatch(
     const failure = { exitCode: 1, stdout: "", stderr: "" };
     if (!dispatch()) return failure;
     const receipt = await generate(request, signal);
-    const micros = usage(request, receipt, 4);
+    const micros = usage(request, receipt, ["images"]);
     if (micros === undefined || !current()) return failure;
+    if (micros > maxMicros) {
+      verified = { micros, contents: [] };
+      return failure;
+    }
     const copies = images(receipt?.images, input.n);
     if (!copies) return failure;
     verified = { micros, contents: [] };
@@ -108,17 +114,17 @@ export async function receive(
     if (call.name === image) {
       if (!adapters.generate) return;
       const request = Object.freeze({ operationId, intentId, input: Object.freeze({ ...call.input }) });
-      return await generateBatch(root, request, adapters.generate, signal, dispatch, current);
+      return await generateBatch(root, request, grant.maxMicros, adapters.generate, signal, dispatch, current);
     }
     if (!adapters.save || !grant.url) return;
     const request = Object.freeze({ operationId, intentId, url: grant.url });
     const options = { root, origins: Object.freeze([origin]), signal, maxBytes: MEDIA_MAX_BYTES };
     if (!dispatch()) return;
     const saved = await adapters.save(request, options);
-    const micros = usage(request, saved, 6);
+    const micros = usage(request, saved, ["contentType", "file", "bytes"]);
     if (!saved || micros === undefined || !current()) return;
-    if (!Object.hasOwn(saved, "contentType") || !Object.hasOwn(saved, "file") || !Object.hasOwn(saved, "bytes")) return;
     const failure = { micros, contents: [] };
+    if (micros > grant.maxMicros) return failure;
     if (saved.contentType !== contentType || typeof saved.file !== "string" || saved.file.length > 128 ||
         !/^(audio|video)\/\d{4}-\d{2}-\d{2}\/[a-z0-9-]{1,64}\.(mp3|mp4)$/.test(saved.file)) return failure;
     if (path.basename(saved.file) !== slugify(call.input.source) + path.extname(call.input.output) ||

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { Budget, type BudgetAttempt } from "../budget/index.ts";
-import { account, batch, failed, offline, primary, refused, reply, setup, uncertain } from "./fixtures.ts";
+import { account, batch, clip, failed, offline, primary, refused, reply, setup, uncertain } from "./fixtures.ts";
 import type { ImageDispatch, MediaHost } from "./index.ts";
 
 test("competing connections share task counts and output names, including while generation is still pending", async (t) => {
@@ -414,3 +414,61 @@ test("publication rollback never takes a changed or newly populated directory wi
     assert.equal(budget.inspect(account, "changed")?.actualMicros, 16);
   }
 });
+
+for (const defect of ["invalid JPEG", "excess image count", "unreadable image", "missing audio file"]) {
+  test("a matched overage survives " + defect + " and two cold reopens without accessing the output", async (t) => {
+    for (const interrupted of [false, true]) {
+      const { open, workspace } = setup(t);
+      const first = open();
+      const source = defect === "missing audio file" ? clip("proof", "audio") : batch("proof");
+      const admitted = { ...source, maxMicros: 32 };
+      const audio = "audio/2026-12-20/proof.mp3";
+      const lookups = t.mock.method(fs, "lstatSync");
+      let contacts = 0;
+      let reads = 0;
+      const { execute } = first.media(admitted, {
+        generate: async request => {
+          contacts++;
+          const receipt = reply(request, defect === "excess image count" ? 2 : 1);
+          if (defect === "invalid JPEG") receipt.images[0] = Uint8Array.of(0, 1, 2, 3);
+          if (defect === "unreadable image") {
+            Object.defineProperty(receipt.images[0]!, "buffer", { get() {
+              reads++;
+              throw new Error("unexpected image read");
+            } });
+          }
+          return { ...receipt, micros: 41 };
+        },
+        save: async ({ operationId, intentId }) => {
+          contacts++;
+          return { operationId, intentId, micros: 41, file: audio, contentType: "audio/mpeg", bytes: 3 };
+        },
+      });
+      if (interrupted) {
+        first.db.exec("CREATE TEMP TRIGGER stop_usage BEFORE UPDATE ON budget_attempts WHEN new.status = 'unresolved' BEGIN SELECT RAISE(ABORT, 'interrupted'); END");
+      }
+      assert.deepEqual(await execute(), uncertain);
+      assert.equal(contacts, 1);
+      assert.equal(reads, 0);
+      assert.equal(lookups.mock.calls.some(call => String(call.arguments[0]).endsWith(audio)), false);
+      lookups.mock.restore();
+      assert.equal(first.db.prepare("SELECT micros FROM media_operations WHERE operationId = 'proof'").get()?.micros, 41);
+      assert.equal(first.db.prepare("SELECT count(*) AS total FROM media_files").get()?.total, 0);
+      assert.equal(first.budget.inspect(account, "proof")?.actualMicros, interrupted ? null : 41);
+      first.db.close();
+      for (let session = 0; session < 2; session++) {
+        const fresh = open();
+        const { bridge } = fresh.media(admitted, offline);
+        assert.equal(bridge.reconcile(), interrupted && session === 0);
+        assert.deepEqual(bridge.inspect(), uncertain);
+        const charge = fresh.budget.inspect(account, "proof")!;
+        assert.deepEqual([charge.status, charge.reason, charge.actualMicros], ["unresolved", "excess", 41]);
+        assert.equal(fresh.budget.report(account, primary.runId).runMicros, 41n);
+        assert.deepEqual(await fresh.media(admitted).execute(), refused);
+        assert.deepEqual(await fresh.media(batch("another")).execute(), refused);
+        fresh.db.close();
+      }
+      assert.deepEqual(fs.readdirSync(workspace), []);
+    }
+  });
+}
