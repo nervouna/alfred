@@ -131,6 +131,8 @@ test("Git and container builds exclude root-local maintenance files", () => {
 test("delivery requires independent approval and both Codex reviews on the reviewed head", () => {
   const rules = read("AGENTS.md");
   assert.ok(rules.includes("Use the `deliver` skill in Persistent mode"));
+  assert.ok(rules.includes("verify that this work created or commissioned the branch"));
+  assert.ok(rules.includes("match the saved handoff to the repository, branch and head"));
   assert.ok(rules.includes("Require explicit independent approval"));
   assert.ok(rules.includes("Require both GitHub Codex reviews (code and security) on the exact final commit"));
   assert.ok(rules.includes("gh pr merge --squash --match-head-commit <reviewed-sha>"));
