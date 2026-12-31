@@ -80,9 +80,11 @@ function history(db: DatabaseSync, principal: string, { runId, clientId, page }:
 
 export class Journal {
   private readonly db: DatabaseSync;
+  private readonly avoidRunId: (id: string) => boolean;
 
-  constructor(db: DatabaseSync) {
+  constructor(db: DatabaseSync, avoidRunId: (id: string) => boolean = () => false) {
     this.db = transaction(db, "initialize", () => db);
+    this.avoidRunId = avoidRunId;
   }
 
   lookup(principal: string, message: MessageSend, runId?: string): Lookup {
@@ -107,7 +109,7 @@ export class Journal {
         return { status: "duplicate", receipt: prior.receipt };
       }
       const exists = this.db.prepare("SELECT 1 FROM main.journal_commands WHERE runId = ?");
-      const runId = newRunId((id) => exists.get(id) !== undefined);
+      const runId = newRunId(id => this.avoidRunId(id) || exists.get(id) !== undefined);
       const receipt = { clientId, conversationId, runId };
       const inserted = this.db.prepare(`
         INSERT INTO main.journal_commands (principal, clientId, conversationId, runId, intent)
