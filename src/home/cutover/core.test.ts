@@ -26,13 +26,13 @@ const earlier = [
   id: index + 1, at, type: "message.created", data: { at, channel: "app", files: [], ...data },
 }));
 
-function response(answer = "Saved reply") {
+function response(answer = "Saved reply", input = 100, output = 5) {
   const item = {
     type: "message", id: "msg_2", role: "assistant", phase: "final_answer", status: "completed",
     content: [{ type: "output_text", text: answer }],
   };
   const usage = {
-    input_tokens: 100, output_tokens: 5, total_tokens: 105, input_tokens_details: { cached_tokens: 0 },
+    input_tokens: input, output_tokens: output, total_tokens: input + output, input_tokens_details: { cached_tokens: 0 },
   };
   const events = [
     { type: "response.output_item.done", item, output_index: 0 },
@@ -190,6 +190,34 @@ test("a deliberate stop, duplicate and restart do not repeat a request with miss
   assert.match(next.runs().at(-1)!.run.error!, /费用尚未确认/);
   assert.equal(calls, 1);
 });
+
+for (const [limit, input, output] of [["input", 10_000, 5], ["output", 100, 4097]] as const) {
+  test("an inconsistent " + limit + " count below the currency bound keeps the hold across restart", async t => {
+    const { options } = data(t);
+    let calls = 0;
+    options.transport = async () => {
+      calls++;
+      return response("Unverified answer", input, output);
+    };
+    const core = openCore(options, true);
+    assert.equal(core.admit(prompt, "phone"), "accepted");
+    await settle(core);
+    const { run } = core.runs()[0]!;
+    assert.equal(run.status, "failed");
+    assert.throws(() => core.spend(), /Unresolved/);
+    assert.ok(run.costUsd * 1_000_000 > input * 8 + output * 40);
+    assert.doesNotMatch(JSON.stringify(core.events.readSince(0)), /Unverified answer/);
+    await core.close();
+    const reopened = openCore(options);
+    t.after(() => reopened.close());
+    assert.throws(() => reopened.spend(), /Unresolved/);
+    assert.deepEqual(reopened.runs()[0]?.run, run);
+    assert.equal(reopened.admit({ ...prompt, clientId: "again" }, "mac"), "accepted");
+    await settle(reopened);
+    assert.match(reopened.runs().at(-1)!.run.error!, /费用尚未确认/);
+    assert.equal(calls, 1);
+  });
+}
 
 test("an interrupted admission is closed on reopen without model work", async t => {
   const { options, requests } = data(t);

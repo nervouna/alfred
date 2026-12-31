@@ -71,9 +71,10 @@ export function meter(model: string, cost: ModelCost, inputLimit: number, output
       + nanos(written - long, tier?.cacheWrite ?? price.cacheWrite5m)
       + nanos(long, tier ? tier.input * 2.5 : price.cacheWrite1h)
       + nanos(output, tier?.output ?? price.output);
-    actual = micros(bill);
-    accepted = response.status === "completed" && input > 0 && output > 0 &&
-      input <= inputLimit && output <= outputLimit && actual <= maxMicros;
+    const reported = micros(bill);
+    if (reported <= maxMicros && (input > inputLimit || output > outputLimit)) return;
+    actual = reported;
+    accepted = response.status === "completed" && input > 0 && output > 0 && actual <= maxMicros;
   }
 
   return {
