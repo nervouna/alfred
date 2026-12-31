@@ -1,19 +1,12 @@
-## Summary
+## Goal and decisions
 
-Closes #
-
-## Acceptance
-
-<!-- Every acceptance command from the issue and its result, including failures. -->
+## Acceptance criteria and results
 
 ## Deviations and open issues
 
-<!-- Anything that differs from the spec, or "None". -->
+## Independent review
 
-## Delivery record
-
-<!-- Filled in by the orchestrator at merge. Outside contributors: leave it empty. -->
-
-| Implementer model | Implementer tokens | Rework rounds | Dispatch to merge | Defects found in review | Defects found in acceptance |
-|---|---|---|---|---|---|
-| | | | | | |
+- Reviewer
+- Head SHA
+- Evidence
+- Verdict
