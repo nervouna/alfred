@@ -155,12 +155,20 @@ export interface SettingsCommands {
 
 type Admission = "accepted" | "duplicate" | "conflict" | "unsupported";
 
+export function isChatCommand(command: Command): boolean {
+  if (command.type === "run.stop") return true;
+  if (command.type !== "message.send" || command.files) return false;
+  const text = command.text.trim();
+  return !text.startsWith("/") || text === "/stop";
+}
+
 export interface ApiOptions {
   /** Path of the Unix socket. */
   socket: string;
   /** Where commands go: the agent handler's intake. */
   handler: Intake & { authorizeApp?: (id: string) => boolean };
-  admit?: (message: Extract<Command, { type: "message.send" }>) => Admission | Promise<Admission>;
+  admit?: (message: Extract<Command, { type: "message.send" }>, deviceId?: string) => Admission | Promise<Admission>;
+  appOnly?: true;
   received?: (clientId: string) => boolean;
   uploads?: Pick<HomeUploads, "maxBytes" | "publish">;
   events: ApiEvents;
@@ -341,6 +349,7 @@ function receiveUpload(req: http.IncomingMessage, file: string): Promise<number 
 /** Start the API; resolves to a function that closes it. */
 export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
   const { socket, handler, events, bots, tasks, documents, ideas, rules, memory, settings, computers, speech } = opts;
+  if (opts.appOnly && (!opts.admit || !handler.authorizeApp)) throw new Error("App access requires paired admission");
   const heartbeatMs = opts.heartbeatMs ?? HEARTBEAT_MS;
   const pageSize = opts.pageSize ?? BACKLOG_PAGE;
 
@@ -355,6 +364,12 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
   };
 
   const streams = new Set<http.ServerResponse>();
+
+  function authorizedApp(req: http.IncomingMessage) {
+    const id = req.headers[DEVICE_ID_HEADER];
+    if (req.headers[DEVICE_ROLE_HEADER] !== undefined || typeof id !== "string") return;
+    if (handler.authorizeApp?.(id)) return id;
+  }
 
   async function postCommand(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const body = await readBody(req);
@@ -375,11 +390,12 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
     if (!parsed.ok) return sendJson(res, 400, { error: parsed.error });
     const trigger = req.headers[DEVICE_ROLE_HEADER] === "trigger";
     if (trigger && parsed.command.type !== "task.run") return sendJson(res, 403, { error: TRIGGER_ONLY_RUNS });
-    if (opts.admit || handler.authorizeApp) {
-      const id = req.headers[DEVICE_ID_HEADER];
-      if (req.headers[DEVICE_ROLE_HEADER] !== undefined || typeof id !== "string" || !handler.authorizeApp?.(id)) {
-        return sendJson(res, 403, { error: "an authorized app device is required" });
-      }
+    const deviceId = authorizedApp(req);
+    if ((opts.admit || handler.authorizeApp) && deviceId === undefined) {
+      return sendJson(res, 403, { error: "an authorized app device is required" });
+    }
+    if (opts.appOnly && !isChatCommand(parsed.command)) {
+      return sendJson(res, 400, { error: "only text chat and stop are available" });
     }
 
     // "alfred" means the same as no botId, and the key is dropped, so nothing downstream sees it. A message or a task for another bot
@@ -490,7 +506,8 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
       if (missing >= 0) return sendJson(res, 400, { error: `files.${missing}.path: no such file in the inbox` });
     }
     if (opts.admit) {
-      const status = await opts.admit(forBot ? { ...command, botId: forBot } : command);
+      const message = forBot ? { ...command, botId: forBot } : command;
+      const status = opts.appOnly ? await opts.admit(message, deviceId) : await opts.admit(message);
       if (status === "accepted") return sendJson(res, 202, { accepted: true });
       if (status === "duplicate") return sendJson(res, 200, { accepted: false, duplicate: true });
       if (status === "conflict") return sendJson(res, 409, { error: "message conflicts with an existing turn" });
@@ -714,6 +731,14 @@ export async function startApi(opts: ApiOptions): Promise<() => Promise<void>> {
     const pathname = query < 0 ? target : target.slice(0, query);
     const params = new URLSearchParams(query < 0 ? "" : target.slice(query + 1));
     const method = req.method ?? "";
+    if (opts.appOnly) {
+      if (pathname !== "/commands" && pathname !== "/events" && pathname !== "/health") {
+        return sendJson(res, 404, { error: "not found" });
+      }
+      if (pathname === "/events" && !authorizedApp(req)) {
+        return sendJson(res, 403, { error: "an authorized app device is required" });
+      }
+    }
     // A computer reaches the runner routes and nothing else, and the runner routes serve nothing but a computer. The workbench sets both headers.
     const computer = req.headers[DEVICE_ROLE_HEADER] === "computer";
     if (RUNNER_ROUTES.has(pathname)) {

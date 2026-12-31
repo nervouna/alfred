@@ -13,14 +13,16 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import https from "node:https";
+import { isIPv4, type AddressInfo } from "node:net";
 import path from "node:path";
+import { Transform } from "node:stream";
 
 import { resolveInside } from "../agent/guard.ts";
 import { memoryList } from "../agent/memory-edit.ts";
 import { loadMemories } from "../agent/memory.ts";
 import { RULES_READ_MAX_BYTES, readRulesForOwner } from "../agent/rules.ts";
-import { DocumentDetailSchema, PushRegistrationSchema, RunSchema, StepSchema } from "../api/schema.ts";
+import { DocumentDetailSchema, PushRegistrationSchema, RunDetailSchema, RunSchema, StepSchema } from "../api/schema.ts";
 import type { DocumentDetail, DocumentList, Run, RunDetail, SettingsDetail, TaskDetail } from "../api/schema.ts";
 import { apiSocketPath } from "../api/server.ts";
 import { isTrashedPath, readDocumentFile } from "../documents/store.ts";
@@ -28,7 +30,7 @@ import { VERSIONS_GIT_DIR, Versions } from "../documents/versions.ts";
 import { describeError, log } from "../log.ts";
 import { SPEECH_VOICES } from "../speech.ts";
 import { readSpend } from "../spend.ts";
-import type { AccessVerifier } from "./access.ts";
+import { AccessVerifier } from "./access.ts";
 import {
   allRuns,
   alfredStatus,
@@ -44,7 +46,7 @@ import {
   spendByDay,
   tailLog,
 } from "./data.ts";
-import { DeviceStore } from "./devices.ts";
+import { DeviceStore, isHomeApp } from "./devices.ts";
 import { COMPUTER_REFUSAL, RUNNER_REFUSAL, TRIGGER_REFUSAL, forwardCommand, forwardEvents, forwardRunnerResults, forwardRunnerStream, forwardSpeech, forwardUpload, jsonError, jsonReply, readBody } from "./forward.ts";
 import { html, trusted } from "./html.ts";
 import type { Html } from "./html.ts";
@@ -116,6 +118,7 @@ class HttpError extends Error {
 interface Response {
   status?: number;
   headers: Record<string, string>;
+  currentApp?: () => boolean;
   /** A stream: a workspace file, or Alfred's event stream as it arrives. */
   body: string | Buffer | fs.ReadStream | http.IncomingMessage;
   /** The request body was not read to its end, so the connection closes once the response is sent. */
@@ -223,14 +226,20 @@ function serveRaw(real: string, rel: string, stat: fs.Stats, download: boolean):
   return { headers, body: fs.createReadStream(real) };
 }
 
-export interface HandlerOptions {
+export interface HomeReaders {
+  allowHomeApp?: (id: string) => boolean;
+  readHomeSpend?: (deviceId: string) => { settledTodayMicros: bigint; settledMonthMicros: bigint; monthlyBudgetUsd?: number };
+  readHomeRuns?: (deviceId: string) => readonly RunDetail[];
+}
+
+export interface HandlerOptions extends HomeReaders {
   workspace: string;
   appDeviceId?: string;
+  appOnly?: true;
   pairedSpeech?: true;
   verifyBotList?: (body: string) => boolean;
   verifyTaskList?: (body: string) => boolean;
   verifyIdeaList?: (body: string) => boolean;
-  readHomeSpend?: (deviceId: string) => { settledTodayMicros: bigint; settledMonthMicros: bigint };
   /** Checks the Access JWT; undefined for the Unix socket and --dev. */
   access?: AccessVerifier;
   /** The paired devices /api/ authenticates against; the default store when omitted. */
@@ -351,11 +360,11 @@ function accessToken(req: http.IncomingMessage): string | undefined {
   return Array.isArray(token) ? token[0] : token;
 }
 
-interface ApiContext {
+interface ApiContext extends HomeReaders {
   access?: AccessVerifier;
   appDeviceId?: string;
+  appOnly?: true;
   pairedSpeech?: true;
-  readHomeSpend?: HandlerOptions["readHomeSpend"];
   devices: DeviceStore;
   workspace: string;
   /** Alfred's command socket; undefined when the API is off. */
@@ -377,10 +386,10 @@ function endWhenRevoked(stream: http.IncomingMessage, deviceId: string, ctx: Api
 }
 
 /** GET /api/runs: the newest runs, each through RunSchema so that only the client's fields go out. A record that does not fit is left out and logged. */
-function runList(): Response {
+function runList(records: Run[]): Response {
   const runs: Run[] = [];
   let left = 0;
-  for (const record of allRuns()) {
+  for (const record of records) {
     if (runs.length === LISTED_RUNS) break;
     const parsed = RunSchema.safeParse(record);
     if (parsed.success) runs.push(parsed.data);
@@ -398,6 +407,32 @@ function runDetailReply(id: string): Response {
   if (!run.success) throw new Error(`run ${id} does not fit the client's schema: ${run.error.message}`);
   const body: RunDetail = { run: run.data, steps: (detail.file?.steps ?? []).map((step) => StepSchema.parse(step)) };
   return jsonReply(200, body);
+}
+
+function runReply(ctx: ApiContext, deviceId: string | undefined, id?: string): Response {
+  if (!ctx.readHomeRuns) return id ? runDetailReply(id) : runList(allRuns());
+  const unavailable = () => jsonError(503, "The runs are not available.");
+  if (!deviceId) return unavailable();
+  try {
+    const runs: Run[] = allRuns();
+    const ids = new Set(runs.map(run => run.id));
+    const live = ctx.readHomeRuns(deviceId);
+    if (!Array.isArray(live)) return unavailable();
+    let selected: RunDetail | undefined;
+    for (const value of live) {
+      const detail = RunDetailSchema.parse(value);
+      const { run } = detail;
+      if (ids.has(run.id)) return unavailable();
+      ids.add(run.id);
+      runs.push(run);
+      if (run.id === id) selected = detail;
+    }
+    if (id) return selected ? jsonReply(200, selected) : runDetailReply(id);
+    runs.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+    return runList(runs);
+  } catch {
+    return unavailable();
+  }
 }
 
 /** GET /api/tasks: the task list the store wrote, as TaskList. A file that does not fit fails the request, and is logged. */
@@ -459,7 +494,12 @@ function settingsReply({ appDeviceId, readHomeSpend }: ApiContext): Response {
       spent = readSpend(localDay(new Date().toISOString()));
     } else {
       if (!appDeviceId) throw new Error("Missing app binding");
-      const { settledTodayMicros, settledMonthMicros } = readHomeSpend(appDeviceId);
+      const { settledTodayMicros, settledMonthMicros, monthlyBudgetUsd } = readHomeSpend(appDeviceId);
+      if (monthlyBudgetUsd !== undefined) {
+        if (!Number.isFinite(monthlyBudgetUsd) || monthlyBudgetUsd < 0 ||
+            monthlyBudgetUsd > (settings.monthlyBudgetUsd ?? Infinity)) throw new Error("Invalid monthly limit");
+        settings.monthlyBudgetUsd = monthlyBudgetUsd;
+      }
       const spentTodayUsd = spendUsd(settledTodayMicros);
       const spentMonthUsd = spendUsd(settledMonthMicros);
       if (settledTodayMicros > settledMonthMicros) throw new Error("Inconsistent spend");
@@ -648,6 +688,14 @@ async function apiRoute(req: http.IncomingMessage, url: URL, ctx: ApiContext): P
     return refuse(403, "different app device", "This app device is not authorized.");
   }
   const method = req.method ?? "";
+  const currentApp = ctx.appOnly ? () => isHomeApp(ctx.devices, device.id, device.tokenSha256) &&
+    (ctx.allowHomeApp?.(device.id) ?? true) : undefined;
+  if (currentApp) {
+    if (!currentApp()) return refuse(403, "app device required", "This app device is not authorized.");
+    if (url.pathname.startsWith(SPEECH_PATH) || (method === "POST" && url.pathname !== "/api/commands")) {
+      return { ...jsonError(503, "Only text chat and stop are available."), closeConnection: true };
+    }
+  }
   // A trigger device may only POST /api/commands, and there only to run a task; the rest of the gate is in forwardCommand.
   if (device.role === "trigger" && !(method === "POST" && url.pathname === "/api/commands")) return refuse(403, `trigger device ${device.id} asked for something else`, TRIGGER_REFUSAL);
   // A computer device may only hold its request stream and post its results; the runner routes are for it alone.
@@ -664,13 +712,16 @@ async function apiRoute(req: http.IncomingMessage, url: URL, ctx: ApiContext): P
     method === want ? handle() : jsonError(405, `Only ${want} is allowed here.`, { Allow: want });
   const p = url.pathname;
   if (p === "/api/ping") return only("GET", () => ({ status: 204, headers: {}, body: "" }));
-  const appId = ctx.appDeviceId !== undefined && !device.role ? device.id : undefined;
+  const appId = (ctx.appOnly || ctx.appDeviceId !== undefined) && !device.role ? device.id : undefined;
   if (p === "/api/commands") {
     const role = device.role === "trigger" ? "trigger" : undefined;
-    return only("POST", () => forwardCommand(req, ctx.alfred, ctx.gone, role, appId));
+    return only("POST", () => forwardCommand(req, ctx.alfred, ctx.gone, role, appId, currentApp));
   }
   if (p === "/api/uploads") return only("POST", () => forwardUpload(req, url.searchParams.get("name"), ctx.alfred, ctx.gone, appId));
-  if (p === "/api/events") return only("GET", () => forwardEvents(req, url, ctx.alfred, ctx.gone));
+  if (p === "/api/events") return only("GET", async () => {
+    const reply = await forwardEvents(req, url, ctx.alfred, ctx.gone, ctx.appOnly ? appId : undefined);
+    return { ...reply, currentApp };
+  });
   if (p.startsWith(SPEECH_PATH)) {
     if (ctx.pairedSpeech && !appId) return jsonError(403, "This app device is not authorized.");
     const deviceId = ctx.pairedSpeech ? appId : undefined;
@@ -684,7 +735,7 @@ async function apiRoute(req: http.IncomingMessage, url: URL, ctx: ApiContext): P
     });
   }
   if (p === RUNNER_RESULTS) return only("POST", () => forwardRunnerResults(req, ctx.alfred, device.id, ctx.gone));
-  if (p === "/api/runs") return only("GET", () => runList());
+  if (p === "/api/runs") return only("GET", () => runReply(ctx, appId));
   if (p === "/api/tasks") return only("GET", () => taskListReply());
   if (p.startsWith(TASK_PREFIX)) return only("GET", () => taskDetailReply(p.slice(TASK_PREFIX.length)));
   if (p === "/api/documents") return only("GET", () => documentListReply());
@@ -693,19 +744,57 @@ async function apiRoute(req: http.IncomingMessage, url: URL, ctx: ApiContext): P
   if (p === "/api/bots") return only("GET", () => botListReply());
   if (p === "/api/rules") return only("GET", () => rulesReply(ctx.workspace));
   if (p === "/api/memories") return only("GET", () => memoryListReply(ctx.workspace));
-  if (p === "/api/settings") return only("GET", () => settingsReply(ctx));
+  if (p === "/api/settings") return only("GET", () => settingsReply({ ...ctx, appDeviceId: appId }));
   if (p === "/api/push") return only("POST", () => pushRegistrationReply(req, device.id, ctx.devices));
   const run = RUN_PATH.exec(p)?.[1];
-  if (run) return only("GET", () => runDetailReply(run));
-  if (p.startsWith(FILE_PATH)) return only("GET", () => fileReply(ctx.workspace, p.slice(FILE_PATH.length), url.searchParams));
+  if (run) return only("GET", () => runReply(ctx, appId, run));
+  if (p.startsWith(FILE_PATH)) return only("GET", async () => {
+    const reply = await fileReply(ctx.workspace, p.slice(FILE_PATH.length), url.searchParams);
+    return { ...reply, currentApp };
+  });
   return jsonError(404, "There is no such endpoint.");
 }
 
+function pipeResponse(
+  body: fs.ReadStream | http.IncomingMessage, res: http.ServerResponse, currentApp: Response["currentApp"], revokeCheckMs: number,
+) {
+  if (!currentApp) return body.pipe(res);
+  if (res.destroyed) return body.destroy();
+  const timer = setInterval(() => {
+    if (!currentApp()) res.destroy();
+  }, revokeCheckMs);
+  timer.unref();
+  const guard = new Transform({
+    transform(chunk, _encoding, done) {
+      if (!currentApp()) {
+        res.destroy();
+        return done();
+      }
+      done(null, chunk);
+    },
+  });
+  res.once("close", () => {
+    clearInterval(timer);
+    guard.destroy();
+    body.destroy();
+  });
+  body.pipe(guard).pipe(res);
+}
+
 export function createHandler(opts: HandlerOptions): (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void> {
+  if (opts.appOnly && (!(opts.access instanceof AccessVerifier) || !(opts.devices instanceof DeviceStore) ||
+      !opts.apiSocket || !path.isAbsolute(opts.apiSocket) || !path.isAbsolute(opts.workspace))) {
+    throw new Error("Home requires Access, paired devices, workspace and a private API socket");
+  }
+  return requestHandler(opts);
+}
+
+function requestHandler(opts: HandlerOptions) {
   const devices = opts.devices ?? new DeviceStore();
   const alfred = opts.apiSocket ?? apiSocketPath();
   const streams = opts.streams ?? new Set<http.ServerResponse>();
-  return async (req, res) => {
+  const revokeCheckMs = opts.revokeCheckMs ?? REVOKE_CHECK_MS;
+  return async (req: http.IncomingMessage, res: http.ServerResponse) => {
     // Aborted when the client goes away, which also ends any request or stream forwarded to Alfred.
     const gone = new AbortController();
     res.once("close", () => gone.abort());
@@ -722,10 +811,10 @@ export function createHandler(opts: HandlerOptions): (req: http.IncomingMessage,
         res.once("close", () => streams.delete(res));
         r.body.on("error", () => res.end());
         r.body.once("close", () => res.end());
-        r.body.pipe(res);
+        pipeResponse(r.body, res, r.currentApp, revokeCheckMs);
       } else if (r.body instanceof fs.ReadStream) {
         r.body.on("error", () => res.destroy());
-        r.body.pipe(res);
+        pipeResponse(r.body, res, r.currentApp, revokeCheckMs);
       } else {
         res.end(r.body);
       }
@@ -748,14 +837,20 @@ export function createHandler(opts: HandlerOptions): (req: http.IncomingMessage,
     try {
       if (url?.pathname.startsWith(API_PREFIX)) {
         const reply = await apiRoute(req, url, {
-          access: opts.access, devices, appDeviceId: opts.appDeviceId, readHomeSpend: opts.readHomeSpend, workspace: opts.workspace,
-          alfred, pairedSpeech: opts.pairedSpeech, gone: gone.signal, revokeCheckMs: opts.revokeCheckMs ?? REVOKE_CHECK_MS,
+          access: opts.access, devices, appDeviceId: opts.appDeviceId, workspace: opts.workspace,
+          readHomeSpend: opts.readHomeSpend, readHomeRuns: opts.readHomeRuns, allowHomeApp: opts.allowHomeApp,
+          alfred, appOnly: opts.appOnly, pairedSpeech: opts.pairedSpeech, gone: gone.signal, revokeCheckMs,
         });
+        if (reply.currentApp && !reply.currentApp()) {
+          if (reply.body instanceof http.IncomingMessage || reply.body instanceof fs.ReadStream) reply.body.destroy();
+          return send(jsonError(403, "This app device is not authorized."));
+        }
         if (verifyList && (reply.status ?? 200) === 200) {
           if (typeof reply.body !== "string" || verifyList(reply.body) !== true) return unavailable();
         }
         return send(reply);
       }
+      if (opts.appOnly) return send(jsonError(404, "There is no such endpoint."));
       if (req.method !== "GET") {
         res.writeHead(405, { ...BASE_HEADERS, Allow: "GET", "Content-Type": "text/plain; charset=utf-8" });
         res.end("Only GET is allowed.\n");
@@ -789,8 +884,10 @@ export function createHandler(opts: HandlerOptions): (req: http.IncomingMessage,
   };
 }
 
-export interface WorkbenchOptions {
+export interface WorkbenchOptions extends HomeReaders {
   workspace: string;
+  appOnly?: true;
+  apiSocket?: string;
   /** TCP listener for the tunnel; omitted to listen on the socket only. */
   tcp?: { host: string; port: number; access?: AccessVerifier };
   /** Unix socket for the SSH-tunnel fallback, created 0600. */
@@ -816,15 +913,72 @@ interface Workbench {
   readonly tcpAddress: Readonly<AddressInfo> | undefined;
 }
 
+export interface LocalEndpoint {
+  address: string;
+  port: number;
+  peers: readonly string[];
+  cert: Buffer;
+  key: Buffer;
+}
+
+function privateAddress(address: string) {
+  return isIPv4(address) && /^(127\.0\.0\.1$|10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(address);
+}
+
+export async function startPairedTLS(
+  endpoint: LocalEndpoint, opts: HomeReaders & { devices: DeviceStore; workspace: string; apiSocket: string },
+) {
+  const { address, port, cert, key } = endpoint;
+  const peers = new Set(endpoint.peers);
+  if (!privateAddress(address) || !peers.size || !Number.isInteger(port) || port < 0 || port > 65535 ||
+      !(opts.devices instanceof DeviceStore) || !path.isAbsolute(opts.workspace) || !path.isAbsolute(opts.apiSocket)) {
+    throw new Error("Expected an explicit private listener");
+  }
+  for (const peer of peers) {
+    if (!privateAddress(peer) || (peer === "127.0.0.1") !== (address === "127.0.0.1")) {
+      throw new Error("Expected a private client address");
+    }
+  }
+  const handle = requestHandler({
+    workspace: opts.workspace, apiSocket: opts.apiSocket, devices: opts.devices, appOnly: true,
+    readHomeRuns: opts.readHomeRuns, readHomeSpend: opts.readHomeSpend, allowHomeApp: opts.allowHomeApp,
+  });
+  const server = https.createServer({ key, cert, minVersion: "TLSv1.3" }, (req, res) => {
+    const { localAddress, remoteAddress } = req.socket;
+    if (localAddress !== address || !remoteAddress || !peers.has(remoteAddress)) return res.destroy();
+    void handle(req, res);
+  });
+  await listen(server, { host: address, port });
+  const bound = server.address();
+  if (!bound || typeof bound === "string" || bound.address !== address) {
+    server.close();
+    throw new Error("Local address unavailable");
+  }
+  return {
+    port: bound.port,
+    async close() {
+      const closed = new Promise<void>(resolve => server.close(() => resolve()));
+      server.closeAllConnections();
+      await closed;
+    },
+  };
+}
+
 /** Start the listeners; resolves to a function that closes them. */
 export async function startWorkbench(opts: WorkbenchOptions): Promise<Workbench> {
+  if (opts.appOnly && (opts.tcp?.host !== "127.0.0.1" || opts.socket || !opts.devices)) {
+    throw new Error("Home requires a paired loopback listener");
+  }
   const servers: http.Server[] = [];
   let tcpAddress: AddressInfo | undefined;
   const devices = opts.devices ?? new DeviceStore();
   // The event streams open on either listener; closing ends them all.
   const streams = new Set<http.ServerResponse>();
   if (opts.tcp) {
-    const server = http.createServer(createHandler({ workspace: opts.workspace, access: opts.tcp.access, devices, streams }));
+    const server = http.createServer(createHandler({
+      workspace: opts.workspace, access: opts.tcp.access, devices, streams, appOnly: opts.appOnly, apiSocket: opts.apiSocket,
+      readHomeSpend: opts.readHomeSpend, readHomeRuns: opts.readHomeRuns, allowHomeApp: opts.allowHomeApp,
+    }));
     await listen(server, opts.tcp);
     const address = server.address();
     if (!address || typeof address === "string") {

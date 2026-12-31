@@ -13,7 +13,7 @@ import { AccessVerifier } from "../../workbench/access.ts";
 
 const address = "127.0.0.1";
 
-function certificate(directory: string) {
+export function certificate(directory: string) {
   const cwd = mkdtempSync(join(directory, "tls-"));
   try {
     const config = join(cwd, "req.cnf");

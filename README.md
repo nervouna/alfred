@@ -14,6 +14,8 @@ A personal research assistant: web research, material collection and file organi
 
 ## Status
 
+The [Home service](docs/home.md) is an opt-in path for a stopped-source handover. It keeps the paired app and uses Pi Durable for bounded text chat. The container and `npm start` instructions below describe the original installation.
+
 Alfred is a personal project, built for one owner and run by its author every day. It is open source so others can read, borrow from or run it, but it is not a hosted product: running your own takes a Linux host (or a Mac), an Anthropic API key, a domain behind Cloudflare Access for the workbench, and an Apple developer account to install the app. The app's interface is in Chinese. Expect things to change without notice; there are no releases with upgrade paths yet.
 
 ## How it is built

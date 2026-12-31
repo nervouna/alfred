@@ -8,6 +8,7 @@ import http from "node:http";
 
 import { MAX_COMMAND_BYTES, MAX_UPLOAD_BYTES, parseCommand } from "../api/schema.ts";
 import type { ErrorResponse } from "../api/schema.ts";
+import { isChatCommand } from "../api/server.ts";
 import { MAX_RESULTS_BYTES } from "../computers/protocol.ts";
 import { log } from "../log.ts";
 
@@ -121,6 +122,7 @@ function exchange(socket: string, method: string, target: string, headers: http.
  */
 export async function forwardCommand(
   req: http.IncomingMessage, socket: string | undefined, gone: AbortSignal, role?: "trigger", appId?: string,
+  currentApp?: () => boolean,
 ): Promise<Reply> {
   const body = await readBody(req, MAX_COMMAND_BYTES);
   if (body === undefined) return tooLarge(`command is over ${MAX_COMMAND_BYTES} bytes`);
@@ -133,6 +135,10 @@ export async function forwardCommand(
   }
   const parsed = parseCommand(json);
   if (!parsed.ok) return jsonError(400, parsed.error);
+  if (currentApp) {
+    if (!appId || role || !currentApp()) return jsonError(403, "This app device is not authorized.");
+    if (!isChatCommand(parsed.command)) return jsonError(400, "only text chat and stop are available");
+  }
   // A trigger device runs webhook tasks and nothing else; the refusal comes before anything is sent.
   if (role === "trigger" && parsed.command.type !== "task.run") {
     log.warn(`workbench refused POST /api/commands: a trigger device sent ${parsed.command.type}`);
@@ -153,10 +159,11 @@ export async function forwardCommand(
  * client that goes away ends the upstream request; an upstream that ends or
  * breaks ends the client's response.
  */
-export function forwardEvents(req: http.IncomingMessage, url: URL, socket: string | undefined, gone: AbortSignal): Promise<Reply> {
+export function forwardEvents(req: http.IncomingMessage, url: URL, socket: string | undefined, gone: AbortSignal, appId?: string): Promise<Reply> {
   const after = url.searchParams.get("after");
   const query = after === null ? "" : `?${new URLSearchParams({ after })}`;
   const headers: http.OutgoingHttpHeaders = {};
+  if (appId !== undefined) headers["Alfred-Device-Id"] = appId;
   const lastEventId = req.headers["last-event-id"];
   if (lastEventId !== undefined) headers["Last-Event-ID"] = lastEventId;
   return relayStream(socket, `/events${query}`, headers, "text/event-stream", gone);
