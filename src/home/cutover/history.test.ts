@@ -244,6 +244,24 @@ test("a session boundary removes earlier messages from model context without rem
   ]);
 });
 
+test("legacy command case and whitespace do not carry a retired session into the model", t => {
+  const { open, suffix } = scratch(t);
+  const run = fixture("run-updated-done");
+  assert.equal(run.type, "run.updated");
+  const previous = { runId: run.data.id };
+  const eligible = new Set([previous.runId]);
+  for (const text of ["/NEW", "  /ReSuMe  ", "/new\twith input"]) {
+    const events: Event[] = [
+      message("before", "in", previous), message("reply", "out", previous), run,
+      message("command", "in", { text }),
+    ];
+    const history = open(events);
+    assert.equal(history.lastId, 4);
+    assert.deepEqual(history.context("alfred", 4096, eligible), []);
+    assert.deepEqual(history.events(suffix).readSince(0), events.map((event, index) => ({ ...event, id: index + 1 })));
+  }
+});
+
 test("run allocation excludes old run, parent, task, execution and message references", t => {
   const history = scratch(t).open([
     fixture("run-updated-subagent"), fixture("task-updated-weekly-paused"), fixture("computer-exec-job-started"),

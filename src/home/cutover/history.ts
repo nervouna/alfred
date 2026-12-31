@@ -103,7 +103,7 @@ function recent(messages: Message[], runs: Map<string, Run>, maxBytes: number, e
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i]!;
     const { runId, direction } = message;
-    if (direction === "in" && /^\/(new|resume)(\s|$)/.test(message.text.trimStart())) break;
+    if (direction === "in" && !message.files.length && /^\/(new|resume)(\s|$)/i.test(message.text.trimStart())) break;
     if (!runId || !eligible.has(runId)) continue;
     const run = runs.get(runId);
     if (!run || run.kind !== "task" || run.taskId || run.status !== "done" || !run.endedAt) continue;
