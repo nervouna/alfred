@@ -128,8 +128,18 @@ test("Git and container builds exclude root-local maintenance files", () => {
   assert.match(read(".containerignore"), /^\.dev-utilities$/m);
 });
 
-test("orchestration requires Codex review", () => {
-  assert.equal(JSON.parse(read(".orchestrate.json")).codexReview, true);
+test("delivery requires independent approval and both Codex reviews on the reviewed head", () => {
+  const rules = read("AGENTS.md");
+  assert.ok(rules.includes("Use the `deliver` skill in Persistent mode"));
+  assert.ok(rules.includes("verify that this work created or commissioned the branch"));
+  assert.ok(rules.includes("match the saved handoff to the repository, branch and head"));
+  assert.ok(rules.includes("Require explicit independent approval"));
+  assert.ok(rules.includes("Require both GitHub Codex reviews (code and security) on the exact final commit"));
+  assert.ok(rules.includes("gh pr merge --squash --match-head-commit <reviewed-sha>"));
+  const template = read(".github/pull_request_template.md");
+  for (const field of ["Reviewer", "Head SHA", "Evidence", "Verdict"]) {
+    assert.ok(template.includes(`- ${field}`), `Record ${field} on the PR`);
+  }
 });
 
 test("both iOS review paths use the trusted isolation check", () => {
