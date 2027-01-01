@@ -6,7 +6,7 @@
 
 ![Alfred](docs/images/banner.jpg)
 
-A personal research assistant: web research, material collection and file organization, driven by the Claude Agent SDK. The owner talks to it through a native iOS app, which pairs with the workbench and reaches Alfred through it. Alfred itself listens on a local Unix socket only, so it opens no port.
+Alfred is a personal research assistant with native iOS and Mac clients. The clients pair with the workbench, which connects to Alfred over a private Unix socket.
 
 | Chat | Documents | Ideas | Memory |
 | --- | --- | --- | --- |
@@ -14,9 +14,11 @@ A personal research assistant: web research, material collection and file organi
 
 ## Status
 
-The [Home service](docs/home.md) is an opt-in path for a stopped-source handover. It keeps the paired app and uses Pi Durable for bounded text chat. The container and `npm start` instructions below describe the original installation.
+The [Home service](docs/home.md) uses Pi Durable for text chat after a stopped-source handover. It preserves paired clients, history and read access to existing files. Keep the previous writer stopped. Follow the [Home recovery procedure](docs/home.md#recovery) for any subsequent restart or restore.
 
-Alfred is a personal project, built for one owner and run by its author every day. It is open source so others can read, borrow from or run it, but it is not a hosted product: running your own takes a Linux host (or a Mac), an Anthropic API key, a domain behind Cloudflare Access for the workbench, and an Apple developer account to install the app. The app's interface is in Chinese. Expect things to change without notice; there are no releases with upgrade paths yet.
+The requirements and commands below cover the original Claude Agent SDK installation, including research, file tools and schedules.
+
+Alfred is a personal project for one owner. You can run the original setup with a Linux host or Mac, a supported provider key, a domain behind Cloudflare Access and an Apple developer account for the app. The app interface is in Chinese. There are no releases with upgrade paths yet.
 
 ## How it is built
 

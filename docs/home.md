@@ -39,7 +39,9 @@ Only with a chat grant, install [the chat drop-in](../deploy/home/chat.conf) and
 
 ## Recovery
 
-For a post-write capture, stage the original directories and a closed copy of the writer directory named `home` under a fresh private root. Repeat capture with `--home`.
+For an existing Home service, stop new admissions and let accepted work settle before closing the writer. Preserve its database, device revocations and engine files together. For a post-write capture, stage the original directories and a closed copy of the writer directory named `home` under a fresh private root. Repeat capture with `--home`.
+
+On an independent restore, verify the archive and ledger before separating `home` from the read-only source. Check that the service identity can traverse the restore parent and read the source while only the writer directory permits state changes. Reopen the existing writer without running `init`. Verify the current app cursor on the private health socket and confirm a paired client resumes without duplicate delivery. The capture's historical event count covers only the original prefix.
 
 Before any new write, withdraw the new service and verify the original snapshot and empty ledger before considering a return. After a write, preserve both states. Put only an independently verified, stopped `core.sqlite` (0400) in each of two separate sealed directories (0500). Use their pinned hashes and the original source digest.
 
