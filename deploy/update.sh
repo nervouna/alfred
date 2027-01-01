@@ -175,6 +175,12 @@ restart() {
 
 [ -f "$quadlet" ] || die "no Quadlet at $quadlet; install deploy/alfred.container first (see the README)"
 
+if [ "$mode" != stop ]; then
+  load_state=$(systemctl --user show "$unit.service" --property=LoadState --value) ||
+    die "cannot check $unit.service"
+  [ "$load_state" = loaded ] || die "expected a loaded $unit.service, found ${load_state:-unknown}"
+fi
+
 case $mode in
   restart)
     wait_until_idle

@@ -142,6 +142,18 @@ test("delivery requires independent approval and both Codex reviews on the revie
   }
 });
 
+test("the deployment skill separates Home recovery from container commands", () => {
+  const root = ".agents/skills/deploy";
+  const skill = read(root + "/SKILL.md");
+  const home = "../../../docs/home.md";
+  const container = "references/container.md";
+  assert.ok(skill.includes("(" + home + ")"));
+  assert.ok(skill.includes("(" + container + ")"));
+  assert.match(read(path.join(root, home)), /^## Recovery$/m);
+  assert.match(read(path.join(root, container)), /deploy\/update\.sh/);
+  assert.doesNotMatch(skill, /deploy\/update\.sh|podman (?:exec|start|restart)/);
+});
+
 test("both iOS review paths use the trusted isolation check", () => {
   for (const file of ["AGENTS.md", ".agents/skills/app-test/SKILL.md", ".agents/skills/api-contract/SKILL.md"]) {
     const instructions = read(file);
