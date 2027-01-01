@@ -10,7 +10,7 @@ import path from "node:path";
 
 import { z } from "zod";
 
-import { PushRegistrationSchema } from "../api/schema.ts";
+import { PairingSchema, PushRegistrationSchema } from "../api/schema.ts";
 import type { PushRegistration } from "../api/schema.ts";
 import { describeError, log } from "../log.ts";
 import { newRunId } from "../runs.ts";
@@ -42,6 +42,20 @@ export function deviceStateDir(env: Record<string, string | undefined> = process
 
 function sha256(token: string): Buffer {
   return crypto.createHash("sha256").update(token).digest();
+}
+
+export function isHomeApp(devices: DeviceStore, id: string, expectedHash?: string): boolean {
+  if (!PairingSchema.shape.device.shape.id.safeParse(id).success) return false;
+  try {
+    const rows = devices.list();
+    const matches = rows.filter(row => row.id === id);
+    const device = matches[0];
+    if (matches.length !== 1 || !device || device.role || device.revokedAt !== undefined) return false;
+    if (expectedHash !== undefined && device.tokenSha256 !== expectedHash) return false;
+    return !rows.some(row => row.id !== id && row.tokenSha256 === device.tokenSha256);
+  } catch {
+    return false;
+  }
 }
 
 export class DeviceStore {

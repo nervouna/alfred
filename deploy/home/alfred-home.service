@@ -1,0 +1,42 @@
+[Unit]
+Description=Alfred Home paired service
+After=network-online.target
+
+[Service]
+Type=exec
+User=alfred
+Group=alfred
+UMask=0077
+WorkingDirectory=/opt/alfred-home/current
+EnvironmentFile=/etc/alfred-home/profile
+Environment=ALFRED_HOME_SOURCE=/srv/alfred/original
+Environment=ALFRED_STATE_DIR=/srv/alfred/original/state
+Environment=ALFRED_WORKSPACE=/srv/alfred/original/workspace
+Environment=ALFRED_HOME_DIR=/var/lib/alfred-home
+ExecStart=/opt/alfred-home/node/bin/node src/home/cutover/main.ts preview
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=150s
+LimitCORE=0
+StateDirectory=alfred-home
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+ReadOnlyPaths=/srv/alfred/original
+
+[Install]
+WantedBy=multi-user.target
